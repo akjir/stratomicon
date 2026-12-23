@@ -62,7 +62,11 @@ const TRANSPORT_CALL_HANDLERS = new Map([
     [
         "plugin_delete_vault_file",
         (adapter, parameters) =>
-            adapter.pluginDeleteVaultFile(parameters.pluginId, parameters.relativePath),
+            adapter.pluginDeleteVaultFile(
+                parameters.pluginId,
+                parameters.relativePath,
+                parameters.expectedRevision ?? null
+            ),
     ],
     [
         "plugin_get_config",
@@ -105,7 +109,8 @@ const TRANSPORT_CALL_HANDLERS = new Map([
             adapter.pluginMoveVaultFile(
                 parameters.pluginId,
                 parameters.oldRelativePath,
-                parameters.newRelativePath
+                parameters.newRelativePath,
+                parameters.expectedRevision ?? null
             ),
     ],
     [
@@ -137,7 +142,8 @@ const TRANSPORT_CALL_HANDLERS = new Map([
             adapter.pluginSaveRawTextFile(
                 parameters.pluginId,
                 parameters.relativePath,
-                parameters.content
+                parameters.content,
+                parameters.expectedRevision
             ),
     ],
     [
@@ -167,7 +173,11 @@ const TRANSPORT_CALL_HANDLERS = new Map([
     [
         "save_raw_text_file",
         (adapter, parameters) =>
-            adapter.saveRawTextFile(parameters.relativePath, parameters.content),
+            adapter.saveRawTextFile(
+                parameters.relativePath,
+                parameters.content,
+                parameters.expectedRevision
+            ),
     ],
 ]);
 
@@ -180,12 +190,23 @@ export class TransportError extends Error {
      * @param {string} code Stable machine-readable error code.
      * @param {string} message Sanitized Sentence-case message.
      * @param {string} transportKind Origin transport identifier.
+     * @param {{ currentRevision?: string | null, expectedRevision?: string } | null} [details] Optional conflict metadata.
      */
-    constructor(code, message, transportKind) {
+    constructor(code, message, transportKind, details = null) {
         super(message);
         this.name = "TransportError";
         this.code = code;
         this.transportKind = transportKind;
+        /** @type {string | null} */
+        this.expectedRevision =
+            typeof details?.expectedRevision === "string" ? details.expectedRevision : null;
+        /** @type {string | null | undefined} */
+        this.currentRevision =
+            details !== null && Object.hasOwn(details, "currentRevision")
+                ? typeof details.currentRevision === "string"
+                    ? details.currentRevision
+                    : null
+                : undefined;
     }
 }
 
@@ -390,7 +411,12 @@ export function normalizeTransportError(rawError, transportKind) {
             typeof record.message === "string" && record.message.length > 0
                 ? record.message
                 : "Backend request failed.";
-        return new TransportError(code, message, transportKind);
+        return new TransportError(
+            code,
+            message,
+            transportKind,
+            extractRevisionConflictDetails(record)
+        );
     }
     return new TransportError("transport_error", "Backend request failed.", transportKind);
 }
@@ -470,6 +496,38 @@ export function validatePluginIdForUrl(pluginId, transportKind) {
         );
     }
     return pluginId;
+}
+
+/**
+ * Extracts optional structured OCC conflict metadata from a backend error record.
+ * @param {Record<string, unknown>} record Backend error payload.
+ * @returns {{ currentRevision?: string | null, expectedRevision?: string } | null}
+ */
+function extractRevisionConflictDetails(record) {
+    const rawExpected =
+        typeof record.expectedRevision === "string"
+            ? record.expectedRevision
+            : typeof record.expected_revision === "string"
+              ? record.expected_revision
+              : null;
+    const hasCurrentCamel = Object.hasOwn(record, "currentRevision");
+    const hasCurrentSnake = Object.hasOwn(record, "current_revision");
+    if (rawExpected === null && !hasCurrentCamel && !hasCurrentSnake) {
+        return null;
+    }
+    /** @type {{ currentRevision?: string | null, expectedRevision?: string }} */
+    const details = {};
+    if (rawExpected !== null) {
+        details.expectedRevision = rawExpected;
+    }
+    if (hasCurrentCamel) {
+        details.currentRevision =
+            typeof record.currentRevision === "string" ? record.currentRevision : null;
+    } else if (hasCurrentSnake) {
+        details.currentRevision =
+            typeof record.current_revision === "string" ? record.current_revision : null;
+    }
+    return details;
 }
 
 /**

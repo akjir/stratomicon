@@ -41,6 +41,7 @@ export function createWorkspaceRuntime(context) {
         collapsedFolders: new Set(),
         editorConfig: { ...DEFAULT_EDITOR_CONFIG },
         entityLookup: new Map(),
+        entityRevisions: new Map(),
         fileTree: { files: [], folders: [] },
         filterDirective: "all",
         inFlightSavePromise: null,

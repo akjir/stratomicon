@@ -20,7 +20,10 @@ import {
     clearRawValidationTimer,
     getActiveNomRelativePath,
     isRawDirty,
+    isRevisionConflictError,
+    recordEntityRevision,
     refreshStatsBar,
+    reportRevisionConflict,
     runSerializedSave,
     setNotice,
 } from "./save_queue.js";
@@ -135,6 +138,7 @@ async function applyInvalidRawSave(
         kind: "invalid_nom",
         rawNom: outcome.rawNom,
         relativePath: outcome.relativePath,
+        revision: outcome.revision,
         sizeBytes: TEXT_ENCODER.encode(outcome.rawNom).length,
         title: outcome.title,
     };
@@ -211,6 +215,7 @@ async function applyValidRawSave(
     const previousScrollLeft = Number.isFinite(textarea?.scrollLeft) ? textarea.scrollLeft : 0;
 
     pane.activeDetail = saved;
+    recordEntityRevision(state, saved);
     pane.activeInvalidNom = null;
     pane.activeNomDiagnostic = null;
     pane.activeLayer2Validation = saved.validation ?? null;
@@ -316,9 +321,15 @@ async function persistRawEntitySnapshot(
         return true;
     }
 
+    const expectedRevision =
+        pane.activeDetail?.revision ?? pane.activeInvalidNom?.revision ?? "";
     if (typeof transport.saveRawNomFile === "function") {
         try {
-            const outcome = await transport.saveRawNomFile(targetRelativePath, submittedSource);
+            const outcome = await transport.saveRawNomFile(
+                targetRelativePath,
+                submittedSource,
+                expectedRevision
+            );
             if (
                 runtime.disposed ||
                 state.vaultGeneration !== capturedGeneration ||
@@ -348,9 +359,17 @@ async function persistRawEntitySnapshot(
             );
         } catch (error) {
             if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
-                const message = formatErrorMessage(error);
-                showRawError(pane, message);
-                setNotice(runtime, controllers, message, "error");
+                if (isRevisionConflictError(error)) {
+                    const message = reportRevisionConflict(runtime, controllers, pane, error, {
+                        entityId: pane.activeDetail?.file.entity.id ?? null,
+                        relativePath: targetRelativePath,
+                    });
+                    showRawError(pane, message);
+                } else {
+                    const message = formatErrorMessage(error);
+                    showRawError(pane, message);
+                    setNotice(runtime, controllers, message, "error");
+                }
             }
             return false;
         }
@@ -361,7 +380,7 @@ async function persistRawEntitySnapshot(
         return false;
     }
     try {
-        const saved = await transport.saveRawNom(targetEntityId, submittedSource);
+        const saved = await transport.saveRawNom(targetEntityId, submittedSource, expectedRevision);
         if (
             runtime.disposed ||
             state.vaultGeneration !== capturedGeneration ||
@@ -380,11 +399,19 @@ async function persistRawEntitySnapshot(
         );
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
-            const fallbackDiagnostic = parseFallbackDiagnosticFromError(error, submittedSource);
-            pane.activeNomDiagnostic = fallbackDiagnostic;
-            pane.rawMode = true;
-            syncRawEditorVisuals(runtime, { scrollToError: true }, pane.paneId);
-            setNotice(runtime, controllers, fallbackDiagnostic.message, "error");
+            if (isRevisionConflictError(error)) {
+                const message = reportRevisionConflict(runtime, controllers, pane, error, {
+                    entityId: targetEntityId,
+                    relativePath: targetRelativePath,
+                });
+                showRawError(pane, message);
+            } else {
+                const fallbackDiagnostic = parseFallbackDiagnosticFromError(error, submittedSource);
+                pane.activeNomDiagnostic = fallbackDiagnostic;
+                pane.rawMode = true;
+                syncRawEditorVisuals(runtime, { scrollToError: true }, pane.paneId);
+                setNotice(runtime, controllers, fallbackDiagnostic.message, "error");
+            }
         }
         return false;
     }
@@ -423,8 +450,13 @@ async function persistRawTextFileSnapshot(
         return true;
     }
     const submittedContent = pane.rawTextEditor.getContent();
+    const expectedRevision = pane.activeVaultFile.revision ?? "";
     try {
-        const saved = await transport.saveRawTextFile(targetPath, submittedContent);
+        const saved = await transport.saveRawTextFile(
+            targetPath,
+            submittedContent,
+            expectedRevision
+        );
         if (
             runtime.disposed ||
             state.vaultGeneration !== capturedGeneration ||
@@ -437,9 +469,11 @@ async function persistRawTextFileSnapshot(
         pane.activeVaultFile = {
             ...pane.activeVaultFile,
             content: saved.content,
+            revision: saved.revision,
             sizeBytes: saved.sizeBytes,
         };
         pane.rawTextEditor.markSaved(submittedContent, saved.sizeBytes);
+        controllers.reactive.hideExternalChangeBanner(pane.paneId);
         syncSiblingPaneAfterRawTextSave(runtime, controllers, pane, saved);
         if (fromAutoSave && pane.rawTextEditor.getContent() !== submittedContent) {
             controllers.save.scheduleAutoSave(pane.paneId);
@@ -448,7 +482,14 @@ async function persistRawTextFileSnapshot(
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
-            setNotice(runtime, controllers, formatErrorMessage(error), "error");
+            if (isRevisionConflictError(error)) {
+                reportRevisionConflict(runtime, controllers, pane, error, {
+                    entityId: null,
+                    relativePath: targetPath,
+                });
+            } else {
+                setNotice(runtime, controllers, formatErrorMessage(error), "error");
+            }
         }
         return false;
     }

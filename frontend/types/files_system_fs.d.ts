@@ -260,6 +260,7 @@ interface OpenedInvalidNomFile {
     kind: "invalid_nom";
     rawNom: string;
     relativePath: string;
+    revision: string;
     sizeBytes: number;
     title: string;
 }
@@ -293,6 +294,7 @@ interface OpenedRawTextFile {
     fileName: string;
     kind: "raw_text";
     relativePath: string;
+    revision: string;
     sizeBytes: number;
     syncRules: ResolvedSyncRules;
 }
@@ -336,6 +338,7 @@ interface RawTextFileDetail {
     content: string;
     fileName: string;
     relativePath: string;
+    revision: string;
     sizeBytes: number;
     syncRules: ResolvedSyncRules;
 }
@@ -354,5 +357,6 @@ interface VaultBinaryFile {
     fileName: string;
     mimeType: string;
     relativePath: string;
+    revision: string;
     sizeBytes: number;
 }

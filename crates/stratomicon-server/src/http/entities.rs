@@ -39,6 +39,8 @@ struct DeleteFolderBody {
 #[serde(rename_all = "camelCase")]
 struct EntityIdBody {
     entity_id: String,
+    #[serde(default)]
+    expected_revision: Option<String>,
 }
 
 /// Request wrapper for `POST /api/entities/list`.
@@ -54,6 +56,8 @@ struct ListEntitiesBody {
 #[serde(rename_all = "camelCase")]
 struct MoveEntityBody {
     entity_id: String,
+    #[serde(default)]
+    expected_revision: Option<String>,
     new_relative_path: String,
 }
 
@@ -105,6 +109,7 @@ struct RenameFolderBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveEntityBody {
+    expected_revision: String,
     file: NomFileDto,
 }
 
@@ -113,6 +118,7 @@ struct SaveEntityBody {
 #[serde(rename_all = "camelCase")]
 struct SaveRawNomBody {
     entity_id: String,
+    expected_revision: String,
     raw_source: String,
 }
 
@@ -120,6 +126,7 @@ struct SaveRawNomBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveRawNomFileBody {
+    expected_revision: String,
     raw_source: String,
     relative_path: String,
 }
@@ -192,8 +199,12 @@ async fn handle_delete_entity(
     State(state): State<ServerState>,
     BoundedJson(payload): BoundedJson<EntityIdBody>,
 ) -> Result<Response, ServerError> {
-    let index_stats =
-        run_blocking(move || Ok(state.core().delete_entity(&payload.entity_id)?)).await?;
+    let index_stats = run_blocking(move || {
+        Ok(state
+            .core()
+            .delete_entity(&payload.entity_id, payload.expected_revision.as_deref())?)
+    })
+    .await?;
     middleware::log_debug("transport", "Handled POST /api/entities/delete.");
     Ok(Json(index_stats).into_response())
 }
@@ -261,9 +272,11 @@ async fn handle_move_entity(
     BoundedJson(payload): BoundedJson<MoveEntityBody>,
 ) -> Result<Response, ServerError> {
     let detail = run_blocking(move || {
-        Ok(state
-            .core()
-            .move_entity(&payload.entity_id, &payload.new_relative_path)?)
+        Ok(state.core().move_entity(
+            &payload.entity_id,
+            &payload.new_relative_path,
+            payload.expected_revision.as_deref(),
+        )?)
     })
     .await?;
     middleware::log_debug("transport", "Handled POST /api/entities/move.");
@@ -363,7 +376,12 @@ async fn handle_save_entity(
     State(state): State<ServerState>,
     BoundedJson(payload): BoundedJson<SaveEntityBody>,
 ) -> Result<Response, ServerError> {
-    let detail = run_blocking(move || Ok(state.core().save_entity(payload.file)?)).await?;
+    let detail = run_blocking(move || {
+        Ok(state
+            .core()
+            .save_entity(payload.file, &payload.expected_revision)?)
+    })
+    .await?;
     middleware::log_debug("transport", "Handled POST /api/entities/save.");
     Ok(Json(detail).into_response())
 }
@@ -374,9 +392,11 @@ async fn handle_save_raw_nom(
     BoundedJson(payload): BoundedJson<SaveRawNomBody>,
 ) -> Result<Response, ServerError> {
     let detail = run_blocking(move || {
-        Ok(state
-            .core()
-            .save_raw_nom(&payload.entity_id, &payload.raw_source)?)
+        Ok(state.core().save_raw_nom(
+            &payload.entity_id,
+            &payload.raw_source,
+            &payload.expected_revision,
+        )?)
     })
     .await?;
     middleware::log_debug("nom", "Handled POST /api/entities/save-raw.");
@@ -389,9 +409,11 @@ async fn handle_save_raw_nom_file(
     BoundedJson(payload): BoundedJson<SaveRawNomFileBody>,
 ) -> Result<Response, ServerError> {
     let outcome = run_blocking(move || {
-        Ok(state
-            .core()
-            .save_raw_nom_file(&payload.relative_path, &payload.raw_source)?)
+        Ok(state.core().save_raw_nom_file(
+            &payload.relative_path,
+            &payload.raw_source,
+            &payload.expected_revision,
+        )?)
     })
     .await?;
     middleware::log_debug("nom", "Handled POST /api/entities/save-raw-file.");

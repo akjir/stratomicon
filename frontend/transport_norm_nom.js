@@ -71,6 +71,8 @@ export function normalizeEntityDetail(payload, transportKind) {
     const hasValidFields =
         typeof record.rawNom === "string" &&
         typeof record.relativePath === "string" &&
+        typeof record.revision === "string" &&
+        record.revision.length > 0 &&
         Array.isArray(record.backlinks) &&
         Array.isArray(record.outgoingLinks);
     if (!hasValidFields) {
@@ -88,6 +90,7 @@ export function normalizeEntityDetail(payload, transportKind) {
         outgoingLinks: /** @type {Array<OutgoingLinkEntry>} */ (record.outgoingLinks),
         rawNom: /** @type {string} */ (record.rawNom),
         relativePath: /** @type {string} */ (record.relativePath),
+        revision: /** @type {string} */ (record.revision),
         rulesetErrors: normalizeCompileErrorList(record.rulesetErrors ?? [], transportKind),
         stats: normalizeIndexStats(record.stats, transportKind),
         title,
@@ -236,7 +239,12 @@ export function normalizeRawNomSaveResult(payload, transportKind) {
         };
     }
     if (record.status === "invalid") {
-        if (typeof record.rawNom !== "string" || typeof record.relativePath !== "string") {
+        if (
+            typeof record.rawNom !== "string" ||
+            typeof record.relativePath !== "string" ||
+            typeof record.revision !== "string" ||
+            record.revision.length === 0
+        ) {
             throw new TransportError("invalid_response", message, transportKind);
         }
         const title =
@@ -247,6 +255,7 @@ export function normalizeRawNomSaveResult(payload, transportKind) {
             diagnostic: normalizeNomDiagnostic(record.diagnostic, transportKind),
             rawNom: record.rawNom,
             relativePath: record.relativePath,
+            revision: record.revision,
             stats: normalizeIndexStats(record.stats, transportKind),
             status: "invalid",
             title,

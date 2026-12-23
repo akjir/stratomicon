@@ -15,6 +15,7 @@ use crate::nom::{
     build_nom_base_diagnostic, build_nom_diagnostic, find_entity_id_span,
     format_blocking_validation_detail, EntityDetail, NomDiagnostic,
 };
+use crate::revision::Revision;
 use crate::runtime::RelativeNomPath;
 use crate::storage::index::IndexService;
 
@@ -50,12 +51,14 @@ pub(crate) fn assemble_entity_detail_with_validation(
     let outgoing_links = index.get_outgoing_links(&file.entity.id)?;
     let stats = index.get_stats()?;
     let ruleset_errors = collect_ruleset_authoring_errors(&file);
+    let revision = Revision::from_bytes(raw_nom.as_bytes()).into_string();
     Ok(EntityDetail {
         backlinks,
         file,
         outgoing_links,
         raw_nom,
         relative_path: relative_path.as_str().to_owned(),
+        revision,
         ruleset_errors,
         stats,
         title: relative_path.title().to_owned(),

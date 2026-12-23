@@ -21,6 +21,11 @@ import {
     startInlineFolderRename,
 } from "./file_actions.js";
 import { instantiateTemplateRequest, scaffoldEntityRequest } from "./nom_ast_helpers.js";
+import {
+    isRevisionConflictError,
+    recordEntityRevision,
+    reportRevisionConflict,
+} from "./save_queue.js";
 import { renderVaultFileTree } from "./views.js";
 import {
     focusAndPlaceCaret,
@@ -217,10 +222,12 @@ export async function handleMoveEntitySubmit(runtime, controllers, event, paneId
     }
     const capturedGeneration = state.vaultGeneration;
     const expectedEntityId = pane.activeDetail.file.entity.id;
+    const expectedRevision = pane.activeDetail.revision ?? null;
     try {
         const moved = await transport.moveEntity(
             expectedEntityId,
-            pane.viewport.movePathInput.value.trim()
+            pane.viewport.movePathInput.value.trim(),
+            expectedRevision
         );
         if (
             runtime.disposed ||
@@ -230,6 +237,7 @@ export async function handleMoveEntitySubmit(runtime, controllers, event, paneId
             return;
         }
         pane.activeDetail = moved;
+        recordEntityRevision(state, moved);
         pane.draftFile = cloneNomFile(moved.file);
         pane.draftTitle = null;
         pane.inlineTarget = null;
@@ -255,7 +263,14 @@ export async function handleMoveEntitySubmit(runtime, controllers, event, paneId
         );
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
-            controllers.save.setNotice(formatErrorMessage(error), "error");
+            if (isRevisionConflictError(error)) {
+                reportRevisionConflict(runtime, controllers, pane, error, {
+                    entityId: expectedEntityId,
+                    relativePath: pane.activeDetail?.relativePath ?? null,
+                });
+            } else {
+                controllers.save.setNotice(formatErrorMessage(error), "error");
+            }
         }
     }
 }
@@ -485,6 +500,7 @@ async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created
     setActiveTabRawMode(state.workspace, false, targetPane.paneId);
 
     targetPane.activeDetail = created;
+    recordEntityRevision(state, created);
     targetPane.activeInvalidNom = null;
     targetPane.activeNomDiagnostic = null;
     targetPane.activeLayer2Validation = created.validation ?? null;

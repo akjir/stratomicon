@@ -6,14 +6,23 @@
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
-use stratomicon_core::MAX_SEARCH_RESULTS;
-use stratomicon_protocol::{CreateEntityRequestDto, EntityFilterDto, NomFileDto};
+use stratomicon_core::{CoreError, MAX_SEARCH_RESULTS};
+use stratomicon_protocol::{CreateEntityRequestDto, EntityFilterDto, ErrorEnvelopeDto, NomFileDto};
 
 use crate::error::ServerError;
 use crate::mcp::protocol::build_complete_result;
 use crate::state::ServerState;
 
-/// Arguments for `delete_entity` and `get_entity`.
+/// Arguments for `delete_entity`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteEntityArguments {
+    entity_id: String,
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
+/// Arguments for `get_entity`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EntityIdArguments {
@@ -34,6 +43,8 @@ struct InvokePluginArguments {
 #[serde(rename_all = "camelCase")]
 struct MoveEntityArguments {
     entity_id: String,
+    #[serde(default)]
+    expected_revision: Option<String>,
     new_relative_path: String,
 }
 
@@ -41,6 +52,8 @@ struct MoveEntityArguments {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MoveVaultFileArguments {
+    #[serde(default)]
+    expected_revision: Option<String>,
     new_relative_path: String,
     old_relative_path: String,
 }
@@ -80,6 +93,7 @@ struct RenameFolderArguments {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveEntityArguments {
+    expected_revision: String,
     file: NomFileDto,
 }
 
@@ -88,6 +102,7 @@ struct SaveEntityArguments {
 #[serde(rename_all = "camelCase")]
 struct SaveRawNomArguments {
     entity_id: String,
+    expected_revision: String,
     raw_source: String,
 }
 
@@ -96,6 +111,7 @@ struct SaveRawNomArguments {
 #[serde(rename_all = "camelCase")]
 struct SaveRawTextArguments {
     content: String,
+    expected_revision: String,
     relative_path: String,
 }
 
@@ -124,8 +140,10 @@ pub(super) fn execute_delete_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let parsed: EntityIdArguments = decode_tool_arguments(arguments)?;
-    let index_stats = state.core().delete_entity(&parsed.entity_id)?;
+    let parsed: DeleteEntityArguments = decode_tool_arguments(arguments)?;
+    let index_stats = state
+        .core()
+        .delete_entity(&parsed.entity_id, parsed.expected_revision.as_deref())?;
     to_json_value(index_stats)
 }
 
@@ -266,9 +284,11 @@ pub(super) fn execute_move_entity(
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
     let parsed: MoveEntityArguments = decode_tool_arguments(arguments)?;
-    let detail = state
-        .core()
-        .move_entity(&parsed.entity_id, &parsed.new_relative_path)?;
+    let detail = state.core().move_entity(
+        &parsed.entity_id,
+        &parsed.new_relative_path,
+        parsed.expected_revision.as_deref(),
+    )?;
     to_json_value(detail)
 }
 
@@ -278,9 +298,11 @@ pub(super) fn execute_move_vault_file(
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
     let parsed: MoveVaultFileArguments = decode_tool_arguments(arguments)?;
-    let moved = state
-        .core()
-        .move_vault_file(&parsed.old_relative_path, &parsed.new_relative_path)?;
+    let moved = state.core().move_vault_file(
+        &parsed.old_relative_path,
+        &parsed.new_relative_path,
+        parsed.expected_revision.as_deref(),
+    )?;
     to_json_value(moved)
 }
 
@@ -336,7 +358,9 @@ pub(super) fn execute_save_entity(
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
     let parsed: SaveEntityArguments = decode_tool_arguments(arguments)?;
-    let detail = state.core().save_entity(parsed.file)?;
+    let detail = state
+        .core()
+        .save_entity(parsed.file, &parsed.expected_revision)?;
     to_json_value(detail)
 }
 
@@ -346,9 +370,11 @@ pub(super) fn execute_save_raw_nom(
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
     let parsed: SaveRawNomArguments = decode_tool_arguments(arguments)?;
-    let detail = state
-        .core()
-        .save_raw_nom(&parsed.entity_id, &parsed.raw_source)?;
+    let detail = state.core().save_raw_nom(
+        &parsed.entity_id,
+        &parsed.raw_source,
+        &parsed.expected_revision,
+    )?;
     to_json_value(detail)
 }
 
@@ -358,27 +384,39 @@ pub(super) fn execute_save_raw_text_file(
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
     let parsed: SaveRawTextArguments = decode_tool_arguments(arguments)?;
-    let saved = state
-        .core()
-        .save_raw_text_file(&parsed.relative_path, &parsed.content)?;
+    let saved = state.core().save_raw_text_file(
+        &parsed.relative_path,
+        &parsed.content,
+        &parsed.expected_revision,
+    )?;
     to_json_value(saved)
 }
 
 /// Wraps a sanitized [`ServerError`] into an MCP `2026-07-28` `CallToolResult` with `isError: true`.
 pub(super) fn tool_error(error: &ServerError) -> JsonValue {
-    let message = error.sanitized_message();
+    let envelope = match error {
+        ServerError::Core(core_error) => ErrorEnvelopeDto::from_core_error(core_error),
+        _ => ErrorEnvelopeDto::new(error.code(), error.sanitized_message()),
+    };
+    let text_message = match error {
+        ServerError::Core(CoreError::RevisionConflict { .. }) => format!(
+            "{} Re-read the target document or file to obtain the latest revision before retrying.",
+            envelope.message
+        ),
+        _ => envelope.message.clone(),
+    };
+    let structured = serde_json::to_value(&envelope).unwrap_or_else(|_| {
+        json!({
+            "code": error.code(),
+            "message": envelope.message,
+        })
+    });
     let mut fields = JsonMap::with_capacity(5);
     fields.insert(
         "content".to_owned(),
-        json!([{ "type": "text", "text": message }]),
+        json!([{ "type": "text", "text": text_message }]),
     );
-    fields.insert(
-        "structuredContent".to_owned(),
-        json!({
-            "code": error.code(),
-            "message": message,
-        }),
-    );
+    fields.insert("structuredContent".to_owned(), structured);
     fields.insert("isError".to_owned(), JsonValue::Bool(true));
     build_complete_result(fields)
 }

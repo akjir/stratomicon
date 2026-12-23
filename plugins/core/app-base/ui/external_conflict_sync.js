@@ -7,6 +7,7 @@
  */
 
 import { cloneNomFile, extractTitleFromRelativePath } from "./editor_model.js";
+import { recordEntityRevision } from "./save_queue.js";
 import { formatErrorMessage } from "./workspace_helpers.js";
 
 const EXTERNAL_CHANGE_CONFLICT_MESSAGE =
@@ -371,6 +372,7 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
         controllers.save.clearRawValidationTimer(pane.paneId);
         autocomplete.close();
         pane.activeDetail = refreshed;
+        recordEntityRevision(state, refreshed);
         pane.activeInvalidNom = null;
         pane.activeNomDiagnostic = null;
         pane.activeLayer2Validation = refreshed.validation ?? null;

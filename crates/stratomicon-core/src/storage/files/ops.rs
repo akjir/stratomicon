@@ -15,9 +15,7 @@ use stratomicon_library::{
 use stratomicon_plugin::{has_nom_extension, MAX_RAW_TEXT_FILE_BYTES, TEXT_SNIFF_BYTES};
 
 use crate::error::CoreError;
-use crate::fs_util::{
-    read_regular_file_bounded_bytes, read_regular_file_bounded_utf8, write_utf8_atomically,
-};
+use crate::fs_util::{read_regular_file_bounded_bytes, read_regular_file_bounded_utf8};
 use crate::runtime::{RelativeFolderPath, RelativeVaultPath};
 
 use super::types::{VaultFileEntry, MAX_VAULT_LISTED_FILES};
@@ -40,21 +38,6 @@ pub(crate) fn build_vault_file_entry(
         entity_id,
         entity_directive,
     ))
-}
-
-/// Deletes a non-`.nom` or unindexed regular file strictly contained inside `vault_root`.
-///
-/// # Errors
-///
-/// Returns [`CoreError::FileNotFound`], [`CoreError::InvalidRelativeVaultPath`], or [`CoreError::Io`].
-pub(crate) fn delete_contained_vault_file(
-    canonical_root: &Path,
-    vault_root: &Path,
-    target: &RelativeVaultPath,
-) -> Result<(), CoreError> {
-    let absolute_path = resolve_contained_vault_file_with_root(canonical_root, vault_root, target)?;
-    fs::remove_file(&absolute_path)?;
-    Ok(())
 }
 
 /// Discovers all non-hidden regular files in `vault_root`, associating indexed `.nom` IDs and directives.
@@ -505,26 +488,6 @@ pub(crate) fn verify_contained_target_parent_readonly(
     Ok(())
 }
 
-/// Validates a non-existent contained file creation destination inside `vault_root` without
-/// creating missing parent directories on disk.
-///
-/// # Errors
-///
-/// Returns [`CoreError::TargetPathExists`] when the target already exists or
-/// [`CoreError::InvalidRelativeVaultPath`] on symlink/non-directory ancestor or containment escape.
-pub(crate) fn verify_create_target_without_mkdir(
-    canonical_root: &Path,
-    vault_root: &Path,
-    target_relative: &str,
-) -> Result<(), CoreError> {
-    verify_contained_target_parent_readonly(canonical_root, vault_root, target_relative)?;
-    let target_absolute = vault_root.join(target_relative);
-    if fs::symlink_metadata(&target_absolute).is_ok() {
-        return Err(CoreError::TargetPathExists);
-    }
-    Ok(())
-}
-
 /// Validates a contained move destination path inside `vault_root` without creating missing parent
 /// directories on disk.
 ///
@@ -556,21 +519,6 @@ pub(crate) fn verify_move_target_without_mkdir(
     }
 
     Ok(())
-}
-
-/// Writes UTF-8 content to `target_path` via a sibling temporary file and atomic rename.
-pub(crate) fn write_raw_text_atomically(
-    target_path: &Path,
-    content: &str,
-) -> Result<(), CoreError> {
-    write_utf8_atomically(
-        target_path,
-        "stratomicon-raw-tmp",
-        "",
-        content,
-        false,
-        CoreError::InvalidRelativeVaultPath,
-    )
 }
 
 #[cfg(test)]

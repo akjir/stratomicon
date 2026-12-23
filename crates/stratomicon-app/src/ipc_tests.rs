@@ -219,18 +219,25 @@ fn app_state_executes_full_vault_crud_move_raw_and_rebuild_flow() {
         id: "b1IpCn".into(),
         modified: None,
     });
-    let saved = core.save_entity(edited).expect("save_entity must succeed");
+    let saved = core
+        .save_entity(edited, &created.revision)
+        .expect("save_entity must succeed");
     assert!(saved.raw_nom.contains("Updated IPC **body**"));
     assert!(!saved.raw_nom.contains("\n    title "));
+    assert_ne!(saved.revision, created.revision);
 
     let moved = core
-        .move_entity(&saved.file.entity.id, "archive/IPC Renamed.nom")
+        .move_entity(
+            &saved.file.entity.id,
+            "archive/IPC Renamed.nom",
+            Some(&saved.revision),
+        )
         .expect("move_entity must succeed");
     assert_eq!(moved.relative_path, "archive/IPC Renamed.nom");
     assert_eq!(moved.title, "IPC Renamed");
 
     let raw_saved = core
-        .save_raw_nom(&moved.file.entity.id, &moved.raw_nom)
+        .save_raw_nom(&moved.file.entity.id, &moved.raw_nom, &moved.revision)
         .expect("save_raw_nom must succeed");
     assert_eq!(raw_saved.file.entity.id, moved.file.entity.id);
 
@@ -238,7 +245,7 @@ fn app_state_executes_full_vault_crud_move_raw_and_rebuild_flow() {
     assert_eq!(rebuilt.entity_count, snapshot.stats.entity_count + 1);
 
     let after_delete = core
-        .delete_entity(&moved.file.entity.id)
+        .delete_entity(&moved.file.entity.id, Some(&raw_saved.revision))
         .expect("delete_entity must succeed");
     assert_eq!(after_delete.entity_count, snapshot.stats.entity_count);
 
@@ -332,15 +339,22 @@ fn app_state_dispatches_vault_files_runs_pdf_wasm_and_persists_raw_text() {
         .core()
         .open_vault_file("readme.txt", None)
         .expect("open_vault_file must handle raw text");
-    assert!(matches!(
-        opened_txt,
-        OpenedVaultFileDto::RawText { ref content, .. } if content == "Raw text"
-    ));
+    let txt_revision = match opened_txt {
+        OpenedVaultFileDto::RawText {
+            content, revision, ..
+        } => {
+            assert_eq!(content, "Raw text");
+            Some(revision)
+        }
+        _ => None,
+    }
+    .expect("expected RawText");
     let saved_txt = state
         .core()
-        .save_raw_text_file("readme.txt", "Raw text edited")
+        .save_raw_text_file("readme.txt", "Raw text edited", &txt_revision)
         .expect("save_raw_text_file must persist");
     assert_eq!(saved_txt.content, "Raw text edited");
+    assert_ne!(saved_txt.revision, txt_revision);
 
     let opened_bin = state
         .core()
@@ -1061,6 +1075,7 @@ fn move_vault_file_and_plugin_move_vault_file_enforce_file_write_permission() {
             "app-base",
             "Welcome to Stratomicon.nom",
             "archive/Welcome Moved.nom",
+            None,
         )
         .expect("app-base with file:write must move .nom file");
     assert!(moved_nom.is_nom);
@@ -1068,7 +1083,7 @@ fn move_vault_file_and_plugin_move_vault_file_enforce_file_write_permission() {
 
     let moved_txt = state
         .core()
-        .move_vault_file("notes/draft.txt", "archive/final.txt")
+        .move_vault_file("notes/draft.txt", "archive/final.txt", None)
         .expect("host move_vault_file must move non-.nom file");
     assert!(!moved_txt.is_nom);
     assert_eq!(moved_txt.new_relative_path, "archive/final.txt");
@@ -1082,7 +1097,7 @@ fn move_vault_file_and_plugin_move_vault_file_enforce_file_write_permission() {
 
     let denied = state
         .core()
-        .plugin_move_vault_file("pdf", "archive/final.txt", "final.txt")
+        .plugin_move_vault_file("pdf", "archive/final.txt", "final.txt", None)
         .expect_err("pdf plugin without file:write must be denied");
     assert_eq!(denied.code(), "plugin_permission_denied");
 
@@ -1220,11 +1235,15 @@ fn app_state_saves_validates_and_reopens_invalid_nom_file_until_fixed() {
 
     let saved_invalid = state
         .core()
-        .save_raw_nom_file(&original.relative_path, broken_source)
+        .save_raw_nom_file(&original.relative_path, broken_source, &original.revision)
         .expect("saving faulty .nom must succeed");
     let saved_json = serde_json::to_value(&saved_invalid).expect("serialize RawNomSaveResultDto");
     assert_eq!(saved_json["status"], Value::String("invalid".into()));
     assert_eq!(saved_json["diagnostic"]["startLine"], Value::from(5));
+    let invalid_rev = saved_json["revision"]
+        .as_str()
+        .expect("invalid save must return revision")
+        .to_owned();
 
     let reopened = state
         .core()
@@ -1233,10 +1252,14 @@ fn app_state_saves_validates_and_reopens_invalid_nom_file_until_fixed() {
     let reopened_json = serde_json::to_value(&reopened).expect("serialize OpenedVaultFileDto");
     assert_eq!(reopened_json["kind"], Value::String("invalid_nom".into()));
     assert_eq!(reopened_json["rawNom"], Value::String(broken_source.into()));
+    assert_eq!(
+        reopened_json["revision"],
+        Value::String(invalid_rev.clone())
+    );
 
     let recovered = state
         .core()
-        .save_raw_nom_file(&original.relative_path, &original.raw_nom)
+        .save_raw_nom_file(&original.relative_path, &original.raw_nom, &invalid_rev)
         .expect("saving repaired .nom must succeed");
     let recovered_json = serde_json::to_value(&recovered).expect("serialize recovered result");
     assert_eq!(recovered_json["status"], Value::String("valid".into()));
@@ -1546,4 +1569,71 @@ fn app_state_window_close_handshake_is_one_shot_until_allowed() {
         state.is_window_close_allowed(),
         "window close must proceed after frontend flush or fallback timeout completes"
     );
+}
+
+#[test]
+fn ipc_error_propagates_structured_revision_conflict_details_for_modified_and_deleted_files() {
+    let vault_dir = unique_temp_vault("ipc-occ");
+    let state = AppState::new(RuntimeMode::LocalVault);
+    state
+        .core()
+        .configure_core_plugins_dir(&repo_core_plugins_dir())
+        .expect("core plugins must load");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("open vault");
+
+    let initial = state
+        .core()
+        .get_entity("4wElC0mE1a")
+        .expect("load seeded entity");
+    let mut updated = initial.file.clone();
+    updated.entity.blocks.push(NomBlockDto {
+        children: vec![NomBlockMemberDto::Field(NomFieldDto {
+            arguments: vec![NomArgTokenDto::Quoted("Concurrent update".into())],
+            name: "body".into(),
+        })],
+        directive: "text".into(),
+        id: "b1IpCc".into(),
+        modified: None,
+    });
+    let saved = state
+        .core()
+        .save_entity(updated, &initial.revision)
+        .expect("first save succeeds");
+
+    let stale_err: IpcError = state
+        .core()
+        .save_entity(initial.file, &initial.revision)
+        .expect_err("stale save must fail with RevisionConflict")
+        .into();
+    let stale_json = serde_json::to_value(&stale_err).expect("serialize IpcError");
+    assert_eq!(
+        stale_json["code"],
+        Value::String("revision_conflict".into())
+    );
+    assert_eq!(
+        stale_json["expectedRevision"],
+        Value::String(initial.revision.clone())
+    );
+    assert_eq!(stale_json["currentRevision"], Value::String(saved.revision));
+
+    let deleted_conflict = IpcError::Core(CoreError::RevisionConflict {
+        current_revision: None,
+        expected_revision: initial.revision.clone(),
+        target: "notes/Missing.nom".to_owned(),
+    });
+    let deleted_json = serde_json::to_value(&deleted_conflict).expect("serialize deleted conflict");
+    assert_eq!(
+        deleted_json["code"],
+        Value::String("revision_conflict".into())
+    );
+    assert_eq!(
+        deleted_json["expectedRevision"],
+        Value::String(initial.revision)
+    );
+    assert_eq!(deleted_json["currentRevision"], Value::Null);
+
+    let _ = fs::remove_dir_all(&vault_dir);
 }

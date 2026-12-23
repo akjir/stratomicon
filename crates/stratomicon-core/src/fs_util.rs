@@ -6,7 +6,7 @@
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
@@ -15,7 +15,13 @@ use std::thread;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use stratomicon_library::Sha256;
+
 use crate::error::CoreError;
+use crate::revision::Revision;
+
+/// Stack buffer size used for streaming SHA-256 hashing of regular files.
+const HASH_READ_BUFFER_BYTES: usize = 8 * 1024;
 
 /// Monotonic sequence counter preventing temporary filename collisions across rapid writes.
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -60,11 +66,76 @@ impl FileStatSignature {
         fs::symlink_metadata(path)
             .map_or_else(|_| Self::default(), |meta| Self::from_metadata(&meta))
     }
+}
 
-    /// Formats this stat signature as a compact canonical revision token string.
-    #[must_use]
-    pub(crate) fn to_revision_token(self) -> String {
-        format!("{}:{}", self.mtime_ns, self.size_bytes)
+/// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] of a regular non-symlink file
+/// by streaming its exact on-disk bytes in bounded `8 KiB` chunks.
+///
+/// Returns `Ok(None)` when `path` does not exist (`ErrorKind::NotFound`).
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] when `path` is a symlink, directory, special file, or cannot be read.
+pub(crate) fn hash_regular_file_revision(path: &Path) -> Result<Option<Revision>, CoreError> {
+    let link_metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    let link_type = link_metadata.file_type();
+    if link_type.is_symlink() || !link_type.is_file() {
+        return Err(CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "Revision target must be a regular non-symlink file.",
+        )));
+    }
+    let mut file = match File::open(path) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    let open_metadata = file.metadata()?;
+    if !open_metadata.is_file() {
+        return Err(CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "Revision target must be a regular file.",
+        )));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; HASH_READ_BUFFER_BYTES];
+    loop {
+        let bytes_read = file.read(&mut buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        if let Some(chunk) = buffer.get(..bytes_read) {
+            hasher.update(chunk);
+        }
+    }
+    Ok(Some(Revision::from_sha256_hex(&hasher.finalize_hex())))
+}
+
+/// Verifies that the regular file at `target_path` still matches `expected` immediately prior to
+/// committing a write, rename, or delete.
+///
+/// # Errors
+///
+/// Returns [`CoreError::RevisionConflict`] when `target_path` is missing or its current SHA-256
+/// digest differs from `expected`, or [`CoreError::Io`] on symlink/special-file/read errors.
+pub(crate) fn verify_expected_file_revision(
+    target_path: &Path,
+    target_relative: &str,
+    expected: &Revision,
+) -> Result<(), CoreError> {
+    let current = hash_regular_file_revision(target_path)?;
+    match current {
+        Some(ref current_revision) if current_revision == expected => Ok(()),
+        other => Err(CoreError::RevisionConflict {
+            current_revision: other.map(Revision::into_string),
+            expected_revision: expected.as_str().to_owned(),
+            target: target_relative.to_owned(),
+        }),
     }
 }
 
@@ -228,6 +299,151 @@ pub(crate) fn write_bytes_atomically(
     create_parent_dirs: bool,
     missing_parent_error: CoreError,
 ) -> Result<(), CoreError> {
+    write_bytes_atomically_checked(
+        target_path,
+        temp_prefix,
+        temp_suffix,
+        bytes,
+        create_parent_dirs,
+        missing_parent_error,
+        |_| Ok(()),
+    )
+}
+
+/// Writes raw `bytes` atomically to `target_path` via a sibling temporary file and durable
+/// `sync_all`, executing `pre_commit_verify` immediately before atomic replacement.
+///
+/// If `pre_commit_verify` returns an error (such as [`CoreError::RevisionConflict`] after an
+/// external writer modified `target_path` between Stage 1 and Stage 3), the staged sibling
+/// temporary file is removed immediately and `target_path` remains unmodified.
+///
+/// # Filesystem Concurrency Caveat
+///
+/// Re-verifying the target file's raw SHA-256 digest immediately before `rename` closes the
+/// Stage 1-to-Stage 3 preparation, serialization, and temp-file flush TOCTOU window against
+/// external local processes. Because portable POSIX `rename(2)` and Windows `MoveFileEx` replace
+/// targets atomically without mandatory OS-level file locks (which are advisory on POSIX and
+/// behave inconsistently across Linux, Windows, and Android), a minimal OS-level race window
+/// remains between the pre-commit digest read and the final rename syscall. This provides the
+/// strongest practical application-level optimistic concurrency protection on local filesystems
+/// prior to the `WebDAV` synchronization layer.
+///
+/// # Errors
+///
+/// Returns `missing_parent_error` when `target_path` has no parent directory, any error returned
+/// by `pre_commit_verify`, or [`CoreError::Io`] on filesystem failure.
+pub(crate) fn write_bytes_atomically_checked<F>(
+    target_path: &Path,
+    temp_prefix: &str,
+    temp_suffix: &str,
+    bytes: &[u8],
+    create_parent_dirs: bool,
+    missing_parent_error: CoreError,
+    pre_commit_verify: F,
+) -> Result<(), CoreError>
+where
+    F: FnOnce(&Path) -> Result<(), CoreError>,
+{
+    let temp_path = stage_sibling_temp_file(
+        target_path,
+        temp_prefix,
+        temp_suffix,
+        bytes,
+        create_parent_dirs,
+        missing_parent_error,
+    )?;
+
+    if let Err(verify_error) = pre_commit_verify(target_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(verify_error);
+    }
+
+    if let Err(rename_error) = rename_temp_file(&temp_path, target_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(CoreError::Io(rename_error));
+    }
+    Ok(())
+}
+
+/// Writes raw `bytes` atomically to a brand-new `target_path` without overwriting an existing
+/// target (`MustNotExist`).
+///
+/// Uses kernel-atomic `hard_link` + temp unlink where supported by the underlying filesystem
+/// (POSIX and NTFS) so concurrent creation of `target_path` fails atomically with
+/// [`CoreError::TargetPathExists`]. On filesystems that do not support hard links (for example
+/// FAT32 or restricted mobile volumes), falls back to a pre-commit `symlink_metadata` absence
+/// check immediately before atomic rename, cleaning up the staged temporary file on any conflict.
+///
+/// # Errors
+///
+/// Returns [`CoreError::TargetPathExists`] if `target_path` already exists,
+/// `missing_parent_error` when `target_path` has no parent directory, or [`CoreError::Io`] on I/O
+/// failure.
+pub(crate) fn write_bytes_atomically_new(
+    target_path: &Path,
+    temp_prefix: &str,
+    temp_suffix: &str,
+    bytes: &[u8],
+    create_parent_dirs: bool,
+    missing_parent_error: CoreError,
+) -> Result<(), CoreError> {
+    let temp_path = stage_sibling_temp_file(
+        target_path,
+        temp_prefix,
+        temp_suffix,
+        bytes,
+        create_parent_dirs,
+        missing_parent_error,
+    )?;
+
+    match fs::hard_link(&temp_path, target_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&temp_path);
+            return Ok(());
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(CoreError::TargetPathExists);
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::Unsupported | ErrorKind::PermissionDenied
+            ) => {}
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(CoreError::Io(error));
+        }
+    }
+
+    match fs::symlink_metadata(target_path) {
+        Ok(_) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(CoreError::TargetPathExists);
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(CoreError::Io(error));
+        }
+    }
+
+    if let Err(rename_error) = rename_temp_file(&temp_path, target_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(CoreError::Io(rename_error));
+    }
+    Ok(())
+}
+
+/// Stages `bytes` into an exclusively created (`create_new`) sibling temporary file and calls `sync_all`.
+fn stage_sibling_temp_file(
+    target_path: &Path,
+    temp_prefix: &str,
+    temp_suffix: &str,
+    bytes: &[u8],
+    create_parent_dirs: bool,
+    missing_parent_error: CoreError,
+) -> Result<PathBuf, CoreError> {
     let Some(parent_directory) = target_path.parent() else {
         return Err(missing_parent_error);
     };
@@ -262,12 +478,7 @@ pub(crate) fn write_bytes_atomically(
         return Err(CoreError::Io(write_error));
     }
     drop(temp_file);
-
-    if let Err(rename_error) = rename_temp_file(&temp_path, target_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(CoreError::Io(rename_error));
-    }
-    Ok(())
+    Ok(temp_path)
 }
 
 /// Returns true when an atomic rename I/O error reflects a transient Windows sharing or access lock.
@@ -345,6 +556,36 @@ pub(crate) fn write_utf8_atomically(
     )
 }
 
+/// Writes UTF-8 `content` atomically to `target_path` after running `pre_commit_verify` via
+/// [`write_bytes_atomically_checked`].
+///
+/// # Errors
+///
+/// Returns `missing_parent_error` when `target_path` has no parent directory, any error returned
+/// by `pre_commit_verify`, or [`CoreError::Io`] on filesystem failure.
+pub(crate) fn write_utf8_atomically_checked<F>(
+    target_path: &Path,
+    temp_prefix: &str,
+    temp_suffix: &str,
+    content: &str,
+    create_parent_dirs: bool,
+    missing_parent_error: CoreError,
+    pre_commit_verify: F,
+) -> Result<(), CoreError>
+where
+    F: FnOnce(&Path) -> Result<(), CoreError>,
+{
+    write_bytes_atomically_checked(
+        target_path,
+        temp_prefix,
+        temp_suffix,
+        content.as_bytes(),
+        create_parent_dirs,
+        missing_parent_error,
+        pre_commit_verify,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -411,6 +652,76 @@ mod tests {
                 Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
             ));
         }
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn checked_and_new_atomic_writes_enforce_pre_commit_verification_and_cleanup_temp_files() {
+        let directory = unique_temp_dir("checked-atomic");
+        let file_path = directory.join("doc.nom");
+        write_bytes_atomically_new(
+            &file_path,
+            "stratomicon-test",
+            ".nom",
+            b"v1",
+            true,
+            CoreError::InvalidRelativeNomPath,
+        )
+        .expect("initial create must succeed");
+
+        let rev1 = hash_regular_file_revision(&file_path)
+            .expect("hash v1")
+            .expect("file exists");
+        assert_eq!(rev1, Revision::from_bytes(b"v1"));
+
+        let duplicate_create = write_bytes_atomically_new(
+            &file_path,
+            "stratomicon-test",
+            ".nom",
+            b"overwrite",
+            false,
+            CoreError::InvalidRelativeNomPath,
+        );
+        assert!(matches!(duplicate_create, Err(CoreError::TargetPathExists)));
+        assert_eq!(fs::read(&file_path).expect("read after failed new"), b"v1");
+
+        // Simulate an external change before pre-commit verification.
+        let conflict = write_utf8_atomically_checked(
+            &file_path,
+            "stratomicon-test",
+            ".nom",
+            "v2-client",
+            false,
+            CoreError::InvalidRelativeNomPath,
+            |target| {
+                fs::write(target, "v2-external").expect("simulate concurrent write");
+                verify_expected_file_revision(target, "doc.nom", &rev1)
+            },
+        );
+        assert!(matches!(
+            conflict,
+            Err(CoreError::RevisionConflict {
+                current_revision: Some(ref current),
+                ref expected_revision,
+                ref target,
+            }) if target == "doc.nom"
+                && expected_revision == rev1.as_str()
+                && current == Revision::from_bytes(b"v2-external").as_str()
+        ));
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("external write preserved"),
+            "v2-external"
+        );
+        let remaining_entries: Vec<_> = fs::read_dir(&directory)
+            .expect("list temp dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(
+            remaining_entries.len(),
+            1,
+            "staged sibling temp file must be removed after conflict"
+        );
 
         let _ = fs::remove_dir_all(&directory);
     }

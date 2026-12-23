@@ -23,13 +23,18 @@ This document defines Stratomicon's internal `stratomicon-core` service modulari
   - `IndexService` (`storage/index/service.rs`): Cleanly separates `&self` read queries from `&mut self` index mutations, staging rebuild swaps, and memory trimming over `VaultIndex` (`SQLite` v5).
   - `OpenVault` (`storage/vault/open_vault.rs`): Pairs `FileStore` and `IndexService` for the active vault and provides disjoint `(&FileStore, &mut IndexService)` borrows.
   - `EventBus` (`events.rs`): Tracks `event_seq` and `content_revision` alongside bounded ring-buffer storage and synchronous subscriber notification.
-- **Authoritative write pipeline (`mutation/`):**
-  - Every vault content mutation (structured `.nom` create/save, deliberate raw `.nom` edits, verbatim non-`.nom` raw-text edits, file/folder copy/move/rename/delete, plugin-mediated file/folder writes, and external reconciliation) runs through `MutationCoordinator::run_five_stage_pipeline` tagged with `MutationKind` (`StructuredNom`, `RawNomEdit`, `RawTextEdit`, `StructuralPathOperation`, `ExternalReconciliation`) and `MutationOrigin` (`InternalApi`, `Mcp`, `Plugin`, `Sync`, `ExternalReconciliation`):
-    1. **Stage 1 (Prepare & Validate):** Read-only validation over `FileStore`, `IndexService`, and `CompiledRegistry` (zero disk writes, zero parent directory creation, zero index or event side effects on error). Captures `ObservedRevision`.
-    2. **Stage 2 (Revision Check):** Invokes `RevisionGuard::verify(kind, origin, &revision_check, &observed_revision)` (`RevisionCheck::None` / `NoopRevisionGuard` baseline; prepared insertion point for `expected_revision` optimistic concurrency control).
-    3. **Stage 3 (Persist via `FileStore`):** Atomic filesystem commit point (`PersistedStage::committed` invokes `IndexHealthObserver::on_disk_committed`; external reconciliation and no-op moves emit `PersistedStage::no_disk_commit` without rewriting disk).
-    4. **Stage 4 (Index Update via `IndexService`):** Synchronizes `SQLite` and invokes `IndexHealthObserver::on_index_updated` or `on_index_update_failed` (prepared insertion point for `IndexHealthStatus` tracking and crash recovery).
-    5. **Stage 5 (Event & Log Publication):** Publishes structured diagnostic logs (`LogStore`) and committed domain events (`EventBus`) only after Stages 1 through 4 succeed.
+- **Authoritative write pipeline (`mutation/`) and Optimistic Concurrency Control (`revision.rs`):**
+  - Canonical content revisions (`Revision` in `revision.rs`) use the format `"sha256:<64-lowercase-hex>"` (`71` ASCII bytes) computed over the exact raw on-disk file bytes via `stratomicon_library::Sha256`, with constant-time equality and upfront parsing validation (`CoreError::InvalidRevision`, wire code `"invalid_revision"`).
+  - Every vault content mutation (structured `.nom` create/save, deliberate raw `.nom` edits, verbatim non-`.nom` raw-text edits, file/folder copy/move/rename/delete, plugin-mediated file/folder writes, and external reconciliation) runs through `MutationCoordinator::run_five_stage_pipeline` tagged with `MutationKind` (`StructuredNom`, `RawNomEdit`, `RawTextEdit`, `StructuralPathOperation`, `ExternalReconciliation`), `MutationOrigin` (`InternalApi`, `Mcp`, `Plugin`, `Sync`, `ExternalReconciliation`), and an explicit `RevisionCheck`:
+    1. **Stage 1 (Prepare & Validate):** Read-only validation over `FileStore`, `IndexService`, and `CompiledRegistry` (zero disk writes, zero parent directory creation, zero index or event side effects on error). Captures `ObservedRevision` (`Absent`, `Present(Revision)`, `ExistingNonRegular`, or `UncheckedExisting`).
+    2. **Stage 2 (Revision Check via `OptimisticRevisionGuard`):** Enforces both the `(MutationKind, RevisionCheck)` policy matrix and the compare-and-swap precondition strictly before any disk I/O:
+       - `RevisionCheck::Exact(Revision)`: Mandatory for content-overwriting writes (`save_entity`, `save_raw_nom`, `save_raw_nom_file`, `save_raw_text_file`, `plugin_save_raw_text_file`). Rejects mismatches or missing files with `CoreError::RevisionConflict { target, expected_revision, current_revision }` (`current_revision: Option<String>`).
+       - `RevisionCheck::MustNotExist`: Mandatory for `create_entity`, `copy_vault_file`, `plugin_copy_vault_file`, and `create_folder` (`TargetPathExists` / `FolderAlreadyExists` when occupied).
+       - `RevisionCheck::OptionalExact(Option<Revision>)`: Used for single-file and entity structural moves/deletes (`move_entity`, `delete_entity`, `move_vault_file`, `delete_vault_file`, `plugin_move_vault_file`, `plugin_delete_vault_file`). Strictly checks the revision when supplied (`Some`) and allows explorer mutations when omitted (`None`).
+       - `RevisionCheck::FolderMutation` and `RevisionCheck::ExternalReconciliation`: Explicit non-bypass variants for folder rename/move/delete and external disk reconciliation.
+    3. **Stage 3 (Persist via `FileStore` with Pre-Commit TOCTOU Verification):** Atomic filesystem commit point (`fs_util.rs` / `FileStore`). Directly before atomic replace, rename, or unlink, `FileStore` re-hashes the live on-disk target against `expected_revision`; if an external process modified or deleted the file between Stage 1 and Stage 3, the temporary file is discarded and `CoreError::RevisionConflict` is returned with zero disk or index mutation. New-file writes use kernel-atomic `hard_link` (with fallback where unsupported). Because POSIX/Windows atomic rename operates without mandatory OS file locks, a tiny OS-level race window remains between the pre-commit hash and final rename syscall, which is the strongest application-layer guarantee prior to WebDAV sync reconciliation. `PersistedStage::committed` invokes `IndexHealthObserver::on_disk_committed`; external reconciliation and no-op moves emit `PersistedStage::no_disk_commit`.
+    4. **Stage 4 (Index Update via `IndexService`):** Synchronizes `SQLite` and invokes `IndexHealthObserver::on_index_updated` or `on_index_update_failed` (prepared insertion point for `IndexHealthStatus` tracking and crash recovery). Returns freshly computed `revision` on entity and file write responses.
+    5. **Stage 5 (Event & Log Publication):** Publishes structured diagnostic logs (`LogStore`) and committed domain events (`EventBus`, carrying `revision` on `EntityCreated`, `EntityUpdated`, and `VaultFileChanged`) only after Stages 1 through 4 succeed.
 
 ## 2. Single-Vault State Machine (`stratomicon-core`)
 
@@ -119,14 +124,14 @@ Every committed mutation tags its event envelope with a `MutationSource`:
   - `vault_closed`: `{ previousVaultPath }`
   - `vault_opened`: `{ vaultId, vaultPath, stats }` (`vaultId` is `string | null`)
   - `vault_registry_changed`: `{}`
-  - `entity_created`: `{ entityId, relativePath, entityDirective }`
-  - `entity_updated`: `{ entityId, relativePath }`
+  - `entity_created`: `{ entityId, relativePath, entityDirective, revision }` (`revision` is `string | null`)
+  - `entity_updated`: `{ entityId, relativePath, revision }` (`revision` is `string | null`)
   - `entity_moved`: `{ entityId, oldRelativePath, newRelativePath }`
   - `entity_deleted`: `{ entityId, relativePath }`
   - `folder_created`: `{ relativePath }`
   - `folder_deleted`: `{ relativePath }`
   - `folder_renamed`: `{ oldRelativePath, newRelativePath }`
-  - `vault_file_changed`: `{ relativePath, changeKind }` (`"created"` | `"modified"` | `"deleted"`)
+  - `vault_file_changed`: `{ relativePath, changeKind, revision }` (`"created"` | `"modified"` | `"deleted"`; `revision` is `string | null`, `null` on `"deleted"`)
   - `vault_file_moved`: `{ oldRelativePath, newRelativePath }`
   - `system_fs_changed`: `{ watchId, path, changeKind }` (`"created"` | `"modified"` | `"deleted"` | `"renamed"`, desktop-only via `context.systemFs.watchDirectory`, always tagged `source: "file_watcher"`)
   - `index_rebuilt`: `{ stats }`

@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use stratomicon_core::{
     ArgumentToken, ConfigScope, ConfigValue, CoreApi, CoreError, CoreEvent, CoreEventEnvelope,
     CoreVaultPhase, CreateEntityRequest, EntityFilter, EventReplay, ExternalFileReconcileOutcome,
-    FieldNode, LogLevel, LogSubsystem, MutationSource, RuntimeMode, VaultFileChangeKind,
+    FieldNode, LogLevel, LogSubsystem, MutationSource, Revision, RuntimeMode, VaultFileChangeKind,
     MAX_EVENT_SUBSCRIBERS, MAX_RETAINED_EVENTS,
 };
 
@@ -235,6 +235,7 @@ fn assert_mutation_events(events: &[CoreEventEnvelope], entity_id: &str) {
             CoreEvent::VaultFileChanged {
                 change_kind: VaultFileChangeKind::Modified,
                 relative_path,
+                revision: Some(_),
             } if relative_path == "scratch.txt"
         )
     }));
@@ -292,7 +293,7 @@ fn mutations_emit_typed_events_with_source_attribution() {
             })
         })
         .expect("create entity");
-    let _ = core
+    let saved = core
         .with_mutation_source(MutationSource::Mcp, |api| {
             let mut updated_file = created.file.clone();
             updated_file.entity.fields.push(FieldNode {
@@ -301,12 +302,16 @@ fn mutations_emit_typed_events_with_source_attribution() {
                 name: "tags".to_owned(),
                 span: None,
             });
-            api.save_entity(&updated_file)
+            api.save_entity(&updated_file, &created.revision)
         })
         .expect("save entity");
     let _ = core
         .with_mutation_source(MutationSource::Api, |api| {
-            api.move_entity(&created.file.entity.id, "archive/reactive.nom")
+            api.move_entity(
+                &created.file.entity.id,
+                "archive/reactive.nom",
+                Some(&saved.revision),
+            )
         })
         .expect("move entity");
     let _ = core
@@ -323,19 +328,20 @@ fn mutations_emit_typed_events_with_source_attribution() {
         })
         .expect("no-op rename folder");
     fs::write(vault_dir.join("scratch.txt"), "hello").expect("seed raw text file");
+    let scratch_rev = Revision::from_bytes(b"hello");
     let _ = core
         .with_mutation_source(MutationSource::Api, |api| {
-            api.save_raw_text_file("scratch.txt", "hello world")
+            api.save_raw_text_file("scratch.txt", "hello world", scratch_rev.as_str())
         })
         .expect("update raw text");
     let _ = core
         .with_mutation_source(MutationSource::Ui, |api| {
-            api.move_vault_file("scratch.txt", "inbox/journal/scratch-renamed.txt")
+            api.move_vault_file("scratch.txt", "inbox/journal/scratch-renamed.txt", None)
         })
         .expect("move raw text file");
     let _ = core
         .with_mutation_source(MutationSource::Api, |api| {
-            api.delete_entity(&created.file.entity.id)
+            api.delete_entity(&created.file.entity.id, None)
         })
         .expect("delete entity");
     let _ = core

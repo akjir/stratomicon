@@ -24,6 +24,7 @@ import {
 import { normalizeIndexStats } from "../../frontend/transport_normalizers.js";
 import {
     WELCOME_ENTITY_ID,
+    computeFakeRevision,
     createDefaultActiveSchema,
     makeBlock,
 } from "./helpers/app_base_harness.mjs";
@@ -62,6 +63,9 @@ function createMockCoreState() {
                 outgoingLinks: [],
                 rawNom: `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`,
                 relativePath: "Welcome.nom",
+                revision: computeFakeRevision(
+                    `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`
+                ),
                 rulesetErrors: [],
                 title: "Welcome",
                 validation: {
@@ -312,6 +316,7 @@ function createMockCoreState() {
                 outgoingLinks: [],
                 rawNom: `NOM 1.0.0\n\n${directive} ${CREATED_ENTITY_ID} {\n}\n`,
                 relativePath,
+                revision: computeFakeRevision(`NOM 1.0.0\n\n${directive} ${CREATED_ENTITY_ID} {\n}\n`),
                 rulesetErrors: [],
                 title,
                 validation: {
@@ -525,6 +530,7 @@ function createMockCoreState() {
                         kind: "invalid_nom",
                         rawNom,
                         relativePath,
+                        revision: computeFakeRevision(rawNom),
                         sizeBytes: rawNom.length,
                         title: stemFromPath(relativePath),
                     },
@@ -538,6 +544,7 @@ function createMockCoreState() {
                         fileName: "notes.txt",
                         kind: "raw_text",
                         relativePath: "notes.txt",
+                        revision: computeFakeRevision(content),
                         sizeBytes: content.length,
                         syncRules: {
                             pluginId: null,
@@ -595,6 +602,7 @@ function createMockCoreState() {
                     fileName: relativePath.split("/").pop(),
                     mimeType: "application/pdf",
                     relativePath,
+                    revision: computeFakeRevision("JVBERi0xLjc="),
                     sizeBytes: 8,
                 },
             };
@@ -602,7 +610,7 @@ function createMockCoreState() {
         rebuildIndex() {
             return { ok: buildStats() };
         },
-        saveEntity(file) {
+        saveEntity(file, _expectedRevision) {
             const existing = entities.get(file.entity.id);
             if (!existing) {
                 return {
@@ -610,9 +618,10 @@ function createMockCoreState() {
                 };
             }
             existing.file = file;
+            existing.revision = computeFakeRevision(JSON.stringify(file));
             return { ok: { ...existing, stats: buildStats() } };
         },
-        saveRawNom(entityId, rawSource) {
+        saveRawNom(entityId, rawSource, _expectedRevision) {
             const existing = entities.get(entityId);
             if (!existing) {
                 return {
@@ -620,9 +629,10 @@ function createMockCoreState() {
                 };
             }
             existing.rawNom = rawSource;
+            existing.revision = computeFakeRevision(rawSource);
             return { ok: { ...existing, stats: buildStats() } };
         },
-        saveRawNomFile(relativePath, rawSource) {
+        saveRawNomFile(relativePath, rawSource, _expectedRevision) {
             if (rawSource.includes("BROKEN_SYNTAX")) {
                 invalidNomFiles.set(relativePath, rawSource);
                 return {
@@ -630,6 +640,7 @@ function createMockCoreState() {
                         diagnostic: buildBrokenDiagnostic(),
                         rawNom: rawSource,
                         relativePath,
+                        revision: computeFakeRevision(rawSource),
                         stats: buildStats(),
                         status: "invalid",
                         title: stemFromPath(relativePath),
@@ -641,6 +652,7 @@ function createMockCoreState() {
                 [...entities.values()].find((entry) => entry.relativePath === relativePath) ??
                 entities.get(WELCOME_ENTITY_ID);
             existing.rawNom = rawSource;
+            existing.revision = computeFakeRevision(rawSource);
             return {
                 ok: {
                     detail: { ...existing, stats: buildStats() },
@@ -674,13 +686,14 @@ function createMockCoreState() {
                 },
             };
         },
-        saveRawTextFile(relativePath, content) {
+        saveRawTextFile(relativePath, content, _expectedRevision) {
             rawTextFiles.set(relativePath, content);
             return {
                 ok: {
                     content,
                     fileName: relativePath.split("/").pop(),
                     relativePath,
+                    revision: computeFakeRevision(content),
                     sizeBytes: content.length,
                     syncRules: {
                         pluginId: null,
@@ -1118,10 +1131,9 @@ test("transport parity: Tauri IPC and HTTP adapters behave identically across al
             relativePath: null,
             title: "Parity note",
         };
-        assert.deepEqual(
-            await tauri.createEntity(createRequest),
-            await httpAdapter.createEntity(createRequest)
-        );
+        const createdTauri = await tauri.createEntity(createRequest);
+        const createdHttp = await httpAdapter.createEntity(createRequest);
+        assert.deepEqual(createdTauri, createdHttp);
         assert.deepEqual(
             await tauri.createFolder("inbox/daily"),
             await httpAdapter.createFolder("inbox/daily")
@@ -1160,25 +1172,49 @@ test("transport parity: Tauri IPC and HTTP adapters behave identically across al
             },
             nomVersion: "1.0.0",
         };
-        assert.deepEqual(
-            await tauri.saveEntity(editedFile),
-            await httpAdapter.saveEntity(editedFile)
+        const savedTauri = await tauri.saveEntity(editedFile, createdTauri.revision);
+        const savedHttp = await httpAdapter.saveEntity(editedFile, createdHttp.revision);
+        assert.deepEqual(savedTauri, savedHttp);
+        const movedTauri = await tauri.moveEntity(
+            CREATED_ENTITY_ID,
+            "archive/Parity Renamed.nom",
+            savedTauri.revision
         );
-        const movedTauri = await tauri.moveEntity(CREATED_ENTITY_ID, "archive/Parity Renamed.nom");
-        const movedHttp = await httpAdapter.moveEntity(CREATED_ENTITY_ID, "archive/Parity Renamed.nom");
+        const movedHttp = await httpAdapter.moveEntity(
+            CREATED_ENTITY_ID,
+            "archive/Parity Renamed.nom",
+            savedHttp.revision
+        );
         assert.deepEqual(movedTauri, movedHttp);
         assert.equal(movedTauri.title, "Parity Renamed");
         assert.deepEqual(
-            await tauri.saveRawNom(CREATED_ENTITY_ID, `NOM 1.0.0\n\ndocument ${CREATED_ENTITY_ID} {}\n`),
-            await httpAdapter.saveRawNom(CREATED_ENTITY_ID, `NOM 1.0.0\n\ndocument ${CREATED_ENTITY_ID} {}\n`)
+            await tauri.saveRawNom(
+                CREATED_ENTITY_ID,
+                `NOM 1.0.0\n\ndocument ${CREATED_ENTITY_ID} {}\n`,
+                movedTauri.revision
+            ),
+            await httpAdapter.saveRawNom(
+                CREATED_ENTITY_ID,
+                `NOM 1.0.0\n\ndocument ${CREATED_ENTITY_ID} {}\n`,
+                movedHttp.revision
+            )
         );
+        const welcomeDetail = await tauri.getEntity(WELCOME_ENTITY_ID);
         const brokenSource = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\nBROKEN_SYNTAX\n}\n`;
         assert.deepEqual(
             await tauri.validateRawNom(brokenSource, "Welcome.nom"),
             await httpAdapter.validateRawNom(brokenSource, "Welcome.nom")
         );
-        const savedInvalidTauri = await tauri.saveRawNomFile("Welcome.nom", brokenSource);
-        const savedInvalidHttp = await httpAdapter.saveRawNomFile("Welcome.nom", brokenSource);
+        const savedInvalidTauri = await tauri.saveRawNomFile(
+            "Welcome.nom",
+            brokenSource,
+            welcomeDetail.revision
+        );
+        const savedInvalidHttp = await httpAdapter.saveRawNomFile(
+            "Welcome.nom",
+            brokenSource,
+            welcomeDetail.revision
+        );
         assert.deepEqual(savedInvalidTauri, savedInvalidHttp);
         assert.equal(savedInvalidTauri.status, "invalid");
         assert.equal(savedInvalidTauri.diagnostic.startLine, 2);
@@ -1187,8 +1223,16 @@ test("transport parity: Tauri IPC and HTTP adapters behave identically across al
         assert.deepEqual(reopenedInvalidTauri, reopenedInvalidHttp);
         assert.equal(reopenedInvalidTauri.kind, "invalid_nom");
         const validSource = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`;
-        const savedValidTauri = await tauri.saveRawNomFile("Welcome.nom", validSource);
-        const savedValidHttp = await httpAdapter.saveRawNomFile("Welcome.nom", validSource);
+        const savedValidTauri = await tauri.saveRawNomFile(
+            "Welcome.nom",
+            validSource,
+            savedInvalidTauri.revision
+        );
+        const savedValidHttp = await httpAdapter.saveRawNomFile(
+            "Welcome.nom",
+            validSource,
+            savedInvalidHttp.revision
+        );
         assert.deepEqual(savedValidTauri, savedValidHttp);
         assert.equal(savedValidTauri.status, "valid");
         assert.deepEqual(
@@ -1204,13 +1248,12 @@ test("transport parity: Tauri IPC and HTTP adapters behave identically across al
         // Plugin, file classification, raw text, binary, sync rules, and transport.call parity
         assert.deepEqual(await tauri.listVaultFiles(), await httpAdapter.listVaultFiles());
         assert.deepEqual(await tauri.listPlugins(), await httpAdapter.listPlugins());
+        const openedNotesTauri = await tauri.openVaultFile("notes.txt");
+        const openedNotesHttp = await httpAdapter.openVaultFile("notes.txt");
+        assert.deepEqual(openedNotesTauri, openedNotesHttp);
         assert.deepEqual(
-            await tauri.openVaultFile("notes.txt"),
-            await httpAdapter.openVaultFile("notes.txt")
-        );
-        assert.deepEqual(
-            await tauri.saveRawTextFile("notes.txt", "Updated parity text"),
-            await httpAdapter.saveRawTextFile("notes.txt", "Updated parity text")
+            await tauri.saveRawTextFile("notes.txt", "Updated parity text", openedNotesTauri.revision),
+            await httpAdapter.saveRawTextFile("notes.txt", "Updated parity text", openedNotesHttp.revision)
         );
         assert.deepEqual(
             await tauri.openVaultFile("docs/manual.pdf"),
@@ -2490,6 +2533,9 @@ test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaul
             outgoingLinks: [],
             rawNom: `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`,
             relativePath: "archive/Welcome Renamed.nom",
+            revision: computeFakeRevision(
+                `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`
+            ),
             rulesetErrors: [],
             stats: {
                 blockCount: 0,
@@ -2520,6 +2566,7 @@ test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaul
             async invoke(command, args) {
                 if (command === "move_vault_file") {
                     assert.deepEqual(args, {
+                        expectedRevision: null,
                         newRelativePath: "archive/renamed.pdf",
                         oldRelativePath: "notes/report.pdf",
                     });
@@ -2527,6 +2574,7 @@ test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaul
                 }
                 if (command === "plugin_move_vault_file") {
                     assert.deepEqual(args, {
+                        expectedRevision: null,
                         newRelativePath: "archive/Welcome Renamed.nom",
                         oldRelativePath: "Welcome.nom",
                         pluginId: "app-base",
@@ -2549,6 +2597,7 @@ test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaul
             const parsedBody = init.body ? JSON.parse(init.body) : null;
             if (routePath === "/api/files/move" && init.method === "POST") {
                 assert.deepEqual(parsedBody, {
+                    expectedRevision: null,
                     newRelativePath: "archive/renamed.pdf",
                     oldRelativePath: "notes/report.pdf",
                 });
@@ -2556,6 +2605,7 @@ test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaul
             }
             if (routePath === "/api/plugins/files/move" && init.method === "POST") {
                 assert.deepEqual(parsedBody, {
+                    expectedRevision: null,
                     newRelativePath: "archive/Welcome Renamed.nom",
                     oldRelativePath: "Welcome.nom",
                     pluginId: "app-base",
@@ -2813,11 +2863,13 @@ test("Transport adapters enforce parity for plugin-scoped file, sync-rules, conf
             watchExternalChanges: "reload",
         },
     };
+    const expectedRevision = computeFakeRevision("Initial");
     const filePayload = {
         bytesBase64: "JVBERi0xLjc=",
         fileName: "manual.pdf",
         mimeType: "application/pdf",
         relativePath: "docs/manual.pdf",
+        revision: computeFakeRevision("JVBERi0xLjc="),
         sizeBytes: 8,
     };
     const savedPayload = {
@@ -2825,6 +2877,7 @@ test("Transport adapters enforce parity for plugin-scoped file, sync-rules, conf
         fileName: "notes.txt",
         kind: "raw_text",
         relativePath: "notes.txt",
+        revision: computeFakeRevision("Updated"),
         sizeBytes: 7,
     };
 
@@ -2842,6 +2895,7 @@ test("Transport adapters enforce parity for plugin-scoped file, sync-rules, conf
                 if (command === "plugin_save_raw_text_file") {
                     assert.deepEqual(args, {
                         content: "Updated",
+                        expectedRevision,
                         pluginId: "app-base",
                         relativePath: "notes.txt",
                     });
@@ -2882,6 +2936,7 @@ test("Transport adapters enforce parity for plugin-scoped file, sync-rules, conf
             if (parsedUrl.pathname === "/api/plugins/files/save-raw-text" && init.method === "POST") {
                 assert.deepEqual(parsedBody, {
                     content: "Updated",
+                    expectedRevision,
                     pluginId: "app-base",
                     relativePath: "notes.txt",
                 });
@@ -2923,12 +2978,13 @@ test("Transport adapters enforce parity for plugin-scoped file, sync-rules, conf
             filePayload
         );
         assert.deepEqual(
-            await adapter.pluginSaveRawTextFile("app-base", "notes.txt", "Updated"),
+            await adapter.pluginSaveRawTextFile("app-base", "notes.txt", "Updated", expectedRevision),
             savedPayload
         );
         assert.deepEqual(
             await adapter.call("plugin_save_raw_text_file", {
                 content: "Updated",
+                expectedRevision,
                 pluginId: "app-base",
                 relativePath: "notes.txt",
             }),
@@ -3626,4 +3682,110 @@ test("HTTP transport provides subscribeExternalFileDrop no-op parity and blocks 
             (error) => error instanceof TransportError && error.code === "unknown_command"
         );
     }
+});
+
+test("transport parity: Tauri IPC and HTTP adapters forward expectedRevision and preserve revision_conflict details", async () => {
+    const rev1 = computeFakeRevision("rev1");
+    const rev2 = computeFakeRevision("rev2");
+    const tauriRecorded = [];
+    const httpRecorded = [];
+
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                tauriRecorded.push({ args, command });
+                if (command === "save_entity") {
+                    throw {
+                        code: "revision_conflict",
+                        currentRevision: rev2,
+                        expectedRevision: args.expectedRevision,
+                        message: "Entity changed on disk since it was last read.",
+                    };
+                }
+                if (command === "save_raw_text_file") {
+                    throw {
+                        code: "revision_conflict",
+                        currentRevision: null,
+                        expectedRevision: args.expectedRevision,
+                        message: "File was deleted outside the editor.",
+                    };
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            },
+        },
+    });
+
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url, init = {}) {
+            const routePath = new URL(url).pathname;
+            const parsedBody = init.body ? JSON.parse(init.body) : null;
+            httpRecorded.push({ body: parsedBody, routePath });
+            if (routePath === "/api/entities/save") {
+                return {
+                    ok: false,
+                    status: 409,
+                    async json() {
+                        return {
+                            code: "revision_conflict",
+                            currentRevision: rev2,
+                            expectedRevision: parsedBody.expectedRevision,
+                            message: "Entity changed on disk since it was last read.",
+                        };
+                    },
+                };
+            }
+            if (routePath === "/api/files/save-raw-text") {
+                return {
+                    ok: false,
+                    status: 409,
+                    async json() {
+                        return {
+                            code: "revision_conflict",
+                            currentRevision: null,
+                            expectedRevision: parsedBody.expectedRevision,
+                            message: "File was deleted outside the editor.",
+                        };
+                    },
+                };
+            }
+            throw new Error(`Unexpected route: ${routePath}`);
+        },
+    });
+
+    const dummyFile = {
+        deleted: [],
+        entity: {
+            blocks: [],
+            directive: "document",
+            fields: [],
+            id: WELCOME_ENTITY_ID,
+            modified: "2026-12-06T00:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    };
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        await assert.rejects(
+            () => adapter.saveEntity(dummyFile, rev1),
+            (error) =>
+                error instanceof TransportError &&
+                error.code === "revision_conflict" &&
+                error.expectedRevision === rev1 &&
+                error.currentRevision === rev2
+        );
+        await assert.rejects(
+            () => adapter.saveRawTextFile("notes.txt", "stale", rev1),
+            (error) =>
+                error instanceof TransportError &&
+                error.code === "revision_conflict" &&
+                error.expectedRevision === rev1 &&
+                error.currentRevision === null
+        );
+    }
+
+    assert.equal(tauriRecorded[0].args.expectedRevision, rev1);
+    assert.equal(httpRecorded[0].body.expectedRevision, rev1);
+    assert.equal(tauriRecorded[1].args.expectedRevision, rev1);
+    assert.equal(httpRecorded[1].body.expectedRevision, rev1);
 });

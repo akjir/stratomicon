@@ -151,6 +151,7 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     state.vaultFolders = [];
     state.stats = null;
     state.collapsedFolders.clear();
+    state.entityRevisions.clear();
     state.workspace = createTabWorkspace();
     syncPaneHeaderSplitButtons(runtime);
     controllers.explorer.rebuildLookupAndSelectors();
@@ -213,6 +214,7 @@ function handleCoreEntityDeleted(runtime, controllers, envelope) {
                 hideExternalChangeBanner(runtime, pane.paneId);
             }
         }
+        state.entityRevisions.delete(entityId);
         const removed = removeEntityFromWorkspace(state.workspace, entityId);
         applyRemovedTabsToPanes(runtime, controllers, removed);
     }
@@ -258,10 +260,20 @@ function handleCoreEntityMoved(runtime, controllers, envelope) {
  */
 function handleCoreEntityUpdated(runtime, controllers, envelope) {
     const entityId = envelope?.event?.entityId ?? null;
-    const isActive =
-        entityId !== null &&
-        runtime.getVisiblePanes().some((pane) => pane.activeDetail?.file.entity.id === entityId);
-    const isOwnUiSave = envelope?.source === "ui" && isActive;
+    const eventRevision =
+        typeof envelope?.event?.revision === "string" ? envelope.event.revision : null;
+    const matchingPanes =
+        entityId !== null
+            ? runtime
+                  .getVisiblePanes()
+                  .filter((pane) => pane.activeDetail?.file.entity.id === entityId)
+            : [];
+    const isActive = matchingPanes.length > 0;
+    const matchesLoadedRevision =
+        eventRevision !== null &&
+        isActive &&
+        matchingPanes.every((pane) => pane.activeDetail?.revision === eventRevision);
+    const isOwnUiSave = (envelope?.source === "ui" && isActive) || matchesLoadedRevision;
     scheduleReactiveSync(runtime, controllers, {
         refreshActiveEntity: isActive && !isOwnUiSave,
     });

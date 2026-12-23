@@ -36,6 +36,7 @@ mod fs_util;
 mod logging;
 mod mutation;
 mod nom;
+mod revision;
 mod runtime;
 mod services;
 mod storage;
@@ -94,6 +95,7 @@ pub use crate::nom::{
     NomDiagnostic, OutgoingLinkEntry, RawNomSaveResult, RawNomValidation,
     DEFAULT_TOMBSTONE_RETENTION_DAYS, MAX_TOMBSTONE_RETENTION_DAYS,
 };
+pub use crate::revision::{Revision, CONTENT_REVISION_LEN, CONTENT_REVISION_PREFIX};
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};
 pub use crate::services::{MemoryTrimReport, PreparedCorePluginCommand, ResolvedVaultFileHandle};
 pub use crate::storage::files::{

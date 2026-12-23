@@ -47,13 +47,18 @@ pub(crate) async fn create_folder(
 #[tauri::command]
 pub(crate) async fn delete_entity(
     entity_id: String,
+    expected_revision: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<IndexStatsDto, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
         "Handled delete_entity IPC request.",
-        move |app_state| app_state.core().delete_entity(&entity_id),
+        move |app_state| {
+            app_state
+                .core()
+                .delete_entity(&entity_id, expected_revision.as_deref())
+        },
     )
     .await
 }
@@ -135,13 +140,20 @@ pub(crate) async fn list_folders(state: State<'_, AppState>) -> Result<Vec<Strin
 pub(crate) async fn move_entity(
     entity_id: String,
     new_relative_path: String,
+    expected_revision: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<EntityDetailDto, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
         "Handled move_entity IPC request.",
-        move |app_state| app_state.core().move_entity(&entity_id, &new_relative_path),
+        move |app_state| {
+            app_state.core().move_entity(
+                &entity_id,
+                &new_relative_path,
+                expected_revision.as_deref(),
+            )
+        },
     )
     .await
 }
@@ -265,13 +277,14 @@ pub(crate) async fn rename_folder(
 #[tauri::command]
 pub(crate) async fn save_entity(
     file: NomFileDto,
+    expected_revision: String,
     state: State<'_, AppState>,
 ) -> Result<EntityDetailDto, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
         "Handled save_entity IPC request.",
-        move |app_state| app_state.core().save_entity(file),
+        move |app_state| app_state.core().save_entity(file, &expected_revision),
     )
     .await
 }
@@ -281,13 +294,18 @@ pub(crate) async fn save_entity(
 pub(crate) async fn save_raw_nom(
     entity_id: String,
     raw_source: String,
+    expected_revision: String,
     state: State<'_, AppState>,
 ) -> Result<EntityDetailDto, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "nom",
         "Handled save_raw_nom IPC request.",
-        move |app_state| app_state.core().save_raw_nom(&entity_id, &raw_source),
+        move |app_state| {
+            app_state
+                .core()
+                .save_raw_nom(&entity_id, &raw_source, &expected_revision)
+        },
     )
     .await
 }
@@ -297,6 +315,7 @@ pub(crate) async fn save_raw_nom(
 pub(crate) async fn save_raw_nom_file(
     relative_path: String,
     raw_source: String,
+    expected_revision: String,
     state: State<'_, AppState>,
 ) -> Result<RawNomSaveResultDto, IpcError> {
     commands::run_blocking_ipc(
@@ -306,7 +325,7 @@ pub(crate) async fn save_raw_nom_file(
         move |app_state| {
             app_state
                 .core()
-                .save_raw_nom_file(&relative_path, &raw_source)
+                .save_raw_nom_file(&relative_path, &raw_source, &expected_revision)
         },
     )
     .await

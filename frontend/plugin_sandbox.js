@@ -41,21 +41,33 @@ const OPTIONAL_FILE_READ_METHODS = Object.freeze([
 const OPTIONAL_FILE_WRITE_METHODS = Object.freeze([
     ["createEntity", (rawTransport, request) => rawTransport.createEntity(request)],
     ["createFolder", (rawTransport, relativePath) => rawTransport.createFolder(relativePath)],
-    ["deleteEntity", (rawTransport, entityId) => rawTransport.deleteEntity(entityId)],
+    [
+        "deleteEntity",
+        (rawTransport, entityId, expectedRevision = null) =>
+            expectedRevision === null
+                ? rawTransport.deleteEntity(entityId)
+                : rawTransport.deleteEntity(entityId, expectedRevision),
+    ],
     [
         "moveEntity",
-        (rawTransport, entityId, newRelativePath) =>
-            rawTransport.moveEntity(entityId, newRelativePath),
+        (rawTransport, entityId, newRelativePath, expectedRevision = null) =>
+            expectedRevision === null
+                ? rawTransport.moveEntity(entityId, newRelativePath)
+                : rawTransport.moveEntity(entityId, newRelativePath, expectedRevision),
     ],
-    ["saveEntity", (rawTransport, file) => rawTransport.saveEntity(file)],
+    [
+        "saveEntity",
+        (rawTransport, file, expectedRevision) => rawTransport.saveEntity(file, expectedRevision),
+    ],
     [
         "saveRawNom",
-        (rawTransport, entityId, rawSource) => rawTransport.saveRawNom(entityId, rawSource),
+        (rawTransport, entityId, rawSource, expectedRevision) =>
+            rawTransport.saveRawNom(entityId, rawSource, expectedRevision),
     ],
     [
         "saveRawNomFile",
-        (rawTransport, relativePath, rawSource) =>
-            rawTransport.saveRawNomFile(relativePath, rawSource),
+        (rawTransport, relativePath, rawSource, expectedRevision) =>
+            rawTransport.saveRawNomFile(relativePath, rawSource, expectedRevision),
     ],
 ]);
 
@@ -112,12 +124,17 @@ export function createScopedPluginFilesApi(scopedTransport, plugin) {
                     ? deleteOptions
                     : Boolean(deleteOptions?.recursive)
             ),
-        deleteVaultFile: (relativePath) =>
-            scopedTransport.pluginDeleteVaultFile(pluginId, relativePath),
+        deleteVaultFile: (relativePath, expectedRevision = null) =>
+            scopedTransport.pluginDeleteVaultFile(pluginId, relativePath, expectedRevision),
         moveFolder: (oldRelativePath, newRelativePath) =>
             scopedTransport.pluginMoveFolder(pluginId, oldRelativePath, newRelativePath),
-        moveVaultFile: (oldRelativePath, newRelativePath) =>
-            scopedTransport.pluginMoveVaultFile(pluginId, oldRelativePath, newRelativePath),
+        moveVaultFile: (oldRelativePath, newRelativePath, expectedRevision = null) =>
+            scopedTransport.pluginMoveVaultFile(
+                pluginId,
+                oldRelativePath,
+                newRelativePath,
+                expectedRevision
+            ),
         renameFolder: (oldRelativePath, newName) =>
             scopedTransport.pluginRenameFolder(pluginId, oldRelativePath, newName),
     });
@@ -249,8 +266,8 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
         typeof rawTransport?.saveRawTextFile === "function" ||
         hasCall
     ) {
-        scoped.saveRawTextFile = async (relativePath, content) =>
-            scoped.pluginSaveRawTextFile(pluginId, relativePath, content);
+        scoped.saveRawTextFile = async (relativePath, content, expectedRevision) =>
+            scoped.pluginSaveRawTextFile(pluginId, relativePath, content, expectedRevision);
     }
 
     if (
@@ -350,13 +367,19 @@ function buildCoreScopedMethods(rawTransport, guards) {
                 { pluginId, recursive: Boolean(recursive), relativePath }
             );
         },
-        async pluginDeleteVaultFile(_ignoredPluginId, relativePath) {
+        async pluginDeleteVaultFile(_ignoredPluginId, relativePath, expectedRevision = null) {
             requirePermission("file:write");
+            const fallbackArgs =
+                expectedRevision === null
+                    ? { pluginId, relativePath }
+                    : { expectedRevision, pluginId, relativePath };
             return invokeOptionalRaw(
                 "pluginDeleteVaultFile",
-                [pluginId, relativePath],
+                expectedRevision === null
+                    ? [pluginId, relativePath]
+                    : [pluginId, relativePath, expectedRevision],
                 "plugin_delete_vault_file",
-                { pluginId, relativePath }
+                fallbackArgs
             );
         },
         async pluginGetConfig(_ignoredPluginId, scope, key = null) {
@@ -406,13 +429,24 @@ function buildCoreScopedMethods(rawTransport, guards) {
                 { newRelativePath, oldRelativePath, pluginId }
             );
         },
-        async pluginMoveVaultFile(_ignoredPluginId, oldRelativePath, newRelativePath) {
+        async pluginMoveVaultFile(
+            _ignoredPluginId,
+            oldRelativePath,
+            newRelativePath,
+            expectedRevision = null
+        ) {
             requirePermission("file:write");
+            const fallbackArgs =
+                expectedRevision === null
+                    ? { newRelativePath, oldRelativePath, pluginId }
+                    : { expectedRevision, newRelativePath, oldRelativePath, pluginId };
             return invokeOptionalRaw(
                 "pluginMoveVaultFile",
-                [pluginId, oldRelativePath, newRelativePath],
+                expectedRevision === null
+                    ? [pluginId, oldRelativePath, newRelativePath]
+                    : [pluginId, oldRelativePath, newRelativePath, expectedRevision],
                 "plugin_move_vault_file",
-                { newRelativePath, oldRelativePath, pluginId }
+                fallbackArgs
             );
         },
         async pluginReadVaultFileBase64(_ignoredPluginId, relativePath) {
@@ -447,16 +481,21 @@ function buildCoreScopedMethods(rawTransport, guards) {
                 { newName, oldRelativePath, pluginId }
             );
         },
-        async pluginSaveRawTextFile(_ignoredPluginId, relativePath, content) {
+        async pluginSaveRawTextFile(_ignoredPluginId, relativePath, content, expectedRevision) {
             requirePermission("file:write");
             if (typeof rawTransport?.pluginSaveRawTextFile === "function") {
-                return rawTransport.pluginSaveRawTextFile(pluginId, relativePath, content);
+                return rawTransport.pluginSaveRawTextFile(
+                    pluginId,
+                    relativePath,
+                    content,
+                    expectedRevision
+                );
             }
             return invokeOptionalRaw(
                 "saveRawTextFile",
-                [relativePath, content],
+                [relativePath, content, expectedRevision],
                 "save_raw_text_file",
-                { content, relativePath }
+                { content, expectedRevision, relativePath }
             );
         },
         async pluginSaveWorkspaceState(_ignoredPluginId, version, data, expectedVaultEpoch = null) {

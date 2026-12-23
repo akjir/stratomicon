@@ -127,6 +127,8 @@ pub enum OpenedVaultFile {
         raw_nom: String,
         /// Normalized relative `.nom` vault path.
         relative_path: String,
+        /// Canonical `sha256:<64-lowercase-hex>` revision computed over the raw `.nom` bytes on disk.
+        revision: String,
         /// File size in bytes on disk.
         size_bytes: u64,
         /// Display title derived from the `.nom` filename stem.
@@ -160,6 +162,8 @@ pub enum OpenedVaultFile {
         file_name: String,
         /// Normalized relative vault path.
         relative_path: String,
+        /// Canonical `sha256:<64-lowercase-hex>` revision computed over the raw file bytes on disk.
+        revision: String,
         /// File size in bytes on disk.
         size_bytes: u64,
         /// Effective declarative sync rules resolved for this path.
@@ -176,6 +180,8 @@ pub struct RawTextFileDetail {
     pub file_name: String,
     /// Normalized relative vault path.
     pub relative_path: String,
+    /// Canonical `sha256:<64-lowercase-hex>` revision computed over the raw persisted bytes.
+    pub revision: String,
     /// Byte length persisted on disk.
     pub size_bytes: u64,
     /// Effective declarative sync rules resolved for this path.
@@ -206,6 +212,8 @@ pub struct VaultBinaryFile {
     pub mime_type: String,
     /// Normalized relative vault path.
     pub relative_path: String,
+    /// Canonical `sha256:<64-lowercase-hex>` revision computed over the raw file bytes.
+    pub revision: String,
     /// Exact byte length of the raw file.
     pub size_bytes: u64,
 }

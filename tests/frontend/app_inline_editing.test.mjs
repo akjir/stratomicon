@@ -1338,6 +1338,7 @@ test("save serializer executes 3 overlapping saves strictly sequentially in FIFO
             allEntities: [],
             collapsedFolders: new Set(),
             editorConfig: { autoFormat: true, autoIndent: true, tabWidth: 4 },
+            entityRevisions: new Map([[initialDetail.file.entity.id, initialDetail.revision]]),
             inFlightSavePromise: null,
             saveQueueTail: Promise.resolve(),
             stats: initialDetail.stats,

@@ -86,7 +86,7 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeVaultMutationResult,
     },
     deleteEntity: {
-        buildArgs: (entityId) => ({ entityId }),
+        buildArgs: (entityId, expectedRevision = null) => ({ entityId, expectedRevision }),
         normalize: normalizeIndexStats,
     },
     deleteFolder: {
@@ -97,7 +97,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeDeletedFolder,
     },
     deleteVaultFile: {
-        buildArgs: (relativePath) => ({ relativePath }),
+        buildArgs: (relativePath, expectedRevision = null) => ({
+            expectedRevision,
+            relativePath,
+        }),
         normalize: normalizeIndexStats,
     },
     getActiveSchema: { normalize: normalizeActiveSchema },
@@ -137,7 +140,11 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeLogRecordResponse,
     },
     moveEntity: {
-        buildArgs: (entityId, newRelativePath) => ({ entityId, newRelativePath }),
+        buildArgs: (entityId, newRelativePath, expectedRevision = null) => ({
+            entityId,
+            expectedRevision,
+            newRelativePath,
+        }),
         normalize: normalizeEntityDetail,
     },
     moveFolder: {
@@ -149,7 +156,11 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeVaultMutationResult,
     },
     moveVaultFile: {
-        buildArgs: (oldRelativePath, newRelativePath) => ({ newRelativePath, oldRelativePath }),
+        buildArgs: (oldRelativePath, newRelativePath, expectedRevision = null) => ({
+            expectedRevision,
+            newRelativePath,
+            oldRelativePath,
+        }),
         normalize: normalizeMovedVaultFile,
     },
     openFileExternally: {
@@ -193,7 +204,11 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeDeletedFolder,
     },
     pluginDeleteVaultFile: {
-        buildArgs: (pluginId, relativePath) => ({ pluginId, relativePath }),
+        buildArgs: (pluginId, relativePath, expectedRevision = null) => ({
+            expectedRevision,
+            pluginId,
+            relativePath,
+        }),
         normalize: normalizeIndexStats,
     },
     pluginGetConfig: {
@@ -230,7 +245,8 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeRenamedFolder,
     },
     pluginMoveVaultFile: {
-        buildArgs: (pluginId, oldRelativePath, newRelativePath) => ({
+        buildArgs: (pluginId, oldRelativePath, newRelativePath, expectedRevision = null) => ({
+            expectedRevision,
             newRelativePath,
             oldRelativePath,
             pluginId,
@@ -253,7 +269,12 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeRenamedFolder,
     },
     pluginSaveRawTextFile: {
-        buildArgs: (pluginId, relativePath, content) => ({ content, pluginId, relativePath }),
+        buildArgs: (pluginId, relativePath, content, expectedRevision) => ({
+            content,
+            expectedRevision,
+            pluginId,
+            relativePath,
+        }),
         normalize: normalizeRawTextFileDetail,
     },
     pluginSaveWorkspaceState: {
@@ -305,7 +326,7 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: NORMALIZE_NULL,
     },
     saveEntity: {
-        buildArgs: (file) => ({ file }),
+        buildArgs: (file, expectedRevision) => ({ expectedRevision, file }),
         normalize: normalizeEntityDetail,
     },
     saveRawConfigNom: {
@@ -313,15 +334,27 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeConfigSnapshot,
     },
     saveRawNom: {
-        buildArgs: (entityId, rawSource) => ({ entityId, rawSource }),
+        buildArgs: (entityId, rawSource, expectedRevision) => ({
+            entityId,
+            expectedRevision,
+            rawSource,
+        }),
         normalize: normalizeEntityDetail,
     },
     saveRawNomFile: {
-        buildArgs: (relativePath, rawSource) => ({ rawSource, relativePath }),
+        buildArgs: (relativePath, rawSource, expectedRevision) => ({
+            expectedRevision,
+            rawSource,
+            relativePath,
+        }),
         normalize: normalizeRawNomSaveResult,
     },
     saveRawTextFile: {
-        buildArgs: (relativePath, content) => ({ content, relativePath }),
+        buildArgs: (relativePath, content, expectedRevision) => ({
+            content,
+            expectedRevision,
+            relativePath,
+        }),
         normalize: normalizeRawTextFileDetail,
     },
     saveShellWorkspaceState: {

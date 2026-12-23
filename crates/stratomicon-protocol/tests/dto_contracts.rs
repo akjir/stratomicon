@@ -25,10 +25,10 @@ use stratomicon_protocol::{
 
 #[test]
 fn error_envelope_and_runtime_status_serialize_camel_case_contracts() {
-    let envelope = ErrorEnvelopeDto {
-        code: "state_unavailable",
-        message: "Application state is unavailable.".to_owned(),
-    };
+    let envelope = ErrorEnvelopeDto::new(
+        "state_unavailable",
+        "Application state is unavailable.".to_owned(),
+    );
     let encoded = serde_json::to_value(&envelope).expect("serialize error envelope");
     assert_eq!(
         encoded,
@@ -37,6 +37,38 @@ fn error_envelope_and_runtime_status_serialize_camel_case_contracts() {
             "message": "Application state is unavailable."
         })
     );
+
+    let conflict_modified = ErrorEnvelopeDto::from_core_error(&CoreError::RevisionConflict {
+        current_revision: Some(
+            "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        ),
+        expected_revision:
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        target: "notes/demo.nom".to_owned(),
+    });
+    let encoded_conflict =
+        serde_json::to_value(&conflict_modified).expect("serialize conflict error envelope");
+    assert_eq!(encoded_conflict["code"], "revision_conflict");
+    assert_eq!(
+        encoded_conflict["expectedRevision"],
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+    assert_eq!(
+        encoded_conflict["currentRevision"],
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    );
+
+    let conflict_deleted = ErrorEnvelopeDto::from_core_error(&CoreError::RevisionConflict {
+        current_revision: None,
+        expected_revision:
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        target: "notes/demo.nom".to_owned(),
+    });
+    let encoded_deleted =
+        serde_json::to_value(&conflict_deleted).expect("serialize deleted conflict envelope");
+    assert_eq!(encoded_deleted["code"], "revision_conflict");
+    assert!(encoded_deleted.get("currentRevision").is_some());
+    assert!(encoded_deleted["currentRevision"].is_null());
 
     let api = CoreApi::new(RuntimeMode::LocalVault);
     let status = RuntimeStatusDto::from(api.get_runtime_status());
@@ -226,6 +258,10 @@ fn sample_entity_and_log_events(stats: IndexStats) -> Vec<CoreEvent> {
             entity_directive: "document".to_owned(),
             entity_id: "4wElC0mE1a".to_owned(),
             relative_path: "Notes/Alpha.nom".to_owned(),
+            revision: Some(
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_owned(),
+            ),
         },
         CoreEvent::EntityDeleted {
             entity_id: "4wElC0mE1a".to_owned(),
@@ -239,6 +275,10 @@ fn sample_entity_and_log_events(stats: IndexStats) -> Vec<CoreEvent> {
         CoreEvent::EntityUpdated {
             entity_id: "4wElC0mE1a".to_owned(),
             relative_path: "Archive/Alpha.nom".to_owned(),
+            revision: Some(
+                "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    .to_owned(),
+            ),
         },
         CoreEvent::FolderCreated {
             relative_path: "Archive".to_owned(),
@@ -281,6 +321,10 @@ fn sample_runtime_and_vault_events(stats: IndexStats) -> Vec<CoreEvent> {
         CoreEvent::VaultFileChanged {
             change_kind: VaultFileChangeKind::Modified,
             relative_path: "notes.txt".to_owned(),
+            revision: Some(
+                "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                    .to_owned(),
+            ),
         },
         CoreEvent::VaultFileMoved {
             new_relative_path: "docs/notes.txt".to_owned(),

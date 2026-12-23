@@ -930,7 +930,7 @@ fn optional_core_mermaid_plugin_loads_compiles_schema_validates_blocks_and_unloa
         ),
     ];
     assert!(matches!(
-        core.save_entity(&bad_file),
+        core.save_entity(&bad_file, &detail.revision),
         Err(CoreError::SchemaValidationFailed { .. })
     ));
 

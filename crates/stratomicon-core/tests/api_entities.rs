@@ -76,12 +76,18 @@ fn core_api_executes_full_entity_move_and_rebuild_lifecycle() {
         modified: None,
         span: None,
     });
-    let saved = core.save_entity(&edited).expect("save_entity must succeed");
+    let saved = core
+        .save_entity(&edited, &created.revision)
+        .expect("save_entity must succeed");
     assert!(saved.raw_nom.contains("Updated API **body**"));
     assert!(!saved.raw_nom.contains("\n    title "));
 
     let moved = core
-        .move_entity(&saved.file.entity.id, "archive/Renamed API lifecycle.nom")
+        .move_entity(
+            &saved.file.entity.id,
+            "archive/Renamed API lifecycle.nom",
+            Some(&saved.revision),
+        )
         .expect("move_entity must preserve stable Base62 ID");
     assert_eq!(moved.file.entity.id, saved.file.entity.id);
     assert_eq!(moved.relative_path, "archive/Renamed API lifecycle.nom");
@@ -97,7 +103,7 @@ fn core_api_executes_full_entity_move_and_rebuild_lifecycle() {
     }));
 
     let raw_saved = core
-        .save_raw_nom(&moved.file.entity.id, &moved.raw_nom)
+        .save_raw_nom(&moved.file.entity.id, &moved.raw_nom, &moved.revision)
         .expect("save_raw_nom must succeed");
     assert_eq!(raw_saved.file.entity.id, moved.file.entity.id);
 
@@ -105,7 +111,7 @@ fn core_api_executes_full_entity_move_and_rebuild_lifecycle() {
     assert_eq!(rebuilt.entity_count, snapshot.stats.entity_count + 1);
 
     let after_delete = core
-        .delete_entity(&moved.file.entity.id)
+        .delete_entity(&moved.file.entity.id, Some(&raw_saved.revision))
         .expect("delete_entity must succeed");
     assert_eq!(after_delete.entity_count, snapshot.stats.entity_count);
 
@@ -135,8 +141,12 @@ fn invalid_nom_save_open_validate_and_rebuild_parity() {
     assert_eq!(pre_diag.start_line, 4);
     assert_eq!(pre_diag.end_line, 4);
 
+    let welcome_rev = core
+        .get_entity("4wElC0mE1a")
+        .expect("welcome must load")
+        .revision;
     let invalid_save = core
-        .save_raw_nom_file("Welcome to Stratomicon.nom", broken_source)
+        .save_raw_nom_file("Welcome to Stratomicon.nom", broken_source, &welcome_rev)
         .expect("faulty .nom save must succeed");
     assert!(matches!(
         invalid_save,
@@ -144,11 +154,13 @@ fn invalid_nom_save_open_validate_and_rebuild_parity() {
             ref diagnostic,
             ref raw_nom,
             ref relative_path,
+            ref revision,
             ref stats,
             ref title,
         } if relative_path == "Welcome to Stratomicon.nom"
             && title == "Welcome to Stratomicon"
             && raw_nom == broken_source
+            && revision.starts_with("sha256:")
             && diagnostic.code == "nom_missing_directive_argument"
             && diagnostic.start_line == 4
             && stats.entity_count == initial_count - 1
@@ -198,11 +210,24 @@ fn invalid_nom_move_duplicate_id_fix_and_external_corruption_reconcile() {
         .expect("starter vault must open");
     let initial_count = initial.stats.entity_count;
 
-    let _ = core
-        .save_raw_nom_file("Welcome to Stratomicon.nom", "BROKEN_SYNTAX\n")
+    let welcome_rev = core
+        .get_entity("4wElC0mE1a")
+        .expect("welcome must load")
+        .revision;
+    let broken_save = core
+        .save_raw_nom_file(
+            "Welcome to Stratomicon.nom",
+            "BROKEN_SYNTAX\n",
+            &welcome_rev,
+        )
         .expect("faulty .nom save must succeed");
+    let broken_rev = match broken_save {
+        RawNomSaveResult::Invalid { revision, .. } => Some(revision),
+        RawNomSaveResult::Valid { .. } => None,
+    }
+    .expect("expected invalid save");
     let moved_invalid = core
-        .move_vault_file("Welcome to Stratomicon.nom", "Broken Welcome.nom")
+        .move_vault_file("Welcome to Stratomicon.nom", "Broken Welcome.nom", None)
         .expect("invalid .nom file must move cleanly");
     assert!(moved_invalid.is_nom);
     assert!(moved_invalid.entity_id.is_none());
@@ -220,13 +245,21 @@ fn invalid_nom_move_duplicate_id_fix_and_external_corruption_reconcile() {
         "NOM 1.0.0\n\ndocument {other_entity_id} 2026-12-06T12:00:00Z {{\n    doc_spec 0.1.0\n}}\n"
     );
     let dup_save = core
-        .save_raw_nom_file("Broken Welcome.nom", &dup_source)
+        .save_raw_nom_file("Broken Welcome.nom", &dup_source, &broken_rev)
         .expect("duplicate ID raw save must persist and return Invalid");
-    assert!(matches!(
-        dup_save,
-        RawNomSaveResult::Invalid { ref diagnostic, .. }
-            if diagnostic.code == "duplicate_entity_id" && diagnostic.start_line == 3
-    ));
+    let dup_rev = match &dup_save {
+        RawNomSaveResult::Invalid {
+            diagnostic,
+            revision,
+            ..
+        } => {
+            assert_eq!(diagnostic.code, "duplicate_entity_id");
+            assert_eq!(diagnostic.start_line, 3);
+            Some(revision.clone())
+        }
+        RawNomSaveResult::Valid { .. } => None,
+    }
+    .expect("expected invalid duplicate ID save");
 
     let fixed_source = "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n    doc_spec 0.1.0\n\n    heading b1hEd1 2026-12-06T12:00:00Z {\n        level 2\n        text \"Fixed\"\n    }\n}\n";
     let fixed_validation = core
@@ -235,7 +268,7 @@ fn invalid_nom_move_duplicate_id_fix_and_external_corruption_reconcile() {
     assert!(fixed_validation.valid, "valid .nom must pass Layer 1");
     assert!(fixed_validation.diagnostic.is_none());
     let valid_save = core
-        .save_raw_nom_file("Broken Welcome.nom", fixed_source)
+        .save_raw_nom_file("Broken Welcome.nom", fixed_source, &dup_rev)
         .expect("fixed raw save must succeed");
     assert!(matches!(
         valid_save,
@@ -297,31 +330,51 @@ fn editor_config_controls_raw_nom_auto_formatting_and_tab_width() {
         "editor.tab_width must default to 4"
     );
 
+    let welcome_rev = core
+        .get_entity("4wElC0mE1a")
+        .expect("welcome must load")
+        .revision;
     let messy_source = "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\ndoc_spec 0.1.0\ntext b1tXt1 2026-12-06T12:00:00Z {\nbody \"Hello {world} # not comment\"\n}\n}\n";
     let saved_default = core
-        .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source)
+        .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source, &welcome_rev)
         .expect("raw save with default auto_format must succeed");
-    assert!(matches!(
-        saved_default,
-        RawNomSaveResult::Valid { ref detail }
-            if detail.raw_nom == "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n    doc_spec 0.1.0\n\n    text b1tXt1 2026-12-06T12:00:00Z {\n        body \"Hello {world} # not comment\"\n    }\n}\n"
-    ));
+    let default_rev = match &saved_default {
+        RawNomSaveResult::Valid { detail } => {
+            assert_eq!(
+                detail.raw_nom,
+                "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n    doc_spec 0.1.0\n\n    text b1tXt1 2026-12-06T12:00:00Z {\n        body \"Hello {world} # not comment\"\n    }\n}\n"
+            );
+            Some(detail.revision.clone())
+        }
+        RawNomSaveResult::Invalid { .. } => None,
+    }
+    .expect("expected valid save");
 
     let _ = core
         .set_config_option(editor_scope.clone(), "tab_width", ConfigValue::Integer(2))
         .expect("setting editor.tab_width must succeed");
     let saved_two_spaces = core
-        .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source)
+        .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source, &default_rev)
         .expect("raw save with 2-space indent must succeed");
-    assert!(matches!(
-        saved_two_spaces,
-        RawNomSaveResult::Valid { ref detail }
-            if detail.raw_nom == "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n  doc_spec 0.1.0\n  text b1tXt1 2026-12-06T12:00:00Z {\n    body \"Hello {world} # not comment\"\n  }\n}\n"
-    ));
+    let two_space_rev = match &saved_two_spaces {
+        RawNomSaveResult::Valid { detail } => {
+            assert_eq!(
+                detail.raw_nom,
+                "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n  doc_spec 0.1.0\n  text b1tXt1 2026-12-06T12:00:00Z {\n    body \"Hello {world} # not comment\"\n  }\n}\n"
+            );
+            Some(detail.revision.clone())
+        }
+        RawNomSaveResult::Invalid { .. } => None,
+    }
+    .expect("expected valid save");
 
     let commented_messy = "NOM 1.0.0\n\n# Header note\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\ndoc_spec 0.1.0 # spec\n# Block note\ntext b1tXt1 2026-12-06T12:00:00Z {\nbody \"Keep comments\"\n}\n}\n";
     let saved_commented = core
-        .save_raw_nom_file("Welcome to Stratomicon.nom", commented_messy)
+        .save_raw_nom_file(
+            "Welcome to Stratomicon.nom",
+            commented_messy,
+            &two_space_rev,
+        )
         .expect("commented raw save must succeed");
     assert!(matches!(
         saved_commented,
@@ -349,14 +402,26 @@ fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width
             ConfigValue::Bool(false),
         )
         .expect("disabling editor.auto_format must succeed");
+    let welcome_rev = core
+        .get_entity("4wElC0mE1a")
+        .expect("welcome must load")
+        .revision;
     let custom_unformatted = "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n  doc_spec   0.1.0\n\ttext b1tXt1 2026-12-06T12:00:00Z {\n\t\tbody \"Exact raw preserved\"\n\t}\n}\n";
     let saved_unformatted = core
-        .save_raw_nom_file("Welcome to Stratomicon.nom", custom_unformatted)
+        .save_raw_nom_file(
+            "Welcome to Stratomicon.nom",
+            custom_unformatted,
+            &welcome_rev,
+        )
         .expect("raw save with auto_format disabled must succeed");
-    assert!(matches!(
-        saved_unformatted,
-        RawNomSaveResult::Valid { ref detail } if detail.raw_nom == custom_unformatted
-    ));
+    let unformatted_rev = match &saved_unformatted {
+        RawNomSaveResult::Valid { detail } => {
+            assert_eq!(detail.raw_nom, custom_unformatted);
+            Some(detail.revision.clone())
+        }
+        RawNomSaveResult::Invalid { .. } => None,
+    }
+    .expect("expected valid unformatted save");
     assert_eq!(
         fs::read_to_string(vault_dir.join("Welcome to Stratomicon.nom")).expect("read disk file"),
         custom_unformatted
@@ -396,7 +461,7 @@ fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width
     let messy_source =
         "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\ndoc_spec 0.1.0\n}\n";
     let saved_clamped = core
-        .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source)
+        .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source, &unformatted_rev)
         .expect("raw save with clamped tab_width must succeed");
     assert!(matches!(
         saved_clamped,
@@ -470,7 +535,11 @@ fn move_entity_preserves_blocks_fields_links_and_atomic_rebuild_parity() {
         .expect("create source entity");
 
     let moved_target = core
-        .move_entity(&target.file.entity.id, "archive/Relocated Target.nom")
+        .move_entity(
+            &target.file.entity.id,
+            "archive/Relocated Target.nom",
+            Some(&target.revision),
+        )
         .expect("move target entity");
     assert_eq!(moved_target.relative_path, "archive/Relocated Target.nom");
     assert_eq!(moved_target.title, "Relocated Target");
@@ -483,7 +552,11 @@ fn move_entity_preserves_blocks_fields_links_and_atomic_rebuild_parity() {
     );
 
     let moved_source = core
-        .move_entity(&source.file.entity.id, "archive/Relocated Source.nom")
+        .move_entity(
+            &source.file.entity.id,
+            "archive/Relocated Source.nom",
+            Some(&source.revision),
+        )
         .expect("move source entity");
     assert_eq!(moved_source.outgoing_links.len(), 1);
     assert_eq!(
@@ -652,7 +725,7 @@ fn save_raw_nom_rejects_entity_directive_mutation() {
         .expect("welcome document must exist");
     let mutated_directive = existing.raw_nom.replacen("document ", "record ", 1);
     assert!(matches!(
-        core.save_raw_nom("4wElC0mE1a", &mutated_directive),
+        core.save_raw_nom("4wElC0mE1a", &mutated_directive, &existing.revision),
         Err(CoreError::EntityDirectiveMismatch)
     ));
 

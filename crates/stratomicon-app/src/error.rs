@@ -210,9 +210,9 @@ impl Serialize for IpcError {
     where
         S: Serializer,
     {
-        let payload = ErrorEnvelopeDto {
-            code: self.code(),
-            message: self.sanitized_message(),
+        let payload = match self {
+            Self::Core(core_error) => ErrorEnvelopeDto::from_core_error(core_error),
+            _ => ErrorEnvelopeDto::new(self.code(), self.sanitized_message()),
         };
         payload.serialize(serializer)
     }

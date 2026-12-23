@@ -60,6 +60,8 @@ pub struct EntityDetail {
     pub raw_nom: String,
     /// Normalized relative `.nom` file path inside the active vault.
     pub relative_path: String,
+    /// Canonical `sha256:<64-lowercase-hex>` revision computed over the exact raw file bytes.
+    pub revision: String,
     /// Isolated `check_ruleset` authoring errors when `file.entity.directive == "ruleset"`.
     pub ruleset_errors: Vec<CompileError>,
     /// Current aggregate `SQLite` index statistics for the open vault.
@@ -183,6 +185,8 @@ pub enum RawNomSaveResult {
         raw_nom: String,
         /// Normalized relative `.nom` file path inside the vault.
         relative_path: String,
+        /// Canonical `sha256:<64-lowercase-hex>` revision of the raw `.nom` bytes written to disk.
+        revision: String,
         /// Aggregate `SQLite` index statistics reflecting the updated vault state.
         stats: Box<IndexStats>,
         /// Display title derived from the `.nom` filename stem.

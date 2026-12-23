@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use stratomicon_core::{
     ConfigScope, CoreApi, CoreError, CoreVaultPhase, CreateEntityRequest, EntityFilter, EntityNode,
-    FileNode, NomUtcTimestamp, PluginError, RuntimeHealth, RuntimeMode, RuntimeStatus,
+    FileNode, NomUtcTimestamp, PluginError, Revision, RuntimeHealth, RuntimeMode, RuntimeStatus,
     VaultMutationResult,
 };
 
@@ -167,34 +167,39 @@ fn core_api_rejects_vault_operations_until_vault_is_open() {
         }),
         Err(CoreError::VaultNotOpen)
     ));
+    let dummy_revision = Revision::from_bytes(b"");
     assert!(matches!(
-        core.save_entity(&FileNode {
-            deleted: Vec::new(),
-            entity: EntityNode {
-                blocks: Vec::new(),
-                directive: "document".into(),
-                fields: Vec::new(),
-                id: "4wElC0mE1a".into(),
-                modified: NomUtcTimestamp::now(),
-                span: None,
+        core.save_entity(
+            &FileNode {
+                deleted: Vec::new(),
+                entity: EntityNode {
+                    blocks: Vec::new(),
+                    directive: "document".into(),
+                    fields: Vec::new(),
+                    id: "4wElC0mE1a".into(),
+                    modified: NomUtcTimestamp::now(),
+                    span: None,
+                },
+                nom_version: "1.0.0".into(),
             },
-            nom_version: "1.0.0".into(),
-        }),
+            dummy_revision.as_str(),
+        ),
         Err(CoreError::VaultNotOpen)
     ));
     assert!(matches!(
         core.save_raw_nom(
             "4wElC0mE1a",
-            "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n}\n"
+            "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n}\n",
+            dummy_revision.as_str(),
         ),
         Err(CoreError::VaultNotOpen)
     ));
     assert!(matches!(
-        core.move_entity("4wElC0mE1a", "notes/moved.nom"),
+        core.move_entity("4wElC0mE1a", "notes/moved.nom", None),
         Err(CoreError::VaultNotOpen)
     ));
     assert!(matches!(
-        core.delete_entity("4wElC0mE1a"),
+        core.delete_entity("4wElC0mE1a", None),
         Err(CoreError::VaultNotOpen)
     ));
     assert!(matches!(
@@ -485,7 +490,7 @@ fn vault_v1_metadata_and_plugin_copy_delete_move_mutations_enforce_file_write_an
         }))
     ));
     assert!(matches!(
-        core.plugin_delete_vault_file("ext-reader", "notes/scratch.txt"),
+        core.plugin_delete_vault_file("ext-reader", "notes/scratch.txt", None),
         Err(CoreError::Plugin(PluginError::PermissionDenied {
             permission: "file:write"
         }))
@@ -531,7 +536,7 @@ fn vault_v1_metadata_and_plugin_copy_delete_move_mutations_enforce_file_write_an
     ));
 
     let _ = core
-        .plugin_delete_vault_file("ext-writer", "archive/report-copy.pdf")
+        .plugin_delete_vault_file("ext-writer", "archive/report-copy.pdf", None)
         .expect("delete non-.nom file");
     assert!(!vault_dir.join("archive").join("report-copy.pdf").exists());
 

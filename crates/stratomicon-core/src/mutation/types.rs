@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Typed mutation classification, origin attribution, optimistic-concurrency hooks (Step 03),
-//! and commit-point / index-health observer hooks (Step 04) for [`super::coordinator::MutationCoordinator`].
+//! Typed mutation classification, origin attribution, optimistic-concurrency enforcement
+//! ([`OptimisticRevisionGuard`], [`RevisionCheck`], [`ObservedRevision`]), and commit-point /
+//! index-health observer hooks (Step 04) for [`super::coordinator::MutationCoordinator`].
 
 use crate::error::CoreError;
 use crate::events::MutationSource;
+use crate::revision::Revision;
 
 /// Categorizes the semantic validation and persistence rules enforced by [`super::coordinator::MutationCoordinator`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -84,39 +86,60 @@ impl MutationOrigin {
 }
 
 /// Pre-commit revision snapshot observed during Stage 1 for Stage 2 optimistic-concurrency checks.
-///
-/// Step 03 will compare an incoming caller `expected_revision` against [`Self::token`] inside
-/// [`RevisionGuard::verify`] before Stage 3 (`FileStore`) mutates disk.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ObservedRevision {
-    /// Canonical existing entity timestamp or file stat fingerprint when targeting an existing file.
-    pub(crate) token: Option<String>,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ObservedRevision {
+    /// Target path did not exist on disk during Stage 1 inspection.
+    Absent,
+    /// Target path existed as a directory or non-regular entry (not hashable as a regular file).
+    ExistingNonRegular,
+    /// Target regular file existed on disk with this canonical `sha256:<64-lowercase-hex>` revision.
+    Present(Revision),
+    /// Target regular file existed on disk, and hashing was intentionally skipped (for example
+    /// `OptionalExact(None)`, `MustNotExist`, or non-`.nom` external reconciliation).
+    UncheckedExisting,
 }
 
 impl ObservedRevision {
-    /// Constructs an empty revision observation for newly created targets or absent files.
+    /// Constructs a revision observation for a missing or uncreated path.
     #[must_use]
     pub(crate) const fn absent() -> Self {
-        Self { token: None }
+        Self::Absent
     }
 
-    /// Constructs a revision observation carrying a pre-commit revision token.
+    /// Constructs a revision observation carrying a canonical SHA-256 [`Revision`].
     #[must_use]
-    pub(crate) fn present(token: String) -> Self {
-        Self { token: Some(token) }
+    pub(crate) const fn present(revision: Revision) -> Self {
+        Self::Present(revision)
+    }
+
+    /// Returns a compact diagnostic label summarizing the observed state.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn state_label(&self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::ExistingNonRegular => "non_regular",
+            Self::Present(_) => "present",
+            Self::UncheckedExisting => "unchecked_existing",
+        }
     }
 }
 
-/// Optimistic-concurrency precondition evaluated in Stage 2 of [`super::coordinator::MutationCoordinator`].
-///
-/// Step 02 defaults all callers to [`RevisionCheck::None`]. Step 03 will introduce an expected
-/// revision variant here and enforce compare-and-swap rejection at Stage 2 without altering callers
-/// or Stages 3 through 5.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Explicit optimistic-concurrency precondition evaluated in Stage 2 of
+/// [`super::coordinator::MutationCoordinator`].
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RevisionCheck {
-    /// Unconditional mutation without expected-revision verification (Step 02 baseline).
-    #[default]
-    None,
+    /// Mandatory exact SHA-256 revision match for all content-overwriting writes
+    /// (`save_entity`, `save_raw_nom`, `save_raw_nom_file`, `save_raw_text_file`).
+    Exact(Revision),
+    /// Explicit reconciliation pass for externally modified files (Stage 3 never rewrites disk).
+    ExternalReconciliation,
+    /// Explicit structural directory mutation (`rename_folder`, `move_folder`, `delete_folder`).
+    FolderMutation,
+    /// Target path must not exist prior to creation (`create_entity`, `copy_vault_file`, `create_folder`).
+    MustNotExist,
+    /// Optional exact SHA-256 revision match for single-file/entity move or delete operations.
+    OptionalExact(Option<Revision>),
 }
 
 /// Stage 2 optimistic-concurrency hook evaluated after Stage 1 validation and before Stage 3 disk writes.
@@ -131,26 +154,88 @@ pub(crate) trait RevisionGuard {
         &self,
         kind: MutationKind,
         origin: MutationOrigin,
+        target_path: &str,
         check: &RevisionCheck,
         observed: &ObservedRevision,
     ) -> Result<(), CoreError>;
 }
 
-/// Default Step 02 Stage 2 guard permitting unconditional writes under [`RevisionCheck::None`].
+/// Authoritative Stage 2 optimistic-concurrency guard enforcing per-[`MutationKind`] revision policy
+/// and strict compare-and-swap matching before any disk write executes.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct NoopRevisionGuard;
+pub(crate) struct OptimisticRevisionGuard;
 
-impl RevisionGuard for NoopRevisionGuard {
+impl RevisionGuard for OptimisticRevisionGuard {
     fn verify(
         &self,
-        _kind: MutationKind,
+        kind: MutationKind,
         _origin: MutationOrigin,
+        target_path: &str,
         check: &RevisionCheck,
-        _observed: &ObservedRevision,
+        observed: &ObservedRevision,
     ) -> Result<(), CoreError> {
-        match check {
-            RevisionCheck::None => Ok(()),
+        if !is_allowed_revision_check(kind, check) {
+            return Err(CoreError::InvalidRevision);
         }
+
+        match check {
+            RevisionCheck::Exact(expected) | RevisionCheck::OptionalExact(Some(expected)) => {
+                verify_exact_revision(target_path, expected, observed)
+            }
+            RevisionCheck::MustNotExist => match observed {
+                ObservedRevision::Absent => Ok(()),
+                ObservedRevision::ExistingNonRegular
+                | ObservedRevision::Present(_)
+                | ObservedRevision::UncheckedExisting => Err(CoreError::TargetPathExists),
+            },
+            RevisionCheck::OptionalExact(None)
+            | RevisionCheck::FolderMutation
+            | RevisionCheck::ExternalReconciliation => Ok(()),
+        }
+    }
+}
+
+/// Enforces that each [`MutationKind`] only pairs with its permitted [`RevisionCheck`] variants.
+const fn is_allowed_revision_check(kind: MutationKind, check: &RevisionCheck) -> bool {
+    match kind {
+        MutationKind::StructuredNom => {
+            matches!(check, RevisionCheck::Exact(_) | RevisionCheck::MustNotExist)
+        }
+        MutationKind::RawNomEdit | MutationKind::RawTextEdit => {
+            matches!(check, RevisionCheck::Exact(_))
+        }
+        MutationKind::StructuralPathOperation => matches!(
+            check,
+            RevisionCheck::MustNotExist
+                | RevisionCheck::OptionalExact(_)
+                | RevisionCheck::FolderMutation
+        ),
+        MutationKind::ExternalReconciliation => {
+            matches!(check, RevisionCheck::ExternalReconciliation)
+        }
+    }
+}
+
+/// Compares `expected` against the Stage 1 [`ObservedRevision`], returning a typed conflict on mismatch.
+fn verify_exact_revision(
+    target_path: &str,
+    expected: &Revision,
+    observed: &ObservedRevision,
+) -> Result<(), CoreError> {
+    match observed {
+        ObservedRevision::Present(current) if current == expected => Ok(()),
+        ObservedRevision::Present(current) => Err(CoreError::RevisionConflict {
+            current_revision: Some(current.as_str().to_owned()),
+            expected_revision: expected.as_str().to_owned(),
+            target: target_path.to_owned(),
+        }),
+        ObservedRevision::Absent
+        | ObservedRevision::ExistingNonRegular
+        | ObservedRevision::UncheckedExisting => Err(CoreError::RevisionConflict {
+            current_revision: None,
+            expected_revision: expected.as_str().to_owned(),
+            target: target_path.to_owned(),
+        }),
     }
 }
 

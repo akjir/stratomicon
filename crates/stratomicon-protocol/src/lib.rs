@@ -20,7 +20,8 @@ mod ruleset_validation;
 mod vault;
 mod workspace_state;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use stratomicon_core::CoreError;
 
 pub use crate::bridge::{CoreBridge, CoreBridgeError};
 pub use crate::config::{
@@ -61,11 +62,59 @@ pub use crate::workspace_state::{
     WorkspaceStatePayloadDto, WorkspaceStateSnapshotDto,
 };
 
-/// Sanitized JSON wire error envelope shared by Tauri IPC and HTTP REST boundaries.
+/// Structured optimistic-concurrency conflict metadata flattened onto `revision_conflict` errors.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevisionConflictDetailsDto {
+    /// Current canonical `sha256:<64-lowercase-hex>` revision on disk, or `None` when deleted.
+    pub current_revision: Option<String>,
+    /// Canonical `sha256:<64-lowercase-hex>` revision expected by the caller.
+    pub expected_revision: String,
+}
+
+/// Sanitized JSON wire error envelope shared by Tauri IPC, HTTP REST, and MCP error payloads.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ErrorEnvelopeDto {
     /// Stable machine-readable error code.
     pub code: &'static str,
+    /// Structured conflict revisions present only on `revision_conflict` responses.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<RevisionConflictDetailsDto>,
     /// Sanitized Sentence-case message safe to expose to clients.
     pub message: String,
+}
+
+impl ErrorEnvelopeDto {
+    /// Constructs a sanitized wire error envelope without conflict revision metadata.
+    #[must_use]
+    pub const fn new(code: &'static str, message: String) -> Self {
+        Self {
+            code,
+            conflict: None,
+            message,
+        }
+    }
+
+    /// Constructs a sanitized wire error envelope from a [`CoreError`], preserving structured
+    /// `expectedRevision` and `currentRevision` fields for [`CoreError::RevisionConflict`].
+    #[must_use]
+    pub fn from_core_error(error: &CoreError) -> Self {
+        let conflict = match error {
+            CoreError::RevisionConflict {
+                current_revision,
+                expected_revision,
+                ..
+            } => Some(RevisionConflictDetailsDto {
+                current_revision: current_revision.clone(),
+                expected_revision: expected_revision.clone(),
+            }),
+            _ => None,
+        };
+        Self {
+            code: error.code(),
+            conflict,
+            message: error.to_string(),
+        }
+    }
 }

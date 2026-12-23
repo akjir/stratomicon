@@ -37,13 +37,18 @@ pub(crate) async fn copy_vault_file(
 #[tauri::command]
 pub(crate) async fn delete_vault_file(
     relative_path: String,
+    expected_revision: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<IndexStatsDto, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
         "Handled delete_vault_file IPC request.",
-        move |app_state| app_state.core().delete_vault_file(&relative_path),
+        move |app_state| {
+            app_state
+                .core()
+                .delete_vault_file(&relative_path, expected_revision.as_deref())
+        },
     )
     .await
 }
@@ -96,6 +101,7 @@ pub(crate) async fn list_vault_files(
 pub(crate) async fn move_vault_file(
     old_relative_path: String,
     new_relative_path: String,
+    expected_revision: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<MovedVaultFileDto, IpcError> {
     commands::run_blocking_ipc(
@@ -103,9 +109,11 @@ pub(crate) async fn move_vault_file(
         "vault",
         "Handled move_vault_file IPC request.",
         move |app_state| {
-            app_state
-                .core()
-                .move_vault_file(&old_relative_path, &new_relative_path)
+            app_state.core().move_vault_file(
+                &old_relative_path,
+                &new_relative_path,
+                expected_revision.as_deref(),
+            )
         },
     )
     .await
@@ -159,6 +167,7 @@ pub(crate) async fn plugin_copy_vault_file(
 pub(crate) async fn plugin_delete_vault_file(
     plugin_id: String,
     relative_path: String,
+    expected_revision: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<IndexStatsDto, IpcError> {
     commands::run_blocking_ipc(
@@ -166,9 +175,11 @@ pub(crate) async fn plugin_delete_vault_file(
         "vault",
         "Handled plugin_delete_vault_file IPC request.",
         move |app_state| {
-            app_state
-                .core()
-                .plugin_delete_vault_file(&plugin_id, &relative_path)
+            app_state.core().plugin_delete_vault_file(
+                &plugin_id,
+                &relative_path,
+                expected_revision.as_deref(),
+            )
         },
     )
     .await
@@ -200,6 +211,7 @@ pub(crate) async fn plugin_move_vault_file(
     plugin_id: String,
     old_relative_path: String,
     new_relative_path: String,
+    expected_revision: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<MovedVaultFileDto, IpcError> {
     commands::run_blocking_ipc(
@@ -211,6 +223,7 @@ pub(crate) async fn plugin_move_vault_file(
                 &plugin_id,
                 &old_relative_path,
                 &new_relative_path,
+                expected_revision.as_deref(),
             )
         },
     )
@@ -243,6 +256,7 @@ pub(crate) async fn plugin_save_raw_text_file(
     plugin_id: String,
     relative_path: String,
     content: String,
+    expected_revision: String,
     state: State<'_, AppState>,
 ) -> Result<RawTextFileDetailDto, IpcError> {
     commands::run_blocking_ipc(
@@ -250,9 +264,12 @@ pub(crate) async fn plugin_save_raw_text_file(
         "vault",
         "Handled plugin_save_raw_text_file IPC request.",
         move |app_state| {
-            app_state
-                .core()
-                .plugin_save_raw_text_file(&plugin_id, &relative_path, &content)
+            app_state.core().plugin_save_raw_text_file(
+                &plugin_id,
+                &relative_path,
+                &content,
+                &expected_revision,
+            )
         },
     )
     .await
@@ -278,6 +295,7 @@ pub(crate) async fn read_vault_file_base64(
 pub(crate) async fn save_raw_text_file(
     relative_path: String,
     content: String,
+    expected_revision: String,
     state: State<'_, AppState>,
 ) -> Result<RawTextFileDetailDto, IpcError> {
     commands::run_blocking_ipc(
@@ -287,7 +305,7 @@ pub(crate) async fn save_raw_text_file(
         move |app_state| {
             app_state
                 .core()
-                .save_raw_text_file(&relative_path, &content)
+                .save_raw_text_file(&relative_path, &content, &expected_revision)
         },
     )
     .await

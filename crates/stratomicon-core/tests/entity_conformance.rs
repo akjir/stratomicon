@@ -347,7 +347,7 @@ fn external_ruleset_only_plugin_achieves_full_entity_block_link_validation_and_d
         .raw_nom
         .replace("status open", "status invalid_enum");
     let raw_save = core
-        .save_raw_nom_file("boards/Sprint Q4.nom", &bad_status_raw)
+        .save_raw_nom_file("boards/Sprint Q4.nom", &bad_status_raw, &created.revision)
         .expect("raw save must not block on Layer 2 error");
     assert!(matches!(
         raw_save,
@@ -356,7 +356,7 @@ fn external_ruleset_only_plugin_achieves_full_entity_block_link_validation_and_d
 
     // 5. Move preserves Base62 ID and rebuild reproduces identical stats.
     let moved = core
-        .move_entity(&created.file.entity.id, "archive/Sprint Q4 Moved.nom")
+        .move_entity(&created.file.entity.id, "archive/Sprint Q4 Moved.nom", None)
         .expect("move external entity");
     assert_eq!(moved.file.entity.id, created.file.entity.id);
     let rebuilt = core.rebuild_index().expect("rebuild sqlite");
@@ -479,7 +479,7 @@ fn document_and_template_tags_persist_to_nom_and_survive_index_rebuild() {
         span: None,
     });
     let saved_two = core
-        .save_entity(&with_tags)
+        .save_entity(&with_tags, &created.revision)
         .expect("document with two tags must save");
     assert!(saved_two.validation.is_conformant());
     assert!(
@@ -531,7 +531,7 @@ fn document_and_template_tags_persist_to_nom_and_survive_index_rebuild() {
         field.arguments = vec![ArgumentToken::QuotedString(String::new())];
     }
     assert!(matches!(
-        core.save_entity(&invalid_empty_tag),
+        core.save_entity(&invalid_empty_tag, &reloaded.revision),
         Err(CoreError::SchemaValidationFailed { .. })
     ));
 
@@ -542,7 +542,7 @@ fn document_and_template_tags_persist_to_nom_and_survive_index_rebuild() {
         .fields
         .retain(|field| field.name != "tags");
     let cleared = core
-        .save_entity(&without_tags)
+        .save_entity(&without_tags, &reloaded.revision)
         .expect("clearing tags must save cleanly");
     assert!(cleared.validation.is_conformant());
     assert!(!cleared.raw_nom.contains("tags "));
@@ -662,7 +662,7 @@ fn code_block_validates_optional_language_verbatim_multiline_roundtrip_and_sqlit
         span: None,
     });
     assert!(matches!(
-        core.save_entity(&too_long_language),
+        core.save_entity(&too_long_language, &reloaded.revision),
         Err(CoreError::SchemaValidationFailed { .. })
     ));
 
@@ -670,7 +670,7 @@ fn code_block_validates_optional_language_verbatim_multiline_roundtrip_and_sqlit
     let mut missing_body = reloaded.file;
     missing_body.entity.blocks[1].children.clear();
     assert!(matches!(
-        core.save_entity(&missing_body),
+        core.save_entity(&missing_body, &reloaded.revision),
         Err(CoreError::SchemaValidationFailed { .. })
     ));
 
@@ -708,7 +708,7 @@ fn code_block_enforces_unicode_scalar_bounds_crlf_and_layer1_forbidden_scalars()
         span: None,
     });
     let saved_unicode = core
-        .save_entity(&exact_unicode_language)
+        .save_entity(&exact_unicode_language, &created.revision)
         .expect("64 multi-byte UTF-8 scalars and CRLF body must save");
     assert!(saved_unicode.validation.is_conformant());
     let reloaded_unicode = core
@@ -742,7 +742,7 @@ fn code_block_enforces_unicode_scalar_bounds_crlf_and_layer1_forbidden_scalars()
         });
         assert!(
             matches!(
-                core.save_entity(&forbidden_body),
+                core.save_entity(&forbidden_body, &reloaded_unicode.revision),
                 Err(CoreError::NomBase(_))
             ),
             "forbidden NOM scalar must be rejected in code.body"

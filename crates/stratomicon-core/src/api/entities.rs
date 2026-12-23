@@ -13,6 +13,7 @@ use crate::nom::{
     CreateEntityRequest, EntityDetail, EntitySummary, FileNode, IndexStats, RawNomSaveResult,
     RawNomValidation,
 };
+use crate::revision::Revision;
 use crate::services::{DocumentService, QueryService};
 use crate::storage::files::{DeletedFolder, RenamedFolder};
 use crate::storage::index::{BuiltIndexRebuild, EntityFilter, PreparedIndexRebuild};
@@ -68,13 +69,22 @@ impl CoreApi {
 
     /// Deletes a `.nom` entity from disk and removes it from the disposable `SQLite` index.
     ///
+    /// When `expected_revision` is supplied, deletion fails with [`CoreError::RevisionConflict`]
+    /// if the file changed or vanished since it was read.
+    ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, the entity is missing, or deletion fails.
-    pub fn delete_entity(&mut self, entity_id: &str) -> Result<IndexStats, CoreError> {
+    /// Returns [`CoreError`] when no vault is open, `expected_revision` is invalid or stale, the
+    /// entity is missing, or deletion fails.
+    pub fn delete_entity(
+        &mut self,
+        entity_id: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<IndexStats, CoreError> {
+        let parsed_revision = Revision::parse_optional(expected_revision)?;
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
-        DocumentService::delete_entity(&mut coordinator, entity_id)
+        DocumentService::delete_entity(&mut coordinator, entity_id, parsed_revision.as_ref())
     }
 
     /// Deletes a folder inside the open vault (`recursive = false` requires empty), cleans up indexed
@@ -125,17 +135,28 @@ impl CoreApi {
 
     /// Moves or renames a `.nom` file on disk while preserving its stable Base62 entity ID.
     ///
+    /// When `expected_revision` is supplied, the move fails with [`CoreError::RevisionConflict`]
+    /// if the source file changed or vanished since it was read.
+    ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, the path is unsafe, or moving fails.
+    /// Returns [`CoreError`] when no vault is open, `expected_revision` is invalid or stale, the
+    /// path is unsafe, or moving fails.
     pub fn move_entity(
         &mut self,
         entity_id: &str,
         new_relative_path: &str,
+        expected_revision: Option<&str>,
     ) -> Result<EntityDetail, CoreError> {
+        let parsed_revision = Revision::parse_optional(expected_revision)?;
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
-        DocumentService::move_entity(&mut coordinator, entity_id, new_relative_path)
+        DocumentService::move_entity(
+            &mut coordinator,
+            entity_id,
+            new_relative_path,
+            parsed_revision.as_ref(),
+        )
     }
 
     /// Moves a folder inside the open vault to `new_relative_path`, updating nested `.nom` index
@@ -246,49 +267,75 @@ impl CoreApi {
         DocumentService::rename_folder(&mut coordinator, old_relative_path, new_name)
     }
 
-    /// Reconciles, validates (Layer 1 + active Layer 2 `Error` rules), serializes, and saves a
-    /// structured [`FileNode`] to disk and updates `SQLite`.
+    /// Reconciles, validates (Layer 1 + active Layer 2 `Error` rules), verifies `expected_revision`
+    /// under optimistic concurrency control, serializes, and saves a structured [`FileNode`] to disk
+    /// and updates `SQLite`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, validation fails, or persistence fails.
-    pub fn save_entity(&mut self, file: &FileNode) -> Result<EntityDetail, CoreError> {
+    /// Returns [`CoreError`] when no vault is open, `expected_revision` is malformed or stale
+    /// ([`CoreError::RevisionConflict`]), validation fails, or persistence fails.
+    pub fn save_entity(
+        &mut self,
+        file: &FileNode,
+        expected_revision: &str,
+    ) -> Result<EntityDetail, CoreError> {
+        let parsed_revision = Revision::parse(expected_revision)?;
         let tab_width = self.config.editor_format_options().tab_width;
         let retention_days = self.config.tombstone_retention_days();
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
-        DocumentService::save_entity(&mut coordinator, file, tab_width, retention_days)
+        DocumentService::save_entity(
+            &mut coordinator,
+            file,
+            &parsed_revision,
+            tab_width,
+            retention_days,
+        )
     }
 
     /// Parses and saves raw `.nom` text directly while preserving entity identity (Layer-1-gated,
-    /// non-blocking on Layer 2).
+    /// non-blocking on Layer 2) and enforcing `expected_revision` under optimistic concurrency control.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, Layer 1 syntax or ID check fails, or persistence fails.
+    /// Returns [`CoreError`] when no vault is open, `expected_revision` is malformed or stale,
+    /// Layer 1 syntax or ID check fails, or persistence fails.
     pub fn save_raw_nom(
         &mut self,
         entity_id: &str,
         raw_source: &str,
+        expected_revision: &str,
     ) -> Result<EntityDetail, CoreError> {
+        let parsed_revision = Revision::parse(expected_revision)?;
         let tab_width = self.config.editor_format_options().tab_width;
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
-        DocumentService::save_raw_nom(&mut coordinator, entity_id, raw_source, tab_width)
+        DocumentService::save_raw_nom(
+            &mut coordinator,
+            entity_id,
+            raw_source,
+            &parsed_revision,
+            tab_width,
+        )
     }
 
     /// Saves raw `.nom` text to an existing vault `.nom` file even when Layer 1 syntax fails,
-    /// returning either the valid entity detail (with non-blocking Layer 2 diagnostics) or a
-    /// highlightable [`crate::NomDiagnostic`].
+    /// enforcing `expected_revision` under optimistic concurrency control and returning either the
+    /// valid entity detail (with non-blocking Layer 2 diagnostics) or a highlightable
+    /// [`crate::NomDiagnostic`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, the path is invalid or missing, or persistence fails.
+    /// Returns [`CoreError`] when no vault is open, `expected_revision` is malformed or stale, the
+    /// path is invalid, or persistence fails.
     pub fn save_raw_nom_file(
         &mut self,
         relative_path: &str,
         raw_source: &str,
+        expected_revision: &str,
     ) -> Result<RawNomSaveResult, CoreError> {
+        let parsed_revision = Revision::parse(expected_revision)?;
         let format_options = self.config.editor_format_options();
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
@@ -296,6 +343,7 @@ impl CoreApi {
             &mut coordinator,
             relative_path,
             raw_source,
+            &parsed_revision,
             format_options,
         )
     }

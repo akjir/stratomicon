@@ -42,9 +42,14 @@ impl CoreBridge {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when no vault is open, the entity is missing, or deletion fails.
-    pub fn delete_entity(&self, entity_id: &str) -> Result<IndexStatsDto, CoreBridgeError> {
-        self.mutate_core(|api| api.delete_entity(entity_id))
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_revision` is invalid or stale,
+    /// the entity is missing, or deletion fails.
+    pub fn delete_entity(
+        &self,
+        entity_id: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<IndexStatsDto, CoreBridgeError> {
+        self.mutate_core(|api| api.delete_entity(entity_id, expected_revision))
             .map(IndexStatsDto::from)
     }
 
@@ -108,13 +113,15 @@ impl CoreBridge {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when no vault is open, the path is unsafe, or moving fails.
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_revision` is invalid or stale,
+    /// the path is unsafe, or moving fails.
     pub fn move_entity(
         &self,
         entity_id: &str,
         new_relative_path: &str,
+        expected_revision: Option<&str>,
     ) -> Result<EntityDetailDto, CoreBridgeError> {
-        self.mutate_core(|api| api.move_entity(entity_id, new_relative_path))
+        self.mutate_core(|api| api.move_entity(entity_id, new_relative_path, expected_revision))
             .map(EntityDetailDto::from)
     }
 
@@ -205,42 +212,54 @@ impl CoreBridge {
             .map(RenamedFolderDto::from)
     }
 
-    /// Saves a structured `.nom` entity AST to disk and updates the `SQLite` index.
+    /// Saves a structured `.nom` entity AST to disk after verifying `expected_revision` and updates
+    /// the `SQLite` index.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when validation, reconciliation, or persistence fails.
-    pub fn save_entity(&self, file_dto: NomFileDto) -> Result<EntityDetailDto, CoreBridgeError> {
+    /// Returns [`CoreBridgeError`] when `expected_revision` is invalid or stale, validation fails,
+    /// or persistence fails.
+    pub fn save_entity(
+        &self,
+        file_dto: NomFileDto,
+        expected_revision: &str,
+    ) -> Result<EntityDetailDto, CoreBridgeError> {
         let file = file_dto.try_into_core()?;
-        self.mutate_core(|api| api.save_entity(&file))
+        self.mutate_core(|api| api.save_entity(&file, expected_revision))
             .map(EntityDetailDto::from)
     }
 
-    /// Parses and saves raw `.nom` text directly, preserving entity identity.
+    /// Parses and saves raw `.nom` text directly, preserving entity identity and enforcing
+    /// `expected_revision`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] on syntax errors, mismatched IDs, or persistence failures.
+    /// Returns [`CoreBridgeError`] on invalid or stale revision, syntax errors, mismatched IDs,
+    /// or persistence failures.
     pub fn save_raw_nom(
         &self,
         entity_id: &str,
         raw_source: &str,
+        expected_revision: &str,
     ) -> Result<EntityDetailDto, CoreBridgeError> {
-        self.mutate_core(|api| api.save_raw_nom(entity_id, raw_source))
+        self.mutate_core(|api| api.save_raw_nom(entity_id, raw_source, expected_revision))
             .map(EntityDetailDto::from)
     }
 
-    /// Saves raw `.nom` text to an existing vault `.nom` file even when syntax or validation fails.
+    /// Saves raw `.nom` text to an existing vault `.nom` file even when syntax or validation fails,
+    /// enforcing `expected_revision`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when no vault is open, the path is invalid or missing, or disk writes fail.
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_revision` is invalid or stale,
+    /// the path is invalid, or disk writes fail.
     pub fn save_raw_nom_file(
         &self,
         relative_path: &str,
         raw_source: &str,
+        expected_revision: &str,
     ) -> Result<RawNomSaveResultDto, CoreBridgeError> {
-        self.mutate_core(|api| api.save_raw_nom_file(relative_path, raw_source))
+        self.mutate_core(|api| api.save_raw_nom_file(relative_path, raw_source, expected_revision))
             .map(RawNomSaveResultDto::from)
     }
 

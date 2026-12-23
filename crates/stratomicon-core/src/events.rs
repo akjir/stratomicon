@@ -34,6 +34,8 @@ pub enum CoreEvent {
         entity_id: String,
         /// Normalized relative `.nom` file path inside the active vault.
         relative_path: String,
+        /// Canonical `sha256:<64-lowercase-hex>` content revision persisted on disk when known.
+        revision: Option<String>,
     },
     /// A `.nom` entity was deleted from disk and removed from the `SQLite` index.
     EntityDeleted {
@@ -57,6 +59,8 @@ pub enum CoreEvent {
         entity_id: String,
         /// Normalized relative `.nom` file path inside the active vault.
         relative_path: String,
+        /// Canonical `sha256:<64-lowercase-hex>` content revision persisted on disk when known.
+        revision: Option<String>,
     },
     /// A new non-hidden folder was created inside the active vault.
     FolderCreated {
@@ -125,6 +129,8 @@ pub enum CoreEvent {
         change_kind: VaultFileChangeKind,
         /// Normalized relative vault file path.
         relative_path: String,
+        /// Canonical `sha256:<64-lowercase-hex>` content revision when a content write occurred.
+        revision: Option<String>,
     },
     /// A non-`.nom` vault file was moved or renamed inside the active vault.
     VaultFileMoved {
@@ -505,6 +511,10 @@ mod tests {
                     entity_directive: "record".to_owned(),
                     entity_id: "4wElC0mE1a".to_owned(),
                     relative_path: "a.nom".to_owned(),
+                    revision: Some(
+                        "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                            .to_owned(),
+                    ),
                 },
                 "entity_created",
             ),
@@ -527,6 +537,10 @@ mod tests {
                 CoreEvent::EntityUpdated {
                     entity_id: "4wElC0mE1a".to_owned(),
                     relative_path: "b.nom".to_owned(),
+                    revision: Some(
+                        "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                            .to_owned(),
+                    ),
                 },
                 "entity_updated",
             ),
@@ -596,6 +610,7 @@ mod tests {
                 CoreEvent::VaultFileChanged {
                     change_kind: VaultFileChangeKind::Created,
                     relative_path: "notes.txt".to_owned(),
+                    revision: None,
                 },
                 "vault_file_changed",
             ),

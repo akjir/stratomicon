@@ -7,6 +7,7 @@
  */
 
 import { cloneNomFile } from "./editor_model.js";
+import { recordEntityRevision } from "./save_queue.js";
 import { formatErrorMessage, uncollapseAncestorFolders } from "./workspace_helpers.js";
 import {
     getActiveTab,
@@ -225,6 +226,7 @@ export async function loadActiveTabFromBackend(
         controllers.save.clearRawValidationTimer(pane.paneId);
         autocomplete.close();
         pane.activeDetail = detail;
+        recordEntityRevision(state, detail);
         pane.activeInvalidNom = null;
         pane.activeNomDiagnostic = null;
         pane.activeLayer2Validation = detail.validation ?? null;

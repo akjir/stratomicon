@@ -36,9 +36,14 @@ impl CoreBridge {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when no vault is open, the file is missing or unsafe, or deletion fails.
-    pub fn delete_vault_file(&self, relative_path: &str) -> Result<IndexStatsDto, CoreBridgeError> {
-        self.mutate_core(|api| api.delete_vault_file(relative_path))
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_revision` is invalid or stale,
+    /// the file is missing or unsafe, or deletion fails.
+    pub fn delete_vault_file(
+        &self,
+        relative_path: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<IndexStatsDto, CoreBridgeError> {
+        self.mutate_core(|api| api.delete_vault_file(relative_path, expected_revision))
             .map(IndexStatsDto::from)
     }
 
@@ -81,14 +86,18 @@ impl CoreBridge {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when no vault is open, paths are unsafe, targets collide, or I/O fails.
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_revision` is invalid or stale,
+    /// paths are unsafe, targets collide, or I/O fails.
     pub fn move_vault_file(
         &self,
         old_relative_path: &str,
         new_relative_path: &str,
+        expected_revision: Option<&str>,
     ) -> Result<MovedVaultFileDto, CoreBridgeError> {
-        self.mutate_core(|api| api.move_vault_file(old_relative_path, new_relative_path))
-            .map(MovedVaultFileDto::from)
+        self.mutate_core(|api| {
+            api.move_vault_file(old_relative_path, new_relative_path, expected_revision)
+        })
+        .map(MovedVaultFileDto::from)
     }
 
     /// Classifies and opens any vault file (`.nom`, plugin-handled, raw UTF-8 text, or binary fallback).
@@ -126,14 +135,18 @@ impl CoreBridge {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when the plugin lacks `file:write` or deletion fails.
+    /// Returns [`CoreBridgeError`] when the plugin lacks `file:write`, `expected_revision` is
+    /// invalid or stale, or deletion fails.
     pub fn plugin_delete_vault_file(
         &self,
         plugin_id: &str,
         relative_path: &str,
+        expected_revision: Option<&str>,
     ) -> Result<IndexStatsDto, CoreBridgeError> {
-        self.mutate_core(|api| api.plugin_delete_vault_file(plugin_id, relative_path))
-            .map(IndexStatsDto::from)
+        self.mutate_core(|api| {
+            api.plugin_delete_vault_file(plugin_id, relative_path, expected_revision)
+        })
+        .map(IndexStatsDto::from)
     }
 
     /// Resolves effective declarative sync rules on behalf of `plugin_id` (`sync:rules`).
@@ -153,15 +166,22 @@ impl CoreBridge {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when the plugin lacks `file:write` or moving fails.
+    /// Returns [`CoreBridgeError`] when the plugin lacks `file:write`, `expected_revision` is
+    /// invalid or stale, or moving fails.
     pub fn plugin_move_vault_file(
         &self,
         plugin_id: &str,
         old_relative_path: &str,
         new_relative_path: &str,
+        expected_revision: Option<&str>,
     ) -> Result<MovedVaultFileDto, CoreBridgeError> {
         self.mutate_core(|api| {
-            api.plugin_move_vault_file(plugin_id, old_relative_path, new_relative_path)
+            api.plugin_move_vault_file(
+                plugin_id,
+                old_relative_path,
+                new_relative_path,
+                expected_revision,
+            )
         })
         .map(MovedVaultFileDto::from)
     }
@@ -181,19 +201,24 @@ impl CoreBridge {
         Ok(VaultBinaryFileDto::from(handle.read_base64()?))
     }
 
-    /// Writes a non-`.nom` UTF-8 plain-text file on behalf of `plugin_id` (`file:write`).
+    /// Writes a non-`.nom` UTF-8 plain-text file on behalf of `plugin_id` (`file:write`), enforcing
+    /// `expected_revision` under optimistic concurrency control.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when the plugin lacks `file:write` or saving fails.
+    /// Returns [`CoreBridgeError`] when the plugin lacks `file:write`, `expected_revision` is
+    /// invalid or stale, or saving fails.
     pub fn plugin_save_raw_text_file(
         &self,
         plugin_id: &str,
         relative_path: &str,
         content: &str,
+        expected_revision: &str,
     ) -> Result<RawTextFileDetailDto, CoreBridgeError> {
-        self.mutate_core(|api| api.plugin_save_raw_text_file(plugin_id, relative_path, content))
-            .map(RawTextFileDetailDto::from)
+        self.mutate_core(|api| {
+            api.plugin_save_raw_text_file(plugin_id, relative_path, content, expected_revision)
+        })
+        .map(RawTextFileDetailDto::from)
     }
 
     /// Reads a bounded vault file encoded as base64 off-lock for plugin previews.
@@ -287,17 +312,20 @@ impl CoreBridge {
         self.read_core(|core| core.resolve_vault_file_path(relative_path))
     }
 
-    /// Saves an unmodified plain-text non-`.nom` vault file atomically.
+    /// Saves an unmodified plain-text non-`.nom` vault file atomically after verifying
+    /// `expected_revision`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when no vault is open, path targets `.nom`, or disk persistence fails.
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_revision` is invalid or stale,
+    /// path targets `.nom`, or disk persistence fails.
     pub fn save_raw_text_file(
         &self,
         relative_path: &str,
         content: &str,
+        expected_revision: &str,
     ) -> Result<RawTextFileDetailDto, CoreBridgeError> {
-        self.mutate_core(|api| api.save_raw_text_file(relative_path, content))
+        self.mutate_core(|api| api.save_raw_text_file(relative_path, content, expected_revision))
             .map(RawTextFileDetailDto::from)
     }
 

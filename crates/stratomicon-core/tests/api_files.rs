@@ -15,32 +15,36 @@ use std::sync::{Arc, Mutex};
 use stratomicon_core::{
     ConfigScope, ConfigValue, ConflictResolutionPolicy, CoreApi, CoreError, CoreEvent,
     ExternalFileReconcileOutcome, FileDispatchResult, FileHandlerPreferenceEntry, MutationSource,
-    OpenedVaultFile, PluginError, RuntimeMode, SyncStrategy,
+    OpenedVaultFile, PluginError, Revision, RuntimeMode, SyncStrategy,
 };
 
 fn assert_invalid_move_targets_rejected(core: &mut CoreApi) {
     assert!(matches!(
-        core.move_vault_file("archive/Welcome Renamed.nom", "archive/Welcome Renamed.txt"),
+        core.move_vault_file(
+            "archive/Welcome Renamed.nom",
+            "archive/Welcome Renamed.txt",
+            None
+        ),
         Err(CoreError::InvalidRelativeNomPath)
     ));
     assert!(matches!(
-        core.move_vault_file("scratch.txt", "scratch.nom"),
+        core.move_vault_file("scratch.txt", "scratch.nom", None),
         Err(CoreError::InvalidRelativeVaultPath)
     ));
     assert!(matches!(
-        core.move_vault_file("scratch.txt", "archive/summary.pdf"),
+        core.move_vault_file("scratch.txt", "archive/summary.pdf", None),
         Err(CoreError::TargetPathExists)
     ));
     assert!(matches!(
-        core.move_vault_file("scratch.txt", "../escape.txt"),
+        core.move_vault_file("scratch.txt", "../escape.txt", None),
         Err(CoreError::InvalidRelativeVaultPath)
     ));
     assert!(matches!(
-        core.move_vault_file("scratch.txt", ".stratomicon/secret.txt"),
+        core.move_vault_file("scratch.txt", ".stratomicon/secret.txt", None),
         Err(CoreError::InvalidRelativeVaultPath)
     ));
     assert!(matches!(
-        core.move_vault_file("missing.txt", "archive/missing.txt"),
+        core.move_vault_file("missing.txt", "archive/missing.txt", None),
         Err(CoreError::FileNotFound)
     ));
 }
@@ -52,7 +56,8 @@ fn assert_move_permission_boundaries(core: &mut CoreApi) -> Result<(), Box<dyn s
                 core.plugin_move_vault_file(
                     denied_plugin,
                     "notes/scratch.txt",
-                    "archive/scratch.txt"
+                    "archive/scratch.txt",
+                    None,
                 ),
                 Err(CoreError::Plugin(PluginError::PermissionDenied {
                     permission: "file:write"
@@ -63,23 +68,38 @@ fn assert_move_permission_boundaries(core: &mut CoreApi) -> Result<(), Box<dyn s
     }
 
     assert!(matches!(
-        core.plugin_move_vault_file("missing-plugin", "notes/scratch.txt", "archive/scratch.txt"),
+        core.plugin_move_vault_file(
+            "missing-plugin",
+            "notes/scratch.txt",
+            "archive/scratch.txt",
+            None,
+        ),
         Err(CoreError::Plugin(PluginError::PluginNotFound))
     ));
     assert!(matches!(
-        core.plugin_move_vault_file("ext-writer", "notes/scratch.txt", "archive/scratch.txt"),
+        core.plugin_move_vault_file(
+            "ext-writer",
+            "notes/scratch.txt",
+            "archive/scratch.txt",
+            None,
+        ),
         Err(CoreError::Plugin(PluginError::PluginDisabled))
     ));
 
     let _ = core.set_allow_external_plugins(true)?;
     assert!(matches!(
-        core.plugin_move_vault_file("ext-reader", "notes/scratch.txt", "archive/scratch.txt"),
+        core.plugin_move_vault_file(
+            "ext-reader",
+            "notes/scratch.txt",
+            "archive/scratch.txt",
+            None,
+        ),
         Err(CoreError::Plugin(PluginError::PermissionDenied {
             permission: "file:write"
         }))
     ));
     let moved_by_ext =
-        core.plugin_move_vault_file("ext-writer", "notes/scratch.txt", "scratch.txt")?;
+        core.plugin_move_vault_file("ext-writer", "notes/scratch.txt", "scratch.txt", None)?;
     assert_eq!(moved_by_ext.new_relative_path, "scratch.txt");
     Ok(())
 }
@@ -387,17 +407,26 @@ fn core_api_dispatches_all_file_types_saves_raw_text_and_executes_core_pdf_wasm(
     assert_eq!(metadata["estimatedPageCount"], serde_json::json!(1));
 
     // 3. RawText dispatch and as-is persistence
-    assert!(matches!(
-        core.open_vault_file("notes.txt", None)
-            .expect("opening .txt must succeed"),
-        OpenedVaultFile::RawText { ref content, .. } if content == "Initial raw text\n"
-    ));
+    let notes_rev = match core
+        .open_vault_file("notes.txt", None)
+        .expect("opening .txt must succeed")
+    {
+        OpenedVaultFile::RawText {
+            content, revision, ..
+        } => {
+            assert_eq!(content, "Initial raw text\n");
+            Some(revision)
+        }
+        _ => None,
+    }
+    .expect("expected RawText");
     let saved_txt = core
-        .save_raw_text_file("notes.txt", "Updated raw text\nLine 2")
+        .save_raw_text_file("notes.txt", "Updated raw text\nLine 2", &notes_rev)
         .expect("saving raw text must succeed");
     assert_eq!(saved_txt.content, "Updated raw text\nLine 2");
+    assert_ne!(saved_txt.revision, notes_rev);
     assert!(matches!(
-        core.save_raw_text_file("Welcome to Stratomicon.nom", "overwrite"),
+        core.save_raw_text_file("Welcome to Stratomicon.nom", "overwrite", &notes_rev),
         Err(CoreError::InvalidRawTextPath)
     ));
 
@@ -555,6 +584,7 @@ fn move_vault_file_moves_nom_and_non_nom_files_safely_and_enforces_file_write_pe
             "app-base",
             "Welcome to Stratomicon.nom",
             "archive/Welcome Renamed.nom",
+            None,
         )
         .expect("app-base must be allowed to move .nom file");
     assert!(moved_nom.is_nom);
@@ -574,7 +604,7 @@ fn move_vault_file_moves_nom_and_non_nom_files_safely_and_enforces_file_write_pe
     assert!(!vault_dir.join("Welcome to Stratomicon.nom").exists());
 
     let moved_pdf = core
-        .plugin_move_vault_file("app-base", "notes/report.pdf", "archive/summary.pdf")
+        .plugin_move_vault_file("app-base", "notes/report.pdf", "archive/summary.pdf", None)
         .expect("app-base must be allowed to move non-.nom file");
     assert!(!moved_pdf.is_nom);
     assert_eq!(moved_pdf.entity_id, None);
@@ -586,7 +616,7 @@ fn move_vault_file_moves_nom_and_non_nom_files_safely_and_enforces_file_write_pe
     assert!(!vault_dir.join("notes/report.pdf").exists());
 
     let noop_pdf = core
-        .move_vault_file("archive/summary.pdf", "archive/summary.pdf")
+        .move_vault_file("archive/summary.pdf", "archive/summary.pdf", None)
         .expect("no-op move must succeed");
     assert_eq!(noop_pdf.new_relative_path, "archive/summary.pdf");
 
@@ -619,11 +649,11 @@ fn move_vault_file_rejects_symlinks_for_source_and_target_directories() {
         .expect("open vault");
 
     assert!(matches!(
-        core.move_vault_file("linked.txt", "renamed.txt"),
+        core.move_vault_file("linked.txt", "renamed.txt", None),
         Err(CoreError::InvalidRelativeVaultPath)
     ));
     assert!(matches!(
-        core.move_vault_file("inside.txt", "linked_dir/escaped.txt"),
+        core.move_vault_file("inside.txt", "linked_dir/escaped.txt", None),
         Err(CoreError::InvalidRelativeVaultPath)
     ));
     assert!(vault_dir.join("inside.txt").is_file());
@@ -716,17 +746,28 @@ fn plugin_scoped_file_and_sync_apis_enforce_manifest_permissions() {
         }))
     ));
 
-    assert!(core
-        .plugin_save_raw_text_file("app-base", "notes.txt", "updated")
-        .is_ok());
+    let initial_notes_rev = Revision::from_bytes(b"hello world");
+    let saved_notes = core
+        .plugin_save_raw_text_file(
+            "app-base",
+            "notes.txt",
+            "updated",
+            initial_notes_rev.as_str(),
+        )
+        .expect("app-base with file:write must save raw text");
     assert!(matches!(
-        core.plugin_save_raw_text_file("pdf", "notes.txt", "blocked"),
+        core.plugin_save_raw_text_file("pdf", "notes.txt", "blocked", &saved_notes.revision),
         Err(CoreError::Plugin(PluginError::PermissionDenied {
             permission: "file:write"
         }))
     ));
     assert!(matches!(
-        core.plugin_save_raw_text_file("mock-external", "notes.txt", "blocked"),
+        core.plugin_save_raw_text_file(
+            "mock-external",
+            "notes.txt",
+            "blocked",
+            &saved_notes.revision
+        ),
         Err(CoreError::Plugin(PluginError::PermissionDenied {
             permission: "file:write"
         }))
@@ -827,7 +868,7 @@ fn symlink_parent_checks_precede_target_metadata_probes_without_existence_oracle
         Err(CoreError::InvalidRelativeVaultPath)
     ));
     assert!(matches!(
-        core.move_vault_file("inside.txt", "escape_dir/existing_file.txt"),
+        core.move_vault_file("inside.txt", "escape_dir/existing_file.txt", None),
         Err(CoreError::InvalidRelativeVaultPath)
     ));
 

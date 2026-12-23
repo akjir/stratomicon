@@ -12,6 +12,7 @@ use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::mutation::MutationOrigin;
 use crate::nom::IndexStats;
+use crate::revision::Revision;
 use crate::runtime::RelativeVaultPath;
 use crate::services::{DocumentService, QueryService, ResolvedVaultFileHandle};
 use crate::storage::files::{
@@ -45,14 +46,26 @@ impl CoreApi {
     /// Permanently deletes a `.nom` or non-`.nom` vault file inside the open vault.
     ///
     /// Indexed `.nom` files delegate to [`Self::delete_entity`] so the `SQLite` index stays in sync.
+    /// When `expected_revision` is supplied, deletion fails with [`CoreError::RevisionConflict`] if
+    /// the file changed or vanished since it was read.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, the path is invalid, missing, symlinked, or I/O fails.
-    pub fn delete_vault_file(&mut self, relative_path: &str) -> Result<IndexStats, CoreError> {
+    /// Returns [`CoreError`] when no vault is open, `expected_revision` is malformed or stale, the
+    /// path is invalid, missing, symlinked, or I/O fails.
+    pub fn delete_vault_file(
+        &mut self,
+        relative_path: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<IndexStats, CoreError> {
+        let parsed_revision = Revision::parse_optional(expected_revision)?;
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
-        DocumentService::delete_vault_file(&mut coordinator, relative_path)
+        DocumentService::delete_vault_file(
+            &mut coordinator,
+            relative_path,
+            parsed_revision.as_ref(),
+        )
     }
 
     /// Resolves effective declarative sync rules for a validated relative vault file path.
@@ -79,22 +92,28 @@ impl CoreApi {
     ///
     /// Canonical `.nom` files preserve their stable entity ID and update the `SQLite` index via
     /// [`Self::move_entity`]. Cross-kind moves between `.nom` and non-`.nom` extensions are rejected.
+    /// When `expected_revision` is supplied, moving fails with [`CoreError::RevisionConflict`] if
+    /// the source file changed or vanished since it was read.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, either path is unsafe or cross-kind, the source
-    /// is missing or symlinked, the target already exists, or the filesystem move fails.
+    /// Returns [`CoreError`] when no vault is open, `expected_revision` is malformed or stale,
+    /// either path is unsafe or cross-kind, the source is missing or symlinked, the target already
+    /// exists, or the filesystem move fails.
     pub fn move_vault_file(
         &mut self,
         source_relative_path: &str,
         target_relative_path: &str,
+        expected_revision: Option<&str>,
     ) -> Result<MovedVaultFile, CoreError> {
+        let parsed_revision = Revision::parse_optional(expected_revision)?;
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::move_vault_file(
             &mut coordinator,
             source_relative_path,
             target_relative_path,
+            parsed_revision.as_ref(),
         )
     }
 
@@ -148,17 +167,24 @@ impl CoreApi {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`, or deletion fails.
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`,
+    /// `expected_revision` is invalid or stale, or deletion fails.
     pub fn plugin_delete_vault_file(
         &mut self,
         plugin_id: &str,
         relative_path: &str,
+        expected_revision: Option<&str>,
     ) -> Result<IndexStats, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        let parsed_revision = Revision::parse_optional(expected_revision)?;
         let origin = MutationOrigin::plugin(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
-        DocumentService::delete_vault_file(&mut coordinator, relative_path)
+        DocumentService::delete_vault_file(
+            &mut coordinator,
+            relative_path,
+            parsed_revision.as_ref(),
+        )
     }
 
     /// Resolves declarative sync rules on behalf of `plugin_id` after enforcing `sync:rules`.
@@ -180,21 +206,25 @@ impl CoreApi {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`, or moving fails.
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`,
+    /// `expected_revision` is invalid or stale, or moving fails.
     pub fn plugin_move_vault_file(
         &mut self,
         plugin_id: &str,
         source_relative_path: &str,
         target_relative_path: &str,
+        expected_revision: Option<&str>,
     ) -> Result<MovedVaultFile, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        let parsed_revision = Revision::parse_optional(expected_revision)?;
         let origin = MutationOrigin::plugin(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::move_vault_file(
             &mut coordinator,
             source_relative_path,
             target_relative_path,
+            parsed_revision.as_ref(),
         )
     }
 
@@ -227,19 +257,23 @@ impl CoreApi {
         self.resolve_vault_file_handle(relative_path)
     }
 
-    /// Writes a non-`.nom` UTF-8 plain-text file on behalf of `plugin_id` after enforcing `file:write`.
+    /// Writes a non-`.nom` UTF-8 plain-text file on behalf of `plugin_id` after enforcing
+    /// `file:write` and optimistic concurrency verification against `expected_revision`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`, or saving fails.
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`,
+    /// `expected_revision` is malformed or stale, or saving fails.
     pub fn plugin_save_raw_text_file(
         &mut self,
         plugin_id: &str,
         relative_path: &str,
         content: &str,
+        expected_revision: &str,
     ) -> Result<RawTextFileDetail, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        let parsed_revision = Revision::parse(expected_revision)?;
         let validated = RelativeVaultPath::parse(relative_path)?;
         let sync_rules = self.plugins.sync_rules_for(validated.as_str());
         let origin = MutationOrigin::plugin(self.active_source);
@@ -248,6 +282,7 @@ impl CoreApi {
             &mut coordinator,
             validated.as_str(),
             content,
+            &parsed_revision,
             sync_rules,
         )
     }
@@ -302,16 +337,20 @@ impl CoreApi {
             .map(|handle| handle.canonical_path().to_path_buf())
     }
 
-    /// Writes an unmodified non-`.nom` UTF-8 plain-text file atomically inside the open vault.
+    /// Writes an unmodified non-`.nom` UTF-8 plain-text file atomically inside the open vault
+    /// while enforcing optimistic concurrency verification against `expected_revision`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, the path targets `.nom`, bounds fail, or I/O fails.
+    /// Returns [`CoreError`] when no vault is open, `expected_revision` is malformed or stale,
+    /// the path targets `.nom`, bounds fail, or I/O fails.
     pub fn save_raw_text_file(
         &mut self,
         relative_path: &str,
         content: &str,
+        expected_revision: &str,
     ) -> Result<RawTextFileDetail, CoreError> {
+        let parsed_revision = Revision::parse(expected_revision)?;
         let validated = RelativeVaultPath::parse(relative_path)?;
         let sync_rules = self.plugins.sync_rules_for(validated.as_str());
         let origin = MutationOrigin::from_active_source(self.active_source);
@@ -320,6 +359,7 @@ impl CoreApi {
             &mut coordinator,
             validated.as_str(),
             content,
+            &parsed_revision,
             sync_rules,
         )
     }

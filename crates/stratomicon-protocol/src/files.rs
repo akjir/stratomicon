@@ -239,6 +239,8 @@ pub enum OpenedVaultFileDto {
         raw_nom: String,
         /// Normalized relative `.nom` vault path.
         relative_path: String,
+        /// Canonical `sha256:<64-lowercase-hex>` revision computed over the raw `.nom` bytes.
+        revision: String,
         /// File size in bytes on disk.
         size_bytes: u64,
         /// Document display title derived from the `.nom` filename stem.
@@ -287,6 +289,8 @@ pub enum OpenedVaultFileDto {
         file_name: String,
         /// Normalized relative vault path.
         relative_path: String,
+        /// Canonical `sha256:<64-lowercase-hex>` revision computed over the raw text file bytes.
+        revision: String,
         /// File size in bytes on disk.
         size_bytes: u64,
         /// Effective declarative sync rules for this path.
@@ -307,16 +311,17 @@ impl From<OpenedVaultFile> for OpenedVaultFileDto {
                     detected_type, extension, file_name, folder_path,
                     relative_path, size_bytes, sync_rules,
                 },
-                RawText { content, file_name, relative_path, size_bytes, sync_rules },
+                RawText { content, file_name, relative_path, revision, size_bytes, sync_rules },
             },
             {
                 OpenedVaultFile::InvalidNom {
-                    diagnostic, file_name, raw_nom, relative_path, size_bytes, title,
+                    diagnostic, file_name, raw_nom, relative_path, revision, size_bytes, title,
                 } => Self::InvalidNom {
                     diagnostic: NomDiagnosticDto::from(diagnostic),
                     file_name,
                     raw_nom,
                     relative_path,
+                    revision,
                     size_bytes,
                     title,
                 },
@@ -344,6 +349,8 @@ pub struct RawTextFileDetailDto {
     pub file_name: String,
     /// Normalized relative vault path.
     pub relative_path: String,
+    /// Canonical `sha256:<64-lowercase-hex>` revision computed over the raw persisted bytes.
+    pub revision: String,
     /// Byte length on disk.
     pub size_bytes: u64,
     /// Effective declarative sync rules for this path.
@@ -356,6 +363,7 @@ impl From<RawTextFileDetail> for RawTextFileDetailDto {
             content: detail.content,
             file_name: detail.file_name,
             relative_path: detail.relative_path,
+            revision: detail.revision,
             size_bytes: detail.size_bytes,
             sync_rules: detail.sync_rules,
         }
@@ -399,6 +407,8 @@ pub struct VaultBinaryFileDto {
     pub mime_type: String,
     /// Normalized relative vault path.
     pub relative_path: String,
+    /// Canonical `sha256:<64-lowercase-hex>` revision computed over the raw binary file bytes.
+    pub revision: String,
     /// Exact raw byte length.
     pub size_bytes: u64,
 }
@@ -410,6 +420,7 @@ impl From<VaultBinaryFile> for VaultBinaryFileDto {
             file_name: file.file_name,
             mime_type: file.mime_type,
             relative_path: file.relative_path,
+            revision: file.revision,
             size_bytes: file.size_bytes,
         }
     }
@@ -566,6 +577,8 @@ mod tests {
             file_name: "broken.nom".to_owned(),
             raw_nom: "bad".to_owned(),
             relative_path: "broken.nom".to_owned(),
+            revision: "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                .to_owned(),
             size_bytes: 3,
             title: "broken".to_owned(),
         });
@@ -575,6 +588,8 @@ mod tests {
             content: "hello".to_owned(),
             file_name: "notes.txt".to_owned(),
             relative_path: "notes.txt".to_owned(),
+            revision: "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+                .to_owned(),
             size_bytes: 5,
             sync_rules,
         });

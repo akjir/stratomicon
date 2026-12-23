@@ -128,6 +128,19 @@ export function isRawDirty(runtime, paneId) {
 }
 
 /**
+ * Returns true when `error` is a structured OCC `revision_conflict` rejection.
+ * @param {unknown} error Caught transport rejection.
+ * @returns {boolean}
+ */
+export function isRevisionConflictError(error) {
+    return (
+        typeof error === "object" &&
+        error !== null &&
+        /** @type {{ code?: unknown }} */ (error).code === "revision_conflict"
+    );
+}
+
+/**
  * Returns true when the structured draft in `paneId` differs from its persisted document snapshot.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
@@ -175,6 +188,24 @@ export function isTitleDirty(runtime, paneId) {
 }
 
 /**
+ * Records the latest known on-disk revision for an entity detail in shared vault state.
+ * @param {import("./workspace_types.js").AppBaseState} state Shared workspace state.
+ * @param {EntityDetail | null | undefined} detail Loaded or saved entity detail.
+ */
+export function recordEntityRevision(state, detail) {
+    const entityId = detail?.file?.entity?.id;
+    const revision = detail?.revision;
+    if (
+        typeof entityId === "string" &&
+        entityId.length > 0 &&
+        typeof revision === "string" &&
+        revision.length > 0
+    ) {
+        state?.entityRevisions?.set(entityId, revision);
+    }
+}
+
+/**
  * Updates the Status Bar vault summary text from the latest index statistics.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  */
@@ -192,6 +223,67 @@ export function refreshStatsBar(runtime) {
     statsNode.textContent =
         `${stats.entityCount} entities · ${stats.blockCount} blocks · ` +
         `${stats.linkCount} links${brokenSuffix}`;
+}
+
+/**
+ * Surfaces an OCC `revision_conflict` error via the existing conflict banner and error notice
+ * without overwriting or discarding unsaved local edits.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {unknown} error Caught transport rejection.
+ * @param {{ entityId?: string | null, relativePath?: string | null }} targetInfo Conflicted file identity.
+ * @returns {string}
+ */
+export function reportRevisionConflict(runtime, controllers, pane, error, targetInfo) {
+    const currentRevision =
+        typeof error === "object" && error !== null && Object.hasOwn(error, "currentRevision")
+            ? /** @type {{ currentRevision?: unknown }} */ (error).currentRevision
+            : undefined;
+    const deleted = currentRevision === null;
+    const message = deleted
+        ? "This file was deleted outside the editor. Unsaved local edits are preserved."
+        : "This file changed outside the editor. Unsaved local edits are preserved.";
+    controllers.reactive.showExternalChangeBanner(pane.paneId, message, {
+        deleted,
+        entityId: targetInfo.entityId ?? null,
+        relativePath: targetInfo.relativePath ?? undefined,
+    });
+    setNotice(runtime, controllers, message, "error");
+    return message;
+}
+
+/**
+ * Resolves the latest known expected revision for `entityId` across `pane`, sibling panes, and
+ * the vault revision cache before issuing an entity write or move.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Preferred viewport pane runtime.
+ * @param {string} entityId Target entity identifier.
+ * @param {string | null} [fallbackRevision] Revision captured before entering the save queue.
+ * @returns {string}
+ */
+export function resolveEntityExpectedRevision(runtime, pane, entityId, fallbackRevision = null) {
+    if (
+        pane.activeDetail?.file.entity.id === entityId &&
+        typeof pane.activeDetail.revision === "string" &&
+        pane.activeDetail.revision.length > 0
+    ) {
+        return pane.activeDetail.revision;
+    }
+    const cached = runtime.state?.entityRevisions?.get(entityId);
+    if (typeof cached === "string" && cached.length > 0) {
+        return cached;
+    }
+    for (const candidate of runtime.getVisiblePanes()) {
+        if (
+            candidate.activeDetail?.file.entity.id === entityId &&
+            typeof candidate.activeDetail.revision === "string" &&
+            candidate.activeDetail.revision.length > 0
+        ) {
+            return candidate.activeDetail.revision;
+        }
+    }
+    return typeof fallbackRevision === "string" ? fallbackRevision : "";
 }
 
 /**

@@ -24,6 +24,7 @@ use crate::mutation::{
 use crate::nom::{
     CreateEntityRequest, EntityDetail, IndexStats, RawNomSaveResult, RawNomValidation,
 };
+use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::storage::files::{
     extract_file_name, extract_folder_path, read_bounded_bytes, DeletedFolder, FileStore,
@@ -69,12 +70,14 @@ impl ResolvedVaultFileHandle {
     /// Returns [`CoreError`] when the file is missing, symlinked, exceeds bounds, or fails I/O.
     pub fn read_base64(&self) -> Result<VaultBinaryFile, CoreError> {
         let bytes = self.read_bounded_bytes()?;
+        let revision = Revision::from_bytes(&bytes).into_string();
         let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         Ok(VaultBinaryFile {
             bytes_base64: encode_base64(&bytes),
             file_name: self.file_name.clone(),
             mime_type: self.content_type.to_owned(),
             relative_path: self.relative_path.clone(),
+            revision,
             size_bytes,
         })
     }
@@ -208,10 +211,12 @@ impl DocumentService {
             }),
             FileDispatchResult::RawText { size_bytes } => {
                 let content = FileStore::read_bounded_raw_text(&absolute_path)?;
+                let revision = Revision::from_bytes(content.as_bytes()).into_string();
                 Ok(OpenedVaultFile::RawText {
                     content,
                     file_name: extract_file_name(normalized),
                     relative_path: normalized.to_owned(),
+                    revision,
                     size_bytes,
                     sync_rules: plugins.sync_rules_for(normalized),
                 })
@@ -310,77 +315,83 @@ impl DocumentService {
     pub(crate) fn save_entity(
         coordinator: &mut MutationCoordinator<'_>,
         file: &FileNode,
+        expected_revision: &Revision,
         indent_width: usize,
         retention_days: i64,
     ) -> Result<EntityDetail, CoreError> {
-        coordinator.save_entity(file, indent_width, retention_days)
+        coordinator.save_entity(file, expected_revision, indent_width, retention_days)
     }
 
     /// Saves raw `.nom` text by entity ID through [`MutationCoordinator`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] on Layer 1, identity, persistence, or index failure.
+    /// Returns [`CoreError`] on Layer 1, identity, revision conflict, persistence, or index failure.
     pub(crate) fn save_raw_nom(
         coordinator: &mut MutationCoordinator<'_>,
         entity_id: &str,
         raw_source: &str,
+        expected_revision: &Revision,
         indent_width: usize,
     ) -> Result<EntityDetail, CoreError> {
-        coordinator.save_raw_nom(entity_id, raw_source, indent_width)
+        coordinator.save_raw_nom(entity_id, raw_source, expected_revision, indent_width)
     }
 
     /// Saves raw `.nom` text by relative path (syntax-tolerant) through [`MutationCoordinator`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] on path, bound, persistence, or index failure.
+    /// Returns [`CoreError`] on path, bound, revision conflict, persistence, or index failure.
     pub(crate) fn save_raw_nom_file(
         coordinator: &mut MutationCoordinator<'_>,
         relative_path: &str,
         raw_source: &str,
+        expected_revision: &Revision,
         format_options: NomFormatOptions,
     ) -> Result<RawNomSaveResult, CoreError> {
-        coordinator.save_raw_nom_file(relative_path, raw_source, format_options)
+        coordinator.save_raw_nom_file(relative_path, raw_source, expected_revision, format_options)
     }
 
     /// Saves a raw non-`.nom` UTF-8 text file through [`MutationCoordinator`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] on path, content, bound, or persistence failure.
+    /// Returns [`CoreError`] on path, content, bound, revision conflict, or persistence failure.
     pub(crate) fn save_raw_text_file(
         coordinator: &mut MutationCoordinator<'_>,
         relative_path: &str,
         content: &str,
+        expected_revision: &Revision,
         sync_rules: ResolvedSyncRules,
     ) -> Result<RawTextFileDetail, CoreError> {
-        coordinator.save_raw_text_file(relative_path, content, sync_rules)
+        coordinator.save_raw_text_file(relative_path, content, expected_revision, sync_rules)
     }
 
     /// Moves or renames an indexed `.nom` entity through [`MutationCoordinator`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] on path, missing entity, collision, or I/O failure.
+    /// Returns [`CoreError`] on path, missing entity, revision conflict, collision, or I/O failure.
     pub(crate) fn move_entity(
         coordinator: &mut MutationCoordinator<'_>,
         entity_id: &str,
         new_relative_path: &str,
+        expected_revision: Option<&Revision>,
     ) -> Result<EntityDetail, CoreError> {
-        coordinator.move_entity(entity_id, new_relative_path)
+        coordinator.move_entity(entity_id, new_relative_path, expected_revision)
     }
 
     /// Deletes a `.nom` entity through [`MutationCoordinator`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] on missing entity, symlink, or I/O failure.
+    /// Returns [`CoreError`] on missing entity, revision conflict, symlink, or I/O failure.
     pub(crate) fn delete_entity(
         coordinator: &mut MutationCoordinator<'_>,
         entity_id: &str,
+        expected_revision: Option<&Revision>,
     ) -> Result<IndexStats, CoreError> {
-        coordinator.delete_entity(entity_id)
+        coordinator.delete_entity(entity_id, expected_revision)
     }
 
     /// Copies a `.nom` or non-`.nom` vault file through [`MutationCoordinator`].
@@ -401,25 +412,31 @@ impl DocumentService {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] on path, missing source, collision, or I/O failure.
+    /// Returns [`CoreError`] on path, missing source, revision conflict, collision, or I/O failure.
     pub(crate) fn move_vault_file(
         coordinator: &mut MutationCoordinator<'_>,
         source_relative_path: &str,
         target_relative_path: &str,
+        expected_revision: Option<&Revision>,
     ) -> Result<MovedVaultFile, CoreError> {
-        coordinator.move_vault_file(source_relative_path, target_relative_path)
+        coordinator.move_vault_file(
+            source_relative_path,
+            target_relative_path,
+            expected_revision,
+        )
     }
 
     /// Deletes any `.nom` or non-`.nom` vault file through [`MutationCoordinator`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] on path, missing target, or I/O failure.
+    /// Returns [`CoreError`] on path, missing target, revision conflict, or I/O failure.
     pub(crate) fn delete_vault_file(
         coordinator: &mut MutationCoordinator<'_>,
         relative_path: &str,
+        expected_revision: Option<&Revision>,
     ) -> Result<IndexStats, CoreError> {
-        coordinator.delete_vault_file(relative_path)
+        coordinator.delete_vault_file(relative_path, expected_revision)
     }
 
     /// Creates a new vault folder through [`MutationCoordinator`].
@@ -520,13 +537,17 @@ fn open_native_nom_file(
                 relative_path: relative_path.as_str().to_owned(),
             })
         }
-        Err(diagnostic) => Ok(OpenedVaultFile::InvalidNom {
-            diagnostic,
-            file_name: extract_file_name(relative_path.as_str()),
-            raw_nom,
-            relative_path: relative_path.as_str().to_owned(),
-            size_bytes,
-            title: relative_path.title().to_owned(),
-        }),
+        Err(diagnostic) => {
+            let revision = Revision::from_bytes(raw_nom.as_bytes()).into_string();
+            Ok(OpenedVaultFile::InvalidNom {
+                diagnostic,
+                file_name: extract_file_name(relative_path.as_str()),
+                raw_nom,
+                relative_path: relative_path.as_str().to_owned(),
+                revision,
+                size_bytes,
+                title: relative_path.title().to_owned(),
+            })
+        }
     }
 }

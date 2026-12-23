@@ -234,9 +234,9 @@ impl From<IoError> for ServerError {
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         let status = self.status_code();
-        let payload = ErrorEnvelopeDto {
-            code: self.code(),
-            message: self.sanitized_message(),
+        let payload = match &self {
+            Self::Core(core_error) => ErrorEnvelopeDto::from_core_error(core_error),
+            _ => ErrorEnvelopeDto::new(self.code(), self.sanitized_message()),
         };
         (status, Json(payload)).into_response()
     }
@@ -324,6 +324,7 @@ const fn core_error_access_or_resource_status(error: &CoreError) -> Option<Statu
         CoreError::DuplicateEntityId
         | CoreError::FolderAlreadyExists
         | CoreError::FolderNotEmpty
+        | CoreError::RevisionConflict { .. }
         | CoreError::StaleVaultEpoch
         | CoreError::TargetPathExists
         | CoreError::TargetPathIsFile => Some(StatusCode::CONFLICT),
@@ -426,6 +427,7 @@ mod tests {
             CoreError::DuplicateEntityId
             | CoreError::FolderAlreadyExists
             | CoreError::FolderNotEmpty
+            | CoreError::RevisionConflict { .. }
             | CoreError::StaleVaultEpoch
             | CoreError::TargetPathExists
             | CoreError::TargetPathIsFile => StatusCode::CONFLICT,
@@ -464,6 +466,7 @@ mod tests {
             | CoreError::InvalidRelativeFolderPath
             | CoreError::InvalidRelativeNomPath
             | CoreError::InvalidRelativeVaultPath
+            | CoreError::InvalidRevision
             | CoreError::InvalidVaultName
             | CoreError::InvalidVaultPathSegment
             | CoreError::NomBase(_)
@@ -589,6 +592,25 @@ mod tests {
                 }),
                 StatusCode::BAD_REQUEST,
                 "schema_validation_failed",
+            ),
+            (
+                ServerError::Core(CoreError::InvalidRevision),
+                StatusCode::BAD_REQUEST,
+                "invalid_revision",
+            ),
+            (
+                ServerError::Core(CoreError::RevisionConflict {
+                    current_revision: Some(
+                        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                            .to_owned(),
+                    ),
+                    expected_revision:
+                        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            .to_owned(),
+                    target: "notes/demo.nom".to_owned(),
+                }),
+                StatusCode::CONFLICT,
+                "revision_conflict",
             ),
             (
                 ServerError::ExternalOpenUnsupported,

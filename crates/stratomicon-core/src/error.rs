@@ -53,6 +53,11 @@ const MSG_INVALID_RAW_TEXT_PATH: &str =
 /// Sanitized message for invalid relative `.nom` paths.
 const MSG_INVALID_RELATIVE_NOM_PATH: &str =
     "Relative path must be a safe vault path ending in .nom.";
+/// Sanitized message for malformed expected revision tokens.
+const MSG_INVALID_REVISION: &str =
+    "Expected revision must use canonical sha256:<64-lowercase-hex> format.";
+/// Sanitized message for optimistic concurrency revision conflicts.
+const MSG_REVISION_CONFLICT: &str = "Target file changed since it was last read.";
 /// Sanitized message for unsupported or `.nom` file handling extension overrides.
 const MSG_UNSUPPORTED_FILE_HANDLER_EXT: &str =
     "File handling preferences apply only to known non-.nom file extensions.";
@@ -164,6 +169,8 @@ pub enum CoreError {
     InvalidRelativeNomPath,
     /// Relative vault file path failed safety or segment validation.
     InvalidRelativeVaultPath,
+    /// Caller-provided `expected_revision` failed canonical `sha256:<64-lowercase-hex>` validation.
+    InvalidRevision,
     /// Vault folder name was empty, oversized, hidden, or contained forbidden characters.
     InvalidVaultName,
     /// Vault path contained a forbidden segment such as `.`, `..`, control bytes, or root only.
@@ -192,6 +199,15 @@ pub enum CoreError {
     },
     /// Raw text content contained forbidden binary NUL bytes.
     RawTextInvalidContent,
+    /// Optimistic concurrency check failed because the target file changed or vanished since it was read.
+    RevisionConflict {
+        /// Current canonical `sha256:<64-lowercase-hex>` revision on disk, or `None` if missing.
+        current_revision: Option<String>,
+        /// Canonical revision expected by the caller.
+        expected_revision: String,
+        /// Sanitized vault-relative path of the conflicting target file.
+        target: String,
+    },
     /// Structured entity write violated an active `STRAT-RULESET 0.5.0` `Error` diagnostic.
     SchemaValidationFailed {
         /// Sanitized summary of the first blocking ruleset diagnostic.
@@ -284,6 +300,22 @@ impl Display for CoreError {
             Self::SchemaValidationFailed { detail } => {
                 write!(formatter, "{} ({detail})", self.public_message())
             }
+            Self::RevisionConflict {
+                current_revision,
+                expected_revision,
+                target,
+            } => match current_revision {
+                Some(current) => write!(
+                    formatter,
+                    "{} (target `{target}`, expected `{expected_revision}`, current `{current}`)",
+                    self.public_message()
+                ),
+                None => write!(
+                    formatter,
+                    "{} (target `{target}`, expected `{expected_revision}`, current missing)",
+                    self.public_message()
+                ),
+            },
             Self::ConfigFileTooLarge { length, max_length }
             | Self::NomFileTooLarge { length, max_length }
             | Self::RawTextFileTooLarge { length, max_length }
@@ -445,6 +477,9 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
             "invalid_log_subsystem",
             "Log subsystem must be a valid core subsystem identifier.",
         ),
+        CoreError::InvalidRevision => {
+            ErrorPresentation::new("invalid_revision", MSG_INVALID_REVISION)
+        }
         CoreError::Io(_) => {
             ErrorPresentation::new("io_error", "Local vault file operation failed.")
         }
@@ -458,6 +493,9 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         ),
         CoreError::Plugin(plugin_error) => {
             ErrorPresentation::new(plugin_error.code(), plugin_error.public_message())
+        }
+        CoreError::RevisionConflict { .. } => {
+            ErrorPresentation::new("revision_conflict", MSG_REVISION_CONFLICT)
         }
         CoreError::SchemaValidationFailed { .. } => ErrorPresentation::new(
             "schema_validation_failed",
@@ -683,6 +721,7 @@ mod tests {
             CoreError::InvalidRelativeFolderPath => "invalid_relative_folder_path",
             CoreError::InvalidRelativeNomPath => "invalid_relative_nom_path",
             CoreError::InvalidRelativeVaultPath => "invalid_relative_vault_path",
+            CoreError::InvalidRevision => "invalid_revision",
             CoreError::InvalidVaultName => "invalid_vault_name",
             CoreError::InvalidVaultPathSegment => "invalid_vault_path_segment",
             CoreError::Io(_) => "io_error",
@@ -692,6 +731,7 @@ mod tests {
             CoreError::Plugin(plugin_error) => plugin_error.code(),
             CoreError::RawTextFileTooLarge { .. } => "raw_text_file_too_large",
             CoreError::RawTextInvalidContent => "raw_text_invalid_content",
+            CoreError::RevisionConflict { .. } => "revision_conflict",
             CoreError::SchemaValidationFailed { .. } => "schema_validation_failed",
             CoreError::StaleVaultEpoch => "stale_vault_epoch",
             CoreError::TargetPathExists => "target_path_exists",
@@ -753,6 +793,7 @@ mod tests {
             }
             CoreError::InvalidRelativeNomPath => MSG_INVALID_RELATIVE_NOM_PATH,
             CoreError::InvalidRelativeVaultPath => "File path must be a safe relative vault path.",
+            CoreError::InvalidRevision => MSG_INVALID_REVISION,
             CoreError::InvalidVaultName => "Vault name must be a single valid folder name.",
             CoreError::InvalidVaultPathSegment => "Vault path contains an invalid segment.",
             CoreError::Io(_) => "Local vault file operation failed.",
@@ -764,6 +805,7 @@ mod tests {
                 "Raw text file exceeds the maximum allowed size."
             }
             CoreError::RawTextInvalidContent => "Raw text content must not contain null bytes.",
+            CoreError::RevisionConflict { .. } => MSG_REVISION_CONFLICT,
             CoreError::SchemaValidationFailed { .. } => "Entity failed active ruleset validation.",
             CoreError::StaleVaultEpoch => {
                 "Vault state changed before the operation could complete."
@@ -830,6 +872,7 @@ mod tests {
             CoreError::InvalidRelativeFolderPath,
             CoreError::InvalidRelativeNomPath,
             CoreError::InvalidRelativeVaultPath,
+            CoreError::InvalidRevision,
             CoreError::InvalidVaultName,
             CoreError::InvalidVaultPathSegment,
             CoreError::Io(IoError::new(ErrorKind::NotFound, "/secret/path")),
@@ -849,6 +892,16 @@ mod tests {
                 max_length: 1_048_576,
             },
             CoreError::RawTextInvalidContent,
+            CoreError::RevisionConflict {
+                current_revision: Some(
+                    "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                        .to_owned(),
+                ),
+                expected_revision:
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_owned(),
+                target: "notes/demo.nom".to_owned(),
+            },
             CoreError::SchemaValidationFailed {
                 detail: "MissingRequiredField at line 3".to_owned(),
             },

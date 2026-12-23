@@ -21,9 +21,13 @@ import {
     clearAutoSaveTimer,
     getActiveEntityTitle,
     isRawDirty,
+    isRevisionConflictError,
     isStructuredDirty,
     isTitleDirty,
+    recordEntityRevision,
     refreshStatsBar,
+    reportRevisionConflict,
+    resolveEntityExpectedRevision,
     runSerializedSave,
     setNotice,
     waitForInFlightSave,
@@ -190,6 +194,7 @@ export async function saveStructuredEntity(
     }
     const payloadSnapshot = cloneNomFile(filePayload);
     const capturedGeneration = runtime.state.vaultGeneration;
+    const capturedRevision = resolveEntityExpectedRevision(runtime, pane, targetEntityId);
     return runSerializedSave(runtime, () =>
         persistStructuredSnapshot(
             runtime,
@@ -198,7 +203,8 @@ export async function saveStructuredEntity(
             payloadSnapshot,
             successMessage,
             undoFile,
-            capturedGeneration
+            capturedGeneration,
+            capturedRevision
         )
     );
 }
@@ -352,7 +358,8 @@ async function persistInlineAutoSave(
         return false;
     }
     try {
-        const saved = await transport.saveEntity(payloadSnapshot);
+        const expectedRevision = resolveEntityExpectedRevision(runtime, pane, targetEntityId);
+        const saved = await transport.saveEntity(payloadSnapshot, expectedRevision);
         if (
             runtime.disposed ||
             state.vaultGeneration !== capturedGeneration ||
@@ -361,6 +368,7 @@ async function persistInlineAutoSave(
             return false;
         }
         pane.activeDetail = saved;
+        recordEntityRevision(state, saved);
         pane.activeLayer2Validation = saved.validation ?? null;
         pane.activeRulesetErrors = saved.rulesetErrors ?? [];
         state.stats = saved.stats;
@@ -388,7 +396,14 @@ async function persistInlineAutoSave(
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
-            setNotice(runtime, controllers, formatErrorMessage(error), "error");
+            if (isRevisionConflictError(error)) {
+                reportRevisionConflict(runtime, controllers, pane, error, {
+                    entityId: targetEntityId,
+                    relativePath: pane.activeDetail?.relativePath ?? null,
+                });
+            } else {
+                setNotice(runtime, controllers, formatErrorMessage(error), "error");
+            }
         }
         return false;
     }
@@ -405,6 +420,7 @@ async function persistInlineAutoSave(
  * @param {string} successMessage Notice shown on success.
  * @param {NomFile | null} undoFile Optional pre-mutation `NomFile` snapshot for undo.
  * @param {number} capturedGeneration Vault lifecycle generation captured before queuing.
+ * @param {string} capturedRevision Base entity revision captured before queuing.
  * @returns {Promise<boolean>}
  */
 async function persistStructuredSnapshot(
@@ -414,7 +430,8 @@ async function persistStructuredSnapshot(
     payloadSnapshot,
     successMessage,
     undoFile,
-    capturedGeneration
+    capturedGeneration,
+    capturedRevision
 ) {
     const { state, transport } = runtime;
     const targetEntityId = payloadSnapshot.entity.id;
@@ -422,10 +439,17 @@ async function persistStructuredSnapshot(
         return false;
     }
     try {
-        const saved = await transport.saveEntity(payloadSnapshot);
+        const expectedRevision = resolveEntityExpectedRevision(
+            runtime,
+            pane,
+            targetEntityId,
+            capturedRevision
+        );
+        const saved = await transport.saveEntity(payloadSnapshot, expectedRevision);
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return false;
         }
+        recordEntityRevision(state, saved);
         state.stats = saved.stats;
         if (pane.activeDetail?.file.entity.id === targetEntityId) {
             pane.activeDetail = saved;
@@ -451,7 +475,32 @@ async function persistStructuredSnapshot(
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
-            setNotice(runtime, controllers, formatErrorMessage(error), "error");
+            if (isRevisionConflictError(error)) {
+                const conflictPane =
+                    pane.activeDetail?.file.entity.id === targetEntityId
+                        ? pane
+                        : (runtime
+                              .getVisiblePanes()
+                              .find(
+                                  (candidate) =>
+                                      candidate.activeDetail?.file.entity.id === targetEntityId
+                              ) ?? null);
+                if (conflictPane !== null) {
+                    reportRevisionConflict(runtime, controllers, conflictPane, error, {
+                        entityId: targetEntityId,
+                        relativePath: conflictPane.activeDetail?.relativePath ?? null,
+                    });
+                } else {
+                    setNotice(
+                        runtime,
+                        controllers,
+                        "This file changed outside the editor. Reload before retrying.",
+                        "error"
+                    );
+                }
+            } else {
+                setNotice(runtime, controllers, formatErrorMessage(error), "error");
+            }
         }
         return false;
     }
@@ -484,7 +533,12 @@ async function persistTitleRename(
         return false;
     }
     try {
-        const moved = await transport.moveEntity(targetEntityId, nextRelativePath);
+        const expectedRevision = resolveEntityExpectedRevision(runtime, pane, targetEntityId);
+        const moved = await transport.moveEntity(
+            targetEntityId,
+            nextRelativePath,
+            expectedRevision.length > 0 ? expectedRevision : null
+        );
         if (
             runtime.disposed ||
             state.vaultGeneration !== capturedGeneration ||
@@ -493,6 +547,7 @@ async function persistTitleRename(
             return false;
         }
         pane.activeDetail = moved;
+        recordEntityRevision(state, moved);
         pane.activeLayer2Validation = moved.validation ?? null;
         pane.activeRulesetErrors = moved.rulesetErrors ?? [];
         pane.draftFile = cloneNomFile(moved.file);
@@ -521,7 +576,14 @@ async function persistTitleRename(
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
-            setNotice(runtime, controllers, formatErrorMessage(error), "error");
+            if (isRevisionConflictError(error)) {
+                reportRevisionConflict(runtime, controllers, pane, error, {
+                    entityId: targetEntityId,
+                    relativePath: pane.activeDetail?.relativePath ?? null,
+                });
+            } else {
+                setNotice(runtime, controllers, formatErrorMessage(error), "error");
+            }
         }
         return false;
     }

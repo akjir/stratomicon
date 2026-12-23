@@ -101,6 +101,8 @@ pub struct EntityDetailDto {
     pub raw_nom: String,
     /// Normalized relative `.nom` file path inside the active vault.
     pub relative_path: String,
+    /// Canonical `sha256:<64-lowercase-hex>` revision computed over the exact raw file bytes.
+    pub revision: String,
     /// Isolated `check_ruleset` authoring errors when `file.entity.directive == "ruleset"`.
     pub ruleset_errors: Vec<CompileErrorDto>,
     /// Aggregate rule-blind `SQLite` index statistics.
@@ -127,6 +129,7 @@ impl From<EntityDetail> for EntityDetailDto {
                 .collect(),
             raw_nom: detail.raw_nom,
             relative_path: detail.relative_path,
+            revision: detail.revision,
             ruleset_errors: detail
                 .ruleset_errors
                 .into_iter()
@@ -333,6 +336,8 @@ pub enum RawNomSaveResultDto {
         raw_nom: String,
         /// Normalized relative `.nom` path inside the vault.
         relative_path: String,
+        /// Canonical `sha256:<64-lowercase-hex>` revision of the raw `.nom` bytes written to disk.
+        revision: String,
         /// Aggregate `SQLite` index statistics.
         stats: Box<IndexStatsDto>,
         /// Display title derived from the `.nom` filename stem.
@@ -353,12 +358,14 @@ impl From<RawNomSaveResult> for RawNomSaveResultDto {
                 diagnostic,
                 raw_nom,
                 relative_path,
+                revision,
                 stats,
                 title,
             } => Self::Invalid {
                 diagnostic: NomDiagnosticDto::from(*diagnostic),
                 raw_nom,
                 relative_path,
+                revision,
                 stats: Box::new(IndexStatsDto::from(*stats)),
                 title,
             },

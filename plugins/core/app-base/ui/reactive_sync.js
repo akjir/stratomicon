@@ -103,6 +103,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.vaultFolders = Array.isArray(snapshot.folders) ? snapshot.folders : [];
     state.stats = snapshot.stats ?? null;
     state.collapsedFolders.clear();
+    state.entityRevisions.clear();
     state.filterDirective = "all";
     state.searchQuery = "";
     state.backlinksFilter = "";

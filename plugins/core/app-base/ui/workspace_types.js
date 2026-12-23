@@ -227,6 +227,7 @@
  *   collapsedFolders: Set<string>,
  *   editorConfig: import("./raw_editor_editing.js").EditorConfig,
  *   entityLookup: Map<string, EntitySummary>,
+ *   entityRevisions: Map<string, string>,
  *   fileTree: VaultTreeRoot,
  *   filterDirective: string,
  *   inFlightSavePromise: Promise<unknown> | null,

@@ -181,9 +181,12 @@ interface StratomiconTransport {
         vaultName: string,
         seedIfEmpty?: boolean
     ) => Promise<VaultMutationResult>;
-    deleteEntity: (entityId: string) => Promise<IndexStats>;
+    deleteEntity: (entityId: string, expectedRevision?: string | null) => Promise<IndexStats>;
     deleteFolder?: (relativePath: string, recursive?: boolean) => Promise<DeletedFolder>;
-    deleteVaultFile?: (relativePath: string) => Promise<IndexStats>;
+    deleteVaultFile?: (
+        relativePath: string,
+        expectedRevision?: string | null
+    ) => Promise<IndexStats>;
     getActiveSchema: () => Promise<ActiveSchema>;
     getConfig: () => Promise<ConfigSnapshot>;
     getEntity: (entityId: string) => Promise<EntityDetail>;
@@ -214,10 +217,18 @@ interface StratomiconTransport {
         message?: string | null
     ) => Promise<LogRecordResponse>;
     minimizeWindow: () => Promise<null>;
-    moveEntity: (entityId: string, newRelativePath: string) => Promise<EntityDetail>;
+    moveEntity: (
+        entityId: string,
+        newRelativePath: string,
+        expectedRevision?: string | null
+    ) => Promise<EntityDetail>;
     moveFolder?: (oldRelativePath: string, newRelativePath: string) => Promise<RenamedFolder>;
     moveVault: (vaultId: string, newParentPath: string) => Promise<VaultMutationResult>;
-    moveVaultFile: (oldRelativePath: string, newRelativePath: string) => Promise<MovedVaultFile>;
+    moveVaultFile: (
+        oldRelativePath: string,
+        newRelativePath: string,
+        expectedRevision?: string | null
+    ) => Promise<MovedVaultFile>;
     openFileExternally: (relativePath: string) => Promise<null>;
     openVault: (
         rawPath?: string | null,
@@ -243,7 +254,11 @@ interface StratomiconTransport {
         relativePath: string,
         recursive?: boolean
     ) => Promise<DeletedFolder>;
-    pluginDeleteVaultFile?: (pluginId: string, relativePath: string) => Promise<IndexStats>;
+    pluginDeleteVaultFile?: (
+        pluginId: string,
+        relativePath: string,
+        expectedRevision?: string | null
+    ) => Promise<IndexStats>;
     pluginGetConfig: (
         pluginId: string,
         scope: ConfigScope,
@@ -267,7 +282,8 @@ interface StratomiconTransport {
     pluginMoveVaultFile: (
         pluginId: string,
         oldRelativePath: string,
-        newRelativePath: string
+        newRelativePath: string,
+        expectedRevision?: string | null
     ) => Promise<MovedVaultFile>;
     pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
     pluginRemoveConfigOption: (
@@ -283,7 +299,8 @@ interface StratomiconTransport {
     pluginSaveRawTextFile: (
         pluginId: string,
         relativePath: string,
-        content: string
+        content: string,
+        expectedRevision: string
     ) => Promise<RawTextFileDetail>;
     pluginSaveWorkspaceState?: (
         pluginId: string,
@@ -382,12 +399,24 @@ interface StratomiconTransport {
     resolveVaultFileUrl: (relativePath: string) => string | null;
     revealFileInExplorer: (relativePath: string) => Promise<null>;
     revealVaultInExplorer: (vaultId: string) => Promise<null>;
-    saveEntity: (file: NomFile) => Promise<EntityDetail>;
+    saveEntity: (file: NomFile, expectedRevision: string) => Promise<EntityDetail>;
     saveFile: (options?: FilePickerOptions) => Promise<string | null>;
     saveRawConfigNom: (rawSource: string) => Promise<ConfigSnapshot>;
-    saveRawNom: (entityId: string, rawSource: string) => Promise<EntityDetail>;
-    saveRawNomFile: (relativePath: string, rawSource: string) => Promise<RawNomSaveResult>;
-    saveRawTextFile: (relativePath: string, content: string) => Promise<RawTextFileDetail>;
+    saveRawNom: (
+        entityId: string,
+        rawSource: string,
+        expectedRevision: string
+    ) => Promise<EntityDetail>;
+    saveRawNomFile: (
+        relativePath: string,
+        rawSource: string,
+        expectedRevision: string
+    ) => Promise<RawNomSaveResult>;
+    saveRawTextFile: (
+        relativePath: string,
+        content: string,
+        expectedRevision: string
+    ) => Promise<RawTextFileDetail>;
     saveShellWorkspaceState?: (
         version: number,
         data: unknown,
@@ -439,7 +468,7 @@ interface ScopedPluginTransport {
     call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
     createEntity?: (request: CreateEntityRequest) => Promise<EntityDetail>;
     createFolder?: (relativePath: string) => Promise<string[]>;
-    deleteEntity?: (entityId: string) => Promise<IndexStats>;
+    deleteEntity?: (entityId: string, expectedRevision?: string | null) => Promise<IndexStats>;
     getActiveSchema?: () => Promise<ActiveSchema>;
     getEntity?: (entityId: string) => Promise<EntityDetail>;
     getSyncRulesFor?: (relativePath: string) => Promise<ResolvedSyncRules>;
@@ -454,7 +483,11 @@ interface ScopedPluginTransport {
     listFolders?: () => Promise<string[]>;
     listPlugins?: () => Promise<PluginDescriptor[]>;
     listVaultFiles?: () => Promise<VaultFileEntry[]>;
-    moveEntity?: (entityId: string, newRelativePath: string) => Promise<EntityDetail>;
+    moveEntity?: (
+        entityId: string,
+        newRelativePath: string,
+        expectedRevision?: string | null
+    ) => Promise<EntityDetail>;
     openFileExternally?: (relativePath: string) => Promise<null>;
     openVaultFile?: (relativePath: string, mimeType?: string | null) => Promise<OpenedVaultFile>;
     pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
@@ -472,7 +505,11 @@ interface ScopedPluginTransport {
         relativePath: string,
         recursive?: boolean
     ) => Promise<DeletedFolder>;
-    pluginDeleteVaultFile: (pluginId: string, relativePath: string) => Promise<IndexStats>;
+    pluginDeleteVaultFile: (
+        pluginId: string,
+        relativePath: string,
+        expectedRevision?: string | null
+    ) => Promise<IndexStats>;
     pluginGetConfig: (
         pluginId: string,
         scope: ConfigScope,
@@ -496,7 +533,8 @@ interface ScopedPluginTransport {
     pluginMoveVaultFile: (
         pluginId: string,
         oldRelativePath: string,
-        newRelativePath: string
+        newRelativePath: string,
+        expectedRevision?: string | null
     ) => Promise<MovedVaultFile>;
     pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
     pluginRemoveConfigOption: (
@@ -512,7 +550,8 @@ interface ScopedPluginTransport {
     pluginSaveRawTextFile: (
         pluginId: string,
         relativePath: string,
-        content: string
+        content: string,
+        expectedRevision: string
     ) => Promise<RawTextFileDetail>;
     pluginSaveWorkspaceState?: (
         pluginId: string,
@@ -531,10 +570,22 @@ interface ScopedPluginTransport {
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
     resolveVaultFileUrl?: (relativePath: string) => string | null;
     revealFileInExplorer?: (relativePath: string) => Promise<null>;
-    saveEntity?: (file: NomFile) => Promise<EntityDetail>;
-    saveRawNom?: (entityId: string, rawSource: string) => Promise<EntityDetail>;
-    saveRawNomFile?: (relativePath: string, rawSource: string) => Promise<RawNomSaveResult>;
-    saveRawTextFile?: (relativePath: string, content: string) => Promise<RawTextFileDetail>;
+    saveEntity?: (file: NomFile, expectedRevision: string) => Promise<EntityDetail>;
+    saveRawNom?: (
+        entityId: string,
+        rawSource: string,
+        expectedRevision: string
+    ) => Promise<EntityDetail>;
+    saveRawNomFile?: (
+        relativePath: string,
+        rawSource: string,
+        expectedRevision: string
+    ) => Promise<RawNomSaveResult>;
+    saveRawTextFile?: (
+        relativePath: string,
+        content: string,
+        expectedRevision: string
+    ) => Promise<RawTextFileDetail>;
     validateRawNom?: (
         rawSource: string,
         relativePath?: string | null

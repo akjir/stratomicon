@@ -899,4 +899,209 @@ mod tests {
             "internal state unavailability must preserve JSONRPC_INTERNAL_ERROR (-32603)"
         );
     }
+
+    #[tokio::test]
+    async fn mcp_exposes_occ_schemas_returns_revisions_and_reports_structured_conflicts() {
+        let vault_dir = unique_temp_vault("occ-mcp");
+        let vault_str = vault_dir.to_str().expect("utf8 path");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        state.open_vault(Some(vault_str), true).expect("open vault");
+        fs::write(vault_dir.join("scratch.txt"), "initial text").expect("seed scratch.txt");
+        let router = build_router(state);
+
+        // 1. tools/list schemas declare expectedRevision required on content writes and optional on structural ops.
+        let (tools_status, _, tools_body) = post_mcp(
+            &router,
+            &mcp_request(json!(101), "tools/list", JsonMap::new()),
+            "tools/list",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(tools_status, StatusCode::OK);
+        let tools = tools_body["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        for required_tool in ["save_entity", "save_raw_nom", "save_raw_text_file"] {
+            let tool = tools
+                .iter()
+                .find(|entry| entry["name"] == required_tool)
+                .expect("required OCC tool must exist in MCP schema");
+            let required_fields = tool["inputSchema"]["required"]
+                .as_array()
+                .expect("required fields");
+            assert!(
+                required_fields
+                    .iter()
+                    .any(|item| item == "expectedRevision"),
+                "{required_tool} must require expectedRevision in inputSchema"
+            );
+            assert!(
+                tool["inputSchema"]["properties"]["expectedRevision"].is_object(),
+                "{required_tool} must document expectedRevision property"
+            );
+        }
+        for optional_tool in ["delete_entity", "move_entity", "move_vault_file"] {
+            let tool = tools
+                .iter()
+                .find(|entry| entry["name"] == optional_tool)
+                .expect("optional OCC tool must exist in MCP schema");
+            assert!(
+                tool["inputSchema"]["properties"]["expectedRevision"].is_object(),
+                "{optional_tool} must expose optional expectedRevision property"
+            );
+        }
+
+        // 2. get_entity returns revision; save_entity with valid revision succeeds and updates revision.
+        let mut get_params = JsonMap::new();
+        get_params.insert("name".to_owned(), json!("get_entity"));
+        get_params.insert("arguments".to_owned(), json!({ "entityId": "4wElC0mE1a" }));
+        let (get_status, _, get_body) = post_mcp(
+            &router,
+            &mcp_request(json!(102), "tools/call", get_params),
+            "tools/call",
+            Some("get_entity"),
+            &[],
+        )
+        .await;
+        assert_eq!(get_status, StatusCode::OK);
+        let entity_detail = &get_body["result"]["structuredContent"];
+        let rev1 = entity_detail["revision"]
+            .as_str()
+            .expect("get_entity must return revision")
+            .to_owned();
+        assert!(rev1.starts_with("sha256:") && rev1.len() == 71);
+
+        let mut updated_file = entity_detail["file"].clone();
+        updated_file["entity"]["blocks"]
+            .as_array_mut()
+            .expect("blocks")
+            .push(json!({
+                "id": "b1McP1",
+                "directive": "text",
+                "children": [{
+                    "kind": "field",
+                    "name": "body",
+                    "arguments": [{ "kind": "quoted", "value": "MCP updated block" }]
+                }]
+            }));
+        let mut save_ok_params = JsonMap::new();
+        save_ok_params.insert("name".to_owned(), json!("save_entity"));
+        save_ok_params.insert(
+            "arguments".to_owned(),
+            json!({ "file": updated_file, "expectedRevision": rev1 }),
+        );
+        let (save_ok_status, _, save_ok_body) = post_mcp(
+            &router,
+            &mcp_request(json!(103), "tools/call", save_ok_params),
+            "tools/call",
+            Some("save_entity"),
+            &[],
+        )
+        .await;
+        assert_eq!(save_ok_status, StatusCode::OK);
+        assert_eq!(save_ok_body["result"]["isError"], json!(false));
+        let rev2 = save_ok_body["result"]["structuredContent"]["revision"]
+            .as_str()
+            .expect("save_entity must return new revision")
+            .to_owned();
+        assert_ne!(rev2, rev1);
+        let disk_after_valid_save =
+            fs::read_to_string(vault_dir.join("Welcome to Stratomicon.nom")).expect("read disk");
+
+        // 3. Stale save_entity with rev1 fails with structured revision_conflict without modifying disk.
+        let mut stale_save_params = JsonMap::new();
+        stale_save_params.insert("name".to_owned(), json!("save_entity"));
+        stale_save_params.insert(
+            "arguments".to_owned(),
+            json!({ "file": entity_detail["file"], "expectedRevision": rev1 }),
+        );
+        let (stale_status, _, stale_body) = post_mcp(
+            &router,
+            &mcp_request(json!(104), "tools/call", stale_save_params),
+            "tools/call",
+            Some("save_entity"),
+            &[],
+        )
+        .await;
+        assert_eq!(stale_status, StatusCode::OK);
+        assert_eq!(stale_body["result"]["isError"], json!(true));
+        assert_eq!(
+            stale_body["result"]["structuredContent"]["code"],
+            json!("revision_conflict")
+        );
+        assert_eq!(
+            stale_body["result"]["structuredContent"]["expectedRevision"],
+            json!(rev1)
+        );
+        assert_eq!(
+            stale_body["result"]["structuredContent"]["currentRevision"],
+            json!(rev2)
+        );
+        assert!(stale_body["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Re-read")));
+        assert_eq!(
+            fs::read_to_string(vault_dir.join("Welcome to Stratomicon.nom"))
+                .expect("read disk after conflict"),
+            disk_after_valid_save,
+            "stale MCP write must leave file untouched on disk"
+        );
+
+        // 4. open_vault_file returns revision for raw text and rejects stale save_raw_text_file.
+        let mut open_txt_params = JsonMap::new();
+        open_txt_params.insert("name".to_owned(), json!("open_vault_file"));
+        open_txt_params.insert(
+            "arguments".to_owned(),
+            json!({ "relativePath": "scratch.txt" }),
+        );
+        let (open_txt_status, _, open_txt_body) = post_mcp(
+            &router,
+            &mcp_request(json!(105), "tools/call", open_txt_params),
+            "tools/call",
+            Some("open_vault_file"),
+            &[],
+        )
+        .await;
+        assert_eq!(open_txt_status, StatusCode::OK);
+        let txt_rev1 = open_txt_body["result"]["structuredContent"]["revision"]
+            .as_str()
+            .expect("open_vault_file must return revision")
+            .to_owned();
+        fs::write(vault_dir.join("scratch.txt"), "external change").expect("external edit");
+
+        let mut stale_txt_params = JsonMap::new();
+        stale_txt_params.insert("name".to_owned(), json!("save_raw_text_file"));
+        stale_txt_params.insert(
+            "arguments".to_owned(),
+            json!({
+                "relativePath": "scratch.txt",
+                "content": "stale mcp overwrite",
+                "expectedRevision": txt_rev1
+            }),
+        );
+        let (stale_txt_status, _, stale_txt_body) = post_mcp(
+            &router,
+            &mcp_request(json!(106), "tools/call", stale_txt_params),
+            "tools/call",
+            Some("save_raw_text_file"),
+            &[],
+        )
+        .await;
+        assert_eq!(stale_txt_status, StatusCode::OK);
+        assert_eq!(stale_txt_body["result"]["isError"], json!(true));
+        assert_eq!(
+            stale_txt_body["result"]["structuredContent"]["code"],
+            json!("revision_conflict")
+        );
+        assert_eq!(
+            fs::read_to_string(vault_dir.join("scratch.txt")).expect("read scratch.txt"),
+            "external change"
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
 }

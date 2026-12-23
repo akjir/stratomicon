@@ -44,6 +44,8 @@ pub enum CoreEventDto {
         entity_id: String,
         /// Normalized relative `.nom` file path.
         relative_path: String,
+        /// Canonical `sha256:<64-lowercase-hex>` content revision when known.
+        revision: Option<String>,
     },
     /// A `.nom` entity was deleted from disk and removed from `SQLite`.
     #[serde(rename_all = "camelCase")]
@@ -70,6 +72,8 @@ pub enum CoreEventDto {
         entity_id: String,
         /// Normalized relative `.nom` file path.
         relative_path: String,
+        /// Canonical `sha256:<64-lowercase-hex>` content revision when known.
+        revision: Option<String>,
     },
     /// A new non-hidden folder was created inside the active vault.
     #[serde(rename_all = "camelCase")]
@@ -148,6 +152,8 @@ pub enum CoreEventDto {
         change_kind: &'static str,
         /// Normalized relative vault file path.
         relative_path: String,
+        /// Canonical `sha256:<64-lowercase-hex>` content revision when a content write occurred.
+        revision: Option<String>,
     },
     /// A non-`.nom` vault file was moved or renamed inside the active vault.
     #[serde(rename_all = "camelCase")]
@@ -176,10 +182,10 @@ impl From<CoreEvent> for CoreEventDto {
         forward_core_event!(
             event,
             {
-                EntityCreated { entity_directive, entity_id, relative_path },
+                EntityCreated { entity_directive, entity_id, relative_path, revision },
                 EntityDeleted { entity_id, relative_path },
                 EntityMoved { entity_id, new_relative_path, old_relative_path },
-                EntityUpdated { entity_id, relative_path },
+                EntityUpdated { entity_id, relative_path, revision },
                 FolderCreated { relative_path },
                 FolderDeleted { relative_path },
                 FolderRenamed { new_relative_path, old_relative_path },
@@ -197,12 +203,15 @@ impl From<CoreEvent> for CoreEventDto {
                 },
                 CoreEvent::LogsCleared => Self::LogsCleared,
                 CoreEvent::PluginsChanged => Self::PluginsChanged,
-                CoreEvent::VaultFileChanged { change_kind, relative_path } => {
-                    Self::VaultFileChanged {
-                        change_kind: change_kind.as_str(),
-                        relative_path,
-                    }
-                }
+                CoreEvent::VaultFileChanged {
+                    change_kind,
+                    relative_path,
+                    revision,
+                } => Self::VaultFileChanged {
+                    change_kind: change_kind.as_str(),
+                    relative_path,
+                    revision,
+                },
                 CoreEvent::VaultOpened { stats, vault_id, vault_path } => Self::VaultOpened {
                     stats: IndexStatsDto::from(stats),
                     vault_id,

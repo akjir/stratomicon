@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use stratomicon_core::{
     ArgumentToken, BlockMember, BlockNode, CoreApi, CoreError, CoreEvent, CoreEventEnvelope,
     CreateEntityRequest, EntityFilter, EventReplay, ExternalFileReconcileOutcome, FieldNode,
-    MutationSource, RawNomSaveResult, RuntimeMode, VaultFileChangeKind,
+    MutationSource, RawNomSaveResult, Revision, RuntimeMode, VaultFileChangeKind,
 };
 
 const STRICT_BOARD_MANIFEST: &str = r#"NOM 1.0.0
@@ -155,7 +155,9 @@ fn core_api_routes_all_vault_mutations_consistently_across_disk_index_and_events
         modified: Some(updated_file.entity.modified),
         span: None,
     });
-    let saved = core.save_entity(&updated_file).expect("structured save");
+    let saved = core
+        .save_entity(&updated_file, &created.revision)
+        .expect("structured save");
     assert_eq!(saved.file.entity.blocks.len(), 1);
     assert_eq!(
         core.list_entities(&EntityFilter::default())
@@ -167,13 +169,19 @@ fn core_api_routes_all_vault_mutations_consistently_across_disk_index_and_events
     assert_eq!(save_events.len(), 1);
     assert!(matches!(
         &save_events[0].event,
-        CoreEvent::EntityUpdated { entity_id, .. } if entity_id == &created.file.entity.id
+        CoreEvent::EntityUpdated { entity_id, revision, .. }
+            if entity_id == &created.file.entity.id
+                && revision.as_deref() == Some(saved.revision.as_str())
     ));
     last_seq = core.current_event_seq();
 
     // 3. Move entity -> disk renamed, SQLite path updated, EntityMoved.
     let moved = core
-        .move_entity(&created.file.entity.id, "work/AlphaMoved.nom")
+        .move_entity(
+            &created.file.entity.id,
+            "work/AlphaMoved.nom",
+            Some(&saved.revision),
+        )
         .expect("move entity");
     assert!(!vault_dir.join("work/Alpha.nom").exists());
     assert!(vault_dir.join("work/AlphaMoved.nom").is_file());
@@ -208,8 +216,13 @@ fn core_api_routes_all_vault_mutations_consistently_across_disk_index_and_events
 
     // 5. Raw text file save + move.
     fs::write(vault_dir.join("work/readme.txt"), "seed\n").expect("seed txt");
+    let seed_rev = Revision::from_bytes(b"seed\n");
     let raw_saved = core
-        .save_raw_text_file("work/readme.txt", "  exact   text\tline  ")
+        .save_raw_text_file(
+            "work/readme.txt",
+            "  exact   text\tline  ",
+            seed_rev.as_str(),
+        )
         .expect("save raw text");
     assert_eq!(raw_saved.content, "  exact   text\tline  ");
     assert_eq!(
@@ -222,12 +235,18 @@ fn core_api_routes_all_vault_mutations_consistently_across_disk_index_and_events
         CoreEvent::VaultFileChanged {
             change_kind: VaultFileChangeKind::Modified,
             relative_path,
+            revision,
         } if relative_path == "work/readme.txt"
+            && revision.as_deref() == Some(raw_saved.revision.as_str())
     ));
     last_seq = core.current_event_seq();
 
     let moved_txt = core
-        .move_vault_file("work/readme.txt", "work/notes.txt")
+        .move_vault_file(
+            "work/readme.txt",
+            "work/notes.txt",
+            Some(&raw_saved.revision),
+        )
         .expect("move txt");
     assert_eq!(moved_txt.new_relative_path, "work/notes.txt");
     assert!(!vault_dir.join("work/readme.txt").exists());
@@ -294,11 +313,11 @@ fn core_api_routes_all_vault_mutations_consistently_across_disk_index_and_events
 
     // 8. Delete entity + delete non-.nom vault file + recursive folder delete.
     let _ = core
-        .delete_entity(&created.file.entity.id)
+        .delete_entity(&created.file.entity.id, Some(&moved.revision))
         .expect("delete entity");
     assert!(!vault_dir.join("archive/projects/AlphaMoved.nom").exists());
     let _ = core
-        .delete_vault_file("archive/projects/notes.txt")
+        .delete_vault_file("archive/projects/notes.txt", None)
         .expect("delete txt");
     let _ = core
         .delete_folder("archive", true)
@@ -320,6 +339,7 @@ fn core_api_routes_all_vault_mutations_consistently_across_disk_index_and_events
         CoreEvent::VaultFileChanged {
             change_kind: VaultFileChangeKind::Deleted,
             relative_path,
+            revision: None,
         } if relative_path == "archive/projects/notes.txt"
     )));
     assert!(delete_events.iter().any(|env| matches!(
@@ -410,7 +430,7 @@ fn validation_failures_before_persistence_never_mutate_disk_index_or_events() {
     // 2. Failing structured save must leave file bytes, SQLite index, and EventBus untouched.
     let mut bad_save_node = valid.file.clone();
     bad_save_node.entity.fields.clear();
-    let bad_save = core.save_entity(&bad_save_node);
+    let bad_save = core.save_entity(&bad_save_node, &valid.revision);
     assert!(matches!(
         bad_save,
         Err(CoreError::SchemaValidationFailed { .. })
@@ -435,7 +455,7 @@ fn validation_failures_before_persistence_never_mutate_disk_index_or_events() {
         "NOM 1.0.0\n\ndocument {} 2026-12-06T00:00:00Z {{\n}}\n",
         valid.file.entity.id
     );
-    let bad_raw = core.save_raw_nom(&valid.file.entity.id, &wrong_directive_raw);
+    let bad_raw = core.save_raw_nom(&valid.file.entity.id, &wrong_directive_raw, &valid.revision);
     assert!(matches!(bad_raw, Err(CoreError::EntityDirectiveMismatch)));
     assert_eq!(
         fs::read_to_string(vault_dir.join("boards/Valid.nom")).expect("read after bad raw"),
@@ -444,7 +464,8 @@ fn validation_failures_before_persistence_never_mutate_disk_index_or_events() {
     assert_eq!(core.current_event_seq(), seq_before);
 
     // 4. Failing raw-text save against a .nom path leaves disk, index, and events untouched.
-    let bad_raw_text = core.save_raw_text_file("boards/Valid.nom", "raw overwrite");
+    let bad_raw_text =
+        core.save_raw_text_file("boards/Valid.nom", "raw overwrite", &valid.revision);
     assert!(matches!(bad_raw_text, Err(CoreError::InvalidRawTextPath)));
     assert_eq!(
         fs::read_to_string(vault_dir.join("boards/Valid.nom")).expect("read after bad raw text"),
@@ -457,7 +478,11 @@ fn validation_failures_before_persistence_never_mutate_disk_index_or_events() {
         .create_entity(&valid_board_request("boards/Second.nom"))
         .expect("seed second board");
     let seq_after_second = core.current_event_seq();
-    let colliding_move = core.move_entity(&valid.file.entity.id, "boards/Second.nom");
+    let colliding_move = core.move_entity(
+        &valid.file.entity.id,
+        "boards/Second.nom",
+        Some(&valid.revision),
+    );
     assert!(matches!(colliding_move, Err(CoreError::TargetPathExists)));
     assert!(vault_dir.join("boards/Valid.nom").is_file());
     assert!(vault_dir.join("boards/Second.nom").is_file());
@@ -497,7 +522,7 @@ fn structured_raw_and_external_mutations_preserve_separate_semantic_rules() {
     let mut invalid_structured = created.file.clone();
     invalid_structured.entity.fields.clear();
     assert!(matches!(
-        core.save_entity(&invalid_structured),
+        core.save_entity(&invalid_structured, &created.revision),
         Err(CoreError::SchemaValidationFailed { .. })
     ));
 
@@ -507,7 +532,7 @@ fn structured_raw_and_external_mutations_preserve_separate_semantic_rules() {
         created.file.entity.id
     );
     let raw_result = core
-        .save_raw_nom_file("Board.nom", &raw_without_required_field)
+        .save_raw_nom_file("Board.nom", &raw_without_required_field, &created.revision)
         .expect("raw nom file save succeeds despite Layer 2 error");
     assert!(matches!(
         raw_result,
@@ -545,6 +570,7 @@ fn structured_raw_and_external_mutations_preserve_separate_semantic_rules() {
         CoreEvent::VaultFileChanged {
             change_kind: VaultFileChangeKind::Modified,
             relative_path,
+            revision: Some(_),
         } if relative_path == "Board.nom"
     ));
 

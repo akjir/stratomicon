@@ -39,12 +39,16 @@ fn entity_mutation_tool_definitions() -> Vec<JsonValue> {
         json!({
             "name": "save_raw_nom",
             "title": "Save raw NOM source",
-            "description": "Parse and save raw NOM Base 1.0.0 plain text directly while enforcing matching entity ID and directive. Layer 2 diagnostics are returned non-blockingly.",
+            "description": "Parse and save raw NOM Base 1.0.0 plain text directly while enforcing matching entity ID, directive, and optimistic concurrency expectedRevision (sha256:<64-lowercase-hex>). Layer 2 diagnostics are returned non-blockingly.",
             "inputSchema": {
                 "type": "object",
-                "required": ["entityId", "rawSource"],
+                "required": ["entityId", "rawSource", "expectedRevision"],
                 "properties": {
                     "entityId": { "type": "string" },
+                    "expectedRevision": {
+                        "type": "string",
+                        "description": "Canonical sha256:<64-lowercase-hex> content revision from get_entity or open_vault_file required for optimistic concurrency control."
+                    },
                     "rawSource": { "type": "string" }
                 }
             },
@@ -53,12 +57,16 @@ fn entity_mutation_tool_definitions() -> Vec<JsonValue> {
         json!({
             "name": "move_entity",
             "title": "Move entity",
-            "description": "Move or rename a .nom file on disk, updating its filename-derived title and live link references while preserving its stable 10-character Base62 entity ID.",
+            "description": "Move or rename a .nom file on disk, updating its filename-derived title and live link references while preserving its stable 10-character Base62 entity ID. Supports optional optimistic concurrency expectedRevision.",
             "inputSchema": {
                 "type": "object",
                 "required": ["entityId", "newRelativePath"],
                 "properties": {
                     "entityId": { "type": "string" },
+                    "expectedRevision": {
+                        "type": ["string", "null"],
+                        "description": "Optional canonical sha256:<64-lowercase-hex> content revision checked before moving."
+                    },
                     "newRelativePath": { "type": "string" }
                 }
             },
@@ -67,12 +75,16 @@ fn entity_mutation_tool_definitions() -> Vec<JsonValue> {
         json!({
             "name": "delete_entity",
             "title": "Delete entity",
-            "description": "Delete a .nom entity from disk and remove it from the disposable SQLite index.",
+            "description": "Delete a .nom entity from disk and remove it from the disposable SQLite index. Supports optional optimistic concurrency expectedRevision.",
             "inputSchema": {
                 "type": "object",
                 "required": ["entityId"],
                 "properties": {
-                    "entityId": { "type": "string" }
+                    "entityId": { "type": "string" },
+                    "expectedRevision": {
+                        "type": ["string", "null"],
+                        "description": "Optional canonical sha256:<64-lowercase-hex> content revision checked before deleting."
+                    }
                 }
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false }
@@ -112,7 +124,7 @@ fn entity_read_tool_definitions() -> Vec<JsonValue> {
         json!({
             "name": "get_entity",
             "title": "Get entity",
-            "description": "Fetch a .nom entity by stable 10-character Base62 ID including its Layer 1 NOM Base 1.0.0 AST, raw .nom source, outgoing links, incoming backlinks, and Layer 2 validation report.",
+            "description": "Fetch a .nom entity by stable 10-character Base62 ID including its Layer 1 NOM Base 1.0.0 AST, raw .nom source, canonical sha256 revision, outgoing links, incoming backlinks, and Layer 2 validation report.",
             "inputSchema": {
                 "type": "object",
                 "required": ["entityId"],
@@ -170,11 +182,15 @@ fn entity_write_tool_definitions() -> Vec<JsonValue> {
         json!({
             "name": "save_entity",
             "title": "Save entity",
-            "description": "Validate, reconcile NOM Sync timestamps/tombstones, serialize, and persist a structured NOM Base 1.0.0 NomFileDto AST to disk and update the SQLite index. Use move_entity to rename an entity.",
+            "description": "Validate, reconcile NOM Sync timestamps/tombstones, verify optimistic concurrency expectedRevision (sha256:<64-lowercase-hex>), serialize, and persist a structured NOM Base 1.0.0 NomFileDto AST to disk and update the SQLite index. Use move_entity to rename an entity.",
             "inputSchema": {
                 "type": "object",
-                "required": ["file"],
+                "required": ["file", "expectedRevision"],
                 "properties": {
+                    "expectedRevision": {
+                        "type": "string",
+                        "description": "Canonical sha256:<64-lowercase-hex> content revision from get_entity or previous save_entity required for optimistic concurrency control."
+                    },
                     "file": {
                         "type": "object",
                         "required": ["entity"],
@@ -322,11 +338,15 @@ fn vault_file_tool_definitions() -> Vec<JsonValue> {
         json!({
             "name": "move_vault_file",
             "title": "Move vault file",
-            "description": "Move or rename any vault file (.nom or non-.nom) safely inside the open vault while preserving .nom entity IDs and live interlinks.",
+            "description": "Move or rename any vault file (.nom or non-.nom) safely inside the open vault while preserving .nom entity IDs and live interlinks. Supports optional optimistic concurrency expectedRevision.",
             "inputSchema": {
                 "type": "object",
                 "required": ["oldRelativePath", "newRelativePath"],
                 "properties": {
+                    "expectedRevision": {
+                        "type": ["string", "null"],
+                        "description": "Optional canonical sha256:<64-lowercase-hex> content revision checked before moving."
+                    },
                     "newRelativePath": { "type": "string" },
                     "oldRelativePath": { "type": "string" }
                 }
@@ -336,7 +356,7 @@ fn vault_file_tool_definitions() -> Vec<JsonValue> {
         json!({
             "name": "open_vault_file",
             "title": "Open vault file",
-            "description": "Classify and open any vault file across the four-stage dispatch chain (.nom, plugin, raw UTF-8 text, or binary fallback).",
+            "description": "Classify and open any vault file across the four-stage dispatch chain (.nom, plugin, raw UTF-8 text, or binary fallback), returning canonical sha256 content revisions for readable text and .nom files.",
             "inputSchema": {
                 "type": "object",
                 "required": ["relativePath"],
@@ -350,12 +370,16 @@ fn vault_file_tool_definitions() -> Vec<JsonValue> {
         json!({
             "name": "save_raw_text_file",
             "title": "Save raw text file",
-            "description": "Save a non-.nom UTF-8 plain-text file atomically inside the open vault.",
+            "description": "Save a non-.nom UTF-8 plain-text file atomically inside the open vault while enforcing optimistic concurrency expectedRevision (sha256:<64-lowercase-hex>).",
             "inputSchema": {
                 "type": "object",
-                "required": ["relativePath", "content"],
+                "required": ["relativePath", "content", "expectedRevision"],
                 "properties": {
                     "content": { "type": "string" },
+                    "expectedRevision": {
+                        "type": "string",
+                        "description": "Canonical sha256:<64-lowercase-hex> content revision from open_vault_file or previous save_raw_text_file required for optimistic concurrency control."
+                    },
                     "relativePath": { "type": "string" }
                 }
             },

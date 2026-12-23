@@ -165,7 +165,7 @@ interface CoreEvent {
     previousVaultPath?: string;
     reason?: string;
     relativePath?: string;
-    revision?: number;
+    revision?: number | string | null;
     scope?: ConfigScope;
     stats?: IndexStats;
     totalEntries?: number;
@@ -647,9 +647,16 @@ interface PluginFilesApi {
         relativePath: string,
         deleteOptions?: { recursive?: boolean }
     ) => Promise<DeletedFolder>;
-    deleteVaultFile: (relativePath: string) => Promise<IndexStats>;
+    deleteVaultFile: (
+        relativePath: string,
+        expectedRevision?: string | null
+    ) => Promise<IndexStats>;
     moveFolder: (oldRelativePath: string, newRelativePath: string) => Promise<RenamedFolder>;
-    moveVaultFile: (oldRelativePath: string, newRelativePath: string) => Promise<MovedVaultFile>;
+    moveVaultFile: (
+        oldRelativePath: string,
+        newRelativePath: string,
+        expectedRevision?: string | null
+    ) => Promise<MovedVaultFile>;
     renameFolder: (oldRelativePath: string, newName: string) => Promise<RenamedFolder>;
 }
 

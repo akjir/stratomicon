@@ -305,6 +305,7 @@ interface EntityDetail {
     outgoingLinks: OutgoingLinkEntry[];
     rawNom: string;
     relativePath: string;
+    revision: string;
     rulesetErrors: CompileError[];
     stats: IndexStats;
     title: string;
@@ -328,6 +329,7 @@ interface RawNomSaveInvalidResult {
     diagnostic: NomDiagnostic;
     rawNom: string;
     relativePath: string;
+    revision: string;
     stats: IndexStats;
     status: "invalid";
     title: string;

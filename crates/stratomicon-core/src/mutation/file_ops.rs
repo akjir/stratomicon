@@ -17,6 +17,7 @@ use crate::events::{CoreEvent, VaultFileChangeKind};
 use crate::fs_util::FileStatSignature;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::nom::IndexStats;
+use crate::revision::Revision;
 use crate::runtime::{RelativeFolderPath, RelativeNomPath, RelativeVaultPath};
 use crate::storage::files::{
     extract_file_name, DeletedFolder, FileStore, MovedVaultFile, RawTextFileDetail, RenamedFolder,
@@ -26,7 +27,7 @@ use crate::storage::files::{
 use super::coordinator::MutationCoordinator;
 use super::types::{
     IndexHealthObserver, MutationKind, ObservedRevision, PersistedStage, PreparedStage,
-    RevisionGuard,
+    RevisionCheck, RevisionGuard,
 };
 
 /// Validated Stage 1 payload for copying a `.nom` or non-`.nom` vault file.
@@ -54,15 +55,18 @@ enum PreparedCopyFile {
 enum PersistedCopyFile {
     Binary {
         entry: VaultFileEntry,
+        revision: String,
         source_path: String,
     },
     NomRaw {
         entry: VaultFileEntry,
+        revision: String,
     },
     NomValid {
         directive: String,
         entity_id: String,
         parsed: Box<FileNode>,
+        revision: String,
         stat: FileStatSignature,
         target_absolute: PathBuf,
         target_nom: RelativeNomPath,
@@ -74,10 +78,12 @@ struct CopiedFileOutput {
     created_entity: Option<(String, String)>,
     entry: VaultFileEntry,
     non_nom_source: Option<String>,
+    revision: String,
 }
 
 /// Validated Stage 1 plan for moving an unindexed `.nom` or non-`.nom` vault file.
 enum PreparedFileMove {
+    MissingOnDisk,
     Move {
         is_nom: bool,
         source: RelativeVaultPath,
@@ -89,6 +95,15 @@ enum PreparedFileMove {
         size_bytes: u64,
         source: RelativeVaultPath,
         target: RelativeVaultPath,
+    },
+}
+
+/// Validated Stage 1 payload for [`MutationCoordinator::save_raw_text_file`].
+enum PreparedRawTextSave {
+    MissingOnDisk,
+    Ready {
+        target_absolute: PathBuf,
+        validated: RelativeVaultPath,
     },
 }
 
@@ -120,8 +135,10 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         target_relative_path: &str,
         indent_width: usize,
     ) -> Result<VaultFileEntry, CoreError> {
+        let check = RevisionCheck::MustNotExist;
         let output = self.run_five_stage_pipeline(
             MutationKind::StructuralPathOperation,
+            &check,
             |files, index, _rulesets| {
                 let source = RelativeVaultPath::parse(source_relative_path)?;
                 let target = RelativeVaultPath::parse(target_relative_path)?;
@@ -142,7 +159,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     let _source_nom = RelativeNomPath::parse(source.as_str())?;
                     let target_nom = RelativeNomPath::parse(target.as_str())?;
                     let source_absolute = files.resolve_contained_file(&source)?;
-                    files.verify_create_target_preconditions(target.as_str())?;
+                    let target_exists =
+                        files.verify_create_target_parent_and_exists(target.as_str())?;
+                    let observed = if target_exists {
+                        ObservedRevision::UncheckedExisting
+                    } else {
+                        ObservedRevision::absent()
+                    };
                     let raw_source = FileStore::read_bounded_nom_at(&source_absolute)?;
                     let target_path = target.as_str().to_owned();
 
@@ -154,7 +177,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         let formatted = serialize_nom_base_with_indent(&parsed, indent_width)?;
                         return Ok(PreparedStage::new(
                             target_path,
-                            ObservedRevision::absent(),
+                            observed,
                             PreparedCopyFile::NomValid {
                                 directive,
                                 entity_id,
@@ -168,19 +191,25 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
 
                     return Ok(PreparedStage::new(
                         target_path,
-                        ObservedRevision::absent(),
+                        observed,
                         PreparedCopyFile::NomRaw { raw_source, target },
                     ));
                 }
 
                 let source_absolute = files.resolve_contained_file(&source)?;
-                files.verify_create_target_preconditions(target.as_str())?;
+                let target_exists =
+                    files.verify_create_target_parent_and_exists(target.as_str())?;
+                let observed = if target_exists {
+                    ObservedRevision::UncheckedExisting
+                } else {
+                    ObservedRevision::absent()
+                };
                 let bytes =
                     FileStore::read_bounded_bytes(&source_absolute, MAX_VAULT_BINARY_BYTES)?;
                 let target_path = target.as_str().to_owned();
                 Ok(PreparedStage::new(
                     target_path,
-                    ObservedRevision::absent(),
+                    observed,
                     PreparedCopyFile::Binary {
                         bytes,
                         source,
@@ -198,11 +227,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     target_nom,
                 } => {
                     let target_absolute = files.prepare_create_target_for_write(target.as_str())?;
-                    let stat = files.write_nom_atomically(&target_absolute, &formatted)?;
+                    let stat = files.write_nom_atomically_new(&target_absolute, &formatted)?;
+                    let revision = Revision::from_bytes(formatted.as_bytes()).into_string();
                     Ok(PersistedStage::committed(PersistedCopyFile::NomValid {
                         directive,
                         entity_id,
                         parsed,
+                        revision,
                         stat,
                         target_absolute,
                         target_nom,
@@ -210,11 +241,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
                 PreparedCopyFile::NomRaw { raw_source, target } => {
                     let target_absolute = files.prepare_create_target_for_write(target.as_str())?;
-                    let _ = files.write_nom_atomically(&target_absolute, &raw_source)?;
+                    let _ = files.write_nom_atomically_new(&target_absolute, &raw_source)?;
+                    let revision = Revision::from_bytes(raw_source.as_bytes()).into_string();
                     let entry =
                         FileStore::build_file_entry(&target_absolute, target.as_str(), None, None)?;
                     Ok(PersistedStage::committed(PersistedCopyFile::NomRaw {
                         entry,
+                        revision,
                     }))
                 }
                 PreparedCopyFile::Binary {
@@ -223,11 +256,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     target,
                 } => {
                     let target_absolute = files.prepare_create_target_for_write(target.as_str())?;
-                    files.write_copied_bytes_atomically(&target_absolute, &bytes)?;
+                    files.write_copied_bytes_atomically_new(&target_absolute, &bytes)?;
+                    let revision = Revision::from_bytes(&bytes).into_string();
                     let entry =
                         FileStore::build_file_entry(&target_absolute, target.as_str(), None, None)?;
                     Ok(PersistedStage::committed(PersistedCopyFile::Binary {
                         entry,
+                        revision,
                         source_path: source.as_str().to_owned(),
                     }))
                 }
@@ -237,6 +272,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     directive,
                     entity_id,
                     parsed,
+                    revision,
                     stat,
                     target_absolute,
                     target_nom,
@@ -252,17 +288,24 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         created_entity: Some((entity_id, directive)),
                         entry,
                         non_nom_source: None,
+                        revision,
                     })
                 }
-                PersistedCopyFile::NomRaw { entry } => Ok(CopiedFileOutput {
+                PersistedCopyFile::NomRaw { entry, revision } => Ok(CopiedFileOutput {
                     created_entity: None,
                     entry,
                     non_nom_source: None,
+                    revision,
                 }),
-                PersistedCopyFile::Binary { entry, source_path } => Ok(CopiedFileOutput {
+                PersistedCopyFile::Binary {
+                    entry,
+                    revision,
+                    source_path,
+                } => Ok(CopiedFileOutput {
                     created_entity: None,
                     entry,
                     non_nom_source: Some(source_path),
+                    revision,
                 }),
             },
             |sink, output| {
@@ -271,6 +314,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         entity_directive: entity_directive.clone(),
                         entity_id: entity_id.clone(),
                         relative_path: output.entry.relative_path.clone(),
+                        revision: Some(output.revision.clone()),
                     });
                     return;
                 }
@@ -292,6 +336,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 sink.emit(CoreEvent::VaultFileChanged {
                     change_kind: VaultFileChangeKind::Created,
                     relative_path: output.entry.relative_path.clone(),
+                    revision: Some(output.revision.clone()),
                 });
             },
         )?;
@@ -306,13 +351,20 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
     pub(crate) fn create_folder(&mut self, relative_path: &str) -> Result<Vec<String>, CoreError> {
         let normalized_folder = RelativeFolderPath::parse(relative_path)?;
         let folder_str = normalized_folder.as_str().to_owned();
+        let check = RevisionCheck::MustNotExist;
         self.run_five_stage_pipeline(
             MutationKind::StructuralPathOperation,
+            &check,
             |files, _index, _rulesets| {
-                files.verify_create_folder_preconditions(&normalized_folder)?;
+                let exists = files.verify_create_folder_parent_and_exists(&normalized_folder)?;
+                let observed = if exists {
+                    ObservedRevision::ExistingNonRegular
+                } else {
+                    ObservedRevision::absent()
+                };
                 Ok(PreparedStage::new(
                     folder_str.clone(),
-                    ObservedRevision::absent(),
+                    observed,
                     normalized_folder.clone(),
                 ))
             },
@@ -349,15 +401,17 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         relative_path: &str,
         recursive: bool,
     ) -> Result<DeletedFolder, CoreError> {
+        let check = RevisionCheck::FolderMutation;
         self.run_five_stage_pipeline(
             MutationKind::StructuralPathOperation,
+            &check,
             |files, _index, _rulesets| {
                 let folder = RelativeFolderPath::parse(relative_path)?;
                 files.verify_delete_folder_preconditions(&folder, recursive)?;
                 let target_path = folder.as_str().to_owned();
                 Ok(PreparedStage::new(
                     target_path,
-                    ObservedRevision::absent(),
+                    ObservedRevision::ExistingNonRegular,
                     folder,
                 ))
             },
@@ -401,25 +455,40 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the path is invalid, missing, symlinked, or deletion fails.
+    /// Returns [`CoreError`] when the path is invalid, missing, fails revision check, symlinked, or deletion fails.
     pub(crate) fn delete_vault_file(
         &mut self,
         relative_path: &str,
+        expected_revision: Option<&Revision>,
     ) -> Result<IndexStats, CoreError> {
         let validated = RelativeVaultPath::parse(relative_path)?;
         if has_nom_extension(validated.as_str()) {
             if let Some(entity_id) = self.index().find_entity_id_by_path(validated.as_str())? {
-                return self.delete_entity(&entity_id);
+                return self.delete_entity(&entity_id, expected_revision);
             }
         }
         let target_path = validated.as_str().to_owned();
+        let check = RevisionCheck::OptionalExact(expected_revision.cloned());
         self.run_five_stage_pipeline(
             MutationKind::StructuralPathOperation,
+            &check,
             |files, _index, _rulesets| {
-                let absolute = files.resolve_contained_file(&validated)?;
-                let observed = ObservedRevision::present(
-                    FileStore::stat_signature_at(&absolute).to_revision_token(),
-                );
+                let observed = match files.resolve_contained_file(&validated) {
+                    Ok(absolute) => {
+                        if expected_revision.is_some() {
+                            match FileStore::hash_regular_file_at(&absolute)? {
+                                Some(revision) => ObservedRevision::present(revision),
+                                None => ObservedRevision::absent(),
+                            }
+                        } else {
+                            ObservedRevision::UncheckedExisting
+                        }
+                    }
+                    Err(CoreError::FileNotFound) if expected_revision.is_some() => {
+                        ObservedRevision::absent()
+                    }
+                    Err(error) => return Err(error),
+                };
                 Ok(PreparedStage::new(
                     target_path.clone(),
                     observed,
@@ -427,7 +496,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 ))
             },
             |files, target| {
-                files.delete_contained_file(&target)?;
+                files.delete_contained_file_checked(&target, expected_revision)?;
                 Ok(PersistedStage::committed(()))
             },
             |_files, index, _rulesets, ()| index.get_stats(),
@@ -444,6 +513,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 sink.emit(CoreEvent::VaultFileChanged {
                     change_kind: VaultFileChangeKind::Deleted,
                     relative_path: target_path.clone(),
+                    revision: None,
                 });
             },
         )
@@ -471,11 +541,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] on invalid/cross-kind path, missing source, collision, or I/O failure.
+    /// Returns [`CoreError`] on invalid/cross-kind path, missing source, revision conflict,
+    /// collision, or I/O failure.
     pub(crate) fn move_vault_file(
         &mut self,
         source_relative_path: &str,
         target_relative_path: &str,
+        expected_revision: Option<&Revision>,
     ) -> Result<MovedVaultFile, CoreError> {
         let source = RelativeVaultPath::parse(source_relative_path)?;
         let target = RelativeVaultPath::parse(target_relative_path)?;
@@ -487,7 +559,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 return Err(CoreError::InvalidRelativeNomPath);
             }
             if let Some(entity_id) = self.index().find_entity_id_by_path(source.as_str())? {
-                let detail = self.move_entity(&entity_id, target.as_str())?;
+                let detail = self.move_entity(&entity_id, target.as_str(), expected_revision)?;
                 let size_bytes = u64::try_from(detail.raw_nom.len()).unwrap_or(u64::MAX);
                 return Ok(MovedVaultFile {
                     entity_id: Some(detail.file.entity.id.clone()),
@@ -504,14 +576,37 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         }
 
         let is_nom = source_is_nom;
+        let check = RevisionCheck::OptionalExact(expected_revision.cloned());
         self.run_five_stage_pipeline(
             MutationKind::StructuralPathOperation,
+            &check,
             |files, _index, _rulesets| {
-                let source_absolute = files.resolve_contained_file(&source)?;
-                let observed = ObservedRevision::present(
-                    FileStore::stat_signature_at(&source_absolute).to_revision_token(),
-                );
-                let target_path = target.as_str().to_owned();
+                let source_absolute = match files.resolve_contained_file(&source) {
+                    Ok(path) => path,
+                    Err(CoreError::FileNotFound) if expected_revision.is_some() => {
+                        return Ok(PreparedStage::new(
+                            source.as_str().to_owned(),
+                            ObservedRevision::absent(),
+                            PreparedFileMove::MissingOnDisk,
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
+                let observed = if expected_revision.is_some() {
+                    match FileStore::hash_regular_file_at(&source_absolute)? {
+                        Some(revision) => ObservedRevision::present(revision),
+                        None => {
+                            return Ok(PreparedStage::new(
+                                source.as_str().to_owned(),
+                                ObservedRevision::absent(),
+                                PreparedFileMove::MissingOnDisk,
+                            ));
+                        }
+                    }
+                } else {
+                    ObservedRevision::UncheckedExisting
+                };
+                let target_path = source.as_str().to_owned();
                 if source == target {
                     let size_bytes = FileStore::file_size_bytes_at(&source_absolute)?;
                     return Ok(PreparedStage::new(
@@ -542,6 +637,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 ))
             },
             |files, prepared| match prepared {
+                PreparedFileMove::MissingOnDisk => Err(CoreError::FileNotFound),
                 PreparedFileMove::NoOp {
                     is_nom,
                     size_bytes,
@@ -567,7 +663,12 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         source.as_str(),
                         target.as_str(),
                     )?;
-                    let _ = files.rename_file(&source_absolute, &target_absolute)?;
+                    let _ = files.rename_file_checked(
+                        &source_absolute,
+                        source.as_str(),
+                        &target_absolute,
+                        expected_revision,
+                    )?;
                     let size_bytes = FileStore::file_size_bytes_at(&target_absolute)?;
                     Ok(PersistedStage::committed(MovedVaultFile {
                         entity: None,
@@ -629,20 +730,23 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
     }
 
     /// Writes an unmodified non-`.nom` UTF-8 plain-text file atomically through the five-stage
-    /// pipeline without altering line endings or formatting.
+    /// pipeline without altering line endings or formatting, enforcing Stage 2 and Stage 3 OCC.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when targeting `.nom`, exceeding size bounds, containing NUL bytes,
-    /// missing target, failing revision check, or I/O failure.
+    /// failing revision check, or I/O failure.
     pub(crate) fn save_raw_text_file(
         &mut self,
         relative_path: &str,
         content: &str,
+        expected_revision: &Revision,
         sync_rules: ResolvedSyncRules,
     ) -> Result<RawTextFileDetail, CoreError> {
+        let check = RevisionCheck::Exact(expected_revision.clone());
         self.run_five_stage_pipeline(
             MutationKind::RawTextEdit,
+            &check,
             |files, _index, _rulesets| {
                 let validated = RelativeVaultPath::parse(relative_path)?;
                 if has_nom_extension(validated.as_str()) {
@@ -658,32 +762,66 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 if content.as_bytes().contains(&0) {
                     return Err(CoreError::RawTextInvalidContent);
                 }
-                let target_absolute = files.resolve_contained_file(&validated)?;
-                let observed = ObservedRevision::present(
-                    FileStore::stat_signature_at(&target_absolute).to_revision_token(),
-                );
                 let target_path = validated.as_str().to_owned();
+                let target_absolute = match files.resolve_contained_file(&validated) {
+                    Ok(path) => path,
+                    Err(CoreError::FileNotFound) => {
+                        return Ok(PreparedStage::new(
+                            target_path,
+                            ObservedRevision::absent(),
+                            PreparedRawTextSave::MissingOnDisk,
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
+                let observed = match FileStore::hash_regular_file_at(&target_absolute)? {
+                    Some(revision) => ObservedRevision::present(revision),
+                    None => {
+                        return Ok(PreparedStage::new(
+                            target_path,
+                            ObservedRevision::absent(),
+                            PreparedRawTextSave::MissingOnDisk,
+                        ));
+                    }
+                };
                 Ok(PreparedStage::new(
                     target_path,
                     observed,
-                    (validated, target_absolute),
+                    PreparedRawTextSave::Ready {
+                        target_absolute,
+                        validated,
+                    },
                 ))
             },
-            |files, (validated, target_absolute)| {
-                let _ = files.write_raw_text_atomically(&target_absolute, content)?;
-                Ok(PersistedStage::committed(RawTextFileDetail {
-                    content: content.to_owned(),
-                    file_name: extract_file_name(validated.as_str()),
-                    relative_path: validated.as_str().to_owned(),
-                    size_bytes: u64::try_from(content.len()).unwrap_or(u64::MAX),
-                    sync_rules,
-                }))
+            |files, prepared| match prepared {
+                PreparedRawTextSave::MissingOnDisk => Err(CoreError::FileNotFound),
+                PreparedRawTextSave::Ready {
+                    target_absolute,
+                    validated,
+                } => {
+                    let _ = files.write_raw_text_atomically_checked(
+                        &target_absolute,
+                        validated.as_str(),
+                        content,
+                        expected_revision,
+                    )?;
+                    let revision = Revision::from_bytes(content.as_bytes()).into_string();
+                    Ok(PersistedStage::committed(RawTextFileDetail {
+                        content: content.to_owned(),
+                        file_name: extract_file_name(validated.as_str()),
+                        relative_path: validated.as_str().to_owned(),
+                        revision,
+                        size_bytes: u64::try_from(content.len()).unwrap_or(u64::MAX),
+                        sync_rules,
+                    }))
+                }
             },
             |_files, _index, _rulesets, detail| Ok(detail),
             |sink, detail| {
                 sink.emit(CoreEvent::VaultFileChanged {
                     change_kind: VaultFileChangeKind::Modified,
                     relative_path: detail.relative_path.clone(),
+                    revision: Some(detail.revision.clone()),
                 });
             },
         )
@@ -697,8 +835,10 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         is_move: bool,
         log_event_name: &'static str,
     ) -> Result<RenamedFolder, CoreError> {
+        let check = RevisionCheck::FolderMutation;
         self.run_five_stage_pipeline(
             MutationKind::StructuralPathOperation,
+            &check,
             |files, index, _rulesets| {
                 if is_move {
                     files.verify_folder_move_preconditions(source_folder, target_folder)?;
@@ -710,7 +850,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     let folders = files.discover_folders()?;
                     return Ok(PreparedStage::new(
                         target_path,
-                        ObservedRevision::absent(),
+                        ObservedRevision::ExistingNonRegular,
                         PreparedFolderRelocation::NoOp {
                             folders,
                             source_folder: source_folder.clone(),
@@ -729,7 +869,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     .plan_folder_prefix_rename(source_folder.as_str(), target_folder.as_str())?;
                 Ok(PreparedStage::new(
                     target_path,
-                    ObservedRevision::absent(),
+                    ObservedRevision::ExistingNonRegular,
                     PreparedFolderRelocation::Relocate {
                         is_move,
                         planned_updates,

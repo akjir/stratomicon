@@ -433,6 +433,10 @@ mod tests {
             .as_str()
             .expect("created id")
             .to_owned();
+        let created_revision = created["revision"]
+            .as_str()
+            .expect("created revision")
+            .to_owned();
 
         let mut edited_file = created["file"].clone();
         edited_file["entity"]["blocks"]
@@ -451,13 +455,14 @@ mod tests {
             router,
             Method::POST,
             "/api/entities/save",
-            Some(json!({ "file": edited_file })),
+            Some(json!({ "file": edited_file, "expectedRevision": created_revision })),
             &[],
         )
         .await;
         assert_eq!(save_status, StatusCode::OK);
         let saved_raw = saved["rawNom"].as_str().expect("rawNom");
         assert!(saved_raw.contains("Edited **HTTP** note") && !saved_raw.contains("\n    title "));
+        assert_ne!(saved["revision"], json!(created_revision));
 
         verify_entity_move_rebuild_delete(router, &entity_id, initial_entity_count).await;
     }
@@ -480,11 +485,19 @@ mod tests {
         assert_eq!(moved["title"], json!("HTTP Renamed"));
 
         let raw_nom = moved["rawNom"].as_str().expect("rawNom").to_owned();
+        let moved_revision = moved["revision"]
+            .as_str()
+            .expect("moved revision")
+            .to_owned();
         let (save_raw_status, raw_saved) = send_json(
             router,
             Method::POST,
             "/api/entities/save-raw",
-            Some(json!({ "entityId": entity_id, "rawSource": raw_nom })),
+            Some(json!({
+                "entityId": entity_id,
+                "rawSource": raw_nom,
+                "expectedRevision": moved_revision
+            })),
             &[],
         )
         .await;
@@ -589,16 +602,35 @@ mod tests {
         assert_eq!(sync_status, StatusCode::OK);
         assert_eq!(sync_rules["pluginId"], json!("pdf"));
 
+        let (open_txt_status, opened_txt) = send_json(
+            router,
+            Method::POST,
+            "/api/files/open",
+            Some(json!({ "relativePath": "notes.txt" })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_txt_status, StatusCode::OK);
+        let notes_revision = opened_txt["revision"]
+            .as_str()
+            .expect("opened raw_text revision")
+            .to_owned();
+
         let (raw_txt_status, saved_txt) = send_json(
             router,
             Method::POST,
             "/api/files/save-raw-text",
-            Some(json!({ "relativePath": "notes.txt", "content": "Updated via HTTP" })),
+            Some(json!({
+                "relativePath": "notes.txt",
+                "content": "Updated via HTTP",
+                "expectedRevision": notes_revision
+            })),
             &[],
         )
         .await;
         assert_eq!(raw_txt_status, StatusCode::OK);
         assert_eq!(saved_txt["content"], json!("Updated via HTTP"));
+        assert_ne!(saved_txt["revision"], json!(notes_revision));
 
         let (b64_status, b64_file) = send_json(
             router,
@@ -1834,6 +1866,10 @@ mod tests {
         .await;
         assert_eq!(get_status, StatusCode::OK);
         let original_raw = original["rawNom"].as_str().expect("original rawNom");
+        let original_revision = original["revision"]
+            .as_str()
+            .expect("original revision")
+            .to_owned();
 
         let broken_raw =
             "NOM 1.0.0\n\ndocument 4bRoKeN001 2026-12-06T00:00:00Z {\n    text b1 2026-12-06T00:00:00Z {\n        body \"ok\"\n    }\n}\n  broken_tail\n";
@@ -1858,7 +1894,8 @@ mod tests {
             "/api/entities/save-raw-file",
             Some(json!({
                 "relativePath": relative_path,
-                "rawSource": broken_raw
+                "rawSource": broken_raw,
+                "expectedRevision": original_revision
             })),
             &[],
         )
@@ -1867,6 +1904,10 @@ mod tests {
         assert_eq!(saved_invalid["status"], json!("invalid"));
         assert_eq!(saved_invalid["relativePath"], json!(relative_path));
         assert_eq!(saved_invalid["diagnostic"]["startLine"], json!(8));
+        let invalid_revision = saved_invalid["revision"]
+            .as_str()
+            .expect("invalid save revision")
+            .to_owned();
 
         let (open_file_status, reopened) = send_json(
             &router,
@@ -1879,6 +1920,7 @@ mod tests {
         assert_eq!(open_file_status, StatusCode::OK);
         assert_eq!(reopened["kind"], json!("invalid_nom"));
         assert_eq!(reopened["rawNom"], json!(broken_raw));
+        assert_eq!(reopened["revision"], json!(invalid_revision));
         assert_eq!(reopened["diagnostic"]["startLine"], json!(8));
 
         let (save_valid_status, recovered) = send_json(
@@ -1887,7 +1929,8 @@ mod tests {
             "/api/entities/save-raw-file",
             Some(json!({
                 "relativePath": relative_path,
-                "rawSource": original_raw
+                "rawSource": original_raw,
+                "expectedRevision": invalid_revision
             })),
             &[],
         )
@@ -2597,5 +2640,123 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
             .to_bytes();
         let envelope: Value = serde_json::from_slice(&bytes).expect("JSON error envelope");
         assert_eq!(envelope["code"], json!("unauthorized"));
+    }
+
+    #[tokio::test]
+    async fn http_api_enforces_occ_and_returns_structured_409_conflict_envelope() {
+        let vault_dir = unique_temp_dir("http-occ-409");
+        let (router, vault_str) = setup_seeded_router(&vault_dir);
+
+        let (open_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+
+        let (get_status, entity) =
+            send_json(&router, Method::GET, "/api/entities/4wElC0mE1a", None, &[]).await;
+        assert_eq!(get_status, StatusCode::OK);
+        let rev1 = entity["revision"]
+            .as_str()
+            .expect("GET entity must return revision")
+            .to_owned();
+        assert!(rev1.starts_with("sha256:") && rev1.len() == 71);
+
+        // Save with valid expectedRevision -> 200 OK + new revision.
+        let mut updated_one = entity["file"].clone();
+        updated_one["entity"]["blocks"]
+            .as_array_mut()
+            .expect("blocks")
+            .push(json!({
+                "id": "b1OcC1",
+                "directive": "text",
+                "children": [{
+                    "kind": "field",
+                    "name": "body",
+                    "arguments": [{ "kind": "quoted", "value": "First concurrent edit" }]
+                }]
+            }));
+        let (save_one_status, saved_one) = send_json(
+            &router,
+            Method::POST,
+            "/api/entities/save",
+            Some(json!({ "file": updated_one, "expectedRevision": rev1 })),
+            &[],
+        )
+        .await;
+        assert_eq!(save_one_status, StatusCode::OK);
+        let rev2 = saved_one["revision"]
+            .as_str()
+            .expect("save must return updated revision")
+            .to_owned();
+        assert_ne!(rev2, rev1);
+
+        // Save with stale expectedRevision -> 409 Conflict with structured expected/current revisions.
+        let (conflict_status, conflict_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/entities/save",
+            Some(json!({ "file": entity["file"], "expectedRevision": rev1 })),
+            &[],
+        )
+        .await;
+        assert_eq!(conflict_status, StatusCode::CONFLICT);
+        assert_eq!(conflict_body["code"], json!("revision_conflict"));
+        assert_eq!(conflict_body["expectedRevision"], json!(rev1));
+        assert_eq!(conflict_body["currentRevision"], json!(rev2));
+        assert!(conflict_body["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()));
+
+        // Malformed expectedRevision -> 400 Bad Request with invalid_revision.
+        let (invalid_status, invalid_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/entities/save",
+            Some(json!({ "file": entity["file"], "expectedRevision": "not-a-sha256" })),
+            &[],
+        )
+        .await;
+        assert_eq!(invalid_status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_body["code"], json!("invalid_revision"));
+
+        // External deletion of raw text file -> 409 Conflict with explicit currentRevision: null.
+        fs::write(vault_dir.join("ephemeral.txt"), "before delete").expect("seed ephemeral.txt");
+        let (open_txt_status, opened_txt) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/open",
+            Some(json!({ "relativePath": "ephemeral.txt" })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_txt_status, StatusCode::OK);
+        let txt_rev = opened_txt["revision"]
+            .as_str()
+            .expect("raw_text revision")
+            .to_owned();
+        fs::remove_file(vault_dir.join("ephemeral.txt")).expect("delete ephemeral.txt");
+        let (deleted_conflict_status, deleted_conflict_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/save-raw-text",
+            Some(json!({
+                "relativePath": "ephemeral.txt",
+                "content": "stale save",
+                "expectedRevision": txt_rev
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(deleted_conflict_status, StatusCode::CONFLICT);
+        assert_eq!(deleted_conflict_body["code"], json!("revision_conflict"));
+        assert_eq!(deleted_conflict_body["expectedRevision"], json!(txt_rev));
+        assert_eq!(deleted_conflict_body["currentRevision"], Value::Null);
+
+        let _ = fs::remove_dir_all(&vault_dir);
     }
 }

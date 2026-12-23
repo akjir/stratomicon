@@ -6,7 +6,10 @@
  * (`STRAT-PLUGIN 0.3.0`) and an in-memory entity-blind fake CoreApi transport.
  */
 
+import crypto from "node:crypto";
+
 import { mountApp as mountShellApp } from "../../../frontend/app.js";
+import { TransportError } from "../../../frontend/transport_errors.js";
 import * as appBasePluginModule from "../../../plugins/core/app-base/ui/app-base.js";
 import { getBlockDirectFields } from "../../../plugins/core/app-base/ui/nom_ast_helpers.js";
 import {
@@ -27,6 +30,15 @@ export const WELCOME_ENTITY_ID = "4wElC0mE1a";
 const BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const INTERLINK_PATTERN = /\[\[([0-9A-Za-z]{10})(?::([0-9A-Za-z]{4}(?::[0-9A-Za-z]{4})*))?(?:\|([^\]]+))?\]\]/g;
 const TOP_LEVEL_ENTITY_HEADER_PATTERN = /^([a-z][a-z0-9_]*)\s+([0-9A-Za-z]{10})\s*\{/m;
+
+/**
+ * Computes a canonical `sha256:<64-lowercase-hex>` revision token for fake transport fixtures.
+ * @param {string} content Raw file content.
+ * @returns {string}
+ */
+export function computeFakeRevision(content) {
+    return `sha256:${crypto.createHash("sha256").update(String(content ?? ""), "utf8").digest("hex")}`;
+}
 
 /**
  * Creates a standard `STRAT-DOC 0.1.0` `ActiveSchema` fixture matching `plugins/core/app-base/rulesets/document.nom`.
@@ -761,6 +773,7 @@ export function createFakeTransport(transportOptions = {}) {
         renameFolder: [],
         revealFileInExplorer: [],
         saveEntity: [],
+        saveEntityRevisions: [],
         saveRawNom: [],
         saveRawNomFile: [],
         saveRawTextFile: [],
@@ -832,10 +845,37 @@ export function createFakeTransport(transportOptions = {}) {
             titlePlain: extractStemFromPath(entry.relativePath),
         }));
 
+    const enforceOcc = Boolean(transportOptions.enforceOcc);
+
+    const assertOccMatch = (expectedRevision, currentRevision, targetPath) => {
+        if (!enforceOcc) {
+            return;
+        }
+        if (typeof expectedRevision !== "string" || !expectedRevision.startsWith("sha256:")) {
+            throw new TransportError(
+                "invalid_revision",
+                "Expected revision must use canonical sha256:<64-lowercase-hex> format.",
+                "tauri"
+            );
+        }
+        if (currentRevision !== expectedRevision) {
+            throw new TransportError(
+                "revision_conflict",
+                `File ${targetPath} changed since it was last read.`,
+                "tauri",
+                {
+                    currentRevision,
+                    expectedRevision,
+                }
+            );
+        }
+    };
+
     const buildResolvedDetail = (entry) => ({
         ...JSON.parse(JSON.stringify(entry)),
         backlinks: resolveBacklinks(entities, entry.file.entity.id),
         outgoingLinks: resolveOutgoingLinks(entities, entry.file.entity.blocks),
+        revision: entry.revision ?? computeFakeRevision(entry.rawNom),
         rulesetErrors: entry.rulesetErrors ?? [],
         stats: buildStats(),
         title: extractStemFromPath(entry.relativePath),
@@ -1087,25 +1127,42 @@ export function createFakeTransport(transportOptions = {}) {
             }
             return null;
         },
-        async saveEntity(file) {
+        async saveEntity(file, expectedRevision = null) {
             calls.saveEntity.push(JSON.parse(JSON.stringify(file)));
+            calls.saveEntityRevisions.push(expectedRevision);
             const existing = entities.get(file.entity.id);
+            if (!existing) {
+                assertOccMatch(expectedRevision, null, `${file.entity.id}.nom`);
+                throw createCodedError("entity_not_found", "Entity was not found.");
+            }
+            const currentRevision = existing.revision ?? computeFakeRevision(existing.rawNom);
+            assertOccMatch(expectedRevision, currentRevision, existing.relativePath);
             existing.file = JSON.parse(JSON.stringify(file));
             existing.rawNom = serializeFakeNom(existing.file);
+            existing.revision = computeFakeRevision(
+                `${existing.rawNom}\n${JSON.stringify(existing.file)}`
+            );
             return buildResolvedDetail(existing);
         },
-        async saveRawNom(entityId, rawSource) {
-            calls.saveRawNom.push({ entityId, rawSource });
+        async saveRawNom(entityId, rawSource, expectedRevision = null) {
+            calls.saveRawNom.push({ entityId, expectedRevision, rawSource });
+            const existing = entities.get(entityId);
+            if (!existing) {
+                assertOccMatch(expectedRevision, null, `${entityId}.nom`);
+                throw createCodedError("entity_not_found", "Entity was not found.");
+            }
+            const currentRevision = existing.revision ?? computeFakeRevision(existing.rawNom);
+            assertOccMatch(expectedRevision, currentRevision, existing.relativePath);
             const diagnostic = diagnoseFakeNom(rawSource);
             if (diagnostic !== null) {
                 throw createCodedError(diagnostic.code, diagnostic.message);
             }
-            const existing = entities.get(entityId);
             existing.rawNom = rawSource;
+            existing.revision = computeFakeRevision(existing.rawNom);
             return buildResolvedDetail(existing);
         },
-        async saveRawNomFile(relativePath, rawSource) {
-            calls.saveRawNomFile.push({ rawSource, relativePath });
+        async saveRawNomFile(relativePath, rawSource, expectedRevision = null) {
+            calls.saveRawNomFile.push({ expectedRevision, rawSource, relativePath });
             const diagnostic = diagnoseFakeNom(rawSource);
             let existingEntity = null;
             for (const entry of entities.values()) {
@@ -1114,17 +1171,26 @@ export function createFakeTransport(transportOptions = {}) {
                     break;
                 }
             }
+            const existingInvalid = invalidNomFiles.get(relativePath) ?? null;
+            const currentRevision = existingEntity
+                ? (existingEntity.revision ?? computeFakeRevision(existingEntity.rawNom))
+                : existingInvalid
+                  ? (existingInvalid.revision ?? computeFakeRevision(existingInvalid.rawNom))
+                  : null;
+            assertOccMatch(expectedRevision, currentRevision, relativePath);
             if (diagnostic !== null) {
                 if (existingEntity !== null) {
                     unindexedEntityBackups.set(relativePath, existingEntity);
                     entities.delete(existingEntity.file.entity.id);
                 }
+                const nextRevision = computeFakeRevision(rawSource);
                 const invalidEntry = {
                     diagnostic,
                     fileName: relativePath.split("/").pop() ?? relativePath,
                     kind: "invalid_nom",
                     rawNom: rawSource,
                     relativePath,
+                    revision: nextRevision,
                     sizeBytes: Buffer.byteLength(rawSource, "utf8"),
                     title: extractStemFromPath(relativePath),
                 };
@@ -1133,6 +1199,7 @@ export function createFakeTransport(transportOptions = {}) {
                     diagnostic,
                     rawNom: rawSource,
                     relativePath,
+                    revision: nextRevision,
                     stats: buildStats(),
                     status: "invalid",
                     title: invalidEntry.title,
@@ -1175,6 +1242,7 @@ export function createFakeTransport(transportOptions = {}) {
                     outgoingLinks: [],
                     rawNom: persistedSource,
                     relativePath,
+                    revision: computeFakeRevision(persistedSource),
                     rulesetErrors: [],
                     title: extractStemFromPath(relativePath),
                     validation: createValidValidationReport(parsedDirective),
@@ -1186,6 +1254,7 @@ export function createFakeTransport(transportOptions = {}) {
                 }
                 targetEntity.rawNom = persistedSource;
                 targetEntity.relativePath = relativePath;
+                targetEntity.revision = computeFakeRevision(persistedSource);
                 targetEntity.title = extractStemFromPath(relativePath);
             }
             entities.set(targetEntity.file.entity.id, targetEntity);
@@ -1194,10 +1263,17 @@ export function createFakeTransport(transportOptions = {}) {
                 status: "valid",
             };
         },
-        async saveRawTextFile(relativePath, content) {
-            calls.saveRawTextFile.push({ content, relativePath });
+        async saveRawTextFile(relativePath, content, expectedRevision = null) {
+            calls.saveRawTextFile.push({ content, expectedRevision, relativePath });
             const existing = rawFiles.get(relativePath);
+            if (!existing) {
+                assertOccMatch(expectedRevision, null, relativePath);
+                throw createCodedError("file_not_found", "File was not found.");
+            }
+            const currentRevision = existing.revision ?? computeFakeRevision(existing.content);
+            assertOccMatch(expectedRevision, currentRevision, relativePath);
             existing.content = content;
+            existing.revision = computeFakeRevision(content);
             existing.sizeBytes = Buffer.byteLength(content, "utf8");
             return JSON.parse(JSON.stringify(existing));
         },
@@ -1506,6 +1582,7 @@ function createInitialRawFiles(transportOptions) {
                 fileName: "notes.txt",
                 kind: "raw_text",
                 relativePath: "scratch/notes.txt",
+                revision: computeFakeRevision("Plain note text"),
                 sizeBytes: 15,
             },
         ]);
@@ -1518,6 +1595,7 @@ function createInitialRawFiles(transportOptions) {
                 fileName: "README",
                 kind: "raw_text",
                 relativePath: "README",
+                revision: computeFakeRevision("Root readme file"),
                 sizeBytes: 16,
             },
         ]);
@@ -1565,6 +1643,7 @@ function createInitialInvalidNomFiles(transportOptions) {
             kind: "invalid_nom",
             rawNom,
             relativePath,
+            revision: computeFakeRevision(rawNom),
             sizeBytes: Buffer.byteLength(rawNom, "utf8"),
             title: extractStemFromPath(relativePath),
         });

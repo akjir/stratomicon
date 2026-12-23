@@ -75,7 +75,12 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map([
     ],
     [
         "plugin_delete_vault_file",
-        (scoped, parameters) => scoped.pluginDeleteVaultFile(null, parameters.relativePath),
+        (scoped, parameters) =>
+            scoped.pluginDeleteVaultFile(
+                null,
+                parameters.relativePath,
+                parameters.expectedRevision ?? null
+            ),
     ],
     [
         "plugin_get_config",
@@ -114,7 +119,8 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map([
             scoped.pluginMoveVaultFile(
                 null,
                 parameters.oldRelativePath,
-                parameters.newRelativePath
+                parameters.newRelativePath,
+                parameters.expectedRevision ?? null
             ),
     ],
     [
@@ -134,7 +140,12 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map([
     [
         "plugin_save_raw_text_file",
         (scoped, parameters) =>
-            scoped.pluginSaveRawTextFile(null, parameters.relativePath, parameters.content),
+            scoped.pluginSaveRawTextFile(
+                null,
+                parameters.relativePath,
+                parameters.content,
+                parameters.expectedRevision
+            ),
     ],
     [
         "plugin_save_workspace_state",
@@ -163,7 +174,12 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map([
     [
         "save_raw_text_file",
         (scoped, parameters) =>
-            scoped.pluginSaveRawTextFile(null, parameters.relativePath, parameters.content),
+            scoped.pluginSaveRawTextFile(
+                null,
+                parameters.relativePath,
+                parameters.content,
+                parameters.expectedRevision
+            ),
     ],
 ]);
 

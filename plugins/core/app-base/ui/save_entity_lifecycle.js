@@ -236,7 +236,7 @@ export function syncSiblingPaneAfterInvalidNomSave(runtime, controllers, sourceP
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} sourcePane Pane that persisted the save.
- * @param {{ content: string, relativePath: string, sizeBytes: number }} saved Saved raw text file DTO.
+ * @param {{ content: string, relativePath: string, revision: string, sizeBytes: number }} saved Saved raw text file DTO.
  */
 export function syncSiblingPaneAfterRawTextSave(runtime, controllers, sourcePane, saved) {
     if (!runtime.state.workspace.split) {
@@ -265,6 +265,7 @@ export function syncSiblingPaneAfterRawTextSave(runtime, controllers, sourcePane
     siblingPane.activeVaultFile = {
         ...siblingPane.activeVaultFile,
         content: saved.content,
+        revision: saved.revision,
         sizeBytes: saved.sizeBytes,
     };
     controllers.reactive.hideExternalChangeBanner(siblingPaneId);

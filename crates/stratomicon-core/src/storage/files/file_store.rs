@@ -19,10 +19,12 @@ use stratomicon_plugin::ActiveCoreVaultSeed;
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    read_regular_file_bounded_utf8, write_bytes_atomically, write_utf8_atomically,
+    hash_regular_file_revision, read_regular_file_bounded_utf8, verify_expected_file_revision,
+    write_bytes_atomically_new, write_utf8_atomically, write_utf8_atomically_checked,
     FileStatSignature,
 };
 use crate::nom::CreateEntityRequest;
+use crate::revision::Revision;
 use crate::runtime::{
     strip_nom_extension, RelativeFolderPath, RelativeNomPath, RelativeVaultPath, VaultPath,
     EXTERNAL_PLUGINS_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY, NOM_EXTENSION,
@@ -34,12 +36,11 @@ use super::folders::{
     verify_folder_move_preconditions_without_mkdir,
 };
 use super::ops::{
-    build_vault_file_entry, delete_contained_vault_file, discover_vault_files,
-    discover_vault_files_and_folders, ensure_contained_target_parent,
-    ensure_safe_create_target_with_root, ensure_safe_move_target_with_root, read_bounded_bytes,
-    read_bounded_raw_text, read_classification_sample, resolve_contained_vault_file_with_root,
-    verify_contained_target_parent_readonly, verify_create_target_without_mkdir,
-    verify_move_target_without_mkdir, write_raw_text_atomically,
+    build_vault_file_entry, discover_vault_files, discover_vault_files_and_folders,
+    ensure_contained_target_parent, ensure_safe_create_target_with_root,
+    ensure_safe_move_target_with_root, read_bounded_bytes, read_bounded_raw_text,
+    read_classification_sample, resolve_contained_vault_file_with_root,
+    verify_contained_target_parent_readonly, verify_move_target_without_mkdir,
 };
 use super::types::{ResolvedFolderRename, VaultFileEntry};
 
@@ -243,13 +244,27 @@ impl FileStore {
         self.resolve_contained_file(&vault_path)
     }
 
-    /// Resolves either the caller-requested relative path or `<sanitized_title>.nom` at vault root.
+    /// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] for an existing regular file
+    /// at `absolute_path`, returning `Ok(None)` when the path does not exist.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidRelativeNomPath`] or [`CoreError::TargetPathExists`].
+    /// Returns [`CoreError::Io`] when `absolute_path` is symlinked, non-regular, or unreadable.
+    pub(crate) fn hash_regular_file_at(
+        absolute_path: &Path,
+    ) -> Result<Option<Revision>, CoreError> {
+        hash_regular_file_revision(absolute_path)
+    }
+
+    /// Resolves either the caller-requested relative path or `<sanitized_title>.nom` at vault root.
+    ///
+    /// Does not reject existing target paths early so Stage 2 [`crate::mutation`] `MustNotExist`
+    /// verification handles collisions uniformly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRelativeNomPath`] when the resulting path is invalid.
     pub(crate) fn resolve_create_nom_path(
-        &self,
         request: &CreateEntityRequest,
     ) -> Result<RelativeNomPath, CoreError> {
         if let Some(raw_relative) = &request.relative_path {
@@ -261,11 +276,7 @@ impl FileStore {
 
         let stem = derive_filename_stem_from_title(&request.title);
         let candidate = format!("{stem}{NOM_EXTENSION}");
-        let parsed = RelativeNomPath::parse(&candidate)?;
-        if fs::symlink_metadata(self.absolute_path_for_nom(&parsed)).is_err() {
-            return Ok(parsed);
-        }
-        Err(CoreError::TargetPathExists)
+        RelativeNomPath::parse(&candidate)
     }
 
     /// Returns the filesystem root directory of this vault.
@@ -313,15 +324,16 @@ impl FileStore {
         &self.vault_path
     }
 
-    /// Verifies folder creation preconditions without creating directories on disk.
+    /// Verifies folder creation parent containment read-only without creating directories on disk
+    /// and reports whether an entry already exists at `folder_path`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::TargetPathExists`] or [`CoreError::InvalidRelativeFolderPath`].
-    pub(crate) fn verify_create_folder_preconditions(
+    /// Returns [`CoreError::InvalidRelativeFolderPath`] or [`CoreError::Io`] on ancestor escape or I/O failure.
+    pub(crate) fn verify_create_folder_parent_and_exists(
         &self,
         folder_path: &RelativeFolderPath,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         verify_contained_target_parent_readonly(
             &self.canonical_root,
             &self.root_directory,
@@ -329,26 +341,26 @@ impl FileStore {
         )
         .map_err(map_folder_parent_error)?;
         let absolute_path = self.root_directory.join(folder_path.as_str());
-        if fs::symlink_metadata(&absolute_path).is_ok() {
-            return Err(CoreError::TargetPathExists);
-        }
-        Ok(())
+        Ok(fs::symlink_metadata(&absolute_path).is_ok())
     }
 
-    /// Verifies file creation preconditions without creating missing parent directories on disk.
+    /// Verifies file creation parent containment read-only without creating missing parent
+    /// directories on disk and reports whether an entry already exists at `target_relative`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::TargetPathExists`] or [`CoreError::InvalidRelativeVaultPath`].
-    pub(crate) fn verify_create_target_preconditions(
+    /// Returns [`CoreError::InvalidRelativeVaultPath`] or [`CoreError::Io`] on ancestor escape or I/O failure.
+    pub(crate) fn verify_create_target_parent_and_exists(
         &self,
         target_relative: &str,
-    ) -> Result<(), CoreError> {
-        verify_create_target_without_mkdir(
+    ) -> Result<bool, CoreError> {
+        verify_contained_target_parent_readonly(
             &self.canonical_root,
             &self.root_directory,
             target_relative,
-        )
+        )?;
+        let absolute_path = self.root_directory.join(target_relative);
+        Ok(fs::symlink_metadata(&absolute_path).is_ok())
     }
 
     /// Verifies folder deletion preconditions without mutating the filesystem.
@@ -439,16 +451,33 @@ impl FileStore {
         Ok(())
     }
 
-    /// Deletes a contained regular file inside the vault.
+    /// Deletes a contained regular file inside the vault after verifying an optional pre-commit
+    /// expected revision immediately before unlinking.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the file is missing, symlinked, or deletion fails.
-    pub(crate) fn delete_contained_file(
+    /// Returns [`CoreError::RevisionConflict`] when `expected` is provided and the file changed or
+    /// vanished, [`CoreError::FileNotFound`] when missing without `expected`, or containment/I/O errors.
+    pub(crate) fn delete_contained_file_checked(
         &self,
         relative_path: &RelativeVaultPath,
+        expected: Option<&Revision>,
     ) -> Result<(), CoreError> {
-        delete_contained_vault_file(&self.canonical_root, &self.root_directory, relative_path)
+        let absolute_path = match self.resolve_contained_file(relative_path) {
+            Ok(path) => path,
+            Err(CoreError::FileNotFound) => {
+                if let Some(expected_revision) = expected {
+                    return Err(CoreError::RevisionConflict {
+                        current_revision: None,
+                        expected_revision: expected_revision.as_str().to_owned(),
+                        target: relative_path.as_str().to_owned(),
+                    });
+                }
+                return Err(CoreError::FileNotFound);
+            }
+            Err(error) => return Err(error),
+        };
+        self.remove_resolved_file_checked(&absolute_path, relative_path.as_str(), expected)
     }
 
     /// Deletes a contained non-symlink vault folder (`recursive = false` requires empty).
@@ -523,29 +552,44 @@ impl FileStore {
         )
     }
 
-    /// Removes a previously resolved regular file from disk after verifying vault-root prefix containment.
+    /// Removes a previously resolved regular file from disk after verifying vault-root containment
+    /// and an optional pre-commit expected revision immediately prior to unlinking.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidRelativeVaultPath`] or [`CoreError::Io`].
-    pub(crate) fn remove_resolved_file(&self, absolute_path: &Path) -> Result<(), CoreError> {
+    /// Returns [`CoreError::RevisionConflict`], [`CoreError::InvalidRelativeVaultPath`], or [`CoreError::Io`].
+    pub(crate) fn remove_resolved_file_checked(
+        &self,
+        absolute_path: &Path,
+        target_relative: &str,
+        expected: Option<&Revision>,
+    ) -> Result<(), CoreError> {
         self.ensure_within_vault_root(absolute_path)?;
+        if let Some(expected_revision) = expected {
+            verify_expected_file_revision(absolute_path, target_relative, expected_revision)?;
+        }
         fs::remove_file(absolute_path)?;
         Ok(())
     }
 
-    /// Renames a validated file on disk and returns its updated [`FileStatSignature`].
+    /// Renames a validated file on disk after verifying an optional pre-commit expected revision
+    /// on the source file immediately before `rename`, returning its updated [`FileStatSignature`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidRelativeVaultPath`] or [`CoreError::Io`].
-    pub(crate) fn rename_file(
+    /// Returns [`CoreError::RevisionConflict`], [`CoreError::InvalidRelativeVaultPath`], or [`CoreError::Io`].
+    pub(crate) fn rename_file_checked(
         &self,
         source_absolute: &Path,
+        source_relative: &str,
         target_absolute: &Path,
+        expected: Option<&Revision>,
     ) -> Result<FileStatSignature, CoreError> {
         self.ensure_within_vault_root(source_absolute)?;
         self.ensure_within_vault_root(target_absolute)?;
+        if let Some(expected_revision) = expected {
+            verify_expected_file_revision(source_absolute, source_relative, expected_revision)?;
+        }
         fs::rename(source_absolute, target_absolute)?;
         Ok(FileStatSignature::from_path(target_absolute))
     }
@@ -586,18 +630,19 @@ impl FileStore {
         );
     }
 
-    /// Atomically writes copied binary bytes to `target_absolute` via a sibling temp file.
+    /// Atomically writes copied binary bytes to a new `target_absolute` enforcing `MustNotExist`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when containment verification or atomic write/rename fails.
-    pub(crate) fn write_copied_bytes_atomically(
+    /// Returns [`CoreError::TargetPathExists`] if the destination appeared concurrently, or
+    /// containment/I/O errors.
+    pub(crate) fn write_copied_bytes_atomically_new(
         &self,
         target_absolute: &Path,
         bytes: &[u8],
     ) -> Result<(), CoreError> {
         self.ensure_within_vault_root(target_absolute)?;
-        write_bytes_atomically(
+        write_bytes_atomically_new(
             target_absolute,
             "stratomicon-copy",
             ".tmp",
@@ -607,33 +652,80 @@ impl FileStore {
         )
     }
 
-    /// Atomically writes UTF-8 `.nom` source to `target_absolute` and returns its [`FileStatSignature`].
+    /// Atomically overwrites an existing `.nom` file at `target_absolute` after pre-commit SHA-256
+    /// revision verification against `expected`, returning its updated [`FileStatSignature`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when containment verification or atomic write/rename fails.
-    pub(crate) fn write_nom_atomically(
+    /// Returns [`CoreError::RevisionConflict`] if the file changed or vanished before commit, or
+    /// containment/I/O errors.
+    pub(crate) fn write_nom_atomically_checked(
         &self,
         target_absolute: &Path,
+        target_relative: &str,
         content: &str,
+        expected: &Revision,
     ) -> Result<FileStatSignature, CoreError> {
         self.ensure_within_vault_root(target_absolute)?;
-        write_nom_file_atomically(target_absolute, content)?;
+        write_utf8_atomically_checked(
+            target_absolute,
+            "stratomicon-nom-tmp",
+            ".nom",
+            content,
+            false,
+            CoreError::InvalidRelativeNomPath,
+            |path| verify_expected_file_revision(path, target_relative, expected),
+        )?;
         Ok(FileStatSignature::from_path(target_absolute))
     }
 
-    /// Atomically writes unmodified UTF-8 raw text to `target_absolute` and returns its [`FileStatSignature`].
+    /// Atomically creates a brand-new `.nom` file at `target_absolute` enforcing `MustNotExist`,
+    /// returning its [`FileStatSignature`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when containment verification or atomic write/rename fails.
-    pub(crate) fn write_raw_text_atomically(
+    /// Returns [`CoreError::TargetPathExists`] when the target already exists, or containment/I/O errors.
+    pub(crate) fn write_nom_atomically_new(
         &self,
         target_absolute: &Path,
         content: &str,
     ) -> Result<FileStatSignature, CoreError> {
         self.ensure_within_vault_root(target_absolute)?;
-        write_raw_text_atomically(target_absolute, content)?;
+        write_bytes_atomically_new(
+            target_absolute,
+            "stratomicon-nom-tmp",
+            ".nom",
+            content.as_bytes(),
+            false,
+            CoreError::InvalidRelativeNomPath,
+        )?;
+        Ok(FileStatSignature::from_path(target_absolute))
+    }
+
+    /// Atomically overwrites an existing non-`.nom` raw text file at `target_absolute` after
+    /// pre-commit SHA-256 revision verification against `expected`, returning its [`FileStatSignature`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::RevisionConflict`] if the file changed or vanished before commit, or
+    /// containment/I/O errors.
+    pub(crate) fn write_raw_text_atomically_checked(
+        &self,
+        target_absolute: &Path,
+        target_relative: &str,
+        content: &str,
+        expected: &Revision,
+    ) -> Result<FileStatSignature, CoreError> {
+        self.ensure_within_vault_root(target_absolute)?;
+        write_utf8_atomically_checked(
+            target_absolute,
+            "stratomicon-raw-tmp",
+            "",
+            content,
+            false,
+            CoreError::InvalidRelativeVaultPath,
+            |path| verify_expected_file_revision(path, target_relative, expected),
+        )?;
         Ok(FileStatSignature::from_path(target_absolute))
     }
 

@@ -26,10 +26,21 @@ struct CopyVaultFileBody {
     target_relative_path: String,
 }
 
+/// Request wrapper for `POST /api/files/delete`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteVaultFileBody {
+    #[serde(default)]
+    expected_revision: Option<String>,
+    relative_path: String,
+}
+
 /// Request wrapper for `POST /api/files/move`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MoveVaultFileBody {
+    #[serde(default)]
+    expected_revision: Option<String>,
     new_relative_path: String,
     old_relative_path: String,
 }
@@ -55,6 +66,8 @@ struct PluginCopyVaultFileBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginDeleteVaultFileBody {
+    #[serde(default)]
+    expected_revision: Option<String>,
     plugin_id: String,
     relative_path: String,
 }
@@ -63,6 +76,8 @@ struct PluginDeleteVaultFileBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginMoveVaultFileBody {
+    #[serde(default)]
+    expected_revision: Option<String>,
     new_relative_path: String,
     old_relative_path: String,
     plugin_id: String,
@@ -81,6 +96,7 @@ struct PluginReadFileBody {
 #[serde(rename_all = "camelCase")]
 struct PluginSaveRawTextBody {
     content: String,
+    expected_revision: String,
     plugin_id: String,
     relative_path: String,
 }
@@ -90,6 +106,7 @@ struct PluginSaveRawTextBody {
 #[serde(rename_all = "camelCase")]
 struct SaveRawTextBody {
     content: String,
+    expected_revision: String,
     relative_path: String,
 }
 
@@ -174,10 +191,14 @@ async fn handle_copy_vault_file(
 /// Handles `POST /api/files/delete`.
 async fn handle_delete_vault_file(
     State(state): State<ServerState>,
-    BoundedJson(payload): BoundedJson<RelativePathBody>,
+    BoundedJson(payload): BoundedJson<DeleteVaultFileBody>,
 ) -> Result<Response, ServerError> {
-    let index_stats =
-        run_blocking(move || Ok(state.core().delete_vault_file(&payload.relative_path)?)).await?;
+    let index_stats = run_blocking(move || {
+        Ok(state
+            .core()
+            .delete_vault_file(&payload.relative_path, payload.expected_revision.as_deref())?)
+    })
+    .await?;
     middleware::log_debug("transport", "Handled POST /api/files/delete.");
     Ok(Json(index_stats).into_response())
 }
@@ -222,9 +243,11 @@ async fn handle_move_vault_file(
     BoundedJson(payload): BoundedJson<MoveVaultFileBody>,
 ) -> Result<Response, ServerError> {
     let moved = run_blocking(move || {
-        Ok(state
-            .core()
-            .move_vault_file(&payload.old_relative_path, &payload.new_relative_path)?)
+        Ok(state.core().move_vault_file(
+            &payload.old_relative_path,
+            &payload.new_relative_path,
+            payload.expected_revision.as_deref(),
+        )?)
     })
     .await?;
     middleware::log_debug("transport", "Handled POST /api/files/move.");
@@ -283,9 +306,11 @@ async fn handle_plugin_delete_vault_file(
     BoundedJson(payload): BoundedJson<PluginDeleteVaultFileBody>,
 ) -> Result<Response, ServerError> {
     let index_stats = run_blocking(move || {
-        Ok(state
-            .core()
-            .plugin_delete_vault_file(&payload.plugin_id, &payload.relative_path)?)
+        Ok(state.core().plugin_delete_vault_file(
+            &payload.plugin_id,
+            &payload.relative_path,
+            payload.expected_revision.as_deref(),
+        )?)
     })
     .await?;
     middleware::log_debug("transport", "Handled POST /api/plugins/files/delete.");
@@ -302,6 +327,7 @@ async fn handle_plugin_move_vault_file(
             &payload.plugin_id,
             &payload.old_relative_path,
             &payload.new_relative_path,
+            payload.expected_revision.as_deref(),
         )?)
     })
     .await?;
@@ -334,6 +360,7 @@ async fn handle_plugin_save_raw_text(
             &payload.plugin_id,
             &payload.relative_path,
             &payload.content,
+            &payload.expected_revision,
         )?)
     })
     .await?;
@@ -410,9 +437,11 @@ async fn handle_save_raw_text(
     BoundedJson(payload): BoundedJson<SaveRawTextBody>,
 ) -> Result<Response, ServerError> {
     let saved = run_blocking(move || {
-        Ok(state
-            .core()
-            .save_raw_text_file(&payload.relative_path, &payload.content)?)
+        Ok(state.core().save_raw_text_file(
+            &payload.relative_path,
+            &payload.content,
+            &payload.expected_revision,
+        )?)
     })
     .await?;
     middleware::log_debug("transport", "Handled POST /api/files/save-raw-text.");

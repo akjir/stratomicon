@@ -165,6 +165,8 @@ export function normalizeRawTextFileDetail(payload, transportKind) {
     if (
         typeof record.content !== "string" ||
         typeof record.relativePath !== "string" ||
+        typeof record.revision !== "string" ||
+        record.revision.length === 0 ||
         !Number.isFinite(record.sizeBytes)
     ) {
         throw new TransportError("invalid_response", message, transportKind);
@@ -224,6 +226,8 @@ export function normalizeVaultBinaryFile(payload, transportKind) {
     if (
         typeof record.bytesBase64 !== "string" ||
         typeof record.relativePath !== "string" ||
+        typeof record.revision !== "string" ||
+        record.revision.length === 0 ||
         !Number.isFinite(record.sizeBytes)
     ) {
         throw new TransportError("invalid_response", message, transportKind);
@@ -480,7 +484,12 @@ function normalizeOpenedExternal(record, transportKind) {
  * @returns {OpenedInvalidNomFile}
  */
 function normalizeOpenedInvalidNom(record, transportKind) {
-    if (typeof record.rawNom !== "string" || !Number.isFinite(record.sizeBytes)) {
+    if (
+        typeof record.rawNom !== "string" ||
+        typeof record.revision !== "string" ||
+        record.revision.length === 0 ||
+        !Number.isFinite(record.sizeBytes)
+    ) {
         throw new TransportError(
             "invalid_response",
             "Backend returned an invalid malformed .nom payload.",
@@ -502,6 +511,7 @@ function normalizeOpenedInvalidNom(record, transportKind) {
         kind: "invalid_nom",
         rawNom: record.rawNom,
         relativePath,
+        revision: record.revision,
         sizeBytes: /** @type {number} */ (record.sizeBytes),
         title,
     };
@@ -531,7 +541,12 @@ function normalizeOpenedPluginHandled(record, transportKind) {
  * @returns {OpenedRawTextFile}
  */
 function normalizeOpenedRawText(record, transportKind) {
-    if (typeof record.content !== "string" || !Number.isFinite(record.sizeBytes)) {
+    if (
+        typeof record.content !== "string" ||
+        typeof record.revision !== "string" ||
+        record.revision.length === 0 ||
+        !Number.isFinite(record.sizeBytes)
+    ) {
         throw new TransportError(
             "invalid_response",
             "Backend returned an invalid raw text payload.",
