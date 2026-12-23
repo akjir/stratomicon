@@ -7,9 +7,7 @@
 use std::path::PathBuf;
 
 use stratomicon_library::nom_base::{parse_nom_base_str, serialize_nom_base_with_indent, FileNode};
-use stratomicon_library::{
-    compose_renamed_folder_relative_path, is_valid_folder_name, NomUtcTimestamp,
-};
+use stratomicon_library::{compose_renamed_folder_relative_path, is_valid_folder_name};
 use stratomicon_plugin::{has_nom_extension, ResolvedSyncRules, MAX_RAW_TEXT_FILE_BYTES};
 
 use crate::error::CoreError;
@@ -151,6 +149,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         indent_width: usize,
     ) -> Result<VaultFileEntry, CoreError> {
         let check = RevisionCheck::MustNotExist;
+        let now_utc = self.now_utc();
         let output = self.run_five_stage_pipeline(
             MutationKind::StructuralPathOperation,
             &check,
@@ -187,7 +186,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     if let Ok(mut parsed) = parse_nom_base_str(&raw_source) {
                         let entity_id = index.allocate_unique_entity_id()?;
                         parsed.entity.id.clone_from(&entity_id);
-                        parsed.entity.modified = NomUtcTimestamp::now();
+                        parsed.entity.modified = now_utc;
                         let directive = parsed.entity.directive.clone();
                         let formatted = serialize_nom_base_with_indent(&parsed, indent_width)?;
                         return Ok(PreparedStage::new(

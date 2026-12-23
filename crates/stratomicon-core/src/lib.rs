@@ -30,6 +30,7 @@
 
 mod api;
 mod change_group;
+mod clock;
 mod config;
 mod error;
 mod events;
@@ -44,6 +45,7 @@ mod revision;
 mod runtime;
 mod services;
 mod storage;
+mod sync;
 mod workspace_state;
 
 pub use serde_json::Value as JsonValue;
@@ -94,6 +96,7 @@ pub use crate::change_group::{
     MAX_CHANGE_GROUP_ORIGIN_BYTES, MAX_CHANGE_GROUP_TITLE_BYTES, MAX_ENTRIES_PER_CHANGE_GROUP,
     MAX_RETAINED_CHANGE_GROUPS,
 };
+pub use crate::clock::{SimulatedClock, SyncClock, SystemClock};
 pub use crate::config::{
     config_value_to_json, json_to_config_value, ConfigDocument, ConfigScope, ConfigSnapshot,
     ConfigValue, CONFIG_FILE_NAME, DEFAULT_EDITOR_TAB_WIDTH, DEFAULT_SERVER_BIND_ADDRESS,
@@ -161,6 +164,16 @@ pub use crate::storage::index::{
 pub use crate::storage::vault::{
     BuiltIndexRebuild, PreparedIndexRebuild, VaultEntry, VaultMutationResult,
     VaultRegistrySnapshot, VaultSnapshot, MAX_KNOWN_VAULTS, MAX_VAULT_NAME_BYTES,
+};
+pub use crate::sync::{
+    classify_nom_divergence, validate_remote_path, ConvergenceViolation, DeviceBaselineStore,
+    DeviceConfig, IntegrityViolation, PutCondition, ReadFailureMode, RemoteError, RemoteEtag,
+    RemoteObject, RemoteObjectMeta, RemoteOperationKind, RemoteOperationRecord, RemoteSnapshot,
+    SimulatedDevice, SimulatedDeviceRemote, SimulatedRemote, SimulatorError, Step18HandoffContract,
+    SyncBaselineEntry, SyncConflictKind, SyncCycleSummary, SyncRemote, SyncSimulator,
+    VaultConvergenceReport, VaultIntegrityReport, WriteFailureMode, MAX_REMOTE_OBJECTS,
+    MAX_REMOTE_OBJECT_BYTES, MAX_REMOTE_PATH_BYTES, MILESTONE_FUTURE_VAULT_SYNC_SPEC,
+    MILESTONE_STEP_18_MERGE_ENGINE,
 };
 pub use crate::workspace_state::{
     WorkspaceStateBatchUpdate, WorkspaceStateEntry, WorkspaceStatePayload, WorkspaceStateSnapshot,

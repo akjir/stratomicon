@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Transport-agnostic remote storage contract ([`SyncRemote`]) with atomic Compare-And-Swap
+//! (`If-None-Match` / `If-Match`) semantics shared by the local sync simulator and future `WebDAV`
+//! transport adapters.
+
+use std::error::Error;
+use std::fmt::{Display, Formatter, Result as FmtResult};
+
+use stratomicon_library::{
+    has_unsafe_relative_path_pattern, is_forbidden_control_or_bidi, is_valid_relative_path_segment,
+    NomUtcTimestamp,
+};
+
+/// Maximum permitted byte size for one remote object payload (`16 MiB`).
+pub const MAX_REMOTE_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum permitted total objects stored in a remote vault listing (`250_000`).
+pub const MAX_REMOTE_OBJECTS: usize = 250_000;
+
+/// Maximum permitted UTF-8 byte length for a normalized relative remote object path.
+pub const MAX_REMOTE_PATH_BYTES: usize = 1_024;
+
+/// Single allowed hidden path under `.stratomicon/` (`vault_shared` config per `STRAT-CONFIG-015`).
+const SHARED_VAULT_CONFIG_REMOTE_PATH: &str = ".stratomicon/config.nom";
+
+/// Transport-independent Compare-And-Swap precondition for [`SyncRemote::put_object`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PutCondition {
+    /// Succeeds only when the remote object exists and its current strong `ETag` equals this value.
+    IfMatch(RemoteEtag),
+    /// Succeeds only when no object currently exists at the target remote path.
+    IfNoneMatch,
+}
+
+/// Typed transport-independent error returned by [`SyncRemote`] implementations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RemoteError {
+    /// Downloaded or stored remote payload failed integrity verification.
+    CorruptData {
+        /// Vault-relative remote path of the affected object.
+        path: String,
+        /// Sanitized explanation of the integrity defect.
+        reason: String,
+    },
+    /// Write operation was interrupted mid-transfer before committing cleanly.
+    InterruptedWrite {
+        /// Number of bytes transferred before interruption.
+        bytes_written: usize,
+        /// Vault-relative remote path targeted by the interrupted write.
+        path: String,
+    },
+    /// Caller supplied a malformed, absolute, or traversal-bearing remote path.
+    InvalidPath {
+        /// Sanitized validation reason.
+        reason: String,
+    },
+    /// Underlying local or remote storage I/O failed.
+    Io {
+        /// Sanitized error summary.
+        message: String,
+    },
+    /// Operation exceeded an enforced object-count or payload-size ceiling.
+    LimitExceeded {
+        /// Enforced maximum limit value.
+        limit: usize,
+        /// Vault-relative remote path triggering the bound.
+        path: String,
+    },
+    /// Requested object does not exist on the remote target.
+    NotFound {
+        /// Missing vault-relative remote path.
+        path: String,
+    },
+    /// Device is currently offline or disconnected from the remote target.
+    Offline {
+        /// Optional device identifier that attempted the request while offline.
+        device_id: Option<String>,
+    },
+    /// Compare-And-Swap precondition (`If-Match` or `If-None-Match`) failed (`HTTP 412`).
+    PreconditionFailed {
+        /// Observed remote `ETag` at the time of check (`None` when absent on remote).
+        actual: Option<RemoteEtag>,
+        /// Caller's expected `ETag` (`None` for `If-None-Match` create collisions).
+        expected: Option<RemoteEtag>,
+        /// Vault-relative remote path whose CAS precondition failed.
+        path: String,
+    },
+    /// Remote endpoint is temporarily unreachable or unavailable.
+    Unavailable {
+        /// Sanitized explanation of the transient outage.
+        message: String,
+    },
+}
+
+impl Display for RemoteError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::CorruptData { path, reason } => {
+                write!(formatter, "remote object '{path}' is corrupt: {reason}")
+            }
+            Self::InterruptedWrite {
+                bytes_written,
+                path,
+            } => write!(
+                formatter,
+                "remote write to '{path}' was interrupted after {bytes_written} bytes"
+            ),
+            Self::InvalidPath { reason } => write!(formatter, "invalid remote path: {reason}"),
+            Self::Io { message } => write!(formatter, "remote I/O error: {message}"),
+            Self::LimitExceeded { limit, path } => {
+                write!(formatter, "remote object '{path}' exceeds limit of {limit}")
+            }
+            Self::NotFound { path } => write!(formatter, "remote object '{path}' was not found"),
+            Self::Offline {
+                device_id: Some(device_id),
+            } => write!(formatter, "device '{device_id}' is offline"),
+            Self::Offline { device_id: None } => formatter.write_str("remote device is offline"),
+            Self::PreconditionFailed { path, .. } => {
+                write!(formatter, "remote CAS precondition failed for '{path}'")
+            }
+            Self::Unavailable { message } => write!(formatter, "remote unavailable: {message}"),
+        }
+    }
+}
+
+impl Error for RemoteError {}
+
+/// Opaque strong entity tag (`ETag`) identifying one immutable remote object revision.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RemoteEtag(String);
+
+impl RemoteEtag {
+    /// Creates a strong [`RemoteEtag`] from a non-empty trimmed validator token.
+    #[must_use]
+    pub fn new(raw: impl Into<String>) -> Option<Self> {
+        let value = raw.into();
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || trimmed.len() != value.len()
+            || trimmed.chars().any(is_forbidden_control_or_bidi)
+        {
+            return None;
+        }
+        Some(Self(value))
+    }
+
+    /// Borrows the canonical string representation of this strong `ETag`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Wraps a crate-internal pre-formatted ASCII validator string without runtime fallbacks.
+    #[must_use]
+    pub(crate) const fn from_trusted_ascii(raw: String) -> Self {
+        Self(raw)
+    }
+}
+
+impl Display for RemoteEtag {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter.write_str(self.0.as_str())
+    }
+}
+
+/// Downloaded remote object combining metadata and exact raw payload bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemoteObject {
+    /// Exact raw bytes fetched from the remote store.
+    pub bytes: Vec<u8>,
+    /// Metadata describing the fetched object revision.
+    pub meta: RemoteObjectMeta,
+}
+
+/// Listing metadata describing one object currently present on a [`SyncRemote`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemoteObjectMeta {
+    /// Strong content- and version-dependent `ETag` for CAS updates and deletes.
+    pub etag: RemoteEtag,
+    /// Optional server-observed UTC modification instant (`NOM-TYPE-001`).
+    pub modified_utc: Option<NomUtcTimestamp>,
+    /// Normalized vault-relative forward-slash path of the remote object.
+    pub path: String,
+    /// Exact byte length of the stored remote payload.
+    pub size_bytes: u64,
+}
+
+/// Transport-agnostic remote vault object store with atomic Compare-And-Swap semantics.
+///
+/// Implemented in-process by [`crate::SimulatedRemote`] / [`crate::SimulatedDeviceRemote`] for
+/// deterministic testing, and designed for direct implementation by a future `WebDAV` adapter
+/// mapping `If-None-Match: *`, `If-Match: <etag>`, and HTTP `412 Precondition Failed` onto
+/// [`PutCondition`] and [`RemoteError::PreconditionFailed`].
+pub trait SyncRemote: Send + Sync {
+    /// Lists all objects currently present on the remote store in deterministic ascending path order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError`] if the device is offline or the remote listing fails.
+    fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError>;
+
+    /// Fetches the raw bytes and strong `ETag` for `path`, returning `Ok(None)` if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError`] if `path` is unsafe, the device is offline, or reading fails.
+    fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError>;
+
+    /// Writes `bytes` to `path` atomically if and only if `condition` holds on the remote store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError::PreconditionFailed`] when `IfNoneMatch` collides with an existing
+    /// object or `IfMatch` does not match the live remote `ETag`, or another [`RemoteError`] on
+    /// path, limit, offline, or injected transfer failure.
+    fn put_object(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        condition: PutCondition,
+    ) -> Result<RemoteEtag, RemoteError>;
+
+    /// Deletes `path` atomically if and only if its current strong `ETag` matches `expected_etag`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError::PreconditionFailed`] when the remote `ETag` differs or the object is
+    /// absent, or another [`RemoteError`] on path, offline, or I/O failure.
+    fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError>;
+}
+
+/// Validates and normalizes a vault-relative remote object path, rejecting traversal, NUL,
+/// backslashes, control/BiDi characters, empty segments, and local-only hidden files (allowing
+/// only `.stratomicon/config.nom` among hidden paths).
+///
+/// # Errors
+///
+/// Returns [`RemoteError::InvalidPath`] when `raw_path` violates safe relative path rules.
+pub fn validate_remote_path(raw_path: &str) -> Result<String, RemoteError> {
+    if raw_path == SHARED_VAULT_CONFIG_REMOTE_PATH {
+        return Ok(raw_path.to_owned());
+    }
+    if raw_path.is_empty() {
+        return Err(RemoteError::InvalidPath {
+            reason: "path must not be empty".to_owned(),
+        });
+    }
+    if raw_path.len() > MAX_REMOTE_PATH_BYTES {
+        return Err(RemoteError::InvalidPath {
+            reason: format!("path exceeds {MAX_REMOTE_PATH_BYTES} bytes"),
+        });
+    }
+    if has_unsafe_relative_path_pattern(raw_path) {
+        return Err(RemoteError::InvalidPath {
+            reason: "path contains unsafe separators, leading/trailing slashes, hidden segments, or control characters"
+                .to_owned(),
+        });
+    }
+    for segment in raw_path.split('/') {
+        if segment == "." || segment == ".." || !is_valid_relative_path_segment(segment) {
+            return Err(RemoteError::InvalidPath {
+                reason: "path contains an invalid or traversal segment".to_owned(),
+            });
+        }
+    }
+    Ok(raw_path.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_remote_path_accepts_safe_paths_and_rejects_traversal_and_control_chars() {
+        assert_eq!(
+            validate_remote_path("Notes/Project Plan.nom").expect("valid vault nom path"),
+            "Notes/Project Plan.nom"
+        );
+        assert_eq!(
+            validate_remote_path(".stratomicon/config.nom").expect("shared config path"),
+            ".stratomicon/config.nom"
+        );
+
+        for unsafe_path in [
+            "",
+            "/leading.nom",
+            "trailing/",
+            "../escape.nom",
+            "a/../b.nom",
+            "./dot.nom",
+            "win\\sep.nom",
+            "bad\0null.nom",
+            "bad\nline.nom",
+            "double//slash.nom",
+            ".stratomicon/index.sqlite3",
+            ".stratomicon/history/manifest.json",
+            ".git/config",
+        ] {
+            assert!(
+                matches!(
+                    validate_remote_path(unsafe_path),
+                    Err(RemoteError::InvalidPath { .. })
+                ),
+                "expected InvalidPath for `{unsafe_path}`"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_etag_rejects_empty_whitespace_padded_and_control_characters() {
+        assert!(RemoteEtag::new("").is_none());
+        assert!(RemoteEtag::new("   ").is_none());
+        assert!(RemoteEtag::new(" tag").is_none());
+        assert!(RemoteEtag::new("tag\n").is_none());
+        let valid = RemoteEtag::new("sha256:abc:v1").expect("valid etag");
+        assert_eq!(valid.as_str(), "sha256:abc:v1");
+        assert_eq!(valid.to_string(), "sha256:abc:v1");
+    }
+}

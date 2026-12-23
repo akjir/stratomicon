@@ -328,23 +328,10 @@ impl HistoryStore {
         })
     }
 
-    /// Captures one pre-write snapshot using the current UTC clock and enforces `policy` retention.
+    /// Captures one pre-write snapshot at explicit UTC instant `now` and enforces `policy` retention.
     ///
     /// Returns `Ok(None)` when disabled, excluded by `policy.excluded_paths`, or larger than
     /// `policy.max_total_bytes` / `MAX_HISTORY_SNAPSHOT_BYTES`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when writing the blob or manifest fails.
-    pub(crate) fn record_snapshot(
-        &mut self,
-        input: HistoryCaptureInput,
-        policy: &HistoryRetentionPolicy,
-    ) -> Result<Option<HistoryEntryMeta>, CoreError> {
-        self.record_snapshot_at(input, policy, NomUtcTimestamp::now())
-    }
-
-    /// Deterministic clock-injected variant of [`Self::record_snapshot`] used by both runtime and tests.
     ///
     /// # Errors
     ///

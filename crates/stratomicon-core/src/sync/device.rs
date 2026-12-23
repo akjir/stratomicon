@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Isolated simulated vault device ([`SimulatedDevice`]), configuration ([`DeviceConfig`]), and
+//! typed [`SimulatorError`] executing all local mutations through real [`CoreApi`] / OCC pipelines.
+
+use std::error::Error;
+use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::io::Error as IoError;
+use std::path::{Path, PathBuf};
+
+use stratomicon_library::nom_base::FileNode;
+use stratomicon_plugin::PluginDescriptor;
+
+use crate::api::CoreApi;
+use crate::clock::SimulatedClock;
+use crate::config::{ConfigScope, ConfigValue};
+use crate::error::CoreError;
+use crate::events::{ExternalFileReconcileOutcome, MutationSource};
+use crate::fs_util::write_bytes_atomically;
+use crate::nom::{
+    AppendBlockRequest, ArgumentToken, BlockMoveTarget, BlockUpdatePatch, CreateEntityRequest,
+    DeleteBlockRequest, EntityDetail, EntityMutationResult, EntitySummary, IndexStats,
+    MoveBlockRequest, NewBlockInput, SetEntityFieldRequest, UpdateBlockRequest,
+};
+use crate::storage::index::EntityFilter;
+use crate::sync::contract::DeviceBaselineStore;
+use crate::sync::remote::{validate_remote_path, RemoteError};
+use crate::sync::simulated_remote::SimulatedDeviceRemote;
+
+/// Configuration for registering one simulated device inside [`crate::SyncSimulator`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceConfig {
+    /// Signed clock skew in seconds relative to the simulator master UTC clock.
+    pub clock_skew_seconds: i64,
+    /// Optional directory containing bundled Core plugins to load for this device.
+    pub core_plugins_dir: Option<PathBuf>,
+    /// Unique identifier for this simulated device (for example `"vault-a"`).
+    pub device_id: String,
+    /// Optional Core plugin IDs to exclude when loading `core_plugins_dir` (for plugin version tests).
+    pub excluded_core_plugins: Vec<String>,
+    /// Optional initial `sync.tombstone_retention_days` (`1..=3650`) configured on this device.
+    pub tombstone_retention_days: Option<i64>,
+}
+
+impl DeviceConfig {
+    /// Creates a minimal device configuration with zero clock skew and default plugins/retention.
+    #[must_use]
+    pub fn new(device_id: impl Into<String>) -> Self {
+        Self {
+            clock_skew_seconds: 0,
+            core_plugins_dir: None,
+            device_id: device_id.into(),
+            excluded_core_plugins: Vec::new(),
+            tombstone_retention_days: None,
+        }
+    }
+
+    /// Configures signed clock skew in seconds relative to the simulator master UTC clock.
+    #[must_use]
+    pub const fn with_clock_skew(mut self, skew_seconds: i64) -> Self {
+        self.clock_skew_seconds = skew_seconds;
+        self
+    }
+
+    /// Configures a Core plugins directory loaded into this device's [`CoreApi`].
+    #[must_use]
+    pub fn with_core_plugins_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.core_plugins_dir = Some(directory.into());
+        self
+    }
+
+    /// Excludes the listed Core plugin identifiers when loading `core_plugins_dir`.
+    #[must_use]
+    pub fn with_excluded_core_plugins(
+        mut self,
+        excluded_ids: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.excluded_core_plugins = excluded_ids.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Configures an explicit `sync.tombstone_retention_days` value on this device.
+    #[must_use]
+    pub const fn with_tombstone_retention_days(mut self, retention_days: i64) -> Self {
+        self.tombstone_retention_days = Some(retention_days);
+        self
+    }
+}
+
+/// Typed error returned by [`crate::SyncSimulator`] and [`SimulatedDevice`] operations.
+#[derive(Debug)]
+pub enum SimulatorError {
+    /// Underlying [`CoreApi`] operation failed.
+    Core(CoreError),
+    /// Caller attempted to register a device ID that already exists in the simulator.
+    DeviceAlreadyExists(String),
+    /// Requested device identifier is not registered in the simulator.
+    DeviceNotFound(String),
+    /// Filesystem setup or staging I/O failed.
+    Io(IoError),
+    /// Remote [`crate::SyncRemote`] transport operation failed (offline, CAS, injected fault, etc.).
+    Remote(RemoteError),
+}
+
+impl Display for SimulatorError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::Core(error) => write!(formatter, "core error: {error}"),
+            Self::DeviceAlreadyExists(device_id) => {
+                write!(formatter, "simulated device '{device_id}' already exists")
+            }
+            Self::DeviceNotFound(device_id) => {
+                write!(formatter, "simulated device '{device_id}' was not found")
+            }
+            Self::Io(error) => write!(formatter, "simulator I/O error: {error}"),
+            Self::Remote(error) => write!(formatter, "remote error: {error}"),
+        }
+    }
+}
+
+impl Error for SimulatorError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Core(error) => Some(error),
+            Self::Io(error) => Some(error),
+            Self::Remote(error) => Some(error),
+            Self::DeviceAlreadyExists(_) | Self::DeviceNotFound(_) => None,
+        }
+    }
+}
+
+impl From<CoreError> for SimulatorError {
+    fn from(error: CoreError) -> Self {
+        Self::Core(error)
+    }
+}
+
+impl From<IoError> for SimulatorError {
+    fn from(error: IoError) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<RemoteError> for SimulatorError {
+    fn from(error: RemoteError) -> Self {
+        Self::Remote(error)
+    }
+}
+
+/// One isolated simulated vault device backed by a real [`CoreApi`], an injectable
+/// [`SimulatedClock`], a local [`DeviceBaselineStore`], and a [`SimulatedDeviceRemote`].
+pub struct SimulatedDevice {
+    baseline: DeviceBaselineStore,
+    clock: SimulatedClock,
+    core: CoreApi,
+    device_id: String,
+    remote_client: SimulatedDeviceRemote,
+    vault_dir: PathBuf,
+}
+
+impl SimulatedDevice {
+    /// Constructs a new initialized [`SimulatedDevice`] owned by [`crate::SyncSimulator`].
+    #[must_use]
+    pub(crate) fn new(
+        device_id: String,
+        clock: SimulatedClock,
+        core: CoreApi,
+        remote_client: SimulatedDeviceRemote,
+        vault_dir: PathBuf,
+    ) -> Self {
+        Self {
+            baseline: DeviceBaselineStore::new(),
+            clock,
+            core,
+            device_id,
+            remote_client,
+            vault_dir,
+        }
+    }
+
+    /// Appends a new Top-Level Block to `entity_id` through [`CoreApi::append_block`] with live OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if loading or mutating the entity fails.
+    pub fn append_block(
+        &mut self,
+        entity_id: &str,
+        block: NewBlockInput,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let revision = self.core.get_entity(entity_id)?.revision;
+        self.core.append_block(&AppendBlockRequest {
+            block,
+            change_group_id: None,
+            dry_run: false,
+            entity_id: entity_id.to_owned(),
+            expected_revision: revision,
+        })
+    }
+
+    /// Borrows this device's local synchronization baseline store.
+    #[must_use]
+    pub const fn baseline(&self) -> &DeviceBaselineStore {
+        &self.baseline
+    }
+
+    /// Mutably borrows this device's local synchronization baseline store for sync cycle updates.
+    #[must_use]
+    pub(crate) fn baseline_mut(&mut self) -> &mut DeviceBaselineStore {
+        &mut self.baseline
+    }
+
+    /// Borrows this device's controllable [`SimulatedClock`].
+    #[must_use]
+    pub const fn clock(&self) -> &SimulatedClock {
+        &self.clock
+    }
+
+    /// Borrows this device's underlying [`CoreApi`] instance.
+    #[must_use]
+    pub const fn core(&self) -> &CoreApi {
+        &self.core
+    }
+
+    /// Mutably borrows this device's underlying [`CoreApi`] instance.
+    #[must_use]
+    pub fn core_mut(&mut self) -> &mut CoreApi {
+        &mut self.core
+    }
+
+    /// Creates a new `.nom` entity through [`CoreApi::create_entity`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation or persistence fails.
+    pub fn create_entity(
+        &mut self,
+        request: &CreateEntityRequest,
+    ) -> Result<EntityDetail, CoreError> {
+        self.core.create_entity(request)
+    }
+
+    /// Deletes one Top-Level Block from `entity_id` through [`CoreApi::delete_block`] with live OCC,
+    /// recording its `NOM Sync 1.0.0` `deleted` tombstone using this device's [`SimulatedClock`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the entity or block is missing or validation fails.
+    pub fn delete_block(
+        &mut self,
+        entity_id: &str,
+        block_id: &str,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let revision = self.core.get_entity(entity_id)?.revision;
+        self.core.delete_block(&DeleteBlockRequest {
+            block_id: block_id.to_owned(),
+            change_group_id: None,
+            dry_run: false,
+            entity_id: entity_id.to_owned(),
+            expected_revision: revision,
+        })
+    }
+
+    /// Deletes an indexed `.nom` entity through [`CoreApi::delete_entity`] with live OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the entity is missing or deletion fails.
+    pub fn delete_entity(&mut self, entity_id: &str) -> Result<IndexStats, CoreError> {
+        let revision = self.core.get_entity(entity_id)?.revision;
+        self.core.delete_entity(entity_id, Some(revision.as_str()))
+    }
+
+    /// Returns this simulated device's stable identifier.
+    #[must_use]
+    pub fn device_id(&self) -> &str {
+        self.device_id.as_str()
+    }
+
+    /// Loads an indexed `.nom` entity through [`CoreApi::get_entity`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the entity cannot be loaded.
+    pub fn get_entity(&self, entity_id: &str) -> Result<EntityDetail, CoreError> {
+        self.core.get_entity(entity_id)
+    }
+
+    /// Lists all indexed `.nom` entities in this device's vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the index query fails.
+    pub fn list_entities(&self) -> Result<Vec<EntitySummary>, CoreError> {
+        self.core.list_entities(&EntityFilter::default())
+    }
+
+    /// Moves one Top-Level Block inside `entity_id` through [`CoreApi::move_block`] with live OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when moving the block fails.
+    pub fn move_block(
+        &mut self,
+        entity_id: &str,
+        block_id: &str,
+        target: BlockMoveTarget,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let revision = self.core.get_entity(entity_id)?.revision;
+        self.core.move_block(&MoveBlockRequest {
+            block_id: block_id.to_owned(),
+            change_group_id: None,
+            dry_run: false,
+            entity_id: entity_id.to_owned(),
+            expected_revision: revision,
+            target,
+        })
+    }
+
+    /// Moves or renames an indexed `.nom` entity through [`CoreApi::move_entity`] with live OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when moving or re-indexing fails.
+    pub fn move_entity(
+        &mut self,
+        entity_id: &str,
+        new_relative_path: &str,
+    ) -> Result<EntityDetail, CoreError> {
+        let revision = self.core.get_entity(entity_id)?.revision;
+        self.core
+            .move_entity(entity_id, new_relative_path, Some(revision.as_str()))
+    }
+
+    /// Reads exact raw bytes for `relative_path` through [`CoreApi::resolve_vault_file_handle`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the file is missing, unsafe, or unreadable.
+    pub fn read_vault_file_bytes(&self, relative_path: &str) -> Result<Vec<u8>, CoreError> {
+        self.core
+            .resolve_vault_file_handle(relative_path)?
+            .read_bounded_bytes()
+    }
+
+    /// Borrows this device's [`SimulatedDeviceRemote`] client handle.
+    #[must_use]
+    pub(crate) const fn remote_client(&self) -> &SimulatedDeviceRemote {
+        &self.remote_client
+    }
+
+    /// Saves a full structured [`FileNode`] through [`CoreApi::save_entity`] with live OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when OCC, `NOM Sync 1.0.0`, or Layer 2 validation fails.
+    pub fn save_entity(&mut self, file: &FileNode) -> Result<EntityDetail, CoreError> {
+        let revision = self.core.get_entity(&file.entity.id)?.revision;
+        self.core.save_entity(file, revision.as_str())
+    }
+
+    /// Sets or updates a direct entity field through [`CoreApi::set_entity_field`] with live OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation or persistence fails.
+    pub fn set_entity_field(
+        &mut self,
+        entity_id: &str,
+        field: impl Into<String>,
+        value: Vec<ArgumentToken>,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let revision = self.core.get_entity(entity_id)?.revision;
+        self.core.set_entity_field(&SetEntityFieldRequest {
+            change_group_id: None,
+            dry_run: false,
+            entity_id: entity_id.to_owned(),
+            expected_revision: revision,
+            field: field.into(),
+            value,
+        })
+    }
+
+    /// Enables or disables a registered optional plugin on this device to simulate plugin-set drift.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if the plugin is missing, mandatory, or config persistence fails.
+    pub fn set_plugin_enabled(
+        &mut self,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<PluginDescriptor, CoreError> {
+        self.core.set_plugin_enabled(plugin_id, enabled)
+    }
+
+    /// Persists `sync.tombstone_retention_days` (`1..=3650`) into this device's `config.nom`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `retention_days` is out of bounds or config persistence fails.
+    pub fn set_tombstone_retention_days(&mut self, retention_days: i64) -> Result<(), CoreError> {
+        let _ = self.core.set_config_option(
+            ConfigScope::Module("sync".to_owned()),
+            "tombstone_retention_days",
+            ConfigValue::Integer(retention_days),
+        )?;
+        Ok(())
+    }
+
+    /// Returns this device's active `sync.tombstone_retention_days` setting.
+    #[must_use]
+    pub fn tombstone_retention_days(&self) -> i64 {
+        self.core.config_document().tombstone_retention_days()
+    }
+
+    /// Patches one existing Top-Level Block through [`CoreApi::update_block`] with live OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation, OCC, or persistence fails.
+    pub fn update_block(
+        &mut self,
+        entity_id: &str,
+        block_id: &str,
+        changes: BlockUpdatePatch,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let revision = self.core.get_entity(entity_id)?.revision;
+        self.core.update_block(&UpdateBlockRequest {
+            block_id: block_id.to_owned(),
+            change_group_id: None,
+            changes,
+            dry_run: false,
+            entity_id: entity_id.to_owned(),
+            expected_revision: revision,
+        })
+    }
+
+    /// Returns the root filesystem path of this simulated device's vault.
+    #[must_use]
+    pub fn vault_dir(&self) -> &Path {
+        self.vault_dir.as_path()
+    }
+
+    /// Atomically writes `bytes` to `relative_path` inside this device's vault and reconciles it
+    /// through [`CoreApi::reconcile_external_file_change`] tagged with [`MutationSource::Sync`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimulatorError`] if `relative_path` is unsafe, writing fails, or reconciliation fails.
+    pub fn write_raw_vault_file_and_reconcile(
+        &mut self,
+        relative_path: &str,
+        bytes: &[u8],
+    ) -> Result<ExternalFileReconcileOutcome, SimulatorError> {
+        let normalized = validate_remote_path(relative_path)?;
+        let target_path = join_validated_vault_path(&self.vault_dir, &normalized);
+        write_bytes_atomically(
+            &target_path,
+            ".stratomicon-sync-",
+            ".tmp",
+            bytes,
+            true,
+            CoreError::InvalidRelativeVaultPath,
+        )?;
+        Ok(self
+            .core
+            .reconcile_external_file_change(&normalized, MutationSource::Sync)?)
+    }
+}
+
+/// Joins a validated forward-slash vault-relative path onto `vault_dir` portably across OSes.
+fn join_validated_vault_path(vault_dir: &Path, normalized_relative_path: &str) -> PathBuf {
+    let mut joined = vault_dir.to_path_buf();
+    for segment in normalized_relative_path.split('/') {
+        joined.push(segment);
+    }
+    joined
+}

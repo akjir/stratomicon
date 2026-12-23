@@ -218,6 +218,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         retention_days: i64,
     ) -> Result<EntityDetail, CoreError> {
         let check = RevisionCheck::MustNotExist;
+        let now = self.now_utc();
         self.run_five_stage_pipeline(
             MutationKind::StructuredNom,
             &check,
@@ -235,7 +236,6 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 };
 
                 let entity_id = index.allocate_unique_entity_id()?;
-                let now = NomUtcTimestamp::now();
                 let candidate = FileNode {
                     deleted: Vec::new(),
                     entity: EntityNode {
@@ -687,6 +687,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         let change_group_owned = options.change_group_id.map(str::to_owned);
         let source_label = self.origin().event_source().as_str();
         let history_policy = self.history_policy().clone();
+        let now_utc = self.now_utc();
         if options.dry_run {
             return self.run_dry_run_stages_one_and_two(
                 MutationKind::StructuredNom,
@@ -696,10 +697,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         files,
                         index,
                         rulesets,
-                        file,
-                        expected_revision,
-                        options,
-                        None,
+                        &SaveEntityPrepareRequest {
+                            expected_revision,
+                            file,
+                            history_policy: None,
+                            now_utc,
+                            options,
+                        },
                     )
                 },
                 |index, _rulesets, prepared| match prepared {
@@ -745,10 +749,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     files,
                     index,
                     rulesets,
-                    file,
-                    expected_revision,
-                    options,
-                    Some(&history_policy),
+                    &SaveEntityPrepareRequest {
+                        expected_revision,
+                        file,
+                        history_policy: Some(&history_policy),
+                        now_utc,
+                        options,
+                    },
                 )
             },
             |files, prepared| match prepared {
@@ -1353,16 +1360,26 @@ fn finish_committed_entity_detail(
     }
 }
 
+/// Borrowed target and policy inputs for [`prepare_save_entity`].
+struct SaveEntityPrepareRequest<'a> {
+    expected_revision: &'a Revision,
+    file: &'a FileNode,
+    history_policy: Option<&'a HistoryRetentionPolicy>,
+    now_utc: NomUtcTimestamp,
+    options: PatchExecutionOptions<'a>,
+}
+
 /// Runs read-only Stage 1 preparation and validation for `save_entity`.
 fn prepare_save_entity(
     files: &FileStore,
     index: &IndexService,
     rulesets: &stratomicon_ruleset::CompiledRegistry,
-    file: &FileNode,
-    expected_revision: &Revision,
-    options: PatchExecutionOptions<'_>,
-    history_policy: Option<&HistoryRetentionPolicy>,
+    request: &SaveEntityPrepareRequest<'_>,
 ) -> Result<PreparedStage<PreparedSaveEntity>, CoreError> {
+    let expected_revision = request.expected_revision;
+    let file = request.file;
+    let history_policy = request.history_policy;
+    let options = request.options;
     let relative_path = index.require_relative_path(&file.entity.id)?;
     let target_path = relative_path.as_str().to_owned();
     let absolute_path = match files.resolve_contained_nom_file(&relative_path) {
@@ -1408,7 +1425,7 @@ fn prepare_save_entity(
     let reconciled = reconcile_local_save(
         Some(&existing_file),
         file.clone(),
-        NomUtcTimestamp::now(),
+        request.now_utc,
         options.retention_days,
     )?;
     let output_source = serialize_nom_base_with_indent(&reconciled, options.indent_width)?;

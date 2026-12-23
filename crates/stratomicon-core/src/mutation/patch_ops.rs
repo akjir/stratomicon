@@ -48,6 +48,7 @@ struct PatchPrepareRequest<'a> {
     entity_id: &'a str,
     expected_revision: &'a Revision,
     history_policy: Option<&'a HistoryRetentionPolicy>,
+    now_utc: NomUtcTimestamp,
     options: PatchExecutionOptions<'a>,
     patch: &'a EntityPatchKind,
 }
@@ -120,6 +121,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         let change_group_owned = options.change_group_id.map(str::to_owned);
         let source_label = self.origin().event_source().as_str();
         let history_policy = self.history_policy().clone();
+        let now_utc = self.now_utc();
         let check = RevisionCheck::Exact(expected_revision.clone());
 
         if options.dry_run {
@@ -135,6 +137,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             entity_id,
                             expected_revision,
                             history_policy: None,
+                            now_utc,
                             options,
                             patch,
                         },
@@ -168,6 +171,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         entity_id,
                         expected_revision,
                         history_policy: Some(&history_policy),
+                        now_utc,
                         options,
                         patch,
                     },
@@ -352,7 +356,7 @@ fn prepare_entity_patch(
     let reconciled = reconcile_local_save(
         Some(&existing_file),
         applied.candidate,
-        NomUtcTimestamp::now(),
+        request.now_utc,
         options.retention_days,
     )?;
     let output_source = serialize_nom_base_with_indent(&reconciled, options.indent_width)?;

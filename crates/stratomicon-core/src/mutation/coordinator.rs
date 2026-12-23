@@ -20,6 +20,7 @@
 //! 5. **Event & Log Publication (`EventBus` / `LogStore`)** (always runs after Stage 3 commits,
 //!    emitting both the regular domain event and `CoreEvent::IndexHealthChanged` when health changes).
 
+use stratomicon_library::NomUtcTimestamp;
 use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
@@ -52,6 +53,7 @@ pub(crate) struct MutationCoordinator<
     index: &'a mut IndexService,
     index_observer: H,
     logger: &'a mut LogStore,
+    now_utc: NomUtcTimestamp,
     origin: MutationOrigin,
     revision_guard: R,
     rulesets: &'a CompiledRegistry,
@@ -79,6 +81,7 @@ impl<'a> MutationCoordinator<'a, OptimisticRevisionGuard, VaultIndexHealthObserv
             index,
             index_observer: VaultIndexHealthObserver,
             logger,
+            now_utc: NomUtcTimestamp::now(),
             origin,
             revision_guard: OptimisticRevisionGuard,
             rulesets,
@@ -90,6 +93,13 @@ impl<'a> MutationCoordinator<'a, OptimisticRevisionGuard, VaultIndexHealthObserv
     #[must_use]
     pub(crate) fn with_history_policy(mut self, policy: HistoryRetentionPolicy) -> Self {
         self.history_policy = policy;
+        self
+    }
+
+    /// Sets the explicit UTC timestamp used for `NOM Sync 1.0.0` mutation stamps and history.
+    #[must_use]
+    pub(crate) const fn with_now_utc(mut self, now_utc: NomUtcTimestamp) -> Self {
+        self.now_utc = now_utc;
         self
     }
 
@@ -109,6 +119,7 @@ impl<'a> MutationCoordinator<'a, OptimisticRevisionGuard, VaultIndexHealthObserv
             index: self.index,
             index_observer,
             logger: self.logger,
+            now_utc: self.now_utc,
             origin: self.origin,
             revision_guard,
             rulesets: self.rulesets,
@@ -134,6 +145,12 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
     #[must_use]
     pub(super) const fn index(&self) -> &IndexService {
         self.index
+    }
+
+    /// Returns the UTC timestamp injected into this coordinator for `NOM Sync 1.0.0` mutations.
+    #[must_use]
+    pub(super) const fn now_utc(&self) -> NomUtcTimestamp {
+        self.now_utc
     }
 
     /// Returns the classified [`MutationOrigin`] tagging this coordinator instance.
@@ -274,10 +291,11 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     previous_revision: capture.previous_revision,
                     resulting_revision: persisted.resulting_revision,
                 };
-                match self
-                    .history
-                    .record_snapshot(capture_input, &self.history_policy)
-                {
+                match self.history.record_snapshot_at(
+                    capture_input,
+                    &self.history_policy,
+                    self.now_utc,
+                ) {
                     Ok(Some(meta)) => (Some(meta.entry_id), None),
                     Ok(None) => (None, None),
                     Err(error) => (None, Some(error)),

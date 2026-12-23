@@ -20,6 +20,11 @@ mod ruleset;
 mod vault;
 mod workspace_state;
 
+use std::sync::Arc;
+
+use stratomicon_library::NomUtcTimestamp;
+
+use crate::clock::{SyncClock, SystemClock};
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
 use crate::index_health::IndexHealthSnapshot;
@@ -41,6 +46,7 @@ use crate::services::{
 pub struct CoreApi {
     active_source: MutationSource,
     change_groups: ChangeGroupService,
+    clock: Arc<dyn SyncClock>,
     config: ConfigService,
     events: EventBus,
     logging: LogService,
@@ -54,10 +60,17 @@ impl CoreApi {
     /// Creates a new isolated core API instance in the specified runtime mode with no open vault.
     #[must_use]
     pub fn new(mode: RuntimeMode) -> Self {
+        Self::with_clock(mode, Arc::new(SystemClock))
+    }
+
+    /// Creates a new isolated core API instance backed by an explicit injectable [`SyncClock`].
+    #[must_use]
+    pub fn with_clock(mode: RuntimeMode, clock: Arc<dyn SyncClock>) -> Self {
         let read_handle = CoreReadHandle::new();
         Self {
             active_source: MutationSource::Core,
             change_groups: ChangeGroupService::new(),
+            clock,
             config: ConfigService::new(),
             events: EventBus::new(),
             logging: LogService::new(),
@@ -68,10 +81,21 @@ impl CoreApi {
         }
     }
 
+    /// Returns the current UTC timestamp observed by this core instance's [`SyncClock`].
+    #[must_use]
+    pub fn now_utc(&self) -> NomUtcTimestamp {
+        self.clock.now_utc()
+    }
+
     /// Returns a cloneable thread-safe [`CoreReadHandle`] for parallel vault reads off the writer lock.
     #[must_use]
     pub fn read_handle(&self) -> CoreReadHandle {
         self.read_handle.clone()
+    }
+
+    /// Replaces the UTC clock used for subsequent `NOM Sync 1.0.0` mutation timestamps.
+    pub fn set_clock(&mut self, clock: Arc<dyn SyncClock>) {
+        self.clock = clock;
     }
 
     /// Emits a domain event tagged with the active vault epoch and mutation source.
@@ -87,6 +111,7 @@ impl CoreApi {
     ) -> Result<MutationCoordinator<'_>, CoreError> {
         let vault_epoch = self.vault_session.vault_epoch();
         let history_policy = self.config.history_retention_policy();
+        let now_utc = self.clock.now_utc();
         let open_vault = self.vault_session.open_vault_mut()?;
         Ok(MutationCoordinator::new(
             open_vault,
@@ -96,7 +121,8 @@ impl CoreApi {
             vault_epoch,
             origin,
         )
-        .with_history_policy(history_policy))
+        .with_history_policy(history_policy)
+        .with_now_utc(now_utc))
     }
 
     /// Runs a [`VaultSession`] lifecycle transition with disjoint mutable subsystem references.
