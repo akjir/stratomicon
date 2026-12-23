@@ -34,6 +34,7 @@ use super::config::ConfigService;
 use super::logging::LogService;
 use super::plugin::PluginService;
 use super::query::QueryService;
+use super::read_service::CoreReadHandle;
 use super::telemetry::EventLogSink;
 use super::workspace::WorkspaceService;
 
@@ -62,15 +63,17 @@ pub(crate) struct VaultLifecycleDeps<'a> {
 /// Owns Stratomicon's single-vault state machine (`CoreSession`) and active [`OpenVault`] resources.
 pub(crate) struct VaultSession {
     active: Option<OpenVault>,
+    read_handle: CoreReadHandle,
     session: CoreSession,
 }
 
 impl VaultSession {
     /// Creates a closed vault session in the specified runtime mode.
     #[must_use]
-    pub(crate) const fn new(mode: RuntimeMode) -> Self {
+    pub(crate) const fn new(mode: RuntimeMode, read_handle: CoreReadHandle) -> Self {
         Self {
             active: None,
+            read_handle,
             session: CoreSession::new(mode),
         }
     }
@@ -133,6 +136,7 @@ impl VaultSession {
         );
 
         let had_external_plugins = deps.plugins.clear_external_plugins();
+        self.read_handle.clear_active_vault();
         self.active = None;
         deps.config.detach_vault_local();
         let policy_changed = deps.plugins.sync_policy_from_config(deps.config);
@@ -952,6 +956,8 @@ impl VaultSession {
         let opened_vault_path = opened.files().vault_path().clone();
         deps.logging
             .set_vault_context(Some(opened_vault_path.as_str()));
+        let files_arc = opened.files_arc();
+        let read_pool_arc = opened.index().read_pool_arc();
         self.active = Some(opened);
 
         if let Some(id) = vault_id {
@@ -973,6 +979,8 @@ impl VaultSession {
             );
         }
         self.session.mark_vault_open(opened_vault_path);
+        self.read_handle
+            .publish_active_vault(self.session.vault_epoch(), files_arc, read_pool_arc);
         Ok((snapshot, external_count, recovery))
     }
 
@@ -1013,6 +1021,12 @@ impl VaultSession {
         record_startup_recovery_outcome(&mut sink, &recovery);
         sink.emit(CoreEvent::PluginsChanged);
         Ok(snapshot)
+    }
+}
+
+impl Drop for VaultSession {
+    fn drop(&mut self) {
+        self.read_handle.clear_active_vault();
     }
 }
 

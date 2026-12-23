@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 
 use stratomicon_core::{
-    if_none_match_matches, parse_single_byte_range, ByteRangeResult, CoreApi, ResolvedSyncRules,
-    VaultFileFilter, MAX_HTTP_RANGE_CHUNK_BYTES,
+    if_none_match_matches, parse_single_byte_range, ByteRangeResult, CoreApi, CoreReadSession,
+    ResolvedSyncRules, VaultFileFilter, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -85,7 +85,11 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open or file discovery fails.
     pub fn list_vault_files(&self) -> Result<Vec<VaultFileEntryDto>, CoreBridgeError> {
-        let entries = self.read_core("list_vault_files", CoreApi::list_vault_files)?;
+        let entries = self.read_parallel(
+            "list_vault_files",
+            CoreReadSession::list_vault_files,
+            CoreApi::list_vault_files,
+        )?;
         Ok(entries.into_iter().map(VaultFileEntryDto::from).collect())
     }
 
@@ -99,9 +103,11 @@ impl CoreBridge {
         filter_dto: VaultFileFilterDto,
     ) -> Result<VaultFilePageDto, CoreBridgeError> {
         let filter = VaultFileFilter::from(filter_dto);
-        self.read_core("list_vault_files_page", |core| {
-            core.list_vault_files_page(&filter)
-        })
+        self.read_parallel(
+            "list_vault_files_page",
+            |read| read.list_vault_files_page(&filter),
+            |core| core.list_vault_files_page(&filter),
+        )
         .map(VaultFilePageDto::from)
     }
 
@@ -125,6 +131,10 @@ impl CoreBridge {
 
     /// Classifies and opens any vault file (`.nom`, plugin-handled, raw UTF-8 text, or binary fallback).
     ///
+    /// Native `.nom` files execute in parallel over [`CoreReadSession`] without blocking on the
+    /// single-writer mutex; non-`.nom` files consult plugin and file-handler configuration under
+    /// the synchronized read path.
+    ///
     /// # Errors
     ///
     /// Returns [`CoreBridgeError`] when no vault is open, the path is unsafe or missing, or reading fails.
@@ -133,6 +143,15 @@ impl CoreBridge {
         relative_path: &str,
         mime_type: Option<&str>,
     ) -> Result<OpenedVaultFileDto, CoreBridgeError> {
+        if has_nom_file_suffix(relative_path) {
+            return self
+                .read_parallel(
+                    "open_vault_file",
+                    |read| read.open_native_nom_file(relative_path),
+                    |core| core.open_vault_file(relative_path, mime_type),
+                )
+                .map(OpenedVaultFileDto::from);
+        }
         self.read_core("open_vault_file", |core| {
             core.open_vault_file(relative_path, mime_type)
         })
@@ -258,9 +277,11 @@ impl CoreBridge {
         &self,
         relative_path: &str,
     ) -> Result<VaultBinaryFileDto, CoreBridgeError> {
-        let handle = self.read_core("resolve_vault_file_handle", |core| {
-            core.resolve_vault_file_handle(relative_path)
-        })?;
+        let handle = self.read_parallel(
+            "resolve_vault_file_handle",
+            |read| read.resolve_vault_file_handle(relative_path),
+            |core| core.resolve_vault_file_handle(relative_path),
+        )?;
         Ok(VaultBinaryFileDto::from(handle.read_base64()?))
     }
 
@@ -273,9 +294,11 @@ impl CoreBridge {
         &self,
         relative_path: &str,
     ) -> Result<(Vec<u8>, &'static str), CoreBridgeError> {
-        let handle = self.read_core("resolve_vault_file_handle", |core| {
-            core.resolve_vault_file_handle(relative_path)
-        })?;
+        let handle = self.read_parallel(
+            "resolve_vault_file_handle",
+            |read| read.resolve_vault_file_handle(relative_path),
+            |core| core.resolve_vault_file_handle(relative_path),
+        )?;
         let bytes = handle.read_bounded_bytes()?;
         Ok((bytes, handle.content_type()))
     }
@@ -292,9 +315,11 @@ impl CoreBridge {
         if_none_match: Option<&str>,
         range_header: Option<&str>,
     ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
-        let handle = self.read_core("resolve_vault_file_handle", |core| {
-            core.resolve_vault_file_handle(relative_path)
-        })?;
+        let handle = self.read_parallel(
+            "resolve_vault_file_handle",
+            |read| read.resolve_vault_file_handle(relative_path),
+            |core| core.resolve_vault_file_handle(relative_path),
+        )?;
         let (etag, total_size) = handle.stat_etag()?;
         if if_none_match_matches(if_none_match, &etag) {
             return Ok(ConditionalBinaryResponse::NotModified { etag });
@@ -343,9 +368,14 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open, the path is unsafe, or the file does not exist.
     pub fn resolve_vault_file_path(&self, relative_path: &str) -> Result<PathBuf, CoreBridgeError> {
-        self.read_core("resolve_vault_file_path", |core| {
-            core.resolve_vault_file_path(relative_path)
-        })
+        self.read_parallel(
+            "resolve_vault_file_path",
+            |read| {
+                read.resolve_vault_file_handle(relative_path)
+                    .map(|handle| handle.canonical_path().to_path_buf())
+            },
+            |core| core.resolve_vault_file_path(relative_path),
+        )
     }
 
     /// Saves an unmodified plain-text non-`.nom` vault file atomically after verifying
@@ -385,4 +415,14 @@ impl CoreBridge {
             .map(FileHandlerPreferenceDto::from)
             .collect())
     }
+}
+
+/// Returns true when `raw_path` targets a `.nom` filename (case-insensitive ASCII suffix).
+fn has_nom_file_suffix(raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    trimmed.len() > 4
+        && trimmed
+            .as_bytes()
+            .last_chunk::<4>()
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".nom"))
 }

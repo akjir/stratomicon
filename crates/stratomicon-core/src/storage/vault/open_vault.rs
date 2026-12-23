@@ -4,6 +4,8 @@
 //! Active open-vault handle ([`OpenVault`]) pairing [`FileStore`] and [`IndexService`], plus
 //! the high-level [`VaultSnapshot`] response model.
 
+use std::sync::Arc;
+
 use stratomicon_plugin::ActiveCoreVaultSeed;
 use stratomicon_ruleset::CompiledRegistry;
 
@@ -35,7 +37,7 @@ pub struct VaultSnapshot {
 /// Exposes disjoint borrows of `files` and `index` so `QueryService`, `DocumentService`,
 /// `MutationCoordinator`, and `VaultSession` operate without interior locking or circular imports.
 pub(crate) struct OpenVault {
-    files: FileStore,
+    files: Arc<FileStore>,
     index: IndexService,
 }
 
@@ -52,15 +54,21 @@ impl OpenVault {
         core_seeds: &[ActiveCoreVaultSeed],
         registry: &CompiledRegistry,
     ) -> Result<(Self, StartupRecoveryOutcome), CoreError> {
-        let files = FileStore::open(raw_vault_path, core_seeds)?;
+        let files = Arc::new(FileStore::open(raw_vault_path, core_seeds)?);
         let (index, recovery) = IndexService::open_with_recovery(files.root_directory(), registry);
         Ok((Self { files, index }, recovery))
     }
 
     /// Borrows the encapsulated [`FileStore`] for physical vault operations.
     #[must_use]
-    pub(crate) const fn files(&self) -> &FileStore {
-        &self.files
+    pub(crate) fn files(&self) -> &FileStore {
+        self.files.as_ref()
+    }
+
+    /// Clones a shared immutable [`Arc<FileStore>`] for parallel read-only vault operations.
+    #[must_use]
+    pub(crate) fn files_arc(&self) -> Arc<FileStore> {
+        Arc::clone(&self.files)
     }
 
     /// Borrows the encapsulated [`IndexService`] for read-only `SQLite` queries.
@@ -78,6 +86,6 @@ impl OpenVault {
     /// Returns disjoint references to `(&FileStore, &mut IndexService)` for [`crate::mutation::MutationCoordinator`].
     #[must_use]
     pub(crate) fn parts_mut(&mut self) -> (&FileStore, &mut IndexService) {
-        (&self.files, &mut self.index)
+        (self.files.as_ref(), &mut self.index)
     }
 }

@@ -12,12 +12,14 @@ pub(crate) mod plugin;
 mod plugin_helpers;
 pub(crate) mod plugin_wasm;
 pub(crate) mod query;
+pub(crate) mod read_service;
 pub(crate) mod telemetry;
 pub(crate) mod vault_session;
 pub(crate) mod workspace;
 
 pub use self::document::ResolvedVaultFileHandle;
 pub use self::plugin_wasm::PreparedCorePluginCommand;
+pub use self::read_service::{CoreReadHandle, CoreReadSession};
 pub use self::vault_session::MemoryTrimReport;
 
 pub(crate) use self::config::ConfigService;

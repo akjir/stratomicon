@@ -28,20 +28,23 @@ pub const OPERATION_TELEMETRY_WINDOW_CAPACITY: usize = 256;
 /// Maximum distinct `(operation, access_kind)` buckets tracked before collapsing into `"other"`.
 const MAX_TRACKED_OPERATIONS: usize = 128;
 
-/// Distinguishes read-only vs mutating [`crate::CoreBridge`] lock acquisitions.
+/// Distinguishes writer-lock-bypassed parallel reads, writer-locked reads, and serialized writes.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum LockAccessKind {
-    /// Shared/read-only inspection of `CoreApi` state.
+    /// Parallel read-only query executed off the single-writer `CoreApi` mutex via `CoreReadHandle`.
+    ParallelRead,
+    /// Shared/read-only inspection of `CoreApi` state under the single-writer mutex.
     Read,
-    /// Mutating `CoreApi` state transition.
+    /// Mutating `CoreApi` state transition under the single-writer mutex.
     Write,
 }
 
 impl LockAccessKind {
-    /// Returns the canonical lowercase wire identifier (`"read"` or `"write"`).
+    /// Returns the canonical lowercase wire identifier (`"parallel_read"`, `"read"`, or `"write"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ParallelRead => "parallel_read",
             Self::Read => "read",
             Self::Write => "write",
         }
@@ -111,13 +114,19 @@ pub struct LockTelemetrySnapshotDto {
     pub operation_window_capacity: usize,
     /// Per-operation metrics sorted descending by cumulative hold time (top lock holders first).
     pub operations: Vec<LockOperationStatsDto>,
-    /// Combined metrics across all read and write acquisitions.
+    /// Combined metrics across all read (parallel + writer-locked) and write operations.
     pub overall: LockStatsDto,
-    /// Aggregated metrics across all read-only acquisitions.
+    /// Aggregated metrics across parallel reads that bypassed the single-writer mutex completely.
+    #[serde(default)]
+    pub parallel_reads: LockStatsDto,
+    /// Aggregated metrics across all read-only operations (`parallel_reads` + `writer_locked_reads`).
     pub reads: LockStatsDto,
     /// Aggregate rolling window capacity for `overall`, `reads`, and `writes`.
     pub window_capacity: usize,
-    /// Aggregated metrics across all mutating acquisitions.
+    /// Aggregated metrics across read-only operations that still acquired the single-writer mutex.
+    #[serde(default)]
+    pub writer_locked_reads: LockStatsDto,
+    /// Aggregated metrics across all mutating single-writer acquisitions.
     pub writes: LockStatsDto,
 }
 
@@ -296,7 +305,9 @@ impl StatsAccumulator {
 struct TelemetryState {
     operations: BTreeMap<(&'static str, LockAccessKind), StatsAccumulator>,
     overall: StatsAccumulator,
+    parallel_reads: StatsAccumulator,
     reads: StatsAccumulator,
+    writer_locked_reads: StatsAccumulator,
     writes: StatsAccumulator,
 }
 
@@ -306,7 +317,9 @@ impl TelemetryState {
         Self {
             operations: BTreeMap::new(),
             overall: StatsAccumulator::with_capacity(LOCK_TELEMETRY_WINDOW_CAPACITY),
+            parallel_reads: StatsAccumulator::with_capacity(LOCK_TELEMETRY_WINDOW_CAPACITY),
             reads: StatsAccumulator::with_capacity(LOCK_TELEMETRY_WINDOW_CAPACITY),
+            writer_locked_reads: StatsAccumulator::with_capacity(LOCK_TELEMETRY_WINDOW_CAPACITY),
             writes: StatsAccumulator::with_capacity(LOCK_TELEMETRY_WINDOW_CAPACITY),
         }
     }
@@ -321,7 +334,14 @@ impl TelemetryState {
     ) {
         self.overall.record(wait_ns, hold_ns);
         match access_kind {
-            LockAccessKind::Read => self.reads.record(wait_ns, hold_ns),
+            LockAccessKind::ParallelRead => {
+                self.reads.record(wait_ns, hold_ns);
+                self.parallel_reads.record(wait_ns, hold_ns);
+            }
+            LockAccessKind::Read => {
+                self.reads.record(wait_ns, hold_ns);
+                self.writer_locked_reads.record(wait_ns, hold_ns);
+            }
             LockAccessKind::Write => self.writes.record(wait_ns, hold_ns),
         }
         let key = (operation, access_kind);
@@ -343,7 +363,9 @@ impl TelemetryState {
     /// Clears all aggregate and per-operation counters and rolling sample buffers.
     fn reset(&mut self) {
         self.overall.reset();
+        self.parallel_reads.reset();
         self.reads.reset();
+        self.writer_locked_reads.reset();
         self.writes.reset();
         self.operations.clear();
     }
@@ -375,8 +397,10 @@ impl TelemetryState {
             operation_window_capacity: OPERATION_TELEMETRY_WINDOW_CAPACITY,
             operations,
             overall: self.overall.snapshot(),
+            parallel_reads: self.parallel_reads.snapshot(),
             reads: self.reads.snapshot(),
             window_capacity: LOCK_TELEMETRY_WINDOW_CAPACITY,
+            writer_locked_reads: self.writer_locked_reads.snapshot(),
             writes: self.writes.snapshot(),
         }
     }
@@ -443,31 +467,39 @@ mod tests {
             recorder.record("list_entities", LockAccessKind::Read, wait_ns, hold_ns);
         }
         recorder.record("save_entity", LockAccessKind::Write, 1_000_000, 30_000_000);
+        recorder.record("get_entity", LockAccessKind::ParallelRead, 5_000, 0);
 
         let snapshot = recorder.snapshot();
-        assert_eq!(snapshot.overall.count, 101);
-        assert_eq!(snapshot.reads.count, 100);
+        assert_eq!(snapshot.overall.count, 102);
+        assert_eq!(snapshot.reads.count, 101);
+        assert_eq!(snapshot.parallel_reads.count, 1);
+        assert_eq!(snapshot.writer_locked_reads.count, 100);
         assert_eq!(snapshot.writes.count, 1);
-        assert_eq!(snapshot.reads.sample_count, 100);
+        assert_eq!(snapshot.reads.sample_count, 101);
         // Reads: wait_ns > 5ms when index >= 21 (80 calls), > 20ms when index >= 81 (20 calls)
         assert_eq!(snapshot.reads.wait_over_5ms_count, 80);
         assert_eq!(snapshot.reads.wait_over_20ms_count, 20);
-        assert!((snapshot.reads.wait_over_5ms_ratio - 0.8).abs() < 1e-6);
-        assert!((snapshot.reads.wait_over_20ms_ratio - 0.2).abs() < 1e-6);
+        assert_eq!(snapshot.writer_locked_reads.wait_over_5ms_count, 80);
+        assert!((snapshot.writer_locked_reads.wait_over_5ms_ratio - 0.8).abs() < 1e-6);
+        assert!((snapshot.writer_locked_reads.wait_over_20ms_ratio - 0.2).abs() < 1e-6);
         assert!((snapshot.reads.max_wait_ms - 25.0).abs() < 1e-6);
-        assert!((snapshot.reads.p95_wait_ms - 23.75).abs() < 1e-6);
-        assert!((snapshot.reads.p99_wait_ms - 24.75).abs() < 1e-6);
+        assert!((snapshot.writer_locked_reads.p95_wait_ms - 23.75).abs() < 1e-6);
+        assert!((snapshot.writer_locked_reads.p99_wait_ms - 24.75).abs() < 1e-6);
         assert!((snapshot.writes.max_hold_ms - 30.0).abs() < 1e-6);
 
-        // Top holder ordering: list_entities total hold = 505ms > save_entity = 30ms
-        assert_eq!(snapshot.operations.len(), 2);
+        // Top holder ordering: list_entities total hold = 505ms > save_entity = 30ms > get_entity (0ms)
+        assert_eq!(snapshot.operations.len(), 3);
         assert_eq!(snapshot.operations[0].operation, "list_entities");
         assert_eq!(snapshot.operations[0].access_kind, "read");
         assert_eq!(snapshot.operations[1].operation, "save_entity");
         assert_eq!(snapshot.operations[1].access_kind, "write");
+        assert_eq!(snapshot.operations[2].operation, "get_entity");
+        assert_eq!(snapshot.operations[2].access_kind, "parallel_read");
 
         let cleared = recorder.reset();
         assert_eq!(cleared.overall.count, 0);
+        assert_eq!(cleared.parallel_reads.count, 0);
+        assert_eq!(cleared.writer_locked_reads.count, 0);
         assert!(cleared.operations.is_empty());
     }
 

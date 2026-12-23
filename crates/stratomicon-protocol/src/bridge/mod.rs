@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use stratomicon_core::{
-    CoreApi, CoreError, EventCallback, EventSubscriptionId, LogFilterGate, LogLevel,
-    MutationSource, RuntimeMode,
+    CoreApi, CoreError, CoreReadHandle, CoreReadSession, EventCallback, EventSubscriptionId,
+    LogFilterGate, LogLevel, MutationSource, RuntimeMode,
 };
 
 use crate::telemetry::{
@@ -30,6 +30,7 @@ use crate::telemetry::{
 pub struct CoreBridge {
     core: Arc<Mutex<CoreApi>>,
     log_filter_gate: Arc<OnceLock<LogFilterGate>>,
+    read_handle: Arc<OnceLock<CoreReadHandle>>,
     source: MutationSource,
     telemetry: Arc<LockTelemetryRecorder>,
 }
@@ -40,7 +41,18 @@ impl CoreBridge {
     pub fn new(mode: RuntimeMode, source: MutationSource) -> Self {
         let api = CoreApi::new(mode);
         let log_filter_gate = api.log_filter_gate();
-        Self::from_shared_with_gate(Arc::new(Mutex::new(api)), log_filter_gate, source)
+        let read_handle = api.read_handle();
+        let read_cell = Arc::new(OnceLock::new());
+        let _ = read_cell.set(read_handle);
+        let gate_cell = Arc::new(OnceLock::new());
+        let _ = gate_cell.set(log_filter_gate);
+        Self {
+            core: Arc::new(Mutex::new(api)),
+            log_filter_gate: gate_cell,
+            read_handle: read_cell,
+            source,
+            telemetry: Arc::new(LockTelemetryRecorder::new()),
+        }
     }
 
     /// Creates a [`CoreBridge`] sharing an existing synchronized [`CoreApi`] handle without
@@ -50,6 +62,7 @@ impl CoreBridge {
         Self {
             core,
             log_filter_gate: Arc::new(OnceLock::new()),
+            read_handle: Arc::new(OnceLock::new()),
             source,
             telemetry: Arc::new(LockTelemetryRecorder::new()),
         }
@@ -68,6 +81,7 @@ impl CoreBridge {
         Self {
             core,
             log_filter_gate: gate_cell,
+            read_handle: Arc::new(OnceLock::new()),
             source,
             telemetry: Arc::new(LockTelemetryRecorder::new()),
         }
@@ -85,6 +99,9 @@ impl CoreBridge {
             .map_err(|_| CoreBridgeError::StateUnavailable)?;
         if self.log_filter_gate.get().is_none() {
             let _ = self.log_filter_gate.set(guard.log_filter_gate());
+        }
+        if self.read_handle.get().is_none() {
+            let _ = self.read_handle.set(guard.read_handle());
         }
         Ok(guard)
     }
@@ -143,6 +160,7 @@ impl CoreBridge {
         Self {
             core: Arc::clone(&self.core),
             log_filter_gate: Arc::clone(&self.log_filter_gate),
+            read_handle: Arc::clone(&self.read_handle),
             source,
             telemetry: Arc::clone(&self.telemetry),
         }
@@ -156,8 +174,21 @@ impl CoreBridge {
         }
         if let Ok(core) = self.core.try_lock() {
             let _ = self.log_filter_gate.set(core.log_filter_gate());
+            let _ = self.read_handle.set(core.read_handle());
         }
         self.log_filter_gate.get()
+    }
+
+    /// Returns the lazily cached [`CoreReadHandle`] via a non-blocking probe when uninitialized.
+    fn read_handle_nonblocking(&self) -> Option<&CoreReadHandle> {
+        if let Some(handle) = self.read_handle.get() {
+            return Some(handle);
+        }
+        if let Ok(core) = self.core.try_lock() {
+            let _ = self.log_filter_gate.set(core.log_filter_gate());
+            let _ = self.read_handle.set(core.read_handle());
+        }
+        self.read_handle.get()
     }
 
     /// Executes a mutating [`CoreApi`] operation stamped with `self.source`, recording mutex wait
@@ -196,6 +227,32 @@ impl CoreBridge {
         self.telemetry
             .record(operation_name, LockAccessKind::Read, wait_ns, hold_ns);
         Ok(outcome?)
+    }
+
+    /// Executes a decoupled read operation in parallel via [`CoreReadHandle`] without acquiring
+    /// the single-writer [`CoreApi`] mutex, recording synchronization wait and `0` writer-lock hold
+    /// time under [`LockAccessKind::ParallelRead`].
+    ///
+    /// Falls back once to [`Self::read_core`] only if constructed via [`Self::from_shared`] and the
+    /// writer mutex is actively held before the first probe populates `read_handle`.
+    pub(super) fn read_parallel<T>(
+        &self,
+        operation_name: &'static str,
+        parallel_operation: impl FnOnce(&CoreReadSession) -> Result<T, CoreError>,
+        fallback_operation: impl FnOnce(&CoreApi) -> Result<T, CoreError>,
+    ) -> Result<T, CoreBridgeError> {
+        if self.core.is_poisoned() {
+            return Err(CoreBridgeError::StateUnavailable);
+        }
+        if let Some(handle) = self.read_handle_nonblocking() {
+            let session = handle.begin_read();
+            let outcome = parallel_operation(&session);
+            let wait_ns = session.sync_wait_ns();
+            self.telemetry
+                .record(operation_name, LockAccessKind::ParallelRead, wait_ns, 0);
+            return Ok(outcome?);
+        }
+        self.read_core(operation_name, fallback_operation)
     }
 }
 

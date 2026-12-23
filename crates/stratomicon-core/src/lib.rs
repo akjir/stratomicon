@@ -103,7 +103,10 @@ pub use crate::nom::{
 };
 pub use crate::revision::{Revision, CONTENT_REVISION_LEN, CONTENT_REVISION_PREFIX};
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};
-pub use crate::services::{MemoryTrimReport, PreparedCorePluginCommand, ResolvedVaultFileHandle};
+pub use crate::services::{
+    CoreReadHandle, CoreReadSession, MemoryTrimReport, PreparedCorePluginCommand,
+    ResolvedVaultFileHandle,
+};
 pub use crate::storage::files::{
     DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile,
     OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,

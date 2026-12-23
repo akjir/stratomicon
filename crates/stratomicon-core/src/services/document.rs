@@ -45,6 +45,25 @@ pub struct ResolvedVaultFileHandle {
 }
 
 impl ResolvedVaultFileHandle {
+    /// Resolves and verifies a self-contained handle to an existing regular vault file from `files`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the path is unsafe or the file is missing/symlinked.
+    pub(crate) fn resolve_from_files(
+        files: &FileStore,
+        relative_path: &str,
+    ) -> Result<Self, CoreError> {
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        let canonical_path = files.resolve_contained_file(&validated)?;
+        Ok(Self {
+            canonical_path,
+            content_type: mime_type_for_path(validated.as_str()),
+            file_name: extract_file_name(validated.as_str()),
+            relative_path: validated.as_str().to_owned(),
+        })
+    }
+
     /// Returns the validated canonical on-disk path of the vault file.
     #[must_use]
     pub fn canonical_path(&self) -> &Path {
@@ -246,14 +265,7 @@ impl DocumentService {
         open_vault: &OpenVault,
         relative_path: &str,
     ) -> Result<ResolvedVaultFileHandle, CoreError> {
-        let validated = RelativeVaultPath::parse(relative_path)?;
-        let canonical_path = open_vault.files().resolve_contained_file(&validated)?;
-        Ok(ResolvedVaultFileHandle {
-            canonical_path,
-            content_type: mime_type_for_path(validated.as_str()),
-            file_name: extract_file_name(validated.as_str()),
-            relative_path: validated.as_str().to_owned(),
-        })
+        ResolvedVaultFileHandle::resolve_from_files(open_vault.files(), relative_path)
     }
 
     /// Validates raw `.nom` text without modifying disk or `SQLite`.

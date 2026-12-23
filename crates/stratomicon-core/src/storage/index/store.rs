@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::Path;
 
-use rusqlite::{params, params_from_iter, Connection, ErrorCode, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use stratomicon_library::nom_base::FileNode;
 use stratomicon_library::rewrite_relative_path_prefix;
 use stratomicon_ruleset::CompiledRegistry;
@@ -26,11 +26,135 @@ use super::query::{
 };
 use super::schema::{
     encode_offset_cursor, resolve_pagination_offset, wrap_sqlite_error, EntityFilter, EntityPage,
-    EntityPathMetadata, InsertStatements, INDEX_CONNECTION_PRAGMAS_SQL, INDEX_RESET_SQL,
-    INDEX_SCHEMA_SQL, INDEX_SCHEMA_VERSION, MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
-    RULESET_FINGERPRINT_META_KEY,
+    EntityPathMetadata, InsertStatements, INDEX_CONNECTION_PRAGMAS_SQL,
+    INDEX_READ_ONLY_PRAGMAS_SQL, INDEX_RESET_SQL, INDEX_SCHEMA_SQL, INDEX_SCHEMA_VERSION,
+    MAX_SEARCH_RESULTS, MAX_VAULT_FILES, RULESET_FINGERPRINT_META_KEY,
 };
 use super::sync::{rebuild_connection_from_vault_directory, sync_connection_from_vault_directory};
+
+/// Read-only `SQLite` WAL query connection strictly enforcing `SQLITE_OPEN_READ_ONLY` and
+/// `PRAGMA query_only = ON` so parallel reader threads can never mutate the disposable cache.
+pub(crate) struct ReadOnlyVaultIndex {
+    inner: VaultIndex,
+}
+
+impl ReadOnlyVaultIndex {
+    /// Opens a read-only `SQLite` WAL handle against an existing initialized index at `database_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] when the database file cannot be opened read-only or
+    /// read-only pragmas fail.
+    pub(crate) fn open(database_path: &Path) -> Result<Self, CoreError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection =
+            Connection::open_with_flags(database_path, flags).map_err(wrap_sqlite_error)?;
+        connection
+            .execute_batch(INDEX_READ_ONLY_PRAGMAS_SQL)
+            .map_err(wrap_sqlite_error)?;
+        Ok(Self {
+            inner: VaultIndex { connection },
+        })
+    }
+
+    /// Looks up the current relative `.nom` path for a stable entity ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] or path validation error.
+    pub(crate) fn find_relative_path(
+        &self,
+        entity_id: &str,
+    ) -> Result<Option<RelativeNomPath>, CoreError> {
+        self.inner.find_relative_path(entity_id)
+    }
+
+    /// Lists all incoming backlinks targeting `target_entity_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` lookup fails.
+    pub(crate) fn get_backlinks(
+        &self,
+        target_entity_id: &str,
+    ) -> Result<Vec<BacklinkEntry>, CoreError> {
+        self.inner.get_backlinks(target_entity_id)
+    }
+
+    /// Lists all outgoing links emitted by `source_entity_id` with live target resolution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` lookup fails.
+    pub(crate) fn get_outgoing_links(
+        &self,
+        source_entity_id: &str,
+    ) -> Result<Vec<OutgoingLinkEntry>, CoreError> {
+        self.inner.get_outgoing_links(source_entity_id)
+    }
+
+    /// Computes aggregate entity, per-directive, block, and link counts from the index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` aggregation fails.
+    pub(crate) fn get_stats(&self) -> Result<IndexStats, CoreError> {
+        self.inner.get_stats()
+    }
+
+    /// Lists or searches indexed entities matching `filter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidIdentifier`] or [`CoreError::IndexFailure`].
+    pub(crate) fn list_entities(
+        &self,
+        filter: &EntityFilter,
+    ) -> Result<Vec<EntitySummary>, CoreError> {
+        self.inner.list_entities(filter)
+    }
+
+    /// Lists or searches indexed entities matching `filter` with deterministic pagination metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidIdentifier`] or [`CoreError::IndexFailure`].
+    pub(crate) fn list_entities_page(
+        &self,
+        filter: &EntityFilter,
+    ) -> Result<EntityPage, CoreError> {
+        self.inner.list_entities_page(filter)
+    }
+
+    /// Lists lightweight `(relative_path, id, directive)` metadata for every indexed `.nom` entity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
+    pub(crate) fn list_entity_path_metadata(&self) -> Result<Vec<EntityPathMetadata>, CoreError> {
+        self.inner.list_entity_path_metadata()
+    }
+
+    /// Lists lightweight `(relative_path, id, directive)` metadata for indexed `.nom` entities
+    /// nested under `folder_prefix` using the `UNIQUE(relative_path)` B-tree range index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
+    pub(crate) fn list_entity_path_metadata_in_folder(
+        &self,
+        folder_prefix: &str,
+    ) -> Result<Vec<EntityPathMetadata>, CoreError> {
+        self.inner
+            .list_entity_path_metadata_in_folder(folder_prefix)
+    }
+
+    /// Executes an arbitrary read-only SQL check in unit tests to verify `PRAGMA query_only = ON`.
+    #[cfg(test)]
+    pub(crate) fn execute_test_sql(&self, sql: &str) -> Result<(), rusqlite::Error> {
+        self.inner.connection.execute_batch(sql)
+    }
+}
 
 /// Manages the local disposable `SQLite` cache for a single Stratomicon vault.
 pub struct VaultIndex {
@@ -442,6 +566,38 @@ impl VaultIndex {
             .map_err(wrap_sqlite_error)?;
         let rows = statement
             .query_map([], |row| {
+                Ok(EntityPathMetadata {
+                    directive: row.get(2)?,
+                    id: row.get(1)?,
+                    relative_path: row.get(0)?,
+                })
+            })
+            .map_err(wrap_sqlite_error)?;
+        collect_rows(rows)
+    }
+
+    /// Lists lightweight `(relative_path, id, directive)` metadata for indexed `.nom` entities
+    /// nested under `folder_prefix` using the exact `UNIQUE(relative_path)` B-tree range scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
+    pub(crate) fn list_entity_path_metadata_in_folder(
+        &self,
+        folder_prefix: &str,
+    ) -> Result<Vec<EntityPathMetadata>, CoreError> {
+        let (lower, upper) = folder_prefix_bounds(folder_prefix);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT relative_path, id, directive
+                 FROM entities
+                 WHERE relative_path >= ?1 AND relative_path < ?2
+                 ORDER BY relative_path ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let rows = statement
+            .query_map(params![lower, upper], |row| {
                 Ok(EntityPathMetadata {
                     directive: row.get(2)?,
                     id: row.get(1)?,

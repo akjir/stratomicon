@@ -212,6 +212,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         &prepared.target_path,
                         token,
                     );
+                    self.index.sync_read_pool_state();
                     (output, changed, None)
                 }
                 Stage4Outcome::CommittedWithIndexError { error, output } => {
@@ -222,6 +223,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         pending_token,
                         &error,
                     );
+                    self.index.sync_read_pool_state();
                     (output, changed, Some(error))
                 }
                 Stage4Outcome::Failed(error) => {
@@ -241,6 +243,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         token,
                         &error,
                     );
+                    self.index.sync_read_pool_state();
                     if let Some(health) = changed {
                         let mut sink = EventLogSink::new(
                             self.events,

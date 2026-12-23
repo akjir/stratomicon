@@ -9,6 +9,7 @@ mod extract;
 mod fingerprint;
 mod ledger;
 mod query;
+mod read_pool;
 mod rebuild;
 mod schema;
 mod service;
@@ -23,6 +24,7 @@ pub use self::schema::{
 pub use self::service::IndexRepairReport;
 
 pub(crate) use self::ledger::{sanitize_index_error, IndexHealthTracker, PendingCommitToken};
+pub(crate) use self::read_pool::IndexReadPool;
 pub(crate) use self::schema::{encode_offset_cursor, resolve_pagination_offset};
 pub(crate) use self::service::{IndexService, StartupRecoveryOutcome};
-pub(crate) use self::store::is_structural_sqlite_error;
+pub(crate) use self::store::{is_structural_sqlite_error, ReadOnlyVaultIndex};

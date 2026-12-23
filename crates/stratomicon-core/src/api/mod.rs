@@ -27,7 +27,7 @@ use crate::runtime::{
     INTERNAL_METADATA_DIRECTORY,
 };
 use crate::services::{
-    ConfigService, LogService, PluginService, VaultLifecycleDeps, VaultSession,
+    ConfigService, CoreReadHandle, LogService, PluginService, VaultLifecycleDeps, VaultSession,
     WorkspaceAccessContext, WorkspaceService,
 };
 
@@ -42,6 +42,7 @@ pub struct CoreApi {
     events: EventBus,
     logging: LogService,
     plugins: PluginService,
+    read_handle: CoreReadHandle,
     vault_session: VaultSession,
     workspace: WorkspaceService,
 }
@@ -50,15 +51,23 @@ impl CoreApi {
     /// Creates a new isolated core API instance in the specified runtime mode with no open vault.
     #[must_use]
     pub fn new(mode: RuntimeMode) -> Self {
+        let read_handle = CoreReadHandle::new();
         Self {
             active_source: MutationSource::Core,
             config: ConfigService::new(),
             events: EventBus::new(),
             logging: LogService::new(),
-            plugins: PluginService::new(),
-            vault_session: VaultSession::new(mode),
+            plugins: PluginService::new(read_handle.clone()),
+            vault_session: VaultSession::new(mode, read_handle.clone()),
+            read_handle,
             workspace: WorkspaceService::new(),
         }
+    }
+
+    /// Returns a cloneable thread-safe [`CoreReadHandle`] for parallel vault reads off the writer lock.
+    #[must_use]
+    pub fn read_handle(&self) -> CoreReadHandle {
+        self.read_handle.clone()
     }
 
     /// Emits a domain event tagged with the active vault epoch and mutation source.

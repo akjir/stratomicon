@@ -27,6 +27,7 @@ use super::ledger::{
     recovery_ledger_path, sanitize_index_error, IndexHealthTracker, RecoveryLedgerLoadOutcome,
     RecoveryLedgerState,
 };
+use super::read_pool::IndexReadPool;
 use super::rebuild::{
     cleanup_orphaned_staging_files, cleanup_sqlite_files, next_staging_sequence,
     remove_sqlite_sidecar_files, PreparedIndexRebuild, SWAP_BACKUP_PREFIX,
@@ -83,6 +84,7 @@ pub(crate) struct IndexService {
     index: Option<VaultIndex>,
     #[cfg(test)]
     injected_fault: Option<InjectedIndexFault>,
+    read_pool: Arc<IndexReadPool>,
     vault_root: PathBuf,
 }
 
@@ -269,6 +271,32 @@ impl IndexService {
         self.require_index()?.list_entity_path_metadata()
     }
 
+    /// Lists lightweight `(relative_path, id, directive)` metadata for indexed `.nom` entities
+    /// nested under `folder_prefix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    pub(crate) fn list_entity_path_metadata_in_folder(
+        &self,
+        folder_prefix: &str,
+    ) -> Result<Vec<EntityPathMetadata>, CoreError> {
+        self.require_index()?
+            .list_entity_path_metadata_in_folder(folder_prefix)
+    }
+
+    /// Clones a shared reference to the WAL read-only connection pool for parallel readers.
+    #[must_use]
+    pub(crate) fn read_pool_arc(&self) -> Arc<IndexReadPool> {
+        Arc::clone(&self.read_pool)
+    }
+
+    /// Synchronizes current index availability and [`IndexHealthSnapshot`] into the read pool.
+    pub(crate) fn sync_read_pool_state(&self) {
+        self.read_pool
+            .update_state(self.index.is_some(), self.health.snapshot());
+    }
+
     /// Plans and validates relative-path updates for all indexed `.nom` files under `old_folder`.
     ///
     /// # Errors
@@ -336,7 +364,9 @@ impl IndexService {
 
     /// Transitions the tracker into [`IndexHealthStatus::Rebuilding`] and writes the rebuild marker.
     pub(crate) fn begin_rebuilding(&mut self) -> Option<IndexHealthSnapshot> {
-        self.health.begin_rebuilding()
+        let changed = self.health.begin_rebuilding();
+        self.sync_read_pool_state();
+        changed
     }
 
     /// Removes all indexed entities located directly or recursively inside `folder_prefix`.
@@ -364,7 +394,9 @@ impl IndexService {
     /// Restores pre-rebuild status (`Current` or `Dirty`) after an aborted staging swap left a
     /// verified live `SQLite` connection intact.
     pub(crate) fn finish_aborted_rebuild_with_live_index(&mut self) -> Option<IndexHealthSnapshot> {
-        self.health.finish_aborted_rebuild_with_live_index()
+        let changed = self.health.finish_aborted_rebuild_with_live_index();
+        self.sync_read_pool_state();
+        changed
     }
 
     /// Borrows the mutable [`IndexHealthTracker`] for Stage 3/4 commit-point coordination.
@@ -375,12 +407,16 @@ impl IndexService {
 
     /// Transitions the tracker to [`IndexHealthStatus::Current`] and removes the recovery ledger.
     pub(crate) fn mark_current(&mut self) -> Option<IndexHealthSnapshot> {
-        self.health.mark_current()
+        let changed = self.health.mark_current();
+        self.sync_read_pool_state();
+        changed
     }
 
     /// Transitions the tracker to [`IndexHealthStatus::Degraded`] with a sanitized diagnostic error.
     pub(crate) fn mark_degraded(&mut self, sanitized_error: String) -> Option<IndexHealthSnapshot> {
-        self.health.mark_degraded(sanitized_error)
+        let changed = self.health.mark_degraded(sanitized_error);
+        self.sync_read_pool_state();
+        changed
     }
 
     /// Rebuilds the disposable `SQLite` cache completely from `vault_root` in place.
@@ -397,6 +433,7 @@ impl IndexService {
             .require_index_mut()?
             .rebuild_from_vault_directory(vault_root, registry)?;
         let _ = self.health.mark_current();
+        self.sync_read_pool_state();
         stats.index_status = self.health.status();
         Ok(stats)
     }
@@ -448,6 +485,7 @@ impl IndexService {
                 if let Some(updated) = self.health.mark_current() {
                     on_transition(&updated);
                 }
+                self.sync_read_pool_state();
                 let stats = self.get_stats()?;
                 Ok(IndexRepairReport {
                     action: IndexRepairAction::SingleFileRepair,
@@ -461,7 +499,8 @@ impl IndexService {
     }
 
     /// Atomically replaces the live `SQLite` database with a finalized staging file and reopens it,
-    /// tolerating missing or corrupt prior live handles and restoring any valid backup on failure.
+    /// draining all pooled/active parallel read handles first so Windows never encounters
+    /// `ERROR_SHARING_VIOLATION` and restoring any valid backup on failure.
     ///
     /// # Errors
     ///
@@ -483,6 +522,9 @@ impl IndexService {
                 )));
             }
         }
+
+        let read_pool = Arc::clone(&self.read_pool);
+        let drain_guard = read_pool.begin_drain();
         if let Some(previous_index) = self.index.take() {
             let _ = previous_index.finalize_for_rename();
         }
@@ -500,6 +542,7 @@ impl IndexService {
                 if let Ok(restored) = VaultIndex::open(database_path) {
                     self.index = Some(restored);
                 }
+                drain_guard.finish(self.index.is_some(), self.health.snapshot());
                 return Err(CoreError::Io(error));
             }
         };
@@ -507,6 +550,7 @@ impl IndexService {
         if let Err(rename_error) = fs::rename(staging_path, database_path) {
             cleanup_sqlite_files(staging_path);
             self.restore_live_index_from_backup(database_path, &backup_path, had_live_db);
+            drain_guard.finish(self.index.is_some(), self.health.snapshot());
             return Err(CoreError::Io(rename_error));
         }
 
@@ -515,11 +559,13 @@ impl IndexService {
             Ok(opened) => {
                 self.index = Some(opened);
                 cleanup_sqlite_files(&backup_path);
+                drain_guard.finish(true, self.health.snapshot());
                 Ok(())
             }
             Err(open_error) => {
                 cleanup_sqlite_files(database_path);
                 self.restore_live_index_from_backup(database_path, &backup_path, had_live_db);
+                drain_guard.finish(self.index.is_some(), self.health.snapshot());
                 Err(open_error)
             }
         }
@@ -542,12 +588,14 @@ impl IndexService {
         Ok(stats)
     }
 
-    /// Releases unused `SQLite` page cache memory and passively checkpoints WAL frames.
+    /// Releases unused `SQLite` page cache memory, evicts idle read-pool connections, and
+    /// passively checkpoints WAL frames.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
     pub(crate) fn trim_memory(&mut self) -> Result<(), CoreError> {
+        self.read_pool.clear_idle();
         self.require_index_mut()?.trim_memory()
     }
 
@@ -606,6 +654,11 @@ impl IndexService {
             Ok(index) => {
                 let health = IndexHealthTracker::new(vault_root);
                 let snapshot = health.snapshot();
+                let read_pool = Arc::new(IndexReadPool::new(
+                    database_path.clone(),
+                    true,
+                    snapshot.clone(),
+                ));
                 (
                     Self {
                         database_path,
@@ -613,6 +666,7 @@ impl IndexService {
                         index: Some(index),
                         #[cfg(test)]
                         injected_fault: None,
+                        read_pool,
                         vault_root: vault_root.to_path_buf(),
                     },
                     StartupRecoveryOutcome {
@@ -673,16 +727,23 @@ impl IndexService {
             IndexHealthStatus::Dirty,
             Some("Recovered pending index entries from previous session.".to_owned()),
         );
+        let read_pool = Arc::new(IndexReadPool::new(
+            database_path.clone(),
+            true,
+            health.snapshot(),
+        ));
         let mut service = Self {
             database_path,
             health,
             index: Some(index),
             #[cfg(test)]
             injected_fault: None,
+            read_pool,
             vault_root: vault_root.to_path_buf(),
         };
         if let Ok(repaired_paths) = service.repair_dirty_entries(registry) {
             let _ = service.health.mark_current();
+            service.sync_read_pool_state();
             let snapshot = service.health.snapshot();
             let outcome = StartupRecoveryOutcome {
                 action: IndexRepairAction::SingleFileRepair,
@@ -721,12 +782,19 @@ impl IndexService {
         registry: &CompiledRegistry,
         reason: String,
     ) -> (Self, StartupRecoveryOutcome) {
+        let health = IndexHealthTracker::new(vault_root);
+        let read_pool = Arc::new(IndexReadPool::new(
+            database_path.clone(),
+            false,
+            health.snapshot(),
+        ));
         let mut service = Self {
             database_path,
-            health: IndexHealthTracker::new(vault_root),
+            health,
             index: None,
             #[cfg(test)]
             injected_fault: None,
+            read_pool,
             vault_root: vault_root.to_path_buf(),
         };
         let diagnostic = match service.execute_full_rebuild_with_transitions(registry, &mut |_| {})
@@ -754,6 +822,7 @@ impl IndexService {
         if let Some(rebuilding_snapshot) = self.health.begin_rebuilding() {
             on_transition(&rebuilding_snapshot);
         }
+        self.sync_read_pool_state();
 
         #[cfg(test)]
         if self.injected_fault == Some(InjectedIndexFault::FailFullRebuild) {
@@ -764,6 +833,7 @@ impl IndexService {
             if let Some(degraded) = self.health.mark_degraded(sanitize_index_error(&error)) {
                 on_transition(&degraded);
             }
+            self.sync_read_pool_state();
             return Err(error);
         }
 
@@ -786,6 +856,7 @@ impl IndexService {
                 if let Some(current_snapshot) = self.health.mark_current() {
                     on_transition(&current_snapshot);
                 }
+                self.sync_read_pool_state();
                 let stats = self.get_stats()?;
                 Ok(IndexRepairReport {
                     action: IndexRepairAction::FullRebuild,
@@ -800,6 +871,7 @@ impl IndexService {
                 if let Some(degraded_snapshot) = self.health.mark_degraded(sanitized) {
                     on_transition(&degraded_snapshot);
                 }
+                self.sync_read_pool_state();
                 Err(error)
             }
         }
@@ -987,6 +1059,12 @@ impl IndexService {
         if let Ok(restored) = VaultIndex::open(database_path) {
             self.index = Some(restored);
         }
+    }
+}
+
+impl Drop for IndexService {
+    fn drop(&mut self) {
+        self.read_pool.close_and_drain();
     }
 }
 

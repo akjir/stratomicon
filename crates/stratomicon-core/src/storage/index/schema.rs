@@ -69,6 +69,25 @@ PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 ";
 
+/// Read-only `SQLite` WAL connection pragmas applied to pooled parallel reader handles on Android.
+#[cfg(target_os = "android")]
+pub(super) const INDEX_READ_ONLY_PRAGMAS_SQL: &str = "
+PRAGMA query_only = ON;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -2000;
+PRAGMA mmap_size = 0;
+PRAGMA busy_timeout = 5000;
+";
+
+/// Read-only `SQLite` WAL connection pragmas applied to pooled parallel reader handles on desktop.
+#[cfg(not(target_os = "android"))]
+pub(super) const INDEX_READ_ONLY_PRAGMAS_SQL: &str = "
+PRAGMA query_only = ON;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -4000;
+PRAGMA busy_timeout = 5000;
+";
+
 /// DDL statements dropping obsolete disposable index tables during schema upgrades.
 pub(super) const INDEX_RESET_SQL: &str = "
 PRAGMA foreign_keys = OFF;

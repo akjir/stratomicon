@@ -95,8 +95,12 @@ mod tests {
 
     fn print_telemetry_report(label: &str, wall_ms: f64, snapshot: &LockTelemetrySnapshotDto) {
         println!(
-        "[LOCK_BENCH] profile={label} wall_ms={wall_ms:.2} total_ops={} read_ops={} write_ops={}",
-        snapshot.overall.count, snapshot.reads.count, snapshot.writes.count
+        "[LOCK_BENCH] profile={label} wall_ms={wall_ms:.2} total_ops={} read_ops={} (parallel={} writer_locked={}) write_ops={}",
+        snapshot.overall.count,
+        snapshot.reads.count,
+        snapshot.parallel_reads.count,
+        snapshot.writer_locked_reads.count,
+        snapshot.writes.count
     );
         println!(
         "  overall: wait(p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms >5ms={:.1}% >20ms={:.1}%) hold(p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms)",
@@ -139,7 +143,7 @@ mod tests {
     );
         for op in snapshot.operations.iter().take(10) {
             println!(
-            "  op={:<26} kind={:<5} count={:<5} total_hold_ms={:>8.2} p95_hold_ms={:>7.3} max_hold_ms={:>8.3} p95_wait_ms={:>7.3} max_wait_ms={:>8.3}",
+            "  op={:<26} kind={:<13} count={:<5} total_hold_ms={:>8.2} p95_hold_ms={:>7.3} max_hold_ms={:>8.3} p95_wait_ms={:>7.3} max_wait_ms={:>8.3}",
             op.operation,
             op.access_kind,
             op.stats.count,
@@ -299,6 +303,8 @@ mod tests {
     fn concurrent_bridge_contention_1k_vault_reports_lock_telemetry() {
         let snapshot = run_contention_profile("ci-1k-contention", 1_000, 4, 20, 2, 10, false);
         assert!(snapshot.reads.count >= 80);
+        assert_eq!(snapshot.parallel_reads.count, snapshot.reads.count);
+        assert_eq!(snapshot.writer_locked_reads.count, 0);
         assert!(snapshot.writes.count >= 20);
         assert_eq!(
             snapshot.overall.count,

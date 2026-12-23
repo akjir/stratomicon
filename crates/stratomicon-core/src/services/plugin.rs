@@ -31,6 +31,7 @@ use super::plugin_helpers::{
     build_stored_plugin_policies, compile_active_ruleset_entries,
     is_stored_host_permissions_approval_valid, is_stored_wasm_approval_valid, PolicyPinUpdate,
 };
+use super::read_service::CoreReadHandle;
 use super::telemetry::EventLogSink;
 
 /// Compact active-plugin ruleset signature used to skip redundant recompilation on policy toggles.
@@ -43,6 +44,7 @@ struct ActiveRulesetSignature {
 
 /// Encapsulates plugin lifecycle, trust policy, active ruleset compilation, and WASM execution.
 pub(crate) struct PluginService {
+    read_handle: CoreReadHandle,
     registry: PluginRegistry,
     rulesets: Arc<CompiledRegistry>,
 }
@@ -50,10 +52,13 @@ pub(crate) struct PluginService {
 impl PluginService {
     /// Creates an empty plugin service initialized with default restrictive trust policy.
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(read_handle: CoreReadHandle) -> Self {
+        let rulesets = Arc::new(CompiledRegistry::empty());
+        read_handle.publish_rulesets(Arc::clone(&rulesets));
         Self {
+            read_handle,
             registry: PluginRegistry::new(PluginTrustPolicy::new()),
-            rulesets: Arc::new(CompiledRegistry::empty()),
+            rulesets,
         }
     }
 
@@ -452,6 +457,8 @@ impl PluginService {
             Err(error) => {
                 record_ruleset_compile_failure(sink, error.code(), error.public_message());
                 self.rulesets = Arc::new(CompiledRegistry::empty());
+                self.read_handle
+                    .publish_rulesets(Arc::clone(&self.rulesets));
                 self.refresh_open_vault_index_if_rulesets_changed(
                     previous.as_ref(),
                     open_vault,
@@ -489,6 +496,8 @@ impl PluginService {
                 );
             }
         }
+        self.read_handle
+            .publish_rulesets(Arc::clone(&self.rulesets));
         self.refresh_open_vault_index_if_rulesets_changed(previous.as_ref(), open_vault, sink);
     }
 

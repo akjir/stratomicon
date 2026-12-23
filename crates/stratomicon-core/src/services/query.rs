@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use crate::error::CoreError;
 use crate::index_health::IndexHealthStatus;
 use crate::nom::{EntitySummary, IndexStats};
+use crate::runtime::RelativeFolderPath;
 use crate::storage::files::{
     FileStore, VaultFileEntry, VaultFileFilter, VaultFilePage, DEFAULT_VAULT_FILES_PAGE_LIMIT,
     MAX_VAULT_FILES_PAGE_LIMIT,
@@ -30,7 +31,7 @@ pub(crate) struct QueryService<'a> {
 impl<'a> QueryService<'a> {
     /// Creates a read-only [`QueryService`] view over an active [`OpenVault`].
     #[must_use]
-    pub(crate) const fn new(open_vault: &'a OpenVault) -> Self {
+    pub(crate) fn new(open_vault: &'a OpenVault) -> Self {
         Self {
             files: open_vault.files(),
             index: open_vault.index(),
@@ -108,8 +109,23 @@ impl<'a> QueryService<'a> {
             .clamp(1, MAX_VAULT_FILES_PAGE_LIMIT);
         let effective_offset = resolve_pagination_offset(filter.cursor.as_deref(), filter.offset)?;
         let recursive = filter.recursive.unwrap_or(true);
+        let validated_prefix = match filter
+            .folder_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(raw_prefix) => Some(RelativeFolderPath::parse(raw_prefix)?),
+            None => None,
+        };
 
-        let metadata = match self.index.list_entity_path_metadata() {
+        let metadata_result = match validated_prefix.as_ref() {
+            Some(prefix) => self
+                .index
+                .list_entity_path_metadata_in_folder(prefix.as_str()),
+            None => self.index.list_entity_path_metadata(),
+        };
+        let metadata = match metadata_result {
             Ok(entries) => entries,
             Err(CoreError::IndexDegraded) => Vec::new(),
             Err(error) => return Err(error),
@@ -123,7 +139,7 @@ impl<'a> QueryService<'a> {
         }
 
         let mut all_entries = self.files.discover_files_scoped(
-            filter.folder_prefix.as_deref(),
+            validated_prefix.as_ref().map(RelativeFolderPath::as_str),
             recursive,
             &entity_meta_by_path,
         )?;

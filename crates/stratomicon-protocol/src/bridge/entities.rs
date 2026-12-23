@@ -3,7 +3,7 @@
 
 //! Entity-blind `.nom` CRUD, schema introspection, folder lifecycle, and indexing on [`CoreBridge`].
 
-use stratomicon_core::{CoreApi, EntityFilter};
+use stratomicon_core::{CoreApi, CoreReadSession, EntityFilter};
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::entities::{
@@ -78,9 +78,11 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
     pub fn get_active_schema(&self) -> Result<ActiveSchemaDto, CoreBridgeError> {
-        self.read_core("get_active_schema", |core| {
-            Ok(ActiveSchemaDto::from(core.ruleset_registry()))
-        })
+        self.read_parallel(
+            "get_active_schema",
+            |read| Ok(ActiveSchemaDto::from(read.ruleset_registry().as_ref())),
+            |core| Ok(ActiveSchemaDto::from(core.ruleset_registry())),
+        )
     }
 
     /// Loads one `.nom` entity together with live backlinks, outgoing links, and Layer 2 validation.
@@ -89,8 +91,12 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open or the entity cannot be loaded.
     pub fn get_entity(&self, entity_id: &str) -> Result<EntityDetailDto, CoreBridgeError> {
-        self.read_core("get_entity", |core| core.get_entity(entity_id))
-            .map(EntityDetailDto::from)
+        self.read_parallel(
+            "get_entity",
+            |read| read.get_entity(entity_id),
+            |core| core.get_entity(entity_id),
+        )
+        .map(EntityDetailDto::from)
     }
 
     /// Returns the active vault's observable `SQLite` index consistency status and pending recovery report.
@@ -99,8 +105,12 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open or locking fails.
     pub fn get_index_health(&self) -> Result<IndexHealthSnapshotDto, CoreBridgeError> {
-        self.read_core("get_index_health", CoreApi::get_index_health)
-            .map(IndexHealthSnapshotDto::from)
+        self.read_parallel(
+            "get_index_health",
+            CoreReadSession::get_index_health,
+            CoreApi::get_index_health,
+        )
+        .map(IndexHealthSnapshotDto::from)
     }
 
     /// Lists or searches indexed `.nom` entities matching `filter_dto`.
@@ -113,7 +123,11 @@ impl CoreBridge {
         filter_dto: EntityFilterDto,
     ) -> Result<Vec<EntitySummaryDto>, CoreBridgeError> {
         let filter = EntityFilter::from(filter_dto);
-        let summaries = self.read_core("list_entities", |core| core.list_entities(&filter))?;
+        let summaries = self.read_parallel(
+            "list_entities",
+            |read| read.list_entities(&filter),
+            |core| core.list_entities(&filter),
+        )?;
         Ok(summaries.into_iter().map(EntitySummaryDto::from).collect())
     }
 
@@ -127,9 +141,11 @@ impl CoreBridge {
         filter_dto: EntityFilterDto,
     ) -> Result<EntityPageDto, CoreBridgeError> {
         let filter = EntityFilter::from(filter_dto);
-        self.read_core("list_entities_page", |core| {
-            core.list_entities_page(&filter)
-        })
+        self.read_parallel(
+            "list_entities_page",
+            |read| read.list_entities_page(&filter),
+            |core| core.list_entities_page(&filter),
+        )
         .map(EntityPageDto::from)
     }
 
@@ -139,7 +155,11 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open or folder listing fails.
     pub fn list_folders(&self) -> Result<Vec<String>, CoreBridgeError> {
-        self.read_core("list_folders", CoreApi::list_folders)
+        self.read_parallel(
+            "list_folders",
+            CoreReadSession::list_folders,
+            CoreApi::list_folders,
+        )
     }
 
     /// Moves or renames a `.nom` file on disk while preserving its stable Base62 entity ID.
@@ -348,9 +368,11 @@ impl CoreBridge {
         relative_path: Option<&str>,
         raw_source: &str,
     ) -> Result<RawNomValidationDto, CoreBridgeError> {
-        self.read_core("validate_raw_nom", |core| {
-            core.validate_raw_nom(relative_path, raw_source)
-        })
+        self.read_parallel(
+            "validate_raw_nom",
+            |read| read.validate_raw_nom(relative_path, raw_source),
+            |core| core.validate_raw_nom(relative_path, raw_source),
+        )
         .map(RawNomValidationDto::from)
     }
 }
