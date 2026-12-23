@@ -9,6 +9,7 @@
 
 mod bridge;
 mod config;
+mod contract;
 mod entities;
 mod events;
 mod files;
@@ -28,6 +29,12 @@ pub use crate::bridge::{CoreBridge, CoreBridgeError};
 pub use crate::config::{
     config_section_to_json, config_value_to_json, json_to_config_value, ConfigScopeDto,
     ConfigSnapshotDto,
+};
+pub use crate::contract::{
+    load_api_contract, ApiCategory, ApiCommandContract, ApiContract, ApiContractError,
+    ApiErrorCodeContract, ApiTransportsContract, AuxiliaryEndpointContract, CoreBridgeContract,
+    FrontendTransportContract, HttpTransportContract, McpTransportContract, OccPolicy,
+    TauriTransportContract, API_CONTRACT_JSON,
 };
 pub use crate::entities::{
     BacklinkEntryDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntityPageDto,

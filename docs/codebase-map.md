@@ -18,10 +18,12 @@ All descriptive documentation lives under `docs/` (only `AGENTS.md`, `.agents/sk
   - `docs/specs/strat-document-spec-0.1.0.md` + `0.2.0-draft`: `document`/`template` entities, six core blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`), `STRAT-DOC-008`, `NOM-ADDR-001` links.
   - `docs/specs/strat-ui-kit-spec-0.1.0-draft.md`: Built-in `stratomicon-ui` (`STRAT-UIKIT-*`, `context.ui` v`1.0.0`): eight frozen sub-namespaces, safe-DOM hardening, `.skit-*` rules.
   - `docs/specs/strat-server-mcp-spec-0.2.0.md` + `0.3.0-draft`: `axum` REST `/api/*`, `Range`/`304`, `/api/workspace-state*`, SSE `/api/events`, stateless MCP `2026-07-28` (`POST /mcp` and `--stdio`), security controls.
+  - `docs/contracts/api-contract.json`: Authoritative machine-readable API contract (119 commands, 5 auxiliary endpoints, 149 wire error codes, OCC policies, explicit `tauri`/`http`/`mcp` opt-in matrix).
 - **Category 3 (Internal Architecture, Flexible):**
   - `docs/spec-governance.md`: Central three-tier documentation stability policy and complete classification matrix.
   - `docs/architecture.md`: Vision, core principles, platforms, crate boundaries, storage/transport model, baselines, open boundaries.
   - `docs/codebase-map.md`: This file.
+  - `docs/contracts/api-overview.md`: Generated Markdown command matrix derived from `docs/contracts/api-contract.json` via `scripts/sync-api-overview.py`.
   - `docs/specs/strat-core-state-events-spec-0.1.0.md` + `0.2.0-draft`: Single-vault state, `vault_epoch`/`stale_vault_epoch`, `SQLite` v5 `FTS5`, `trim_memory`, `EventBus`, embedded switch lock, IPC/SSE delivery.
   - `docs/specs/strat-logging-spec-0.1.0.md` + `0.2.0-draft`: Structured log format, tags, secret redaction, per-plugin rate limiting, `7`-day/`5`-file retention, `app-log`.
   - `docs/specs/strat-ui-framework-spec-0.1.0.md` + `0.2.0-draft`: Seven-region vanilla App Shell, panel scoping, `ribbon_bottom`, `context.ui`, `context.state`, `context.signal`, `stratomicon-plugin://`, `app-base`, `app-log`.
@@ -71,15 +73,15 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 - `tests/{common/mod,api_vault,api_entities,api_files,api_pagination,api_plugins,api_config_logs,api_workspace_state,concurrency_conflicts,crash_recovery,entity_conformance,index_consistency,mutation_pipeline,occ_revisions,parallel_reads,ruleset_conformance,scale_benchmarks,state_events}.rs`: Core integration, pagination, parallel WAL read/write/rebuild/lifecycle stress, deterministic scale benchmark (`1k` CI + `#[ignore]` `10k`/`50k`/`100k`/large-doc/attachments), multi-actor/barrier concurrency conflict, crash-recovery, commit-point, mutation-pipeline, OCC, and conformance suites.
 
 ### `crates/stratomicon-protocol/src/` (Rank 3, entity-blind wire DTOs & `CoreBridge`)
-- `lib.rs`, `config.rs`, `nom_ast.rs`, `entities.rs`, `events.rs`, `files.rs`, `logging.rs`, `plugins.rs`, `ruleset_schema.rs`, `ruleset_validation.rs`, `telemetry.rs`, `vault.rs`, `workspace_state.rs`: Shared wire DTOs, `ErrorEnvelopeDto`, pagination DTOs (`EntityPageDto`, `VaultFilePageDto`), and bounded-window `CoreBridge` lock telemetry recorder (`LockTelemetryRecorder`, `LockTelemetrySnapshotDto` with `parallel_reads` / `writer_locked_reads` breakdown).
+- `lib.rs`, `config.rs`, `contract.rs`, `nom_ast.rs`, `entities.rs`, `events.rs`, `files.rs`, `logging.rs`, `plugins.rs`, `ruleset_schema.rs`, `ruleset_validation.rs`, `telemetry.rs`, `vault.rs`, `workspace_state.rs`: Shared wire DTOs, embedded typed `ApiContract` loader/validator (`docs/contracts/api-contract.json`), `ErrorEnvelopeDto`, pagination DTOs (`EntityPageDto`, `VaultFilePageDto`), and bounded-window `CoreBridge` lock telemetry recorder (`LockTelemetryRecorder`, `LockTelemetrySnapshotDto` with `parallel_reads` / `writer_locked_reads` breakdown).
 - `bridge/{mod,vault,entities,files,plugins,config_logs,workspace_state}.rs`: Thread-safe `CoreBridge` (single-writer `mutate_core`, writer-locked `read_core`, parallel WAL `read_parallel` via `CoreReadHandle` with wait/hold lock telemetry, `MutationSource` attribution, lazy `LogFilterGate`, off-lock WASM/index/file/Range reads).
-- `tests/{dto_contracts,lock_contention_benchmarks,parallel_bridge_concurrency}.rs`: DTO contract tests, concurrent MCP/UI reader+writer contention benchmark suite (`1k` CI + `#[ignore]` `10k` contention and concurrent rebuild profiles), and parallel non-blocking reader/writer/rebuild/vault-switch concurrency tests.
+- `tests/{api_contract,dto_contracts,lock_contention_benchmarks,parallel_bridge_concurrency}.rs`: Machine-readable API contract invariant/`CoreBridge`/error-catalog tests, DTO contract tests, concurrent MCP/UI reader+writer contention benchmark suite (`1k` CI + `#[ignore]` `10k` contention and concurrent rebuild profiles), and parallel non-blocking reader/writer/rebuild/vault-switch concurrency tests.
 
 ### `crates/stratomicon-server/src/` (Rank 4, `axum` HTTP/SSE + MCP `2026-07-28`)
 - `main.rs`, `lib.rs`, `config.rs`, `security.rs`, `error.rs`, `state.rs`, `events.rs`, `stdio.rs`: CLI entry, loopback bind validation, DNS-rebinding/auth/config-lock security, `ServerError`, `ServerState`, bounded SSE stream, bounded stdio loop.
 - `http/{mod,middleware,mcp_http,binary,vaults,entities,files,plugins,config_logs,workspace_state}.rs`: Router, `BoundedJson<T>` & security middleware, Streamable HTTP `/mcp`, binary/Range responses, REST domain routes.
 - `mcp/{mod,protocol,resources}.rs` + `mcp/tools/{mod,schemas,executors}.rs`: Stateless MCP `2026-07-28` dispatcher, `_meta`/`CacheableResult` helpers, resources/prompts, 24 tool schemas & executors.
-- `tests/{concurrency_conflicts,http_api,mcp_protocol,mcp_conformance_2026_07_28,pagination_telemetry,reactive_events}.rs`: Cross-transport HTTP/MCP/`CoreBridge` conflict, HTTP/security, MCP, conformance, pagination/lock-telemetry, and SSE tests.
+- `tests/{api_contract_parity,concurrency_conflicts,http_api,mcp_protocol,mcp_conformance_2026_07_28,pagination_telemetry,reactive_events}.rs`: Automated API contract HTTP/MCP opt-in parity, cross-transport HTTP/MCP/`CoreBridge` conflict, HTTP/security, MCP, conformance, pagination/lock-telemetry, and SSE tests.
 
 ### `crates/stratomicon-app/src/` (Rank 5, Tauri v2 shell for Windows, Linux, Android)
 - Crate root `build.rs` + `src/core_plugins/{mod,bundle,whitelist}.rs`: Compile-time Core SHA-256 whitelist and embedded bundle materialization.
@@ -113,17 +115,17 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 - `platforms/android/`: Tracked Android overlay (`AndroidManifest.xml`, `MainActivity.kt`, `res/xml/file_paths.xml`, `res/values*/{colors,themes}.xml`).
 - `.cargo/config.toml`, `build/`, `dist/`: Intermediate Cargo builds (`build/cargo/`), WASM (`build/wasm/`), packaged outputs (`dist/<platform>/`).
 - `stratomicon.code-workspace`: VS Code settings, `rust-analyzer` linked projects/exclusions, tasks, and debug launches (checked by `scripts/check-rules.py`).
-- `tests/frontend/helpers/{mock_dom,shell_harness,app_base_harness,shell_styles}.mjs` + `tests/frontend/*.test.mjs` (including `document_state_machine.test.mjs`, `document_split_sync.test.mjs`, and `pagination_lazy_ui.test.mjs`): Frontend unit and integration suites (`node --test tests/frontend/*.test.mjs`).
-- `scripts/verify.sh` (default, `--fast`, `--full`, `--cross`, `--require-tsc`), `scripts/check-rules.py` (hygiene, `P-SPEC-DRAFT`, `vendor/` SHA-256/SPDX, Rust & ES-module DAG cycles, forbidden sinks/macros/`#[allow]`, `AGENTS.md` cap, Tauri command & `.code-workspace` parity), `scripts/run-scale-benchmarks.sh` (`--profile ci|standard|full`), `scripts/{install-linux,build-android-apk,build-plugin-wasm,pack-plugin}.sh`.
+- `tests/frontend/helpers/{mock_dom,shell_harness,app_base_harness,shell_styles}.mjs` + `tests/frontend/*.test.mjs` (including `api_contract.test.mjs`, `document_state_machine.test.mjs`, `document_split_sync.test.mjs`, and `pagination_lazy_ui.test.mjs`): Frontend unit and integration suites (`node --test tests/frontend/*.test.mjs`).
+- `scripts/verify.sh` (default, `--fast`, `--full`, `--cross`, `--require-tsc`), `scripts/check-rules.py` (hygiene, `P-SPEC-DRAFT`, `vendor/` SHA-256/SPDX, Rust & ES-module DAG cycles, forbidden sinks/macros/`#[allow]`, `AGENTS.md` cap, full `docs/contracts/api-contract.json` parity across `CoreBridge`, Tauri, HTTP, MCP, frontend transports/`.d.ts`, and `api-overview.md`, plus `.code-workspace` parity), `scripts/sync-api-overview.py` (`--write` / `--check` generator for `docs/contracts/api-overview.md`), `scripts/run-scale-benchmarks.sh` (`--profile ci|standard|full`), `scripts/{install-linux,build-android-apk,build-plugin-wasm,pack-plugin}.sh`.
 
 ## 6. Vertical-Slice Change Checklists
 
-### Adding a New `CoreApi` Command
-1. `CoreApi` method in `crates/stratomicon-core/src/api/<domain>.rs` (+ `crates/stratomicon-core/tests/api_<domain>.rs`).
-2. Wire DTO in `crates/stratomicon-protocol/src/<domain>.rs` + `CoreBridge` method in `crates/stratomicon-protocol/src/bridge/<domain>.rs` (`lib.rs` re-export).
-3. `#[tauri::command]` in `crates/stratomicon-app/src/commands/<domain>.rs` (`commands::run_blocking_ipc`) + register in `commands/mod.rs`.
-4. Route in `crates/stratomicon-server/src/http/<domain>.rs` (`BoundedJson<T>`) and MCP tool in `mcp/tools/{schemas,executors}.rs` only if permitted by security policy.
-5. Normalizer in `frontend/transport_norm_*.js`, declarative entry in `frontend/transport_shared.js` + `transport_http.js` / `transport_tauri.js`, ambient type in `frontend/types/*.d.ts`, and parity test in `tests/frontend/transport.test.mjs`.
+### Adding a New `CoreApi` Command (Contract-First)
+1. **Contract first:** Declare the command, DTO types, `mutating`, `occPolicy`, structured `errorCodes`, and explicit opt-in transport flags (`tauri`, `http`, `mcp`) in `docs/contracts/api-contract.json`; regenerate `docs/contracts/api-overview.md` via `python3 scripts/sync-api-overview.py --write`.
+2. **Core & Protocol:** Implement the `CoreApi` method in `crates/stratomicon-core/src/api/<domain>.rs` (+ `crates/stratomicon-core/tests/api_<domain>.rs`), wire DTO in `crates/stratomicon-protocol/src/<domain>.rs`, and `CoreBridge` method in `crates/stratomicon-protocol/src/bridge/<domain>.rs` (`lib.rs` re-export).
+3. **Tauri IPC (when `tauri.enabled = true`):** Implement `#[tauri::command]` in `crates/stratomicon-app/src/commands/<domain>.rs` (`commands::run_blocking_ipc`) and register in `commands/mod.rs`.
+4. **HTTP & MCP (explicit opt-in only):** Add the `axum` route in `crates/stratomicon-server/src/http/<domain>.rs` (`BoundedJson<T>`) when `http.enabled = true`, and add the MCP tool in `mcp/tools/{schemas,executors,mod}.rs` only when `mcp.enabled = true` and permitted by security policy.
+5. **Frontend & Automated Parity:** Add normalizer in `frontend/transport_norm_*.js`, declarative entry in `frontend/transport_shared.js` + `transport_http.js` / `transport_tauri*.js` (and `TRANSPORT_CALL_HANDLERS` in `transport_errors.js` only when `frontend.transportCall = true`), ambient type in `frontend/types/runtime_transport.d.ts`, and run `./scripts/verify.sh --require-tsc` to enforce 1:1 contract parity across all layers.
 
 ### Adding a New `config.nom` Option
 1. Default/validator/codec in `crates/stratomicon-core/src/config/{types,validation,raw_validation,codec,mutate}.rs`.

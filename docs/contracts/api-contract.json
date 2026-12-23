@@ -1,0 +1,5905 @@
+{
+  "auxiliaryEndpoints": [
+    {
+      "description": "Bounded Server-Sent Events stream replaying CoreEventEnvelopeDto notifications.",
+      "frontendMethod": "subscribeEvents",
+      "httpMethod": "GET",
+      "httpPath": "/api/events",
+      "id": "core_events_stream",
+      "tauriBinding": "event://stratomicon://core-event"
+    },
+    {
+      "description": "Server liveness endpoint reporting core version, vault state, and optional index status.",
+      "frontendMethod": null,
+      "httpMethod": "GET",
+      "httpPath": "/health",
+      "id": "health",
+      "tauriBinding": null
+    },
+    {
+      "description": "Stateless MCP 2026-07-28 Streamable HTTP JSON-RPC 2.0 endpoint.",
+      "frontendMethod": null,
+      "httpMethod": "POST",
+      "httpPath": "/mcp",
+      "id": "mcp_jsonrpc",
+      "tauriBinding": null
+    },
+    {
+      "description": "Conditional ETag (304) and bounded byte-Range (206/416) plugin asset delivery.",
+      "frontendMethod": "resolvePluginAssetUrl",
+      "httpMethod": "GET",
+      "httpPath": "/api/plugins/{plugin_id}/assets/{*asset_path}",
+      "id": "plugin_asset_raw",
+      "tauriBinding": "stratomicon-plugin://plugins/{plugin_id}/{*asset_path}"
+    },
+    {
+      "description": "Conditional ETag (304) and bounded byte-Range (206/416) raw vault file delivery.",
+      "frontendMethod": "resolveVaultFileUrl",
+      "httpMethod": "GET",
+      "httpPath": "/api/files/raw/{*relative_path}",
+      "id": "vault_file_raw",
+      "tauriBinding": "stratomicon-plugin://vault/{*relative_path}"
+    }
+  ],
+  "commands": [
+    {
+      "category": "logging",
+      "coreBridge": {
+        "exposed": true,
+        "method": "clear_logs"
+      },
+      "errorCodes": [
+        "io_error",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "clearLogs",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "clear_logs",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "LogSnapshotDto",
+      "securityBoundary": "diagnostics_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/logs/clear"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "clear_logs",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "workspace",
+      "coreBridge": {
+        "exposed": true,
+        "method": "clear_workspace_state"
+      },
+      "errorCodes": [
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "clearWorkspaceState",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "clear_workspace_state",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "WorkspaceStateMutationDto",
+      "securityBoundary": "workspace_session_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/workspace-state/clear"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "clear_workspace_state",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": true,
+        "method": "close_vault"
+      },
+      "errorCodes": [
+        "state_unavailable",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "closeVault",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "close_vault",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "RuntimeStatusDto",
+      "securityBoundary": "vault_lifecycle",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/vault/close"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "close_vault",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "copy_vault_file"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "io_error",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_file_limit_exceeded",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "copyVaultFile",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "copy_vault_file",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ sourceRelativePath: string, targetRelativePath: string }",
+      "responseType": "VaultFileEntryDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/copy"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "copy_vault_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "create_entity"
+      },
+      "errorCodes": [
+        "duplicate_entity_id",
+        "invalid_identifier",
+        "invalid_relative_nom_path",
+        "invalid_tool_arguments",
+        "io_error",
+        "nom_file_too_large",
+        "schema_validation_failed",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_file_limit_exceeded",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "createEntity",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "create_entity",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "CreateEntityRequestDto",
+      "responseType": "EntityDetailDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/create"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "create_entity",
+          "requiredArgs": [
+            "directive",
+            "title"
+          ]
+        },
+        "tauri": {
+          "command": "create_entity",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "folders",
+      "coreBridge": {
+        "exposed": true,
+        "method": "create_folder"
+      },
+      "errorCodes": [
+        "folder_already_exists",
+        "invalid_relative_folder_path",
+        "invalid_tool_arguments",
+        "io_error",
+        "state_unavailable",
+        "target_path_is_file",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "createFolder",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "create_folder",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string }",
+      "responseType": "Vec<String>",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/folders/create"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "create_folder",
+          "requiredArgs": [
+            "relativePath"
+          ]
+        },
+        "tauri": {
+          "command": "create_folder",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": true,
+        "method": "create_vault"
+      },
+      "errorCodes": [
+        "empty_vault_path",
+        "invalid_vault_name",
+        "invalid_vault_path_segment",
+        "io_error",
+        "null_byte_in_vault_path",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_limit_exceeded",
+        "vault_path_too_long",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "createVault",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "create_vault",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ parentPath: string, vaultName: string, seedIfEmpty?: boolean }",
+      "responseType": "VaultMutationResultDto",
+      "securityBoundary": "vault_lifecycle",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/vaults/create"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "create_vault",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "delete_entity"
+      },
+      "errorCodes": [
+        "entity_not_found",
+        "invalid_identifier",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "revision_conflict",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "deleteEntity",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "delete_entity",
+      "mutating": true,
+      "occPolicy": "optional",
+      "requestType": "{ entityId: string, expectedRevision?: string | null }",
+      "responseType": "IndexStatsDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/delete"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "delete_entity",
+          "requiredArgs": [
+            "entityId"
+          ]
+        },
+        "tauri": {
+          "command": "delete_entity",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "folders",
+      "coreBridge": {
+        "exposed": true,
+        "method": "delete_folder"
+      },
+      "errorCodes": [
+        "folder_not_empty",
+        "folder_not_found",
+        "invalid_relative_folder_path",
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "deleteFolder",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "delete_folder",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string, recursive?: boolean }",
+      "responseType": "DeletedFolderDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/folders/delete"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "delete_folder",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "delete_vault_file"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "invalid_revision",
+        "io_error",
+        "revision_conflict",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "deleteVaultFile",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "delete_vault_file",
+      "mutating": true,
+      "occPolicy": "optional",
+      "requestType": "{ relativePath: string, expectedRevision?: string | null }",
+      "responseType": "IndexStatsDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/delete"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "delete_vault_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_active_schema"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getActiveSchema",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "get_active_schema",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "ActiveSchemaDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/schema"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "get_active_schema",
+          "zeroParams": true
+        },
+        "tauri": {
+          "command": "get_active_schema",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "config",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_config"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getConfig",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_config",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "ConfigSnapshotDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/config"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "get_config",
+          "zeroParams": true
+        },
+        "tauri": {
+          "command": "get_config",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_entity"
+      },
+      "errorCodes": [
+        "entity_not_found",
+        "index_degraded",
+        "index_failure",
+        "invalid_identifier",
+        "invalid_path_segment",
+        "invalid_tool_arguments",
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "getEntity",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_entity",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ entityId: string }",
+      "responseType": "EntityDetailDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/entities/{entity_id}"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "get_entity",
+          "requiredArgs": [
+            "entityId"
+          ]
+        },
+        "tauri": {
+          "command": "get_entity",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "index",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_index_health"
+      },
+      "errorCodes": [
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "getIndexHealth",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_index_health",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "IndexHealthSnapshotDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/index/health"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "get_index_health",
+          "zeroParams": true
+        },
+        "tauri": {
+          "command": "get_index_health",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "diagnostics",
+      "coreBridge": {
+        "exposed": true,
+        "method": "lock_telemetry_snapshot"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getLockTelemetry",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_lock_telemetry",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "LockTelemetrySnapshotDto",
+      "securityBoundary": "diagnostics_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/diagnostics/lock-telemetry"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "get_lock_telemetry",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "logging",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_logs"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getLogs",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_logs",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "LogSnapshotDto",
+      "securityBoundary": "diagnostics_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/logs"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "get_logs",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [],
+      "frontend": {
+        "method": "getPlatformCapabilities",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "get_platform_capabilities",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "PlatformCapabilitiesDto",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "get_platform_capabilities",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_runtime_status"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getRuntimeStatus",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_runtime_status",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "RuntimeStatusDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/runtime/status"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "get_runtime_status",
+          "zeroParams": true
+        },
+        "tauri": {
+          "command": "get_runtime_status",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": true,
+        "method": "build_server_status_from_core"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getServerStatus",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_server_status",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "ServerStatusDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/server/status"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "get_server_status",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_sync_rules_for"
+      },
+      "errorCodes": [
+        "invalid_relative_vault_path",
+        "invalid_tool_arguments",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getSyncRulesFor",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "get_sync_rules_for",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string }",
+      "responseType": "ResolvedSyncRules",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/sync-rules",
+          "sharedRoute": true
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "get_sync_rules_for",
+          "requiredArgs": [
+            "relativePath"
+          ]
+        },
+        "tauri": {
+          "command": "get_sync_rules_for",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "workspace",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_workspace_state"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getWorkspaceState",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_workspace_state",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "WorkspaceStateSnapshotDto",
+      "securityBoundary": "workspace_session_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/workspace-state"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "get_workspace_state",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "invoke_plugin_command"
+      },
+      "errorCodes": [
+        "invalid_plugin_command",
+        "invalid_tool_arguments",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "wasm_approval_required",
+        "wasm_artifact_missing",
+        "wasm_disabled",
+        "wasm_execution_failed",
+        "wasm_module_too_large",
+        "wasm_not_declared",
+        "wasm_payload_too_large",
+        "wasm_runtime_unavailable"
+      ],
+      "frontend": {
+        "method": "invokePluginCommand",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "invoke_plugin_command",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, command: string, payload?: JsonValue }",
+      "responseType": "JsonValue",
+      "securityBoundary": "sandboxed_plugin_exec",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/invoke"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "invoke_plugin_command",
+          "requiredArgs": [
+            "pluginId",
+            "command"
+          ]
+        },
+        "tauri": {
+          "command": "invoke_plugin_command",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "list_entities"
+      },
+      "errorCodes": [
+        "index_degraded",
+        "index_failure",
+        "invalid_identifier",
+        "invalid_tool_arguments",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "listEntities",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "list_entities",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ filter?: EntityFilterDto }",
+      "responseType": "Vec<EntitySummaryDto>",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/list"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "list_entities"
+        },
+        "tauri": {
+          "command": "list_entities",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "list_entities_page"
+      },
+      "errorCodes": [
+        "index_degraded",
+        "index_failure",
+        "invalid_identifier",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "listEntitiesPage",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "list_entities_page",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ filter?: EntityFilterDto }",
+      "responseType": "EntityPageDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/page"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "list_entities_page",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "list_file_handlers"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "listFileHandlers",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "list_file_handlers",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "Vec<FileHandlerPreferenceDto>",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/file-handlers"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "list_file_handlers",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "folders",
+      "coreBridge": {
+        "exposed": true,
+        "method": "list_folders"
+      },
+      "errorCodes": [
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "listFolders",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "list_folders",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "Vec<String>",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/folders"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "list_folders",
+          "zeroParams": true
+        },
+        "tauri": {
+          "command": "list_folders",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "list_plugins"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "listPlugins",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "list_plugins",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "Vec<PluginDescriptorDto>",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/plugins"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "list_plugins",
+          "zeroParams": true
+        },
+        "tauri": {
+          "command": "list_plugins",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "list_vault_files"
+      },
+      "errorCodes": [
+        "invalid_identifier",
+        "invalid_relative_folder_path",
+        "invalid_tool_arguments",
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "listVaultFiles",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "list_vault_files",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none (MCP accepts optional VaultFileFilterDto)",
+      "responseType": "Vec<VaultFileEntryDto>",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/files"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "list_vault_files"
+        },
+        "tauri": {
+          "command": "list_vault_files",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "list_vault_files_page"
+      },
+      "errorCodes": [
+        "invalid_identifier",
+        "invalid_relative_folder_path",
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "listVaultFilesPage",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "list_vault_files_page",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ filter?: VaultFileFilterDto }",
+      "responseType": "VaultFilePageDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/page"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "list_vault_files_page",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": true,
+        "method": "list_vaults"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "listVaults",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "list_vaults",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "VaultRegistrySnapshotDto",
+      "securityBoundary": "vault_lifecycle",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/vaults"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "list_vaults",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "logging",
+      "coreBridge": {
+        "exposed": true,
+        "method": "log_event"
+      },
+      "errorCodes": [
+        "invalid_log_level",
+        "invalid_log_subsystem",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "logEvent",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "log_event",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ level: string, subsystem: string, event: string, fields?: BTreeMap<string, string>, message?: string | null }",
+      "responseType": "LogRecordResponseDto",
+      "securityBoundary": "diagnostics_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/logs/event"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "log_event",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "move_entity"
+      },
+      "errorCodes": [
+        "entity_not_found",
+        "invalid_identifier",
+        "invalid_relative_nom_path",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "revision_conflict",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "moveEntity",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "move_entity",
+      "mutating": true,
+      "occPolicy": "optional",
+      "requestType": "{ entityId: string, newRelativePath: string, expectedRevision?: string | null }",
+      "responseType": "EntityDetailDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/move"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "move_entity",
+          "requiredArgs": [
+            "entityId",
+            "newRelativePath"
+          ]
+        },
+        "tauri": {
+          "command": "move_entity",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "folders",
+      "coreBridge": {
+        "exposed": true,
+        "method": "move_folder"
+      },
+      "errorCodes": [
+        "folder_already_exists",
+        "folder_move_into_self",
+        "folder_not_found",
+        "invalid_relative_folder_path",
+        "io_error",
+        "state_unavailable",
+        "target_path_is_file",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "moveFolder",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "move_folder",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ oldRelativePath: string, newRelativePath: string }",
+      "responseType": "RenamedFolderDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/folders/move"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "move_folder",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": true,
+        "method": "move_vault"
+      },
+      "errorCodes": [
+        "empty_vault_path",
+        "invalid_vault_path_segment",
+        "io_error",
+        "null_byte_in_vault_path",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_move_into_self",
+        "vault_not_found",
+        "vault_path_too_long",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "moveVault",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "move_vault",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ vaultId: string, newParentPath: string }",
+      "responseType": "VaultMutationResultDto",
+      "securityBoundary": "vault_lifecycle",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/vaults/move"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "move_vault",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "move_vault_file"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "revision_conflict",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "moveVaultFile",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "move_vault_file",
+      "mutating": true,
+      "occPolicy": "optional",
+      "requestType": "{ oldRelativePath: string, newRelativePath: string, expectedRevision?: string | null }",
+      "responseType": "MovedVaultFileDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/move"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "move_vault_file",
+          "requiredArgs": [
+            "oldRelativePath",
+            "newRelativePath"
+          ]
+        },
+        "tauri": {
+          "command": "move_vault_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": true,
+        "method": "resolve_vault_file_path"
+      },
+      "errorCodes": [
+        "external_open_failed",
+        "external_open_unsupported",
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "openFileExternally",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "open_file_externally",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string }",
+      "responseType": "null",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/open-externally"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "open_file_externally",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": true,
+        "method": "open_vault"
+      },
+      "errorCodes": [
+        "empty_vault_path",
+        "index_failure",
+        "invalid_tool_arguments",
+        "invalid_vault_path_segment",
+        "io_error",
+        "null_byte_in_vault_path",
+        "state_unavailable",
+        "vault_file_limit_exceeded",
+        "vault_not_found",
+        "vault_path_too_long",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "openVault",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "open_vault",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ rawPath?: string | null, seedIfEmpty?: boolean, mustExist?: boolean }",
+      "responseType": "VaultSnapshotDto",
+      "securityBoundary": "vault_lifecycle",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/vault/open"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "open_vault"
+        },
+        "tauri": {
+          "command": "open_vault",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "open_vault_file"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "invalid_tool_arguments",
+        "io_error",
+        "nom_file_too_large",
+        "raw_text_file_too_large",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "openVaultFile",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "open_vault_file",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string, mimeType?: string | null }",
+      "responseType": "OpenedVaultFileDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/open"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "open_vault_file",
+          "requiredArgs": [
+            "relativePath"
+          ]
+        },
+        "tauri": {
+          "command": "open_vault_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "file_picker_unavailable"
+      ],
+      "frontend": {
+        "method": "pickFile",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "pick_file",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ options?: FilePickerOptionsDto }",
+      "responseType": "Option<String>",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "pick_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "file_picker_unavailable"
+      ],
+      "frontend": {
+        "method": "pickFiles",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "pick_files",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ options?: FilePickerOptionsDto }",
+      "responseType": "Vec<String>",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "pick_files",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "folder_picker_unavailable"
+      ],
+      "frontend": {
+        "method": "pickFolder",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "pick_folder",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ initialPath?: string | null, title?: string | null }",
+      "responseType": "Option<String>",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "pick_folder",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "logging",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_clear_logs"
+      },
+      "errorCodes": [
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_origin_mismatch",
+        "plugin_permission_denied",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginClearLogs",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_clear_logs",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "LogSnapshotDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/logs/clear"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_clear_logs",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "workspace",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_clear_workspace_state"
+      },
+      "errorCodes": [
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginClearWorkspaceState",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_clear_workspace_state",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, expectedVaultEpoch?: number | null }",
+      "responseType": "WorkspaceStateMutationDto",
+      "securityBoundary": "workspace_session_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/workspace-state/clear"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_clear_workspace_state",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_copy_vault_file"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_file_limit_exceeded",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginCopyVaultFile",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_copy_vault_file",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, sourceRelativePath: string, targetRelativePath: string }",
+      "responseType": "VaultFileEntryDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/files/copy"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_copy_vault_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "folders",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_delete_folder"
+      },
+      "errorCodes": [
+        "folder_not_empty",
+        "folder_not_found",
+        "invalid_relative_folder_path",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginDeleteFolder",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_delete_folder",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, relativePath: string, recursive?: boolean }",
+      "responseType": "DeletedFolderDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/folders/delete"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_delete_folder",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_delete_vault_file"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "invalid_revision",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "revision_conflict",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginDeleteVaultFile",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_delete_vault_file",
+      "mutating": true,
+      "occPolicy": "optional",
+      "requestType": "{ pluginId: string, relativePath: string, expectedRevision?: string | null }",
+      "responseType": "IndexStatsDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/files/delete"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_delete_vault_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "config",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_get_config"
+      },
+      "errorCodes": [
+        "config_invalid_key",
+        "config_invalid_scope",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginGetConfig",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_get_config",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, scope: ConfigScopeDto, key?: string | null }",
+      "responseType": "JsonValue",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/config/get"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_get_config",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "logging",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_get_logs"
+      },
+      "errorCodes": [
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_origin_mismatch",
+        "plugin_permission_denied",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginGetLogs",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_get_logs",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "LogSnapshotDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/logs/get"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_get_logs",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_get_sync_rules_for"
+      },
+      "errorCodes": [
+        "invalid_relative_vault_path",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginGetSyncRulesFor",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_get_sync_rules_for",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, relativePath: string }",
+      "responseType": "ResolvedSyncRules",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/sync-rules",
+          "sharedRoute": true
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_get_sync_rules_for",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "workspace",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_get_workspace_state"
+      },
+      "errorCodes": [
+        "plugin_disabled",
+        "plugin_not_found",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginGetWorkspaceState",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_get_workspace_state",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "Option<WorkspaceStateEntryDto>",
+      "securityBoundary": "workspace_session_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/workspace-state/get"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_get_workspace_state",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "logging",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_log_event"
+      },
+      "errorCodes": [
+        "invalid_log_level",
+        "plugin_disabled",
+        "plugin_not_found",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginLogEvent",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_log_event",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, level: string, event: string, fields?: BTreeMap<string, string>, message?: string | null }",
+      "responseType": "LogRecordResponseDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/logs/emit"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_log_event",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "folders",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_move_folder"
+      },
+      "errorCodes": [
+        "folder_already_exists",
+        "folder_move_into_self",
+        "folder_not_found",
+        "invalid_relative_folder_path",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "target_path_is_file",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginMoveFolder",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_move_folder",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, oldRelativePath: string, newRelativePath: string }",
+      "responseType": "RenamedFolderDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/folders/move"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_move_folder",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_move_vault_file"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "invalid_revision",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "revision_conflict",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginMoveVaultFile",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_move_vault_file",
+      "mutating": true,
+      "occPolicy": "optional",
+      "requestType": "{ pluginId: string, oldRelativePath: string, newRelativePath: string, expectedRevision?: string | null }",
+      "responseType": "MovedVaultFileDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/files/move"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_move_vault_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_read_vault_file_base64"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginReadVaultFileBase64",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_read_vault_file_base64",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, relativePath: string }",
+      "responseType": "VaultBinaryFileDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/files/read-base64"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_read_vault_file_base64",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "config",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_remove_config_option"
+      },
+      "errorCodes": [
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_scope_forbidden",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "pluginRemoveConfigOption",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_remove_config_option",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, key: string, scope?: ConfigScopeDto | null }",
+      "responseType": "JsonValue",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/config/remove"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_remove_config_option",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "folders",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_rename_folder"
+      },
+      "errorCodes": [
+        "folder_already_exists",
+        "folder_not_found",
+        "invalid_folder_name",
+        "invalid_relative_folder_path",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "target_path_is_file",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginRenameFolder",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_rename_folder",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, oldRelativePath: string, newName: string }",
+      "responseType": "RenamedFolderDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/folders/rename"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_rename_folder",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_save_raw_text_file"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_raw_text_path",
+        "invalid_relative_vault_path",
+        "invalid_revision",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "raw_text_file_too_large",
+        "raw_text_invalid_content",
+        "revision_conflict",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginSaveRawTextFile",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_save_raw_text_file",
+      "mutating": true,
+      "occPolicy": "required",
+      "requestType": "{ pluginId: string, relativePath: string, content: string, expectedRevision: string }",
+      "responseType": "RawTextFileDetailDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/files/save-raw-text"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_save_raw_text_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "workspace",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_save_workspace_state"
+      },
+      "errorCodes": [
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open",
+        "workspace_state_invalid_payload",
+        "workspace_state_too_large"
+      ],
+      "frontend": {
+        "method": "pluginSaveWorkspaceState",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_save_workspace_state",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, version: number, data: JsonValue, expectedVaultEpoch?: number | null }",
+      "responseType": "WorkspaceStateMutationDto",
+      "securityBoundary": "workspace_session_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/workspace-state/save"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_save_workspace_state",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "config",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_set_config_option"
+      },
+      "errorCodes": [
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_invalid_value",
+        "config_max_options_exceeded",
+        "config_max_scopes_exceeded",
+        "config_scope_forbidden",
+        "config_value_too_large",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "pluginSetConfigOption",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_set_config_option",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, key: string, value: JsonValue, scope?: ConfigScopeDto | null }",
+      "responseType": "JsonValue",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/config/set"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_set_config_option",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsCancelJob",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_cancel_job",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, jobId: string }",
+      "responseType": "boolean",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_cancel_job",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_conflict",
+        "system_fs_invalid_path",
+        "system_fs_job_cancelled",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsCompressEntries",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_compress_entries",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, paths: Vec<String>, targetArchivePath: string, options?: SystemFsCompressOptionsDto | null }",
+      "responseType": "SystemFsEntryDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_compress_entries",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_conflict",
+        "system_fs_invalid_path",
+        "system_fs_job_cancelled",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsCopyEntries",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_copy_entries",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, sourcePaths: Vec<String>, targetDir: string, options?: SystemFsTransferOptionsDto | null }",
+      "responseType": "Vec<SystemFsBatchOutcomeDto>",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_copy_entries",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_conflict",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsCreateDirectory",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_create_directory",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, parentPath: string, name: string }",
+      "responseType": "SystemFsEntryDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_create_directory",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_conflict",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsCreateFile",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_create_file",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, parentPath: string, name: string }",
+      "responseType": "SystemFsEntryDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_create_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_job_cancelled",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsDeletePermanently",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_delete_permanently",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, paths: Vec<String>, options?: SystemFsDeleteOptionsDto | null }",
+      "responseType": "null",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_delete_permanently",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsEmptyTrash",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_empty_trash",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "null",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_empty_trash",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "plugin_not_found",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsGetCapabilities",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_get_capabilities",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "SystemFsCapabilitiesDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_get_capabilities",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsListDirectory",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_list_directory",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string, options?: SystemFsListOptionsDto | null }",
+      "responseType": "SystemDirListingDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_list_directory",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsListOpenWithApps",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_list_open_with_apps",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string }",
+      "responseType": "Vec<SystemAppInfoDto>",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_list_open_with_apps",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsListPlaces",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_list_places",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "Vec<SystemPlaceEntryDto>",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_list_places",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsListRecents",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_list_recents",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, options?: SystemFsRecentsOptionsDto | null }",
+      "responseType": "Vec<SystemFsEntryDto>",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_list_recents",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsListTrash",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_list_trash",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "Vec<SystemTrashEntryDto>",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_list_trash",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_conflict",
+        "system_fs_invalid_path",
+        "system_fs_job_cancelled",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsMoveEntries",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_move_entries",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, sourcePaths: Vec<String>, targetDir: string, options?: SystemFsTransferOptionsDto | null }",
+      "responseType": "Vec<SystemFsBatchOutcomeDto>",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_move_entries",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "os_launch_failed",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsOpenTerminal",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_open_terminal",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, directoryPath: string }",
+      "responseType": "null",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_open_terminal",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "os_launch_failed",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsOpenWithApp",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_open_with_app",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string, appId?: string | null }",
+      "responseType": "null",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_open_with_app",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_conflict",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsRenameEntry",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_rename_entry",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string, newName: string }",
+      "responseType": "SystemFsEntryDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_rename_entry",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_conflict",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsRestoreTrashEntries",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_restore_trash_entries",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, ids: Vec<String> }",
+      "responseType": "null",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_restore_trash_entries",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_job_cancelled",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsSearchDirectory",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_search_directory",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, rootPath: string, options?: SystemFsSearchOptionsDto | null }",
+      "responseType": "Vec<SystemFsEntryDto>",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_search_directory",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsSetExecutable",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_set_executable",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string, executable: boolean }",
+      "responseType": "SystemFsEntryDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_set_executable",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsStatPath",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_stat_path",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string }",
+      "responseType": "SystemFsEntryDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_stat_path",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsTrashEntries",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_trash_entries",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, paths: Vec<String> }",
+      "responseType": "null",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_trash_entries",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsUnwatchDirectory",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_unwatch_directory",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, watchId: string }",
+      "responseType": "boolean",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_unwatch_directory",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsWatchDirectory",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_watch_directory",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string }",
+      "responseType": "string",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_watch_directory",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "read_vault_file_base64"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "readVaultFileBase64",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "read_vault_file_base64",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string }",
+      "responseType": "VaultBinaryFileDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/read-base64"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "read_vault_file_base64",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "index",
+      "coreBridge": {
+        "exposed": true,
+        "method": "rebuild_index"
+      },
+      "errorCodes": [
+        "index_failure",
+        "io_error",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "rebuildIndex",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "rebuild_index",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "IndexStatsDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/index/rebuild"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "rebuild_index",
+          "zeroParams": true
+        },
+        "tauri": {
+          "command": "rebuild_index",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "config",
+      "coreBridge": {
+        "exposed": true,
+        "method": "remove_config_option"
+      },
+      "errorCodes": [
+        "config_invalid_key",
+        "config_invalid_scope",
+        "io_error",
+        "state_unavailable",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "removeConfigOption",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "remove_config_option",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ scope: ConfigScopeDto, key: string }",
+      "responseType": "ConfigSnapshotDto",
+      "securityBoundary": "privileged_config_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/config/remove"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "remove_config_option",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": true,
+        "method": "remove_vault_from_list"
+      },
+      "errorCodes": [
+        "io_error",
+        "state_unavailable",
+        "vault_not_found"
+      ],
+      "frontend": {
+        "method": "removeVaultFromList",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "remove_vault_from_list",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ vaultId: string }",
+      "responseType": "VaultRegistrySnapshotDto",
+      "securityBoundary": "vault_lifecycle",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/vaults/remove"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "remove_vault_from_list",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "folders",
+      "coreBridge": {
+        "exposed": true,
+        "method": "rename_folder"
+      },
+      "errorCodes": [
+        "folder_already_exists",
+        "folder_not_found",
+        "invalid_folder_name",
+        "invalid_relative_folder_path",
+        "invalid_tool_arguments",
+        "io_error",
+        "state_unavailable",
+        "target_path_is_file",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "renameFolder",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "rename_folder",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ oldRelativePath: string, newName: string }",
+      "responseType": "RenamedFolderDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/folders/rename"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "rename_folder",
+          "requiredArgs": [
+            "oldRelativePath",
+            "newName"
+          ]
+        },
+        "tauri": {
+          "command": "rename_folder",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": true,
+        "method": "rename_vault"
+      },
+      "errorCodes": [
+        "invalid_vault_name",
+        "io_error",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_not_found",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "renameVault",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "rename_vault",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ vaultId: string, newName: string }",
+      "responseType": "VaultMutationResultDto",
+      "securityBoundary": "vault_lifecycle",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/vaults/rename"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "rename_vault",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "index",
+      "coreBridge": {
+        "exposed": true,
+        "method": "repair_index"
+      },
+      "errorCodes": [
+        "index_failure",
+        "invalid_tool_arguments",
+        "io_error",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "repairIndex",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "repair_index",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ forceRebuild?: boolean }",
+      "responseType": "IndexRepairReportDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/index/repair"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "repair_index"
+        },
+        "tauri": {
+          "command": "repair_index",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "diagnostics",
+      "coreBridge": {
+        "exposed": true,
+        "method": "reset_lock_telemetry"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "resetLockTelemetry",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "reset_lock_telemetry",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "LockTelemetrySnapshotDto",
+      "securityBoundary": "diagnostics_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/diagnostics/lock-telemetry/reset"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "reset_lock_telemetry",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": true,
+        "method": "resolve_vault_file_path"
+      },
+      "errorCodes": [
+        "external_open_failed",
+        "external_open_unsupported",
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "revealFileInExplorer",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "reveal_file_in_explorer",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string }",
+      "responseType": "null",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/reveal"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "reveal_file_in_explorer",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": true,
+        "method": "resolve_vault_directory_path"
+      },
+      "errorCodes": [
+        "external_open_failed",
+        "external_open_unsupported",
+        "state_unavailable",
+        "vault_not_found"
+      ],
+      "frontend": {
+        "method": "revealVaultInExplorer",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "reveal_vault_in_explorer",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ vaultId: string }",
+      "responseType": "null",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/vaults/reveal"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "reveal_vault_in_explorer",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "save_entity"
+      },
+      "errorCodes": [
+        "entity_directive_mismatch",
+        "entity_id_mismatch",
+        "entity_not_found",
+        "invalid_identifier",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "nom_file_too_large",
+        "revision_conflict",
+        "schema_validation_failed",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "saveEntity",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "save_entity",
+      "mutating": true,
+      "occPolicy": "required",
+      "requestType": "{ file: NomFileDto, expectedRevision: string }",
+      "responseType": "EntityDetailDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/save"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "save_entity",
+          "requiredArgs": [
+            "file",
+            "expectedRevision"
+          ]
+        },
+        "tauri": {
+          "command": "save_entity",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "file_picker_unavailable"
+      ],
+      "frontend": {
+        "method": "saveFile",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "save_file",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ options?: FilePickerOptionsDto }",
+      "responseType": "Option<String>",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "save_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "config",
+      "coreBridge": {
+        "exposed": true,
+        "method": "save_raw_config_nom"
+      },
+      "errorCodes": [
+        "config_control_character",
+        "config_file_too_large",
+        "config_invalid_escape",
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_invalid_value",
+        "config_max_options_exceeded",
+        "config_max_scopes_exceeded",
+        "config_unexpected_token",
+        "config_unterminated_string",
+        "config_value_too_large",
+        "io_error",
+        "state_unavailable",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "saveRawConfigNom",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "save_raw_config_nom",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ rawSource: string }",
+      "responseType": "ConfigSnapshotDto",
+      "securityBoundary": "privileged_config_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/config/save-raw"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "save_raw_config_nom",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "save_raw_nom"
+      },
+      "errorCodes": [
+        "entity_directive_mismatch",
+        "entity_id_mismatch",
+        "entity_not_found",
+        "invalid_identifier",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "nom_duplicate_identifier",
+        "nom_file_too_large",
+        "nom_invalid_block_header",
+        "nom_invalid_directive_name",
+        "nom_invalid_escape",
+        "nom_invalid_identifier",
+        "nom_invalid_structure",
+        "nom_invalid_timestamp",
+        "nom_limit_exceeded",
+        "nom_missing_directive_argument",
+        "nom_missing_version_header",
+        "nom_unclosed_block",
+        "nom_unexpected_token",
+        "nom_unsupported_version",
+        "nom_unterminated_string",
+        "revision_conflict",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "saveRawNom",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "save_raw_nom",
+      "mutating": true,
+      "occPolicy": "required",
+      "requestType": "{ entityId: string, rawSource: string, expectedRevision: string }",
+      "responseType": "EntityDetailDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/save-raw"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "save_raw_nom",
+          "requiredArgs": [
+            "entityId",
+            "rawSource",
+            "expectedRevision"
+          ]
+        },
+        "tauri": {
+          "command": "save_raw_nom",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "save_raw_nom_file"
+      },
+      "errorCodes": [
+        "duplicate_entity_id",
+        "file_not_found",
+        "invalid_relative_nom_path",
+        "invalid_revision",
+        "io_error",
+        "nom_file_too_large",
+        "revision_conflict",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "saveRawNomFile",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "save_raw_nom_file",
+      "mutating": true,
+      "occPolicy": "required",
+      "requestType": "{ relativePath: string, rawSource: string, expectedRevision: string }",
+      "responseType": "RawNomSaveResultDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/save-raw-file"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "save_raw_nom_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "save_raw_text_file"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_raw_text_path",
+        "invalid_relative_vault_path",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "raw_text_file_too_large",
+        "raw_text_invalid_content",
+        "revision_conflict",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "saveRawTextFile",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "save_raw_text_file",
+      "mutating": true,
+      "occPolicy": "required",
+      "requestType": "{ relativePath: string, content: string, expectedRevision: string }",
+      "responseType": "RawTextFileDetailDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/save-raw-text"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "save_raw_text_file",
+          "requiredArgs": [
+            "relativePath",
+            "content",
+            "expectedRevision"
+          ]
+        },
+        "tauri": {
+          "command": "save_raw_text_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "workspace",
+      "coreBridge": {
+        "exposed": true,
+        "method": "save_shell_workspace_state"
+      },
+      "errorCodes": [
+        "io_error",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open",
+        "workspace_state_invalid_payload",
+        "workspace_state_too_large"
+      ],
+      "frontend": {
+        "method": "saveShellWorkspaceState",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "save_shell_workspace_state",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ version: number, data: JsonValue, expectedVaultEpoch?: number | null }",
+      "responseType": "WorkspaceStateMutationDto",
+      "securityBoundary": "workspace_session_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/workspace-state/shell"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "save_shell_workspace_state",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "workspace",
+      "coreBridge": {
+        "exposed": true,
+        "method": "save_workspace_state_batch"
+      },
+      "errorCodes": [
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open",
+        "workspace_state_invalid_payload",
+        "workspace_state_too_large"
+      ],
+      "frontend": {
+        "method": "saveWorkspaceStateBatch",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "save_workspace_state_batch",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "WorkspaceStateBatchUpdateDto",
+      "responseType": "WorkspaceStateMutationDto",
+      "securityBoundary": "workspace_session_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/workspace-state/batch"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "save_workspace_state_batch",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "set_allow_external_plugins"
+      },
+      "errorCodes": [
+        "io_error",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "setAllowExternalPlugins",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "set_allow_external_plugins",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ allowed: boolean }",
+      "responseType": "Vec<PluginDescriptorDto>",
+      "securityBoundary": "privileged_trust_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/external-allowed"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "set_allow_external_plugins",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "config",
+      "coreBridge": {
+        "exposed": true,
+        "method": "set_config_option"
+      },
+      "errorCodes": [
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_invalid_value",
+        "config_max_options_exceeded",
+        "config_max_scopes_exceeded",
+        "config_value_too_large",
+        "io_error",
+        "state_unavailable",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "setConfigOption",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "set_config_option",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ scope: ConfigScopeDto, key: string, value: JsonValue }",
+      "responseType": "ConfigSnapshotDto",
+      "securityBoundary": "privileged_config_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/config/set"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "set_config_option",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "set_file_handler"
+      },
+      "errorCodes": [
+        "invalid_file_handler_selection",
+        "io_error",
+        "state_unavailable",
+        "unsupported_file_handler_extension"
+      ],
+      "frontend": {
+        "method": "setFileHandler",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "set_file_handler",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ extension: string, handler: string }",
+      "responseType": "Vec<FileHandlerPreferenceDto>",
+      "securityBoundary": "privileged_config_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/file-handlers/set"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "set_file_handler",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "set_global_wasm_enabled"
+      },
+      "errorCodes": [
+        "io_error",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "setGlobalWasmEnabled",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "set_global_wasm_enabled",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ enabled: boolean }",
+      "responseType": "Vec<PluginDescriptorDto>",
+      "securityBoundary": "privileged_trust_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/wasm-enabled"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "set_global_wasm_enabled",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "set_plugin_enabled"
+      },
+      "errorCodes": [
+        "io_error",
+        "plugin_not_found",
+        "required_plugin_cannot_be_disabled",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "setPluginEnabled",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "set_plugin_enabled",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, enabled: boolean }",
+      "responseType": "PluginDescriptorDto",
+      "securityBoundary": "privileged_trust_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/enabled"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "set_plugin_enabled",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "set_plugin_host_permissions"
+      },
+      "errorCodes": [
+        "io_error",
+        "plugin_not_found",
+        "plugin_origin_mismatch",
+        "plugin_permission_denied",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "setPluginHostPermissions",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "set_plugin_host_permissions",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, permissions: Vec<String> }",
+      "responseType": "PluginDescriptorDto",
+      "securityBoundary": "privileged_trust_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/host-permissions"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "set_plugin_host_permissions",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "set_plugin_wasm_approval"
+      },
+      "errorCodes": [
+        "io_error",
+        "plugin_not_found",
+        "plugin_origin_mismatch",
+        "state_unavailable",
+        "wasm_not_declared"
+      ],
+      "frontend": {
+        "method": "setPluginWasmApproval",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "set_plugin_wasm_approval",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, approved: boolean }",
+      "responseType": "PluginDescriptorDto",
+      "securityBoundary": "privileged_trust_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/wasm-approval"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "set_plugin_wasm_approval",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": true,
+        "method": "set_vault_path"
+      },
+      "errorCodes": [
+        "empty_vault_path",
+        "invalid_vault_path_segment",
+        "null_byte_in_vault_path",
+        "state_unavailable",
+        "vault_path_too_long",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "setVaultPath",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "set_vault_path",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ rawPath: string }",
+      "responseType": "RuntimeStatusDto",
+      "securityBoundary": "vault_lifecycle",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/runtime/vault-path"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "set_vault_path",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "invalid_server_bind_address",
+        "server_control_unavailable",
+        "server_start_failed",
+        "server_unavailable_on_mobile",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "startServer",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "start_server",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "ServerStatusDto",
+      "securityBoundary": "desktop_server_control",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/server/start"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "start_server",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "server_control_unavailable",
+        "server_unavailable_on_mobile",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "stopServer",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "stop_server",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "ServerStatusDto",
+      "securityBoundary": "desktop_server_control",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/server/stop"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "stop_server",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": true,
+        "method": "trim_memory"
+      },
+      "errorCodes": [
+        "index_failure",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "trimMemory",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "trim_memory",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "MemoryTrimReportDto",
+      "securityBoundary": "runtime_maintenance",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/runtime/trim-memory"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "trim_memory",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "validate_raw_nom"
+      },
+      "errorCodes": [
+        "invalid_relative_nom_path",
+        "nom_file_too_large",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "validateRawNom",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "validate_raw_nom",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ rawSource: string, relativePath?: string | null }",
+      "responseType": "RawNomValidationDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/validate-raw"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "validate_raw_nom",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "window",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [],
+      "frontend": {
+        "method": "closeWindow",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "window_close",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "null",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "window_close",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "window",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [],
+      "frontend": {
+        "method": "getWindowState",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "window_get_state",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "WindowStateDto",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "window_get_state",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "window",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [],
+      "frontend": {
+        "method": "minimizeWindow",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "window_minimize",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "null",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "window_minimize",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "window",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [],
+      "frontend": {
+        "method": "startWindowDragging",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "window_start_dragging",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "null",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "window_start_dragging",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "window",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [],
+      "frontend": {
+        "method": "toggleMaximizeWindow",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "window_toggle_maximize",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "WindowStateDto",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "window_toggle_maximize",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "clipboard_text_too_large",
+        "clipboard_write_failed",
+        "invalid_clipboard_text"
+      ],
+      "frontend": {
+        "method": "writeClipboardText",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "write_clipboard_text",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ text: string }",
+      "responseType": "boolean",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "write_clipboard_text",
+          "enabled": true
+        }
+      }
+    }
+  ],
+  "contractVersion": "0.3.0-draft",
+  "errorCodes": [
+    {
+      "code": "clipboard_text_too_large",
+      "description": "Clipboard text payload exceeded the maximum UTF-8 byte length.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "clipboard_write_failed",
+      "description": "Writing text to the native OS clipboard failed.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "config_control_character",
+      "description": "Quoted string in config.nom contains an unescaped control character.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "config_file_too_large",
+      "description": "Raw config.nom exceeds the maximum permitted byte length.",
+      "httpStatus": 413,
+      "source": "core"
+    },
+    {
+      "code": "config_invalid_escape",
+      "description": "Quoted string in config.nom contains an unsupported escape sequence.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "config_invalid_key",
+      "description": "Configuration option key failed lowercase identifier validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "config_invalid_scope",
+      "description": "Configuration scope identifier is invalid or duplicated.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "config_invalid_value",
+      "description": "Configuration option value failed syntax or type validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "config_max_options_exceeded",
+      "description": "Configuration scope exceeded the maximum option count.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "config_max_scopes_exceeded",
+      "description": "Configuration file exceeded the maximum scope count.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "config_scope_forbidden",
+      "description": "Plugin attempted to mutate configuration outside its writable scope.",
+      "httpStatus": 403,
+      "source": "core"
+    },
+    {
+      "code": "config_unexpected_token",
+      "description": "Parser encountered an unexpected token in config.nom.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "config_unterminated_string",
+      "description": "Quoted string in config.nom is missing a closing quote.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "config_value_too_large",
+      "description": "Configuration value exceeded the maximum permitted bound.",
+      "httpStatus": 413,
+      "source": "core"
+    },
+    {
+      "code": "core_plugin_hash_mismatch",
+      "description": "Bundled Core plugin failed SHA-256 whitelist integrity check.",
+      "httpStatus": 403,
+      "source": "plugin"
+    },
+    {
+      "code": "core_plugin_not_whitelisted",
+      "description": "Bundled Core plugin is not present in the verified whitelist.",
+      "httpStatus": 403,
+      "source": "plugin"
+    },
+    {
+      "code": "duplicate_entity_id",
+      "description": "Two .nom files in the vault declared the same entity identifier.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "duplicate_plugin_id",
+      "description": "Plugin registry contains duplicate plugin IDs.",
+      "httpStatus": 409,
+      "source": "plugin"
+    },
+    {
+      "code": "empty_vault_path",
+      "description": "Vault path input was empty or contained only whitespace.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "entity_directive_mismatch",
+      "description": "Entity root directive does not match the existing entity.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "entity_id_mismatch",
+      "description": "Entity ID does not match the existing entity ID.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "entity_not_found",
+      "description": "Requested entity identifier was not found in the active vault.",
+      "httpStatus": 404,
+      "source": "core"
+    },
+    {
+      "code": "event_subscriber_limit_exceeded",
+      "description": "Maximum number of concurrent core event subscribers reached.",
+      "httpStatus": 503,
+      "source": "core"
+    },
+    {
+      "code": "external_open_failed",
+      "description": "Launching the default OS application failed.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "external_open_unsupported",
+      "description": "Opening files or directories externally is unsupported on this host.",
+      "httpStatus": 501,
+      "source": "server"
+    },
+    {
+      "code": "file_not_found",
+      "description": "Requested vault file was not found on disk.",
+      "httpStatus": 404,
+      "source": "core"
+    },
+    {
+      "code": "file_picker_unavailable",
+      "description": "Native OS file chooser dialog is unavailable.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "folder_already_exists",
+      "description": "Target folder already exists in the destination directory.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "folder_move_into_self",
+      "description": "Folder cannot be moved into itself or a descendant.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "folder_not_empty",
+      "description": "Non-recursive folder delete targeted a non-empty folder.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "folder_not_found",
+      "description": "Requested vault folder was not found on disk.",
+      "httpStatus": 404,
+      "source": "core"
+    },
+    {
+      "code": "folder_picker_unavailable",
+      "description": "Native OS folder picker dialog is unavailable.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "forbidden_host",
+      "description": "Incoming Host header failed local loopback policy.",
+      "httpStatus": 421,
+      "source": "server"
+    },
+    {
+      "code": "forbidden_origin",
+      "description": "Incoming Origin header failed local loopback CORS policy.",
+      "httpStatus": 403,
+      "source": "server"
+    },
+    {
+      "code": "host_permission_approval_required",
+      "description": "Desktop host permission lacks explicit hash-pinned user approval.",
+      "httpStatus": 403,
+      "source": "plugin"
+    },
+    {
+      "code": "index_degraded",
+      "description": "SQLite index is degraded and requires repair or rebuild before serving index queries.",
+      "httpStatus": 503,
+      "source": "core"
+    },
+    {
+      "code": "index_failure",
+      "description": "SQLite index operation failed.",
+      "httpStatus": 500,
+      "source": "core"
+    },
+    {
+      "code": "internal_core_error",
+      "description": "Fallback sanitized core error code.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_clipboard_text",
+      "description": "Clipboard text contains unsupported embedded NUL characters.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "invalid_file_handler_selection",
+      "description": "File handler must be external, none, auto, or an active plugin.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_folder_name",
+      "description": "Folder name failed single-segment validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_identifier",
+      "description": "Identifier or pagination cursor failed syntax validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_json_payload",
+      "description": "HTTP JSON request body failed parsing or schema decoding.",
+      "httpStatus": 400,
+      "source": "server"
+    },
+    {
+      "code": "invalid_log_level",
+      "description": "Log level must be debug, info, warn, error, or crash.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_log_subsystem",
+      "description": "Log subsystem did not match a recognized core subsystem.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_path_segment",
+      "description": "URL path segment failed containment or percent-decoding validation.",
+      "httpStatus": 400,
+      "source": "server"
+    },
+    {
+      "code": "invalid_plugin_archive",
+      "description": "Plugin .nomp archive is malformed or violates security rules.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "invalid_plugin_command",
+      "description": "Plugin command or hook identifier is invalid or undeclared.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "invalid_plugin_directive_namespace",
+      "description": "External plugin handler directive missing <plugin_id>_ prefix.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "invalid_plugin_identifier",
+      "description": "Plugin identifier failed syntax validation.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "invalid_plugin_relative_path",
+      "description": "Plugin path escaped the package runtime tree.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "invalid_plugin_version",
+      "description": "Plugin version failed SemVer 2.0.0 validation.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "invalid_raw_text_path",
+      "description": "Raw text operations cannot overwrite canonical .nom files.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_relative_folder_path",
+      "description": "Relative folder path failed safety or segment validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_relative_nom_path",
+      "description": "Relative .nom path failed safety or extension validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_relative_vault_path",
+      "description": "Relative vault file path failed safety or segment validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_revision",
+      "description": "Expected revision failed canonical sha256:<64-lowercase-hex> validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_server_bind_address",
+      "description": "Configured server.bind_address is not a valid loopback socket address.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "invalid_tool_arguments",
+      "description": "MCP tool arguments failed declared JSON Schema validation.",
+      "httpStatus": 400,
+      "source": "server"
+    },
+    {
+      "code": "invalid_vault_name",
+      "description": "Vault folder name failed validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_vault_path_segment",
+      "description": "Vault path contains a forbidden segment.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "io_error",
+      "description": "Local vault filesystem I/O operation failed.",
+      "httpStatus": 500,
+      "source": "core"
+    },
+    {
+      "code": "manifest_duplicate_block",
+      "description": "Plugin manifest contains a duplicate singleton block.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "manifest_duplicate_field",
+      "description": "Plugin manifest contains a duplicate directive field.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "manifest_file_too_large",
+      "description": "Plugin manifest exceeded the maximum allowed size.",
+      "httpStatus": 413,
+      "source": "plugin"
+    },
+    {
+      "code": "manifest_invalid_entity",
+      "description": "Plugin manifest root entity directive must be plugin.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "manifest_invalid_value",
+      "description": "Plugin manifest contains an invalid directive value.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "manifest_limit_exceeded",
+      "description": "Plugin manifest exceeded count or scalar length bounds.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "manifest_max_depth_exceeded",
+      "description": "Plugin manifest exceeded maximum block nesting depth.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "manifest_missing_field",
+      "description": "Plugin manifest omitted a required field.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "manifest_nom_base_error",
+      "description": "Plugin manifest failed NOM Base 1.0.0 parsing.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "manifest_unexpected_directive",
+      "description": "Plugin manifest contains an unrecognized directive.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "nom_duplicate_identifier",
+      "description": "NOM file contains a duplicate block ID.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_file_too_large",
+      "description": "Raw .nom input exceeded the maximum permitted byte length.",
+      "httpStatus": 413,
+      "source": "core"
+    },
+    {
+      "code": "nom_invalid_block_header",
+      "description": "NOM block header syntax is invalid.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_invalid_directive_name",
+      "description": "NOM directive name is invalid.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_invalid_escape",
+      "description": "NOM quoted string contains an unsupported escape sequence.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_invalid_identifier",
+      "description": "NOM entity or block ID is invalid.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_invalid_structure",
+      "description": "NOM file structure violates NOM Base 1.0.0 framing.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_invalid_timestamp",
+      "description": "NOM UTC timestamp is invalid.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_limit_exceeded",
+      "description": "NOM file exceeds a NOM Base 1.0.0 resource limit.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_missing_directive_argument",
+      "description": "NOM field statement requires at least one argument.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_missing_version_header",
+      "description": "NOM file is missing the NOM 1.0.0 version header.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_unclosed_block",
+      "description": "NOM block is missing a closing brace.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_unexpected_token",
+      "description": "NOM syntax contains an unexpected token.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_unsupported_version",
+      "description": "NOM version header must be exact 1.0.0.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "nom_unterminated_string",
+      "description": "NOM file contains an unterminated quoted string.",
+      "httpStatus": 400,
+      "source": "nom_base"
+    },
+    {
+      "code": "not_acceptable",
+      "description": "Accept header rejects application/json.",
+      "httpStatus": 406,
+      "source": "server"
+    },
+    {
+      "code": "not_found",
+      "description": "Requested static asset or disabled MCP route was not found.",
+      "httpStatus": 404,
+      "source": "server"
+    },
+    {
+      "code": "null_byte_in_vault_path",
+      "description": "Vault path contains a forbidden NUL byte.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "os_launch_failed",
+      "description": "Launching a desktop application or terminal emulator failed.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "payload_too_large",
+      "description": "HTTP or MCP request body exceeded MAX_HTTP_BODY_BYTES.",
+      "httpStatus": 413,
+      "source": "server"
+    },
+    {
+      "code": "plugin_archive_too_large",
+      "description": "Plugin .nomp archive exceeded the maximum byte limit.",
+      "httpStatus": 413,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_asset_not_found",
+      "description": "Requested plugin asset was not found in the package.",
+      "httpStatus": 404,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_asset_too_large",
+      "description": "Requested plugin asset exceeded the maximum byte limit.",
+      "httpStatus": 413,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_disabled",
+      "description": "Target plugin is disabled by preference or external policy.",
+      "httpStatus": 403,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_io_error",
+      "description": "Plugin package I/O operation failed.",
+      "httpStatus": 500,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_not_found",
+      "description": "Target plugin identifier is not registered.",
+      "httpStatus": 404,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_origin_mismatch",
+      "description": "Plugin origin contradicted scan tier or Core-only capability rules.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_permission_denied",
+      "description": "Plugin lacks a required declared capability permission.",
+      "httpStatus": 403,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_registry_limit_exceeded",
+      "description": "Plugin registry exceeded maximum plugin count.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_ruleset_invalid_utf8",
+      "description": "Declared plugin ruleset file is not valid UTF-8.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_ruleset_not_found",
+      "description": "Declared plugin ruleset file was not found in the package.",
+      "httpStatus": 404,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_ruleset_too_large",
+      "description": "Declared plugin ruleset file exceeded the maximum byte limit.",
+      "httpStatus": 413,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_seed_invalid_utf8",
+      "description": "Declared plugin vault seed file is not valid UTF-8.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_seed_not_found",
+      "description": "Declared plugin vault seed file was not found in the package.",
+      "httpStatus": 404,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_seed_too_large",
+      "description": "Declared plugin vault seed file exceeded the maximum byte limit.",
+      "httpStatus": 413,
+      "source": "plugin"
+    },
+    {
+      "code": "raw_text_file_too_large",
+      "description": "Raw text file exceeded the maximum editable byte limit.",
+      "httpStatus": 413,
+      "source": "core"
+    },
+    {
+      "code": "raw_text_invalid_content",
+      "description": "Raw text content contains forbidden NUL bytes.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "required_plugin_cannot_be_disabled",
+      "description": "Mandatory Core plugin cannot be disabled.",
+      "httpStatus": 403,
+      "source": "plugin"
+    },
+    {
+      "code": "revision_conflict",
+      "description": "Optimistic concurrency revision mismatch or external file deletion.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "schema_validation_failed",
+      "description": "Structured entity write violated an active STRAT-RULESET Error diagnostic.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "server_control_unavailable",
+      "description": "Server start and stop controls are available only via desktop Tauri IPC.",
+      "httpStatus": 400,
+      "source": "server"
+    },
+    {
+      "code": "server_io_error",
+      "description": "Server transport I/O operation failed.",
+      "httpStatus": 500,
+      "source": "server"
+    },
+    {
+      "code": "server_start_failed",
+      "description": "Starting the embedded desktop HTTP/MCP server failed.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "server_unavailable_on_mobile",
+      "description": "Embedded HTTP/MCP server is unavailable on mobile platforms.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "sse_connection_limit_exceeded",
+      "description": "Maximum concurrent SSE event stream connections reached.",
+      "httpStatus": 503,
+      "source": "server"
+    },
+    {
+      "code": "stale_vault_epoch",
+      "description": "Active vault epoch changed while an off-lock or session operation executed.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "state_unavailable",
+      "description": "Shared CoreApi mutex or runtime state is unavailable.",
+      "httpStatus": 500,
+      "source": "protocol"
+    },
+    {
+      "code": "system_fs_conflict",
+      "description": "System filesystem target path already exists or conflicts.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "system_fs_invalid_path",
+      "description": "System filesystem path, name, or option failed validation.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "system_fs_job_cancelled",
+      "description": "Cancelable system filesystem job was cancelled.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "system_fs_not_found",
+      "description": "Referenced system filesystem path was not found.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "system_fs_operation_failed",
+      "description": "Host OS filesystem or Trash operation failed.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "system_fs_unavailable",
+      "description": "Desktop system filesystem APIs are unavailable on this platform.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "system_fs_unsupported",
+      "description": "Requested system filesystem action is unsupported on this OS.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "target_path_exists",
+      "description": "Target relative path already exists on disk.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "target_path_is_file",
+      "description": "Target folder path collides with an existing regular file.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "unauthorized",
+      "description": "Missing or invalid bearer authentication token.",
+      "httpStatus": 401,
+      "source": "server"
+    },
+    {
+      "code": "unsupported_file_handler_extension",
+      "description": "File handling override targeted .nom or an unknown extension.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "unsupported_media_type",
+      "description": "Request Content-Type must be UTF-8 application/json.",
+      "httpStatus": 415,
+      "source": "server"
+    },
+    {
+      "code": "unsupported_plugin_spec",
+      "description": "Plugin manifest declared an unsupported plugin_spec version.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "vault_file_limit_exceeded",
+      "description": "Vault exceeded the maximum supported file count.",
+      "httpStatus": 413,
+      "source": "core"
+    },
+    {
+      "code": "vault_limit_exceeded",
+      "description": "Registered vault list exceeded the maximum supported count.",
+      "httpStatus": 413,
+      "source": "core"
+    },
+    {
+      "code": "vault_move_into_self",
+      "description": "Vault directory cannot be moved inside itself.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "vault_not_found",
+      "description": "Referenced vault ID or directory was not found.",
+      "httpStatus": 404,
+      "source": "core"
+    },
+    {
+      "code": "vault_not_open",
+      "description": "Operation requires an open vault.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "vault_path_too_long",
+      "description": "Vault path exceeded the maximum permitted byte length.",
+      "httpStatus": 413,
+      "source": "core"
+    },
+    {
+      "code": "vault_switch_locked_by_app",
+      "description": "Remote vault switching or switch-lock config mutation is blocked while embedded in desktop app.",
+      "httpStatus": 409,
+      "source": "server"
+    },
+    {
+      "code": "wasm_approval_required",
+      "description": "External WASM plugin lacks explicit hash-pinned user approval.",
+      "httpStatus": 403,
+      "source": "plugin"
+    },
+    {
+      "code": "wasm_artifact_missing",
+      "description": "Declared WASM artifact is missing from the plugin package.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "wasm_disabled",
+      "description": "Global trust policy disabled WASM execution.",
+      "httpStatus": 403,
+      "source": "plugin"
+    },
+    {
+      "code": "wasm_execution_failed",
+      "description": "WASM guest execution trapped, exhausted fuel, or returned invalid data.",
+      "httpStatus": 500,
+      "source": "plugin"
+    },
+    {
+      "code": "wasm_module_too_large",
+      "description": "WASM module exceeded the maximum binary size limit.",
+      "httpStatus": 413,
+      "source": "plugin"
+    },
+    {
+      "code": "wasm_not_declared",
+      "description": "Target plugin does not declare a WASM module.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "wasm_payload_too_large",
+      "description": "WASM request or response payload exceeded the size limit.",
+      "httpStatus": 413,
+      "source": "plugin"
+    },
+    {
+      "code": "wasm_runtime_unavailable",
+      "description": "WASM runtime is disabled in this build.",
+      "httpStatus": 500,
+      "source": "plugin"
+    },
+    {
+      "code": "workspace_state_invalid_payload",
+      "description": "Workspace state payload failed JSON schema, NUL-byte, or depth validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "workspace_state_too_large",
+      "description": "Workspace state payload exceeded the maximum byte or entry limit.",
+      "httpStatus": 413,
+      "source": "core"
+    }
+  ],
+  "mcpProtocolVersion": "2026-07-28",
+  "schemaVersion": "1.0.0"
+}

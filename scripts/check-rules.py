@@ -13,11 +13,14 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import hashlib
+import importlib.util
 import json
 import pathlib
 import re
 import sys
 import tomllib
+
+sys.dont_write_bytecode = True
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SKIP_DIRS = {".git", "target", "node_modules", ".cargo", "gen", "build", "dist", "__pycache__"}
@@ -83,8 +86,26 @@ JS_IMPORT_RE = re.compile(
 TAURI_COMMAND_RE = re.compile(
     r"#\[tauri::command\][\s\S]{0,240}?(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?fn\s+(\w+)\s*\("
 )
+TAURI_REGISTERED_HANDLER_RE = re.compile(r"\b[a-z_]+::([a-z0-9_]+)\s*,")
 TRANSPORT_TAURI_CALL_RE = re.compile(r"""(?:invoke|invokeTauri|dispatchTransportCall)\s*\([\s\S]{0,120}?['"]([a-z0-9_]+)['"]""")
 TRANSPORT_INVOKE_CMD_RE = re.compile(r"""invoke\s*\(\s*['"]([a-z0-9_]+)['"]""")
+CORE_BRIDGE_PUB_FN_RE = re.compile(r"^\s*pub\s+fn\s+([a-z0-9_]+)\b", re.MULTILINE)
+HTTP_ROUTE_RE = re.compile(
+    r"""\.route\(\s*"([^"]+)"\s*,\s*(get|post)\(""",
+    re.MULTILINE,
+)
+MCP_SCHEMA_TOOL_NAME_RE = re.compile(r'"name"\s*:\s*"([a-z0-9_]+)"')
+MCP_DISPATCH_ARM_RE = re.compile(r'"([a-z0-9_]+)"\s*=>\s*executors::execute_')
+JS_OBJECT_KEY_RE = re.compile(r"^\s{8}([a-zA-Z0-9_]+)\s*:", re.MULTILINE)
+JS_TOP_OBJECT_KEY_RE = re.compile(r"^\s{4}([a-zA-Z0-9_]+)\s*:", re.MULTILINE)
+JS_HTTP_EXECUTOR_RE = re.compile(
+    r"""^\s{8}([a-zA-Z0-9_]+)\s*:\s*(?:\([^)]*\)|[a-zA-Z0-9_]+)\s*=>\s*\n?\s*sendJson\(\s*"(GET|POST)"\s*,\s*(?:"([^"]+)"|`([^`]+)`)""",
+    re.MULTILINE,
+)
+JS_TRANSPORT_CALL_KEY_RE = re.compile(r'\[\s*"([a-z0-9_]+)"\s*,')
+TS_INTERFACE_METHOD_RE = re.compile(r"^\s{4}([a-zA-Z0-9_]+)\??\s*:", re.MULTILINE)
+API_CONTRACT_REL_PATH = "docs/contracts/api-contract.json"
+API_OVERVIEW_REL_PATH = "docs/contracts/api-overview.md"
 SPEC_VERSIONED_RE = re.compile(
     r"^(?P<family>(?:nom|strat)-[a-z0-9]+(?:-[a-z0-9]+)*-spec)-(?P<version>\d+\.\d+\.\d+)(?P<draft>-draft)?\.md$"
 )
@@ -763,33 +784,290 @@ def check_vendored_assets(
         )
 
 
-def check_tauri_command_parity(files: list[pathlib.Path], errors: list[str]) -> None:
-    """Verifies every Tauri IPC command invoked by frontend/transport*.js exists in stratomicon-app."""
+def report_set_diff(
+    label: str,
+    actual: set[object],
+    expected: set[object],
+    errors: list[str],
+) -> None:
+    """Appends deterministic missing/unexpected errors when two sets diverge."""
+    for item in sorted(expected - actual, key=str):
+        errors.append(f"api-contract: {label} missing {item!r}")
+    for item in sorted(actual - expected, key=str):
+        errors.append(f"api-contract: {label} has undeclared entry {item!r}")
+
+
+def extract_brace_block(text: str, marker: str) -> str:
+    """Extracts the balanced `{ ... }` block immediately following `marker`."""
+    marker_pos = text.find(marker)
+    if marker_pos < 0:
+        return ""
+    brace_start = text.find("{", marker_pos)
+    if brace_start < 0:
+        return ""
+    depth = 0
+    for idx in range(brace_start, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace_start : idx + 1]
+    return ""
+
+
+def load_overview_renderer(root: pathlib.Path) -> object | None:
+    """Loads `render_api_overview` from `scripts/sync-api-overview.py` without creating bytecode."""
+    script_path = root / "scripts" / "sync-api-overview.py"
+    if not script_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("stratomicon_sync_api_overview", script_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return getattr(module, "render_api_overview", None)
+
+
+def strip_rust_test_module(text: str) -> str:
+    """Returns Rust source preceding the trailing `#[cfg(test)] mod tests` block."""
+    match = re.search(r"(?m)^#\[cfg\((?:test|all\(test\b)[^\n]*\]\s*\n\s*mod\s+tests\b", text)
+    return text[: match.start()] if match else text
+
+
+def check_contract_tauri_and_bridge_parity(
+    files: list[pathlib.Path],
+    commands: list[dict[str, object]],
+    root: pathlib.Path,
+    errors: list[str],
+) -> None:
+    """Verifies Tauri IPC commands, registrations, frontend invokes, and CoreBridge methods."""
+    contract_tauri = {
+        str(cmd["transports"]["tauri"]["command"])
+        for cmd in commands
+        if cmd["transports"]["tauri"]["enabled"]
+    }
     app_commands: set[str] = set()
     for path in files:
-        rel = path.relative_to(ROOT).as_posix()
-        if rel.startswith("crates/stratomicon-app/src/") and path.suffix == ".rs":
-            text = path.read_text(encoding="utf-8")
-            for match in TAURI_COMMAND_RE.finditer(text):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith("crates/stratomicon-app/src/commands/") and path.suffix == ".rs":
+            prod = strip_rust_test_module(path.read_text(encoding="utf-8"))
+            for match in TAURI_COMMAND_RE.finditer(prod):
                 app_commands.add(match.group(1))
+    report_set_diff("stratomicon-app #[tauri::command]", app_commands, contract_tauri, errors)
 
-    transport_commands: set[str] = set()
+    commands_mod = root / "crates" / "stratomicon-app" / "src" / "commands" / "mod.rs"
+    if commands_mod.is_file():
+        mod_text = commands_mod.read_text(encoding="utf-8")
+        handler_pos = mod_text.find("tauri::generate_handler![")
+        handler_end = mod_text.find("]", handler_pos) if handler_pos >= 0 else -1
+        handler_body = mod_text[handler_pos:handler_end] if handler_end > handler_pos else ""
+        registered = set(TAURI_REGISTERED_HANDLER_RE.findall(handler_body))
+        report_set_diff("tauri::generate_handler!", registered, contract_tauri, errors)
+
+    tauri_invokes: set[str] = set()
     for path in files:
-        rel = path.relative_to(ROOT).as_posix()
-        if rel.startswith("frontend/transport") and path.suffix == ".js":
-            text = path.read_text(encoding="utf-8")
-            for match in TRANSPORT_INVOKE_CMD_RE.finditer(text):
-                transport_commands.add(match.group(1))
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith("frontend/transport_tauri") and path.suffix == ".js":
+            for match in TRANSPORT_INVOKE_CMD_RE.finditer(path.read_text(encoding="utf-8")):
+                tauri_invokes.add(match.group(1))
+    report_set_diff("frontend/transport_tauri*.js invoke()", tauri_invokes, contract_tauri, errors)
 
-    if not app_commands:
-        errors.append("parity: found zero #[tauri::command] handlers in crates/stratomicon-app/src/")
+    bridge_methods: set[str] = set()
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith("crates/stratomicon-protocol/src/bridge/") and path.suffix == ".rs":
+            prod = strip_rust_test_module(path.read_text(encoding="utf-8"))
+            bridge_methods.update(CORE_BRIDGE_PUB_FN_RE.findall(prod))
+    for cmd in commands:
+        bridge_info = cmd["coreBridge"]
+        if bridge_info["exposed"]:
+            method_name = str(bridge_info["method"])
+            if method_name not in bridge_methods:
+                errors.append(
+                    f"api-contract: command '{cmd['id']}' references missing CoreBridge::{method_name}"
+                )
+
+
+def check_contract_http_and_mcp_parity(
+    files: list[pathlib.Path],
+    commands: list[dict[str, object]],
+    auxiliary_endpoints: list[dict[str, object]],
+    root: pathlib.Path,
+    errors: list[str],
+) -> None:
+    """Verifies axum HTTP routes, frontend HTTP executors, and MCP opt-in schemas/executors."""
+    contract_http_routes: set[tuple[str, str]] = {
+        (str(cmd["transports"]["http"]["method"]), str(cmd["transports"]["http"]["path"]))
+        for cmd in commands
+        if cmd["transports"]["http"]["enabled"]
+    }
+    for endpoint in auxiliary_endpoints:
+        contract_http_routes.add((str(endpoint["httpMethod"]), str(endpoint["httpPath"])))
+
+    server_routes: set[tuple[str, str]] = set()
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith("crates/stratomicon-server/src/http/") and path.suffix == ".rs":
+            prod = strip_rust_test_module(path.read_text(encoding="utf-8"))
+            for route_path, method in HTTP_ROUTE_RE.findall(prod):
+                if route_path == "/":
+                    continue
+                server_routes.add((method.upper(), route_path))
+    report_set_diff("stratomicon-server axum routes", server_routes, contract_http_routes, errors)
+
+    http_js_path = root / "frontend" / "transport_http.js"
+    if http_js_path.is_file():
+        executors_block = extract_brace_block(
+            http_js_path.read_text(encoding="utf-8"), "function createHttpCoreExecutors("
+        )
+        js_http_map: dict[str, tuple[str, str]] = {}
+        for method_name, verb, plain_path, template_path in JS_HTTP_EXECUTOR_RE.findall(
+            executors_block
+        ):
+            raw_path = plain_path or template_path
+            normalized_path = re.sub(r"\$\{[^}]+\}", "{entity_id}", raw_path)
+            js_http_map[method_name] = (verb, normalized_path)
+        contract_http_map = {
+            str(cmd["frontend"]["method"]): (
+                str(cmd["transports"]["http"]["method"]),
+                str(cmd["transports"]["http"]["path"]),
+            )
+            for cmd in commands
+            if cmd["transports"]["http"]["enabled"]
+        }
+        report_set_diff(
+            "frontend/transport_http.js executors",
+            set(js_http_map.items()),
+            set(contract_http_map.items()),
+            errors,
+        )
+
+    contract_mcp = {
+        str(cmd["transports"]["mcp"]["toolName"])
+        for cmd in commands
+        if cmd["transports"]["mcp"]["enabled"]
+    }
+    schemas_rs = root / "crates" / "stratomicon-server" / "src" / "mcp" / "tools" / "schemas.rs"
+    if schemas_rs.is_file():
+        prod = strip_rust_test_module(schemas_rs.read_text(encoding="utf-8"))
+        schema_tools = set(MCP_SCHEMA_TOOL_NAME_RE.findall(prod))
+        report_set_diff("stratomicon-server MCP tool schemas", schema_tools, contract_mcp, errors)
+
+    tools_mod_rs = root / "crates" / "stratomicon-server" / "src" / "mcp" / "tools" / "mod.rs"
+    if tools_mod_rs.is_file():
+        prod = strip_rust_test_module(tools_mod_rs.read_text(encoding="utf-8"))
+        dispatch_tools = set(MCP_DISPATCH_ARM_RE.findall(prod))
+        report_set_diff("stratomicon-server MCP tool dispatch", dispatch_tools, contract_mcp, errors)
+
+
+def check_contract_frontend_and_overview_parity(
+    contract: dict[str, object],
+    commands: list[dict[str, object]],
+    auxiliary_endpoints: list[dict[str, object]],
+    root: pathlib.Path,
+    errors: list[str],
+) -> None:
+    """Verifies shared RPC specs, plugin call() allowlist, .d.ts types, and api-overview.md."""
+    contract_shared = {
+        str(cmd["frontend"]["method"]) for cmd in commands if cmd["frontend"]["sharedRpc"]
+    }
+    shared_js = root / "frontend" / "transport_shared.js"
+    if shared_js.is_file():
+        specs_block = extract_brace_block(
+            shared_js.read_text(encoding="utf-8"), "const SHARED_RPC_SPECS = Object.freeze("
+        )
+        shared_keys = set(JS_TOP_OBJECT_KEY_RE.findall(specs_block))
+        report_set_diff("frontend/transport_shared.js SHARED_RPC_SPECS", shared_keys, contract_shared, errors)
+
+    tauri_js = root / "frontend" / "transport_tauri.js"
+    if tauri_js.is_file():
+        executors_block = extract_brace_block(
+            tauri_js.read_text(encoding="utf-8"), "function createTauriCoreExecutors("
+        )
+        tauri_shared_keys = set(JS_OBJECT_KEY_RE.findall(executors_block))
+        report_set_diff(
+            "frontend/transport_tauri.js createTauriCoreExecutors",
+            tauri_shared_keys,
+            contract_shared,
+            errors,
+        )
+
+    contract_transport_calls = {
+        str(cmd["id"]) for cmd in commands if cmd["frontend"]["transportCall"]
+    }
+    errors_js = root / "frontend" / "transport_errors.js"
+    if errors_js.is_file():
+        errors_text = errors_js.read_text(encoding="utf-8")
+        map_start = errors_text.find("const TRANSPORT_CALL_HANDLERS = new Map([")
+        map_end = errors_text.find("]);", map_start) if map_start >= 0 else -1
+        map_body = errors_text[map_start:map_end] if map_end > map_start else ""
+        call_keys = set(JS_TRANSPORT_CALL_KEY_RE.findall(map_body))
+        report_set_diff(
+            "frontend/transport_errors.js TRANSPORT_CALL_HANDLERS",
+            call_keys,
+            contract_transport_calls,
+            errors,
+        )
+
+    dts_path = root / "frontend" / "types" / "runtime_transport.d.ts"
+    if dts_path.is_file():
+        iface_block = extract_brace_block(
+            dts_path.read_text(encoding="utf-8"), "interface StratomiconTransport"
+        )
+        declared_ts_methods = set(TS_INTERFACE_METHOD_RE.findall(iface_block))
+        expected_ts_methods = {str(cmd["frontend"]["method"]) for cmd in commands}
+        for endpoint in auxiliary_endpoints:
+            fe_method = endpoint.get("frontendMethod")
+            if isinstance(fe_method, str) and fe_method:
+                expected_ts_methods.add(fe_method)
+        for missing_method in sorted(expected_ts_methods - declared_ts_methods):
+            errors.append(
+                f"api-contract: frontend/types/runtime_transport.d.ts StratomiconTransport "
+                f"missing method '{missing_method}'"
+            )
+
+    overview_path = root / API_OVERVIEW_REL_PATH
+    renderer = load_overview_renderer(root)
+    if callable(renderer):
+        expected_overview = renderer(contract)
+        if not overview_path.is_file():
+            errors.append(
+                f"{API_OVERVIEW_REL_PATH}: missing generated API overview "
+                "(run: python3 scripts/sync-api-overview.py --write)"
+            )
+        elif overview_path.read_text(encoding="utf-8") != expected_overview:
+            errors.append(
+                f"{API_OVERVIEW_REL_PATH}: out of sync with {API_CONTRACT_REL_PATH} "
+                "(run: python3 scripts/sync-api-overview.py --write)"
+            )
+
+
+def check_api_contract_parity(
+    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+) -> None:
+    """Enforces 1:1 parity across api-contract.json, CoreBridge, Tauri, HTTP, MCP, frontend, and .d.ts."""
+    contract_path = root / API_CONTRACT_REL_PATH
+    if not contract_path.is_file():
+        errors.append(f"{API_CONTRACT_REL_PATH}: missing authoritative API contract manifest")
+        return
+    try:
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        errors.append(f"{API_CONTRACT_REL_PATH}: invalid JSON ({error})")
         return
 
-    missing_in_app = sorted(transport_commands - app_commands)
-    for cmd in missing_in_app:
-        errors.append(
-            f"parity: frontend/transport invokes '{cmd}' but no #[tauri::command] exists in stratomicon-app"
-        )
+    commands = contract.get("commands") if isinstance(contract, dict) else None
+    auxiliary = contract.get("auxiliaryEndpoints") if isinstance(contract, dict) else None
+    error_codes = contract.get("errorCodes") if isinstance(contract, dict) else None
+    if not isinstance(commands, list) or not isinstance(auxiliary, list) or not isinstance(error_codes, list):
+        errors.append(f"{API_CONTRACT_REL_PATH}: missing commands, auxiliaryEndpoints, or errorCodes arrays")
+        return
+
+    check_contract_tauri_and_bridge_parity(files, commands, root, errors)
+    check_contract_http_and_mcp_parity(files, commands, auxiliary, root, errors)
+    check_contract_frontend_and_overview_parity(contract, commands, auxiliary, root, errors)
 
 
 def load_toml_table(
@@ -1240,7 +1518,7 @@ def main() -> int:
     check_vendored_assets(files, errors)
     check_rust_rules(files, errors, advisories)
     check_js_rules(files, errors, advisories)
-    check_tauri_command_parity(files, errors)
+    check_api_contract_parity(files, errors)
     check_code_workspace(files, errors)
 
     if args.show_advisories and advisories:

@@ -217,3 +217,51 @@ impl Serialize for IpcError {
         payload.serialize(serializer)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use stratomicon_protocol::load_api_contract;
+
+    use super::*;
+
+    #[test]
+    fn all_ipc_error_codes_are_declared_in_api_contract() {
+        let contract = load_api_contract().expect("load api-contract.json");
+        let declared: BTreeSet<&str> = contract
+            .error_codes
+            .iter()
+            .map(|entry| entry.code.as_str())
+            .collect();
+
+        let variants = [
+            IpcError::ClipboardTextTooLarge,
+            IpcError::ClipboardWriteFailed,
+            IpcError::ExternalOpenFailed,
+            IpcError::ExternalOpenUnsupported,
+            IpcError::FilePickerUnavailable,
+            IpcError::FolderPickerUnavailable,
+            IpcError::InvalidClipboardText,
+            IpcError::InvalidServerBindAddress,
+            IpcError::OsLaunchFailed,
+            IpcError::ServerStartFailed,
+            IpcError::ServerUnavailableOnMobile,
+            IpcError::StateUnavailable,
+            IpcError::SystemFsConflict,
+            IpcError::SystemFsInvalidPath,
+            IpcError::SystemFsJobCancelled,
+            IpcError::SystemFsNotFound,
+            IpcError::SystemFsOperationFailed,
+            IpcError::SystemFsUnavailable,
+            IpcError::SystemFsUnsupported,
+        ];
+        for variant in variants {
+            let code = variant.code();
+            assert!(
+                declared.contains(code),
+                "IpcError code `{code}` missing from api-contract.json errorCodes"
+            );
+        }
+    }
+}
