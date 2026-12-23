@@ -303,10 +303,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     },
                 );
                 sink.emit(CoreEvent::EntityCreated {
+                    block_count: Some(detail.file.entity.blocks.len()),
                     entity_directive: detail.file.entity.directive.clone(),
                     entity_id: detail.file.entity.id.clone(),
+                    modified: Some(detail.file.entity.modified.to_string()),
                     relative_path: detail.relative_path.clone(),
                     revision: Some(detail.revision.clone()),
+                    title: detail.title.clone(),
                 });
             },
         )
@@ -593,6 +596,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         entity_id: output.detail.file.entity.id.clone(),
                         new_relative_path: output.detail.relative_path.clone(),
                         old_relative_path: output.old_relative_path.clone(),
+                        title: output.detail.title.clone(),
                     });
                 }
             },
@@ -743,9 +747,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     },
                 );
                 sink.emit(CoreEvent::EntityUpdated {
+                    block_count: Some(detail.file.entity.blocks.len()),
+                    entity_directive: detail.file.entity.directive.clone(),
                     entity_id: detail.file.entity.id.clone(),
+                    modified: Some(detail.file.entity.modified.to_string()),
                     relative_path: detail.relative_path.clone(),
                     revision: Some(detail.revision.clone()),
+                    title: detail.title.clone(),
                 });
             },
         )
@@ -888,9 +896,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     },
                 );
                 sink.emit(CoreEvent::EntityUpdated {
+                    block_count: Some(detail.file.entity.blocks.len()),
+                    entity_directive: detail.file.entity.directive.clone(),
                     entity_id: detail.file.entity.id.clone(),
+                    modified: Some(detail.file.entity.modified.to_string()),
                     relative_path: detail.relative_path.clone(),
                     revision: Some(detail.revision.clone()),
+                    title: detail.title.clone(),
                 });
             },
         )
@@ -1139,9 +1151,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         },
                     );
                     sink.emit(CoreEvent::EntityUpdated {
+                        block_count: Some(detail.file.entity.blocks.len()),
+                        entity_directive: detail.file.entity.directive.clone(),
                         entity_id: detail.file.entity.id.clone(),
+                        modified: Some(detail.file.entity.modified.to_string()),
                         relative_path: detail.relative_path.clone(),
                         revision: Some(detail.revision.clone()),
+                        title: detail.title.clone(),
                     });
                 }
             },

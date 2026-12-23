@@ -53,8 +53,17 @@ enum PreparedExternalReconcile {
     },
 }
 
-/// Internal Stage 4 result pairing the public reconciliation outcome with the observed content revision.
+/// Minimal entity delta metadata captured during external `.nom` reconciliation.
+struct ReconciledEntityDelta {
+    block_count: Option<usize>,
+    entity_directive: String,
+    modified: Option<String>,
+    title: String,
+}
+
+/// Internal Stage 4 result pairing the public reconciliation outcome with observed delta metadata.
 struct ReconciledExternalOutput {
+    entity_delta: Option<ReconciledEntityDelta>,
     outcome: ExternalFileReconcileOutcome,
     revision: Option<String>,
 }
@@ -88,6 +97,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             |_files, index, rulesets, plan| match plan {
                 PreparedExternalReconcile::Unchanged => {
                     Stage4Outcome::Synced(ReconciledExternalOutput {
+                        entity_delta: None,
                         outcome: ExternalFileReconcileOutcome::Unchanged,
                         revision: None,
                     })
@@ -97,6 +107,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     relative_path,
                 } => match index.delete_entity(&entity_id) {
                     Ok(()) => Stage4Outcome::Synced(ReconciledExternalOutput {
+                        entity_delta: None,
                         outcome: ExternalFileReconcileOutcome::EntityDeleted {
                             entity_id,
                             relative_path,
@@ -116,6 +127,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         }
                     }
                     Stage4Outcome::Synced(ReconciledExternalOutput {
+                        entity_delta: None,
                         outcome: ExternalFileReconcileOutcome::FileChanged {
                             change_kind: VaultFileChangeKind::Modified,
                             relative_path,
@@ -127,6 +139,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     change_kind,
                     relative_path,
                 } => Stage4Outcome::Synced(ReconciledExternalOutput {
+                    entity_delta: None,
                     outcome: ExternalFileReconcileOutcome::FileChanged {
                         change_kind,
                         relative_path,
@@ -153,6 +166,12 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     if let Err(error) = index.upsert_entity(&relative_path, &file, rulesets, stat) {
                         return Stage4Outcome::Failed(error);
                     }
+                    let entity_delta = ReconciledEntityDelta {
+                        block_count: Some(file.entity.blocks.len()),
+                        entity_directive: entity_directive.clone(),
+                        modified: Some(file.entity.modified.to_string()),
+                        title: relative_path.title().to_owned(),
+                    };
                     let path_string = relative_path.as_str().to_owned();
                     let outcome = match previous_path {
                         None => ExternalFileReconcileOutcome::EntityCreated {
@@ -173,6 +192,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         },
                     };
                     Stage4Outcome::Synced(ReconciledExternalOutput {
+                        entity_delta: Some(entity_delta),
                         outcome,
                         revision: Some(revision),
                     })
@@ -184,11 +204,15 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     entity_id,
                     relative_path,
                 } => {
+                    let delta = reconciled.entity_delta.as_ref();
                     sink.emit(CoreEvent::EntityCreated {
+                        block_count: delta.and_then(|item| item.block_count),
                         entity_directive: entity_directive.clone(),
                         entity_id: entity_id.clone(),
+                        modified: delta.and_then(|item| item.modified.clone()),
                         relative_path: relative_path.clone(),
                         revision: reconciled.revision.clone(),
+                        title: delta.map(|item| item.title.clone()).unwrap_or_default(),
                     });
                 }
                 ExternalFileReconcileOutcome::EntityDeleted {
@@ -205,20 +229,33 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     new_relative_path,
                     old_relative_path,
                 } => {
+                    let title = reconciled
+                        .entity_delta
+                        .as_ref()
+                        .map(|item| item.title.clone())
+                        .unwrap_or_default();
                     sink.emit(CoreEvent::EntityMoved {
                         entity_id: entity_id.clone(),
                         new_relative_path: new_relative_path.clone(),
                         old_relative_path: old_relative_path.clone(),
+                        title,
                     });
                 }
                 ExternalFileReconcileOutcome::EntityUpdated {
                     entity_id,
                     relative_path,
                 } => {
+                    let delta = reconciled.entity_delta.as_ref();
                     sink.emit(CoreEvent::EntityUpdated {
+                        block_count: delta.and_then(|item| item.block_count),
+                        entity_directive: delta
+                            .map(|item| item.entity_directive.clone())
+                            .unwrap_or_default(),
                         entity_id: entity_id.clone(),
+                        modified: delta.and_then(|item| item.modified.clone()),
                         relative_path: relative_path.clone(),
                         revision: reconciled.revision.clone(),
+                        title: delta.map(|item| item.title.clone()).unwrap_or_default(),
                     });
                 }
                 ExternalFileReconcileOutcome::FileChanged {

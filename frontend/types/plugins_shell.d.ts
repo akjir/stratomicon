@@ -186,12 +186,14 @@ interface LogSnapshot {
 
 /** Tagged core domain event payload delivered inside `CoreEventEnvelope`. */
 interface CoreEvent {
+    blockCount?: number | null;
     changeKind?: string;
     entityDirective?: string;
     entityId?: string;
     errorCount?: number;
     health?: IndexHealthSnapshot;
     keys?: string[];
+    modified?: string | null;
     newRelativePath?: string;
     oldRelativePath?: string;
     path?: string;
@@ -201,6 +203,7 @@ interface CoreEvent {
     revision?: number | string | null;
     scope?: ConfigScope;
     stats?: IndexStats;
+    title?: string;
     totalEntries?: number;
     type: string;
     vaultId?: string | null;
@@ -212,8 +215,10 @@ interface CoreEvent {
 
 /** Reactive core event envelope streamed across Tauri IPC and HTTP SSE. */
 interface CoreEventEnvelope {
+    catalogAlreadyHydrated?: boolean;
     event: CoreEvent;
     seq: number;
+    sequenceGapHandled?: boolean;
     source: string;
     vaultEpoch: number;
 }

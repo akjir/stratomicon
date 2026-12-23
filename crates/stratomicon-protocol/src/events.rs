@@ -38,14 +38,20 @@ pub enum CoreEventDto {
     /// A new `.nom` entity was created and indexed.
     #[serde(rename_all = "camelCase")]
     EntityCreated {
+        /// Number of Top-Level Blocks inside the created entity when known.
+        block_count: Option<usize>,
         /// Root `<entity_directive>` name of the created entity.
         entity_directive: String,
         /// Stable path-independent 10-character Base62 entity identifier.
         entity_id: String,
+        /// Entity UTC revision timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when known.
+        modified: Option<String>,
         /// Normalized relative `.nom` file path.
         relative_path: String,
         /// Canonical `sha256:<64-lowercase-hex>` content revision when known.
         revision: Option<String>,
+        /// Display title derived from the `.nom` filename stem.
+        title: String,
     },
     /// A `.nom` entity was deleted from disk and removed from `SQLite`.
     #[serde(rename_all = "camelCase")]
@@ -64,16 +70,26 @@ pub enum CoreEventDto {
         new_relative_path: String,
         /// Normalized relative path before moving.
         old_relative_path: String,
+        /// Updated display title derived from the new `.nom` filename stem.
+        title: String,
     },
     /// An existing `.nom` entity was updated and re-indexed.
     #[serde(rename_all = "camelCase")]
     EntityUpdated {
+        /// Number of Top-Level Blocks inside the saved entity when known.
+        block_count: Option<usize>,
+        /// Root `<entity_directive>` name of the saved entity.
+        entity_directive: String,
         /// Stable path-independent entity identifier.
         entity_id: String,
+        /// Entity UTC revision timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when known.
+        modified: Option<String>,
         /// Normalized relative `.nom` file path.
         relative_path: String,
         /// Canonical `sha256:<64-lowercase-hex>` content revision when known.
         revision: Option<String>,
+        /// Display title derived from the `.nom` filename stem.
+        title: String,
     },
     /// A new non-hidden folder was created inside the active vault.
     #[serde(rename_all = "camelCase")]
@@ -188,10 +204,31 @@ impl From<CoreEvent> for CoreEventDto {
         forward_core_event!(
             event,
             {
-                EntityCreated { entity_directive, entity_id, relative_path, revision },
+                EntityCreated {
+                    block_count,
+                    entity_directive,
+                    entity_id,
+                    modified,
+                    relative_path,
+                    revision,
+                    title,
+                },
                 EntityDeleted { entity_id, relative_path },
-                EntityMoved { entity_id, new_relative_path, old_relative_path },
-                EntityUpdated { entity_id, relative_path, revision },
+                EntityMoved {
+                    entity_id,
+                    new_relative_path,
+                    old_relative_path,
+                    title,
+                },
+                EntityUpdated {
+                    block_count,
+                    entity_directive,
+                    entity_id,
+                    modified,
+                    relative_path,
+                    revision,
+                    title,
+                },
                 FolderCreated { relative_path },
                 FolderDeleted { relative_path },
                 FolderRenamed { new_relative_path, old_relative_path },

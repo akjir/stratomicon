@@ -6,6 +6,7 @@
  * status-bar reporting with generation-guarded Undo, and stats bar formatting for `app-base`.
  */
 
+import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile, extractTitleFromRelativePath, nomFilesEqual } from "./editor_model.js";
 
 /**
@@ -22,6 +23,7 @@ import { cloneNomFile, extractTitleFromRelativePath, nomFilesEqual } from "./edi
 export function clearAutoSaveTimer(runtime, paneId) {
     if (paneId === "all") {
         for (const pane of [runtime.panes.left, runtime.panes.right]) {
+            pane.document?.clearAutoSaveTimer();
             if (pane.autoSaveTimerId !== null) {
                 clearTimeout(pane.autoSaveTimerId);
                 pane.autoSaveTimerId = null;
@@ -30,6 +32,12 @@ export function clearAutoSaveTimer(runtime, paneId) {
         return;
     }
     const pane = runtime.getPane(paneId);
+    if (
+        pane.document !== null &&
+        (pane.document.refCount <= 1 || pane.editMode || pane.activeVaultFile?.kind === "raw_text")
+    ) {
+        pane.document.clearAutoSaveTimer();
+    }
     if (pane.autoSaveTimerId !== null) {
         clearTimeout(pane.autoSaveTimerId);
         pane.autoSaveTimerId = null;
@@ -238,25 +246,64 @@ export function refreshStatsBar(runtime) {
 export function reportRevisionConflict(runtime, controllers, pane, error, targetInfo) {
     const currentRevision =
         typeof error === "object" && error !== null && Object.hasOwn(error, "currentRevision")
-            ? /** @type {{ currentRevision?: unknown }} */ (error).currentRevision
+            ? /** @type {{ currentRevision?: string | null }} */ (error).currentRevision
             : undefined;
+    const expectedRevision =
+        typeof error === "object" && error !== null && Object.hasOwn(error, "expectedRevision")
+            ? /** @type {{ expectedRevision?: string | null }} */ (error).expectedRevision
+            : (pane.document?.revision ?? pane.activeDetail?.revision ?? null);
     const deleted = currentRevision === null;
     const message = deleted
         ? "This file was deleted outside the editor. Unsaved local edits are preserved."
         : "This file changed outside the editor. Unsaved local edits are preserved.";
-    controllers.reactive.showExternalChangeBanner(pane.paneId, message, {
-        deleted,
-        entityId: targetInfo.entityId ?? null,
-        relativePath: targetInfo.relativePath ?? undefined,
-        revisionConflict: true,
-    });
+    const doc = pane.document ?? null;
+    if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+        if (doc.status === DOCUMENT_STATES.SAVING) {
+            doc.transition({
+                currentRevision,
+                deleted,
+                entityId: targetInfo.entityId ?? null,
+                expectedRevision,
+                message,
+                relativePath: targetInfo.relativePath ?? null,
+                saveSeq: doc.saveSeq,
+                type: DOCUMENT_EVENTS.SAVE_CONFLICT,
+                vaultGeneration: runtime.state.vaultGeneration,
+            });
+        } else {
+            if (doc.status === DOCUMENT_STATES.CLEAN || doc.status === DOCUMENT_STATES.ERROR) {
+                doc.transition({
+                    sourceViewId: pane.viewId,
+                    type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                    vaultGeneration: runtime.state.vaultGeneration,
+                });
+            }
+            doc.transition({
+                deleted,
+                entityId: targetInfo.entityId ?? null,
+                message,
+                relativePath: targetInfo.relativePath ?? null,
+                revision: deleted ? null : (currentRevision ?? null),
+                revisionConflict: true,
+                type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+                vaultGeneration: runtime.state.vaultGeneration,
+            });
+        }
+    } else {
+        controllers.reactive.showExternalChangeBanner(pane.paneId, message, {
+            deleted,
+            entityId: targetInfo.entityId ?? null,
+            relativePath: targetInfo.relativePath ?? undefined,
+            revisionConflict: true,
+        });
+    }
     setNotice(runtime, controllers, message, "error");
     return message;
 }
 
 /**
- * Resolves the latest known expected revision for `entityId` across `pane`, sibling panes, and
- * the vault revision cache before issuing an entity write or move.
+ * Resolves the latest known expected revision for `entityId` across `pane`'s shared `DocumentInstance`,
+ * `DocumentStore`, sibling panes, and the vault revision cache before issuing an entity write or move.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBasePaneRuntime} pane Preferred viewport pane runtime.
  * @param {string} entityId Target entity identifier.
@@ -264,6 +311,21 @@ export function reportRevisionConflict(runtime, controllers, pane, error, target
  * @returns {string}
  */
 export function resolveEntityExpectedRevision(runtime, pane, entityId, fallbackRevision = null) {
+    if (
+        pane.document?.state.entityId === entityId &&
+        typeof pane.document.revision === "string" &&
+        pane.document.revision.length > 0
+    ) {
+        return pane.document.revision;
+    }
+    const storedDoc = runtime.documentStore?.findByEntityId(entityId) ?? null;
+    if (
+        storedDoc !== null &&
+        typeof storedDoc.revision === "string" &&
+        storedDoc.revision.length > 0
+    ) {
+        return storedDoc.revision;
+    }
     if (
         pane.activeDetail?.file.entity.id === entityId &&
         typeof pane.activeDetail.revision === "string" &&

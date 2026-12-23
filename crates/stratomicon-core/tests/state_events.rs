@@ -172,15 +172,36 @@ fn assert_mutation_events(events: &[CoreEventEnvelope], entity_id: &str) {
         env.source == MutationSource::Api
             && matches!(
                 &env.event,
-                CoreEvent::EntityCreated { entity_id: id, relative_path, .. }
-                    if id == entity_id && relative_path == "notes/reactive.nom"
+                CoreEvent::EntityCreated {
+                    block_count: Some(0),
+                    entity_directive,
+                    entity_id: id,
+                    modified: Some(_),
+                    relative_path,
+                    revision: Some(_),
+                    title,
+                } if id == entity_id
+                    && entity_directive == "record"
+                    && relative_path == "notes/reactive.nom"
+                    && title == "reactive"
             )
     }));
     assert!(events.iter().any(|env| {
         env.source == MutationSource::Mcp
             && matches!(
                 &env.event,
-                CoreEvent::EntityUpdated { entity_id: id, .. } if id == entity_id
+                CoreEvent::EntityUpdated {
+                    block_count: Some(_),
+                    entity_directive,
+                    entity_id: id,
+                    modified: Some(_),
+                    relative_path,
+                    revision: Some(_),
+                    title,
+                } if id == entity_id
+                    && entity_directive == "record"
+                    && relative_path == "notes/reactive.nom"
+                    && title == "reactive"
             )
     }));
     assert!(events.iter().any(|env| {
@@ -190,9 +211,11 @@ fn assert_mutation_events(events: &[CoreEventEnvelope], entity_id: &str) {
                 entity_id: id,
                 old_relative_path,
                 new_relative_path,
+                title,
             } if id == entity_id
                 && old_relative_path == "notes/reactive.nom"
                 && new_relative_path == "archive/reactive.nom"
+                && title == "reactive"
         )
     }));
     assert!(events.iter().any(|env| {

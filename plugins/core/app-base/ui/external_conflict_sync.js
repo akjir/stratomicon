@@ -6,6 +6,11 @@
  * dirty drafts after IPC round-trips), active link refresh, and debounced reactive sync for `app-base`.
  */
 
+import {
+    getPanesForDocument,
+    reconcileDocumentDirtyFromPanes,
+} from "./document_pane_sync.js";
+import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile, extractTitleFromRelativePath } from "./editor_model.js";
 import { recordEntityRevision } from "./save_queue.js";
 import { formatErrorMessage } from "./workspace_helpers.js";
@@ -34,6 +39,7 @@ export function clearReactiveRefreshTimer(runtime) {
     state.pendingActiveEntityRefresh = false;
     state.pendingActiveFileRefresh = false;
     state.pendingActiveLinksRefresh = false;
+    state.pendingFullCatalogResync = false;
 }
 
 /**
@@ -41,22 +47,15 @@ export function clearReactiveRefreshTimer(runtime) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
  */
-export function hideExternalChangeBanner(runtime, paneId) {
+export function hideExternalChangeBanner(runtime, controllers, paneId) {
     if (paneId === "all") {
         for (const pane of [runtime.panes.left, runtime.panes.right]) {
-            pane.externalChangeConflict = null;
-            if (pane.viewport?.externalChangeBanner) {
-                pane.viewport.externalChangeBanner.hidden = true;
-            }
+            clearPaneExternalConflictBanner(runtime, controllers, pane);
         }
         return;
     }
     const pane = runtime.getPane(paneId);
-    pane.externalChangeConflict = null;
-    if (!pane.viewport?.externalChangeBanner) {
-        return;
-    }
-    pane.viewport.externalChangeBanner.hidden = true;
+    clearPaneExternalConflictBanner(runtime, controllers, pane);
 }
 
 /**
@@ -87,9 +86,17 @@ export async function refreshActiveEntityLinks(runtime, controllers) {
         return;
     }
     const capturedGeneration = state.vaultGeneration;
+    const processedDocs = new Set();
     for (const pane of runtime.getVisiblePanes()) {
         if (pane.activeDetail === null) {
             continue;
+        }
+        const doc = pane.document ?? null;
+        if (doc !== null) {
+            if (processedDocs.has(doc)) {
+                continue;
+            }
+            processedDocs.add(doc);
         }
         const activeId = pane.activeDetail.file.entity.id;
         try {
@@ -101,7 +108,7 @@ export async function refreshActiveEntityLinks(runtime, controllers) {
             ) {
                 continue;
             }
-            pane.activeDetail = {
+            const updatedDetail = {
                 ...pane.activeDetail,
                 backlinks: refreshed.backlinks,
                 outgoingLinks: refreshed.outgoingLinks,
@@ -109,14 +116,31 @@ export async function refreshActiveEntityLinks(runtime, controllers) {
                 stats: refreshed.stats,
                 validation: refreshed.validation,
             };
-            pane.activeLayer2Validation = refreshed.validation ?? null;
-            pane.activeRulesetErrors = refreshed.rulesetErrors ?? [];
+            if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+                doc.updateMetadata({
+                    detail: updatedDetail,
+                    layer2Validation: refreshed.validation ?? null,
+                    rulesetErrors: refreshed.rulesetErrors ?? [],
+                });
+                for (const targetPane of getPanesForDocument(runtime, doc)) {
+                    targetPane.activeDetail = updatedDetail;
+                    targetPane.activeLayer2Validation = refreshed.validation ?? null;
+                    targetPane.activeRulesetErrors = refreshed.rulesetErrors ?? [];
+                }
+            } else {
+                pane.activeDetail = updatedDetail;
+                pane.activeLayer2Validation = refreshed.validation ?? null;
+                pane.activeRulesetErrors = refreshed.rulesetErrors ?? [];
+            }
             state.stats = refreshed.stats;
             controllers.save.refreshStatsBar();
-            if (!pane.rawMode && pane.inlineTarget === null) {
-                controllers.renderer.renderActiveWorkspace(pane.paneId);
-            } else {
-                controllers.explorer.syncRightPanelViews();
+            const targetPanes = doc !== null ? getPanesForDocument(runtime, doc) : [pane];
+            for (const targetPane of targetPanes) {
+                if (!targetPane.rawMode && targetPane.inlineTarget === null) {
+                    controllers.renderer.renderActiveWorkspace(targetPane.paneId);
+                } else {
+                    controllers.explorer.syncRightPanelViews();
+                }
             }
         } catch {
             // Preserve active view state if background reference refresh fails transiently.
@@ -126,6 +150,7 @@ export async function refreshActiveEntityLinks(runtime, controllers) {
 
 /**
  * Reloads active `.nom` entities from disk across target or all visible panes, preserving dirty local edits behind banners.
+ * Deduplicates by shared `DocumentInstance` so split views trigger at most one backend read.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {{ force?: boolean, paneId?: ViewportPaneId }} [reloadOptions] Reload behavior flags.
@@ -140,7 +165,14 @@ export async function reloadActiveEntityFromDisk(runtime, controllers, reloadOpt
         reloadOptions.paneId === "left" || reloadOptions.paneId === "right"
             ? [runtime.getPane(reloadOptions.paneId)]
             : runtime.getVisiblePanes();
+    const seenDocs = new Set();
     for (const pane of targetPanes) {
+        if (pane.document !== null) {
+            if (seenDocs.has(pane.document)) {
+                continue;
+            }
+            seenDocs.add(pane.document);
+        }
         await reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force);
     }
 }
@@ -158,63 +190,139 @@ export async function reloadActiveVaultFileFromDisk(runtime, controllers, reload
         reloadOptions.paneId === "left" || reloadOptions.paneId === "right"
             ? [runtime.getPane(reloadOptions.paneId)]
             : runtime.getVisiblePanes();
+    const seenDocs = new Set();
     for (const pane of targetPanes) {
         if (pane.activeVaultFile === null) {
             continue;
         }
-        if (
-            pane.activeVaultFile.kind === "raw_text" &&
-            pane.rawTextEditor?.isDirty() &&
-            !force
-        ) {
-            showExternalChangeBanner(
-                runtime,
-                pane.paneId,
-                EXTERNAL_CHANGE_CONFLICT_MESSAGE,
-                {
+        const doc = pane.document ?? null;
+        if (doc !== null) {
+            if (seenDocs.has(doc)) {
+                continue;
+            }
+            seenDocs.add(doc);
+        }
+        const anyDirty =
+            doc !== null
+                ? reconcileDocumentDirtyFromPanes(runtime, controllers, doc)
+                : Boolean(
+                      pane.activeVaultFile.kind === "raw_text" && pane.rawTextEditor?.isDirty()
+                  );
+        if (pane.activeVaultFile.kind === "raw_text" && anyDirty && !force) {
+            if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+                doc.transition({
                     deleted: false,
                     entityId: null,
+                    message: EXTERNAL_CHANGE_CONFLICT_MESSAGE,
                     relativePath: pane.activeVaultFile.relativePath,
-                }
-            );
+                    type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+                    vaultGeneration: runtime.state.vaultGeneration,
+                });
+            } else {
+                showExternalChangeBanner(
+                    runtime,
+                    pane.paneId,
+                    EXTERNAL_CHANGE_CONFLICT_MESSAGE,
+                    {
+                        deleted: false,
+                        entityId: null,
+                        relativePath: pane.activeVaultFile.relativePath,
+                    }
+                );
+            }
             continue;
         }
-        hideExternalChangeBanner(runtime, pane.paneId);
-        await controllers.navigation.loadVaultFileIntoActiveTab(
-            pane.activeVaultFile.relativePath,
-            pane.paneId
-        );
+        const reloadPath = pane.activeVaultFile.relativePath;
+        if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+            if (doc.status !== DOCUMENT_STATES.LOADING) {
+                doc.transition({
+                    type: DOCUMENT_EVENTS.RELOAD_REQUESTED,
+                    vaultGeneration: runtime.state.vaultGeneration,
+                });
+            }
+            const capturedGeneration = runtime.state.vaultGeneration;
+            const reloadSeq = doc.loadSeq;
+            if (typeof runtime.transport.openVaultFile === "function") {
+                try {
+                    const opened = await runtime.transport.openVaultFile(reloadPath);
+                    if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+                        continue;
+                    }
+                    doc.transition({
+                        detail: null,
+                        draftFile: null,
+                        entityId: null,
+                        invalidNom: null,
+                        kind: opened.kind === "raw_text" ? "raw_text" : "vault_file",
+                        lastSavedRawSource: "",
+                        loadSeq: reloadSeq,
+                        nomDiagnostic: null,
+                        relativePath: opened.relativePath,
+                        renderViews: true,
+                        revision:
+                            "revision" in opened && typeof opened.revision === "string"
+                                ? opened.revision
+                                : null,
+                        type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                        vaultFile: opened,
+                        vaultGeneration: capturedGeneration,
+                    });
+                } catch (error) {
+                    doc.transition({
+                        code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+                        loadSeq: reloadSeq,
+                        message: formatErrorMessage(error),
+                        type: DOCUMENT_EVENTS.LOAD_FAILED,
+                        vaultGeneration: capturedGeneration,
+                    });
+                    controllers.save.setNotice(formatErrorMessage(error), "error");
+                }
+            }
+            continue;
+        }
+        hideExternalChangeBanner(runtime, controllers, pane.paneId);
+        await controllers.navigation.loadVaultFileIntoActiveTab(reloadPath, pane.paneId);
     }
 }
 
 /**
  * Coalesces reactive refresh requests over a short debounce window before querying the backend.
+ * Full catalog resyncs (`listEntities`/`listFolders`/`listVaultFiles`) execute ONLY when
+ * `syncOptions.fullCatalogResync` is explicitly requested (resync, sequence gap, index rebuild).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {{ refreshActiveEntity?: boolean, refreshActiveFile?: boolean, refreshActiveLinks?: boolean }} [syncOptions] Coalesced refresh flags.
+ * @param {{ fullCatalogResync?: boolean, refreshActiveEntity?: boolean, refreshActiveFile?: boolean, refreshActiveLinks?: boolean }} [syncOptions] Coalesced refresh flags.
  */
 export function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
     const { state } = runtime;
-    state.pendingActiveEntityRefresh =
-        state.pendingActiveEntityRefresh || Boolean(syncOptions.refreshActiveEntity);
-    state.pendingActiveFileRefresh =
-        state.pendingActiveFileRefresh || Boolean(syncOptions.refreshActiveFile);
-    state.pendingActiveLinksRefresh =
-        state.pendingActiveLinksRefresh || Boolean(syncOptions.refreshActiveLinks);
+    const requestedFullResync = Boolean(syncOptions.fullCatalogResync);
+    const requestedEntity = Boolean(syncOptions.refreshActiveEntity);
+    const requestedFile = Boolean(syncOptions.refreshActiveFile);
+    const requestedLinks = Boolean(syncOptions.refreshActiveLinks);
+    if (!requestedFullResync && !requestedEntity && !requestedFile && !requestedLinks) {
+        return;
+    }
+    state.pendingFullCatalogResync = state.pendingFullCatalogResync || requestedFullResync;
+    state.pendingActiveEntityRefresh = state.pendingActiveEntityRefresh || requestedEntity;
+    state.pendingActiveFileRefresh = state.pendingActiveFileRefresh || requestedFile;
+    state.pendingActiveLinksRefresh = state.pendingActiveLinksRefresh || requestedLinks;
     if (state.reactiveRefreshTimerId !== null) {
         clearTimeout(state.reactiveRefreshTimerId);
     }
     state.reactiveRefreshTimerId = setTimeout(() => {
         state.reactiveRefreshTimerId = null;
+        const shouldFullCatalogResync = state.pendingFullCatalogResync;
         const shouldRefreshEntity = state.pendingActiveEntityRefresh;
         const shouldRefreshFile = state.pendingActiveFileRefresh;
         const shouldRefreshLinks = state.pendingActiveLinksRefresh;
+        state.pendingFullCatalogResync = false;
         state.pendingActiveEntityRefresh = false;
         state.pendingActiveFileRefresh = false;
         state.pendingActiveLinksRefresh = false;
         void executeReactiveRefresh(
             runtime,
             controllers,
+            shouldFullCatalogResync,
             shouldRefreshEntity,
             shouldRefreshFile,
             shouldRefreshLinks
@@ -257,6 +365,10 @@ export function syncMovedActiveEntityTitle(controllers, pane, newRelativePath) {
         relativePath: newRelativePath,
         title: nextTitle,
     };
+    pane.document?.updateMetadata({
+        detail: pane.activeDetail,
+        relativePath: newRelativePath,
+    });
     if (pane.viewport) {
         pane.viewport.docPathButton.textContent = newRelativePath;
         pane.viewport.movePathInput.value = newRelativePath;
@@ -274,9 +386,58 @@ export function syncMovedActiveEntityTitle(controllers, pane, newRelativePath) {
 }
 
 /**
- * Runs one debounced reactive catalog, entity, link, and vault-file refresh cycle across visible panes.
+ * Dismisses the conflict banner on `pane` and transitions its shared `DocumentInstance` out of
+ * `Conflict` (`Conflict -> Dirty` via `CONFLICT_RESOLVED`, or `Clean` if no local edits exist).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers | null | undefined} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ */
+function clearPaneExternalConflictBanner(runtime, controllers, pane) {
+    const doc = pane.document ?? null;
+    if (doc !== null && doc.status === DOCUMENT_STATES.CONFLICT) {
+        const wasRawText = doc.state.kind === "raw_text";
+        const isLocallyDirty =
+            controllers
+                ? reconcileDocumentDirtyFromPanes(runtime, controllers, doc)
+                : doc.isDirty();
+        if (isLocallyDirty) {
+            doc.transition({
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.CONFLICT_RESOLVED,
+                vaultGeneration: runtime.state.vaultGeneration,
+            });
+            if (wasRawText && controllers?.save) {
+                controllers.save.scheduleAutoSave(pane.paneId);
+            }
+        } else {
+            const discarded = doc.transition({
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.DISCARD_REQUESTED,
+                vaultGeneration: runtime.state.vaultGeneration,
+            });
+            if (discarded.accepted) {
+                doc.transition({
+                    loadSeq: discarded.loadSeq,
+                    renderViews: false,
+                    revision: doc.revision,
+                    sourceViewId: pane.viewId,
+                    type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                    vaultGeneration: runtime.state.vaultGeneration,
+                });
+            }
+        }
+    }
+    pane.externalChangeConflict = null;
+    if (pane.viewport?.externalChangeBanner) {
+        pane.viewport.externalChangeBanner.hidden = true;
+    }
+}
+
+/**
+ * Runs one debounced reactive catalog (only on resync), entity, link, and vault-file refresh cycle.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {boolean} shouldFullCatalogResync Whether a controlled full catalog resync is required.
  * @param {boolean} shouldRefreshEntity Whether active `.nom` entities should reload.
  * @param {boolean} shouldRefreshFile Whether active non-`.nom` vault files should reload.
  * @param {boolean} shouldRefreshLinks Whether active backlinks/outgoing links should refresh.
@@ -285,15 +446,18 @@ export function syncMovedActiveEntityTitle(controllers, pane, newRelativePath) {
 async function executeReactiveRefresh(
     runtime,
     controllers,
+    shouldFullCatalogResync,
     shouldRefreshEntity,
     shouldRefreshFile,
     shouldRefreshLinks
 ) {
     const capturedGeneration = runtime.state.vaultGeneration;
     try {
-        await controllers.save.refreshCatalogAndStats();
-        if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
-            return;
+        if (shouldFullCatalogResync) {
+            await controllers.save.refreshCatalogAndStats();
+            if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+                return;
+            }
         }
         if (shouldRefreshEntity) {
             await reloadActiveEntityFromDisk(runtime, controllers, { force: false });
@@ -322,18 +486,42 @@ async function executeReactiveRefresh(
  */
 async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force) {
     const { autocomplete, state, transport } = runtime;
+    const doc = pane.document ?? null;
     if (pane.activeInvalidNom !== null) {
         const invalidPath = pane.activeInvalidNom.relativePath;
-        const isDirty = pane.editMode && controllers.save.isRawDirty(pane.paneId);
+        const isDirty =
+            doc !== null
+                ? reconcileDocumentDirtyFromPanes(runtime, controllers, doc)
+                : pane.editMode && controllers.save.isRawDirty(pane.paneId);
         if (isDirty && !force) {
-            showExternalChangeBanner(runtime, pane.paneId, EXTERNAL_CHANGE_CONFLICT_MESSAGE, {
-                deleted: false,
-                entityId: null,
-                relativePath: invalidPath,
-            });
+            if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+                doc.transition({
+                    deleted: false,
+                    entityId: null,
+                    message: EXTERNAL_CHANGE_CONFLICT_MESSAGE,
+                    relativePath: invalidPath,
+                    type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+                    vaultGeneration: state.vaultGeneration,
+                });
+            } else {
+                showExternalChangeBanner(runtime, pane.paneId, EXTERNAL_CHANGE_CONFLICT_MESSAGE, {
+                    deleted: false,
+                    entityId: null,
+                    relativePath: invalidPath,
+                });
+            }
             return;
         }
-        hideExternalChangeBanner(runtime, pane.paneId);
+        if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+            if (doc.status !== DOCUMENT_STATES.LOADING) {
+                doc.transition({
+                    type: DOCUMENT_EVENTS.RELOAD_REQUESTED,
+                    vaultGeneration: state.vaultGeneration,
+                });
+            }
+        } else {
+            hideExternalChangeBanner(runtime, controllers, pane.paneId);
+        }
         await controllers.navigation.loadVaultFileIntoActiveTab(invalidPath, pane.paneId);
         return;
     }
@@ -343,54 +531,125 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
     const capturedGeneration = state.vaultGeneration;
     const activeId = pane.activeDetail.file.entity.id;
     const activeRelativePath = pane.activeDetail.relativePath;
-    if (!force && controllers.save.isPaneNomDirty(pane.paneId)) {
-        showExternalChangeBanner(runtime, pane.paneId, EXTERNAL_CHANGE_CONFLICT_MESSAGE, {
-            deleted: false,
-            entityId: activeId,
-            relativePath: activeRelativePath,
-        });
-        return;
-    }
-    try {
-        const refreshed = await transport.getEntity(activeId);
-        if (
-            runtime.disposed ||
-            state.vaultGeneration !== capturedGeneration ||
-            pane.activeDetail?.file.entity.id !== activeId
-        ) {
-            return;
-        }
-        if (!force && controllers.save.isPaneNomDirty(pane.paneId)) {
+    const priorDetail = pane.activeDetail;
+    const priorRevision = doc?.revision ?? priorDetail.revision;
+    const isAnyDirtyBefore =
+        doc !== null
+            ? reconcileDocumentDirtyFromPanes(runtime, controllers, doc)
+            : controllers.save.isPaneNomDirty(pane.paneId);
+    if (!force && isAnyDirtyBefore) {
+        if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+            doc.transition({
+                deleted: false,
+                entityId: activeId,
+                message: EXTERNAL_CHANGE_CONFLICT_MESSAGE,
+                relativePath: activeRelativePath,
+                type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+                vaultGeneration: capturedGeneration,
+            });
+        } else {
             showExternalChangeBanner(runtime, pane.paneId, EXTERNAL_CHANGE_CONFLICT_MESSAGE, {
                 deleted: false,
                 entityId: activeId,
                 relativePath: activeRelativePath,
             });
+        }
+        return;
+    }
+
+    let reloadSeq = 0;
+    if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+        if (doc.status !== DOCUMENT_STATES.LOADING) {
+            const requested = doc.transition({
+                type: DOCUMENT_EVENTS.RELOAD_REQUESTED,
+                vaultGeneration: capturedGeneration,
+            });
+            if (!requested.accepted) {
+                return;
+            }
+        }
+        reloadSeq = doc.loadSeq;
+    }
+
+    try {
+        const refreshed = await transport.getEntity(activeId);
+        if (
+            runtime.disposed ||
+            state.vaultGeneration !== capturedGeneration ||
+            (doc !== null && (doc.status === DOCUMENT_STATES.CLOSED || doc.loadSeq !== reloadSeq)) ||
+            (doc === null && pane.activeDetail?.file.entity.id !== activeId)
+        ) {
+            return;
+        }
+        const becameDirtyDuringLoad =
+            doc !== null
+                ? getPanesForDocument(runtime, doc).some((candidate) =>
+                      controllers.save.isPaneNomDirty(candidate.paneId)
+                  )
+                : controllers.save.isPaneNomDirty(pane.paneId);
+        if (!force && becameDirtyDuringLoad) {
+            preserveDirtyDraftAsReloadConflict(
+                runtime,
+                controllers,
+                pane,
+                doc,
+                priorDetail,
+                priorRevision,
+                reloadSeq,
+                activeId,
+                activeRelativePath,
+                capturedGeneration,
+                refreshed.revision
+            );
             return;
         }
         controllers.save.clearAutoSaveTimer(pane.paneId);
         controllers.save.clearRawValidationTimer(pane.paneId);
         autocomplete.close();
-        pane.activeDetail = refreshed;
         recordEntityRevision(state, refreshed);
+        state.stats = refreshed.stats;
+        if (doc !== null && doc.status === DOCUMENT_STATES.LOADING) {
+            doc.transition({
+                detail: refreshed,
+                draftFile: cloneNomFile(refreshed.file),
+                entityId: refreshed.file.entity.id,
+                indexStatus: refreshed.indexStatus ?? refreshed.stats?.indexStatus ?? "current",
+                invalidNom: null,
+                kind: "nom_entity",
+                lastSavedRawSource: refreshed.rawNom,
+                layer2Validation: refreshed.validation ?? null,
+                loadSeq: reloadSeq,
+                nomDiagnostic: null,
+                relativePath: refreshed.relativePath,
+                renderViews: true,
+                revision: refreshed.revision,
+                rulesetErrors: refreshed.rulesetErrors ?? [],
+                type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                vaultFile: null,
+                vaultGeneration: capturedGeneration,
+            });
+            controllers.save.refreshStatsBar();
+            return;
+        }
+        pane.activeDetail = refreshed;
         pane.activeInvalidNom = null;
         pane.activeNomDiagnostic = null;
         pane.activeLayer2Validation = refreshed.validation ?? null;
         pane.activeRulesetErrors = refreshed.rulesetErrors ?? [];
         pane.draftFile = cloneNomFile(refreshed.file);
         pane.draftTitle = null;
-        state.stats = refreshed.stats;
         pane.inlineTarget = null;
         pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
-        hideExternalChangeBanner(runtime, pane.paneId);
+        hideExternalChangeBanner(runtime, controllers, pane.paneId);
         controllers.save.refreshStatsBar();
         controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
     } catch (error) {
         if (
             runtime.disposed ||
             state.vaultGeneration !== capturedGeneration ||
-            pane.activeDetail?.file.entity.id !== activeId
+            (doc !== null && (doc.status === DOCUMENT_STATES.CLOSED || doc.loadSeq !== reloadSeq)) ||
+            (doc === null && pane.activeDetail?.file.entity.id !== activeId)
         ) {
             return;
         }
@@ -400,25 +659,60 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
                 if (
                     runtime.disposed ||
                     state.vaultGeneration !== capturedGeneration ||
-                    pane.activeDetail?.file.entity.id !== activeId
+                    (doc !== null &&
+                        (doc.status === DOCUMENT_STATES.CLOSED || doc.loadSeq !== reloadSeq)) ||
+                    (doc === null && pane.activeDetail?.file.entity.id !== activeId)
                 ) {
                     return;
                 }
-                if (!force && controllers.save.isPaneNomDirty(pane.paneId)) {
-                    showExternalChangeBanner(
+                const becameDirty =
+                    doc !== null
+                        ? getPanesForDocument(runtime, doc).some((candidate) =>
+                              controllers.save.isPaneNomDirty(candidate.paneId)
+                          )
+                        : controllers.save.isPaneNomDirty(pane.paneId);
+                if (!force && becameDirty) {
+                    preserveDirtyDraftAsReloadConflict(
                         runtime,
-                        pane.paneId,
-                        EXTERNAL_CHANGE_CONFLICT_MESSAGE,
-                        {
-                            deleted: false,
-                            entityId: activeId,
-                            relativePath: activeRelativePath,
-                        }
+                        controllers,
+                        pane,
+                        doc,
+                        priorDetail,
+                        priorRevision,
+                        reloadSeq,
+                        activeId,
+                        activeRelativePath,
+                        capturedGeneration,
+                        null
                     );
                     return;
                 }
                 if (opened.kind === "invalid_nom") {
-                    hideExternalChangeBanner(runtime, pane.paneId);
+                    if (doc !== null && doc.status === DOCUMENT_STATES.LOADING) {
+                        runtime.documentStore?.rekey(doc, {
+                            entityId: null,
+                            kind: "invalid_nom",
+                            relativePath: opened.relativePath,
+                        });
+                        doc.transition({
+                            detail: null,
+                            draftFile: null,
+                            entityId: null,
+                            invalidNom: opened,
+                            kind: "invalid_nom",
+                            lastSavedRawSource: opened.rawNom,
+                            loadSeq: reloadSeq,
+                            nomDiagnostic: opened.diagnostic,
+                            relativePath: opened.relativePath,
+                            renderViews: true,
+                            revision: opened.revision,
+                            type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                            vaultFile: null,
+                            vaultGeneration: capturedGeneration,
+                        });
+                        return;
+                    }
+                    hideExternalChangeBanner(runtime, controllers, pane.paneId);
                     await controllers.navigation.loadVaultFileIntoActiveTab(
                         activeRelativePath,
                         pane.paneId
@@ -429,6 +723,75 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
                 // Fall through to report the reload failure.
             }
         }
+        if (doc !== null && doc.status === DOCUMENT_STATES.LOADING) {
+            doc.transition({
+                code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+                loadSeq: reloadSeq,
+                message: formatErrorMessage(error),
+                type: DOCUMENT_EVENTS.LOAD_FAILED,
+                vaultGeneration: capturedGeneration,
+            });
+        }
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
+}
+
+function preserveDirtyDraftAsReloadConflict(
+    runtime,
+    controllers,
+    pane,
+    doc,
+    priorDetail,
+    priorRevision,
+    reloadSeq,
+    activeId,
+    activeRelativePath,
+    capturedGeneration,
+    incomingRevision
+) {
+    if (doc === null || doc.status !== DOCUMENT_STATES.LOADING) {
+        showExternalChangeBanner(runtime, pane.paneId, EXTERNAL_CHANGE_CONFLICT_MESSAGE, {
+            deleted: false,
+            entityId: activeId,
+            relativePath: activeRelativePath,
+        });
+        return;
+    }
+    const draftPane =
+        getPanesForDocument(runtime, doc).find((candidate) =>
+            controllers.save.isPaneNomDirty(candidate.paneId)
+        ) ?? pane;
+    const preservedDraftFile = draftPane.draftFile;
+    const preservedRawNom =
+        draftPane.rawMode && draftPane.viewport?.rawNomEditor
+            ? draftPane.viewport.rawNomEditor.value
+            : null;
+    doc.transition({
+        detail: priorDetail,
+        draftFile: preservedDraftFile,
+        lastSavedRawSource: priorDetail.rawNom,
+        loadSeq: reloadSeq,
+        renderViews: false,
+        revision: priorRevision,
+        sourceViewId: draftPane.viewId,
+        type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+        vaultGeneration: capturedGeneration,
+    });
+    doc.transition({
+        draftFile: preservedDraftFile,
+        draftRawNom: preservedRawNom,
+        sourceViewId: draftPane.viewId,
+        type: DOCUMENT_EVENTS.LOCAL_EDIT,
+        vaultGeneration: capturedGeneration,
+    });
+    doc.transition({
+        deleted: false,
+        entityId: activeId,
+        message: EXTERNAL_CHANGE_CONFLICT_MESSAGE,
+        relativePath: activeRelativePath,
+        revision:
+            incomingRevision && incomingRevision !== priorRevision ? incomingRevision : null,
+        type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+        vaultGeneration: capturedGeneration,
+    });
 }

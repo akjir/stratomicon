@@ -6,6 +6,7 @@
  */
 
 import { renderDisplayWorkspace } from "./display_view.js";
+import { DOCUMENT_EVENTS } from "./document_state_machine.js";
 import { findBlockRulesForEntity, formatDirectiveLabel } from "./nom_ast_helpers.js";
 import { isRawModeLocked } from "./raw_editor.js";
 import { syncAddBlockBar } from "./workspace_dom.js";
@@ -78,10 +79,23 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
             void controllers.explorer.createFromTemplate(templateDetail, paneId);
         },
         onDirtyChange: () => {
+            pane.document?.transition({
+                draftFile: pane.draftFile,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                vaultGeneration: runtime.state.vaultGeneration,
+            });
             controllers.save.scheduleAutoSave(paneId);
         },
         onDraftTitleChange: (nextValue) => {
             pane.draftTitle = nextValue;
+            if (pane.document !== null) {
+                pane.document.transition({
+                    sourceViewId: pane.viewId,
+                    type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                    vaultGeneration: runtime.state.vaultGeneration,
+                });
+            }
         },
         onInlineFocusOut: (editorRoot, event, commitAction) => {
             controllers.inline.handleInlineFocusOut(editorRoot, event, commitAction, paneId);
@@ -219,6 +233,12 @@ function mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile) {
                     }
                 },
                 onInput: () => {
+                    pane.document?.transition({
+                        draftRawText: pane.rawTextEditor?.getContent() ?? "",
+                        sourceViewId: pane.viewId,
+                        type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                        vaultGeneration: runtime.state.vaultGeneration,
+                    });
                     controllers.save.scheduleAutoSave(paneId);
                 },
                 onOpenExternally: (filePath) => {

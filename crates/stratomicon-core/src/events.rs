@@ -29,14 +29,20 @@ pub enum CoreEvent {
     },
     /// A new `.nom` entity was created and indexed.
     EntityCreated {
+        /// Number of Top-Level Blocks inside the created entity when known.
+        block_count: Option<usize>,
         /// Root `<entity_directive>` name of the created entity.
         entity_directive: String,
         /// Stable path-independent 10-character Base62 entity identifier.
         entity_id: String,
+        /// Entity UTC revision timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when known.
+        modified: Option<String>,
         /// Normalized relative `.nom` file path inside the active vault.
         relative_path: String,
         /// Canonical `sha256:<64-lowercase-hex>` content revision persisted on disk when known.
         revision: Option<String>,
+        /// Display title derived from the `.nom` filename stem.
+        title: String,
     },
     /// A `.nom` entity was deleted from disk and removed from the `SQLite` index.
     EntityDeleted {
@@ -53,15 +59,25 @@ pub enum CoreEvent {
         new_relative_path: String,
         /// Normalized relative path before moving.
         old_relative_path: String,
+        /// Updated display title derived from the new `.nom` filename stem.
+        title: String,
     },
     /// An existing `.nom` entity's content or metadata was saved and re-indexed.
     EntityUpdated {
+        /// Number of Top-Level Blocks inside the saved entity when known.
+        block_count: Option<usize>,
+        /// Root `<entity_directive>` name of the saved entity.
+        entity_directive: String,
         /// Stable path-independent entity identifier.
         entity_id: String,
+        /// Entity UTC revision timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when known.
+        modified: Option<String>,
         /// Normalized relative `.nom` file path inside the active vault.
         relative_path: String,
         /// Canonical `sha256:<64-lowercase-hex>` content revision persisted on disk when known.
         revision: Option<String>,
+        /// Display title derived from the `.nom` filename stem.
+        title: String,
     },
     /// A new non-hidden folder was created inside the active vault.
     FolderCreated {
@@ -515,13 +531,16 @@ mod tests {
             ),
             (
                 CoreEvent::EntityCreated {
+                    block_count: Some(0),
                     entity_directive: "record".to_owned(),
                     entity_id: "4wElC0mE1a".to_owned(),
+                    modified: Some("2026-12-23T00:00:00Z".to_owned()),
                     relative_path: "a.nom".to_owned(),
                     revision: Some(
                         "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
                             .to_owned(),
                     ),
+                    title: "a".to_owned(),
                 },
                 "entity_created",
             ),
@@ -537,17 +556,22 @@ mod tests {
                     entity_id: "4wElC0mE1a".to_owned(),
                     new_relative_path: "b.nom".to_owned(),
                     old_relative_path: "a.nom".to_owned(),
+                    title: "b".to_owned(),
                 },
                 "entity_moved",
             ),
             (
                 CoreEvent::EntityUpdated {
+                    block_count: Some(1),
+                    entity_directive: "record".to_owned(),
                     entity_id: "4wElC0mE1a".to_owned(),
+                    modified: Some("2026-12-23T00:00:01Z".to_owned()),
                     relative_path: "b.nom".to_owned(),
                     revision: Some(
                         "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
                             .to_owned(),
                     ),
+                    title: "b".to_owned(),
                 },
                 "entity_updated",
             ),

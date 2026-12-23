@@ -6,6 +6,12 @@
  * cancellation guards and scroll restoration for `app-base`.
  */
 
+import {
+    attachPaneToDocument,
+    detachPaneFromDocument,
+    syncPaneConflictBannerDom,
+} from "./document_pane_sync.js";
+import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile } from "./editor_model.js";
 import { recordEntityRevision } from "./save_queue.js";
 import { formatErrorMessage, uncollapseAncestorFolders } from "./workspace_helpers.js";
@@ -66,6 +72,7 @@ export function clearEmptyTabWorkspaceState(runtime, controllers, paneId) {
     pane.loadSequence += 1;
     controllers.save.clearAutoSaveTimer(pane.paneId);
     controllers.save.clearRawValidationTimer(pane.paneId);
+    detachPaneFromDocument(runtime, pane);
     controllers.renderer.disposeActiveDisplayView(pane.paneId);
     runtime.autocomplete.close();
     pane.activeDetail = null;
@@ -100,40 +107,76 @@ export function clearEmptyTabWorkspaceState(runtime, controllers, paneId) {
  */
 export function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
     const pane = runtime.getPane(paneId);
-    const { autocomplete, state } = runtime;
+    const { autocomplete, documentStore, state } = runtime;
     pane.loadSequence += 1;
     controllers.save.clearAutoSaveTimer(pane.paneId);
     controllers.save.clearRawValidationTimer(pane.paneId);
     controllers.renderer.disposeActiveDisplayView(pane.paneId);
     controllers.renderer.disposeActivePluginHost(pane.paneId);
     autocomplete.close();
-    pane.activeDetail = null;
-    pane.activeLayer2Validation = null;
-    pane.activeRulesetErrors = [];
-    pane.activeVaultFile = null;
     pane.rawTextEditor = null;
-    pane.draftFile = null;
     pane.draftTitle = null;
     pane.inlineTarget = null;
     pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
     pane.highlightedBlockId = null;
-    pane.activeInvalidNom = opened;
-    pane.activeNomDiagnostic = opened.diagnostic;
+    if (documentStore) {
+        const { instance: doc } = documentStore.acquire(
+            { kind: "invalid_nom", relativePath: opened.relativePath },
+            pane.viewId
+        );
+        attachPaneToDocument(runtime, controllers, pane, doc);
+        if (doc.status === DOCUMENT_STATES.LOADING) {
+            doc.transition({
+                detail: null,
+                draftFile: null,
+                entityId: null,
+                invalidNom: opened,
+                kind: "invalid_nom",
+                lastSavedRawSource: opened.rawNom,
+                loadSeq: doc.loadSeq,
+                nomDiagnostic: opened.diagnostic,
+                relativePath: opened.relativePath,
+                renderViews: false,
+                revision: opened.revision,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                vaultFile: null,
+                vaultGeneration: state.vaultGeneration,
+            });
+        }
+    } else {
+        pane.activeDetail = null;
+        pane.activeLayer2Validation = null;
+        pane.activeRulesetErrors = [];
+        pane.activeVaultFile = null;
+        pane.draftFile = null;
+        pane.activeInvalidNom = opened;
+        pane.activeNomDiagnostic = opened.diagnostic;
+        controllers.reactive.hideExternalChangeBanner(pane.paneId);
+    }
     const activeTab = getActiveTab(state.workspace, pane.paneId);
     pane.editMode = Boolean(activeTab?.editMode);
     pane.rawMode = true;
-    controllers.reactive.hideExternalChangeBanner(pane.paneId);
+    syncPaneConflictBannerDom(pane);
     if (pane.viewport) {
         pane.viewport.deleteConfirmGroup.hidden = true;
         pane.viewport.deleteDocButton.hidden = false;
         pane.viewport.moveFileForm.hidden = true;
     }
     uncollapseAncestorFolders(state.collapsedFolders, opened.relativePath);
+    const hasSharedRawDraft =
+        typeof pane.document?.state.draftRawNom === "string" &&
+        pane.document.state.draftRawNom !== pane.lastSavedRawSource;
     controllers.renderer.renderActiveWorkspace(pane.paneId, {
         scrollToError: true,
-        syncRawText: true,
+        syncRawText: !hasSharedRawDraft,
     });
+    if (hasSharedRawDraft && pane.viewport?.rawNomEditor) {
+        pane.viewport.rawNomEditor.value = pane.document.state.draftRawNom;
+        controllers.save.refreshRawMetrics(pane.paneId);
+        controllers.save.syncRawEditorVisuals({}, pane.paneId);
+    }
     controllers.save.setNotice(
         `Opened invalid .nom file in Raw mode: ${opened.diagnostic.message}`,
         "error"
@@ -149,26 +192,65 @@ export function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
  */
 export function displayOpenedVaultFile(runtime, controllers, paneId, opened) {
     const pane = runtime.getPane(paneId);
-    const { autocomplete, state } = runtime;
+    const { autocomplete, documentStore, state } = runtime;
     pane.loadSequence += 1;
     controllers.save.clearAutoSaveTimer(pane.paneId);
     controllers.save.clearRawValidationTimer(pane.paneId);
     controllers.renderer.disposeActiveDisplayView(pane.paneId);
     autocomplete.close();
-    pane.activeDetail = null;
-    pane.activeInvalidNom = null;
-    pane.activeLayer2Validation = null;
-    pane.activeNomDiagnostic = null;
-    pane.activeRulesetErrors = [];
-    pane.draftFile = null;
     pane.draftTitle = null;
     pane.inlineTarget = null;
     pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
     pane.highlightedBlockId = null;
-    pane.activeVaultFile = opened;
+    const resourceKind = opened.kind === "raw_text" ? "raw_text" : "vault_file";
+    if (documentStore) {
+        const { instance: doc } = documentStore.acquire(
+            { kind: resourceKind, relativePath: opened.relativePath },
+            pane.viewId
+        );
+        attachPaneToDocument(runtime, controllers, pane, doc);
+        if (doc.status === DOCUMENT_STATES.LOADING) {
+            doc.transition({
+                detail: null,
+                draftFile: null,
+                entityId: null,
+                invalidNom: null,
+                kind: resourceKind,
+                lastSavedRawSource: "",
+                loadSeq: doc.loadSeq,
+                nomDiagnostic: null,
+                relativePath: opened.relativePath,
+                renderViews: false,
+                revision:
+                    "revision" in opened && typeof opened.revision === "string"
+                        ? opened.revision
+                        : null,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                vaultFile: opened,
+                vaultGeneration: state.vaultGeneration,
+            });
+        }
+    } else {
+        pane.activeDetail = null;
+        pane.activeInvalidNom = null;
+        pane.activeLayer2Validation = null;
+        pane.activeNomDiagnostic = null;
+        pane.activeRulesetErrors = [];
+        pane.draftFile = null;
+        pane.activeVaultFile = opened;
+    }
+    syncPaneConflictBannerDom(pane);
     uncollapseAncestorFolders(state.collapsedFolders, opened.relativePath);
     controllers.renderer.renderActiveVaultFilePane(pane.paneId);
+    if (
+        pane.activeVaultFile?.kind === "raw_text" &&
+        typeof pane.document?.state.draftRawText === "string" &&
+        pane.rawTextEditor?.textarea
+    ) {
+        pane.rawTextEditor.textarea.value = pane.document.state.draftRawText;
+    }
     applyActiveTabScrollTop(pane, getActiveTab(state.workspace, pane.paneId));
 }
 
@@ -190,7 +272,7 @@ export async function loadActiveTabFromBackend(
     loadOptions = {}
 ) {
     const pane = runtime.getPane(paneId);
-    const { autocomplete, shell, state, transport } = runtime;
+    const { state, transport } = runtime;
     const activeTab = getActiveTab(state.workspace, pane.paneId);
     if (activeTab !== null && activeTab.vaultFilePath) {
         await loadVaultFileIntoActiveTab(
@@ -216,55 +298,126 @@ export async function loadActiveTabFromBackend(
     const requestSequence = pane.loadSequence;
     const capturedGeneration = state.vaultGeneration;
     const requestedEntityId = activeTab.entityId;
+    const documentStore = runtime.documentStore ?? null;
 
-    try {
-        const detail = await transport.getEntity(requestedEntityId);
+    if (documentStore === null) {
+        return;
+    }
+
+    const knownPath = state.entityLookup.get(requestedEntityId)?.relativePath ?? null;
+    const { created, instance: doc } = documentStore.acquire(
+        {
+            entityId: requestedEntityId,
+            kind: "nom_entity",
+            relativePath: knownPath,
+        },
+        pane.viewId
+    );
+    attachPaneToDocument(runtime, controllers, pane, doc);
+
+    // Reuse already-hydrated DocumentInstance for split views without issuing a duplicate backend read.
+    if (!created && doc.status !== DOCUMENT_STATES.LOADING && doc.state.detail !== null) {
+        await finalizeLoadedEntityPane(
+            runtime,
+            controllers,
+            pane,
+            activeTab,
+            doc.state.detail,
+            capturedGeneration,
+            requestSequence,
+            announceBlock
+        );
+        return;
+    }
+
+    // Coalesce concurrent loads for the same document across split views.
+    if (!created && doc.inFlightLoadPromise !== null) {
+        try {
+            await doc.inFlightLoadPromise;
+        } catch {
+            // Handled below via doc state check.
+        }
         if (!isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
             return;
         }
-        controllers.save.clearAutoSaveTimer(pane.paneId);
-        controllers.save.clearRawValidationTimer(pane.paneId);
-        autocomplete.close();
-        pane.activeDetail = detail;
+        if (doc.state.detail !== null) {
+            await finalizeLoadedEntityPane(
+                runtime,
+                controllers,
+                pane,
+                activeTab,
+                doc.state.detail,
+                capturedGeneration,
+                requestSequence,
+                announceBlock
+            );
+        }
+        return;
+    }
+
+    if (doc.status !== DOCUMENT_STATES.LOADING) {
+        doc.transition({
+            type: DOCUMENT_EVENTS.RELOAD_REQUESTED,
+            vaultGeneration: capturedGeneration,
+        });
+    }
+    const docLoadSeq = doc.loadSeq;
+    const loadPromise = transport.getEntity(requestedEntityId);
+    doc.inFlightLoadPromise = loadPromise;
+    doc.inFlightLoadSeq = docLoadSeq;
+    try {
+        const detail = await loadPromise;
+        if (doc.inFlightLoadPromise === loadPromise) {
+            doc.inFlightLoadPromise = null;
+            doc.inFlightLoadSeq = 0;
+        }
         recordEntityRevision(state, detail);
-        pane.activeInvalidNom = null;
-        pane.activeNomDiagnostic = null;
-        pane.activeLayer2Validation = detail.validation ?? null;
-        pane.activeRulesetErrors = detail.rulesetErrors ?? [];
-        pane.draftFile = cloneNomFile(detail.file);
-        pane.highlightedBlockId = activeTab.highlightedBlockId;
-        pane.editMode = Boolean(activeTab.editMode);
-        pane.rawMode = Boolean(activeTab.rawMode);
-        pane.inlineTarget = null;
-        pane.inlineOriginFile = null;
-        pane.inlineAutoSaved = false;
-        controllers.reactive.hideExternalChangeBanner(pane.paneId);
-        if (pane.viewport) {
-            pane.viewport.deleteConfirmGroup.hidden = true;
-            pane.viewport.deleteDocButton.hidden = false;
-            pane.viewport.moveFileForm.hidden = true;
-        }
-        uncollapseAncestorFolders(state.collapsedFolders, detail.relativePath);
-        controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
-        if (shell.getActivePanelViewId("left") === "search") {
-            await controllers.explorer.applySearchAndFilter();
-            if (!isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
-                return;
-            }
-        }
-        if (activeTab.highlightedBlockId !== null) {
-            controllers.explorer.scrollToBlock(activeTab.highlightedBlockId, pane.paneId);
-            if (announceBlock) {
-                controllers.save.setNotice(
-                    `Opened ${detail.file.entity.id}:${activeTab.highlightedBlockId}.`,
-                    "info"
-                );
-            }
-        } else {
-            applyActiveTabScrollTop(pane, activeTab);
-        }
-    } catch (error) {
+        doc.transition({
+            detail,
+            draftFile: cloneNomFile(detail.file),
+            entityId: detail.file.entity.id,
+            indexStatus: detail.indexStatus ?? detail.stats?.indexStatus ?? "current",
+            invalidNom: null,
+            kind: "nom_entity",
+            lastSavedRawSource: detail.rawNom,
+            layer2Validation: detail.validation ?? null,
+            loadSeq: docLoadSeq,
+            nomDiagnostic: null,
+            relativePath: detail.relativePath,
+            renderViews: false,
+            revision: detail.revision,
+            rulesetErrors: detail.rulesetErrors ?? [],
+            sourceViewId: pane.viewId,
+            type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+            vaultFile: null,
+            vaultGeneration: capturedGeneration,
+        });
         if (!isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
+            return;
+        }
+        await finalizeLoadedEntityPane(
+            runtime,
+            controllers,
+            pane,
+            activeTab,
+            detail,
+            capturedGeneration,
+            requestSequence,
+            announceBlock
+        );
+    } catch (error) {
+        if (doc.inFlightLoadPromise === loadPromise) {
+            doc.inFlightLoadPromise = null;
+            doc.inFlightLoadSeq = 0;
+        }
+        if (!isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
+            doc.transition({
+                code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+                loadSeq: docLoadSeq,
+                message: formatErrorMessage(error),
+                type: DOCUMENT_EVENTS.LOAD_FAILED,
+                vaultGeneration: capturedGeneration,
+            });
             return;
         }
         const fallbackPath =
@@ -282,6 +435,11 @@ export async function loadActiveTabFromBackend(
                     activeTab.entityId = null;
                     activeTab.vaultFilePath = opened.relativePath;
                     activeTab.rawMode = true;
+                    documentStore.rekey(doc, {
+                        entityId: null,
+                        kind: "invalid_nom",
+                        relativePath: opened.relativePath,
+                    });
                     displayOpenedInvalidNom(runtime, controllers, pane.paneId, opened);
                     return;
                 }
@@ -289,6 +447,13 @@ export async function loadActiveTabFromBackend(
                 // Fall through to report the original load failure.
             }
         }
+        doc.transition({
+            code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+            loadSeq: docLoadSeq,
+            message: formatErrorMessage(error),
+            type: DOCUMENT_EVENTS.LOAD_FAILED,
+            vaultGeneration: capturedGeneration,
+        });
         if (isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
@@ -315,6 +480,21 @@ export async function loadVaultFileIntoActiveTab(
     const pane = runtime.getPane(paneId);
     if (typeof runtime.transport.openVaultFile !== "function") {
         return;
+    }
+    const existingDoc = runtime.documentStore?.findByPath(relativePath) ?? null;
+    if (
+        existingDoc !== null &&
+        existingDoc.status !== DOCUMENT_STATES.LOADING &&
+        existingDoc.vaultGeneration === runtime.state.vaultGeneration
+    ) {
+        if (existingDoc.state.kind === "invalid_nom" && existingDoc.state.invalidNom !== null) {
+            displayOpenedInvalidNom(runtime, controllers, pane.paneId, existingDoc.state.invalidNom);
+            return;
+        }
+        if (existingDoc.state.vaultFile !== null) {
+            displayOpenedVaultFile(runtime, controllers, pane.paneId, existingDoc.state.vaultFile);
+            return;
+        }
     }
     pane.loadSequence += 1;
     const requestSequence = pane.loadSequence;
@@ -368,6 +548,16 @@ export async function loadVaultFileIntoActiveTab(
         displayOpenedVaultFile(runtime, controllers, pane.paneId, opened);
     } catch (error) {
         if (isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
+            const failedDoc = runtime.documentStore?.findByPath(relativePath) ?? null;
+            if (failedDoc !== null && failedDoc.status === DOCUMENT_STATES.LOADING) {
+                failedDoc.transition({
+                    code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+                    loadSeq: failedDoc.loadSeq,
+                    message: formatErrorMessage(error),
+                    type: DOCUMENT_EVENTS.LOAD_FAILED,
+                    vaultGeneration: capturedGeneration,
+                });
+            }
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
     }
@@ -541,6 +731,73 @@ function buildExternalFallbackFile(opened) {
         sizeBytes: opened.sizeBytes,
         syncRules: opened.syncRules ?? null,
     };
+}
+
+/**
+ * Finalizes pane rendering, search refresh, scroll restoration, and shared draft projection once a
+ * `.nom` entity's `DocumentInstance` is hydrated.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {WorkspaceTab} activeTab Active tab state in `pane`.
+ * @param {EntityDetail} detail Hydrated entity detail.
+ * @param {number} capturedGeneration Vault generation captured when the load began.
+ * @param {number} requestSequence Monotonic pane load sequence captured when the load began.
+ * @param {boolean} announceBlock Whether to announce a deep-linked block scroll.
+ * @returns {Promise<void>}
+ */
+async function finalizeLoadedEntityPane(
+    runtime,
+    controllers,
+    pane,
+    activeTab,
+    detail,
+    capturedGeneration,
+    requestSequence,
+    announceBlock
+) {
+    const { autocomplete, shell, state } = runtime;
+    controllers.save.clearRawValidationTimer(pane.paneId);
+    autocomplete.close();
+    pane.highlightedBlockId = activeTab.highlightedBlockId;
+    pane.editMode = Boolean(activeTab.editMode);
+    pane.rawMode = Boolean(activeTab.rawMode);
+    pane.inlineTarget = null;
+    pane.inlineOriginFile = null;
+    pane.inlineAutoSaved = false;
+    syncPaneConflictBannerDom(pane);
+    if (pane.viewport) {
+        pane.viewport.deleteConfirmGroup.hidden = true;
+        pane.viewport.deleteDocButton.hidden = false;
+        pane.viewport.moveFileForm.hidden = true;
+    }
+    uncollapseAncestorFolders(state.collapsedFolders, detail.relativePath);
+    const sharedRawDraft = pane.document?.state.draftRawNom ?? null;
+    const hasSharedRawDraft =
+        typeof sharedRawDraft === "string" && sharedRawDraft !== pane.lastSavedRawSource;
+    controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: !hasSharedRawDraft });
+    if (hasSharedRawDraft && pane.viewport?.rawNomEditor) {
+        pane.viewport.rawNomEditor.value = sharedRawDraft;
+        controllers.save.refreshRawMetrics(pane.paneId);
+        controllers.save.syncRawEditorVisuals({}, pane.paneId);
+    }
+    if (shell.getActivePanelViewId("left") === "search") {
+        await controllers.explorer.applySearchAndFilter();
+        if (!isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
+            return;
+        }
+    }
+    if (activeTab.highlightedBlockId !== null) {
+        controllers.explorer.scrollToBlock(activeTab.highlightedBlockId, pane.paneId);
+        if (announceBlock) {
+            controllers.save.setNotice(
+                `Opened ${detail.file.entity.id}:${activeTab.highlightedBlockId}.`,
+                "info"
+            );
+        }
+    } else {
+        applyActiveTabScrollTop(pane, activeTab);
+    }
 }
 
 /**

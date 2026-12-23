@@ -6,6 +6,7 @@
  * commit transitions, and post-await entity guards for `app-base`.
  */
 
+import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile, nomFilesEqual, parseTagsInput } from "./editor_model.js";
 import { getEntityTags, setEntityTags } from "./nom_ast_helpers.js";
 
@@ -48,7 +49,28 @@ export function cancelInlineEdit(runtime, controllers, paneId) {
         void revertInlineEditToOrigin(runtime, controllers, pane, originFile);
         return;
     }
-    pane.draftFile = cloneNomFile(pane.activeDetail.file);
+    const revertedDraft = cloneNomFile(pane.activeDetail.file);
+    pane.draftFile = revertedDraft;
+    if (pane.document !== null && pane.document.status === DOCUMENT_STATES.DIRTY) {
+        const discarded = pane.document.transition({
+            sourceViewId: pane.viewId,
+            type: DOCUMENT_EVENTS.DISCARD_REQUESTED,
+            vaultGeneration: runtime.state.vaultGeneration,
+        });
+        if (discarded.accepted) {
+            pane.document.transition({
+                detail: pane.activeDetail,
+                draftFile: revertedDraft,
+                lastSavedRawSource: pane.activeDetail.rawNom,
+                loadSeq: discarded.loadSeq,
+                renderViews: false,
+                revision: pane.activeDetail.revision,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                vaultGeneration: runtime.state.vaultGeneration,
+            });
+        }
+    }
     controllers.renderer.renderActiveWorkspace(pane.paneId);
     controllers.save.setNotice("Canceled inline edit.", "info");
 }
@@ -316,6 +338,12 @@ export function handleInputFile(runtime, controllers, updatedFile, paneId) {
         return;
     }
     pane.draftFile = updatedFile;
+    pane.document?.transition({
+        draftFile: updatedFile,
+        sourceViewId: pane.viewId,
+        type: DOCUMENT_EVENTS.LOCAL_EDIT,
+        vaultGeneration: runtime.state.vaultGeneration,
+    });
     controllers.save.scheduleAutoSave(pane.paneId);
 }
 
@@ -369,6 +397,7 @@ export async function startInlineEdit(runtime, controllers, nextTarget, paneId) 
         return;
     }
     pane.draftFile = cloneNomFile(pane.activeDetail.file);
+    pane.document?.updateMetadata({ draftFile: pane.draftFile });
     pane.draftTitle =
         nextTarget?.kind === "title"
             ? controllers.save.getActiveEntityTitle(pane.paneId)

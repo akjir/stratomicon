@@ -6,6 +6,23 @@
  * plugin/theme changes, and vault close cleanup in `app-base`.
  */
 
+import {
+    applyEntityCreatedCatalogDelta,
+    applyEntityDeletedCatalogDelta,
+    applyEntityMovedCatalogDelta,
+    applyEntityUpdatedCatalogDelta,
+    applyFolderCreatedCatalogDelta,
+    applyFolderDeletedCatalogDelta,
+    applyFolderRenamedCatalogDelta,
+    applyVaultFileChangedCatalogDelta,
+    applyVaultFileMovedCatalogDelta,
+    commitCatalogDeltaUi,
+} from "./catalog_store.js";
+import {
+    detachPaneFromDocument,
+    reconcileDocumentDirtyFromPanes,
+} from "./document_pane_sync.js";
+import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { extractTitleFromRelativePath } from "./editor_model.js";
 import {
     clearReactiveRefreshTimer,
@@ -73,6 +90,9 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
                 void controllers.save.refreshEditorConfig();
             }
         }),
+        shell.on("core:event", (envelope) => {
+            observeCoreEventSequence(runtime, controllers, envelope);
+        }),
         shell.on("core:vault:closing", () => {
             controllers.save.clearAutoSaveTimer("all");
             controllers.save.clearRawValidationTimer("all");
@@ -81,14 +101,17 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
         shell.on("core:vault:closed", () => {
             resetWorkspaceForVaultClose(runtime, controllers);
         }),
-        shell.on("core:folder:created", () => {
-            scheduleReactiveSync(runtime, controllers);
+        shell.on("core:folder:created", (envelope) => {
+            handleCoreFolderCreated(runtime, controllers, envelope);
+        }),
+        shell.on("core:folder:deleted", (envelope) => {
+            handleCoreFolderDeleted(runtime, controllers, envelope);
         }),
         shell.on("core:folder:renamed", (envelope) => {
             handleCoreFolderRenamed(runtime, controllers, envelope);
         }),
-        shell.on("core:entity:created", () => {
-            scheduleReactiveSync(runtime, controllers);
+        shell.on("core:entity:created", (envelope) => {
+            handleCoreEntityCreated(runtime, controllers, envelope);
         }),
         shell.on("core:entity:updated", (envelope) => {
             handleCoreEntityUpdated(runtime, controllers, envelope);
@@ -105,19 +128,14 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
         shell.on("core:file:moved", (envelope) => {
             handleCoreFileMoved(runtime, controllers, envelope);
         }),
+        shell.on("core:index:health_changed", (envelope) => {
+            handleCoreIndexHealthChanged(runtime, controllers, envelope);
+        }),
         shell.on("core:index:rebuilt", (envelope) => {
             handleCoreIndexRebuilt(runtime, controllers, envelope);
         }),
-        shell.on("core:resync", () => {
-            void controllers.save.refreshEditorConfig();
-            void controllers.save.refreshActiveSchema();
-            const visiblePanes = runtime.getVisiblePanes();
-            scheduleReactiveSync(runtime, controllers, {
-                refreshActiveEntity: visiblePanes.some(
-                    (pane) => pane.activeDetail !== null || pane.activeInvalidNom !== null
-                ),
-                refreshActiveFile: visiblePanes.some((pane) => pane.activeVaultFile !== null),
-            });
+        shell.on("core:resync", (envelope) => {
+            handleCoreResyncEvent(runtime, controllers, envelope);
         })
     );
 }
@@ -142,6 +160,10 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
         shell.setViewportSplit(false);
     }
     state.vaultGeneration += 1;
+    runtime.documentStore?.resetForVaultGeneration(state.vaultGeneration);
+    state.catalogResyncQueued = false;
+    state.lastIndexHealthStatus = null;
+    state.lastObservedEventSeq = 0;
     state.renamingFilePath = null;
     state.renamingFolderPath = null;
     state.isCommittingRename = false;
@@ -151,6 +173,7 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     state.vaultFolders = [];
     state.stats = null;
     state.collapsedFolders.clear();
+    state.entityPathLookup?.clear();
     state.entityRevisions.clear();
     state.workspace = createTabWorkspace();
     syncPaneHeaderSplitButtons(runtime);
@@ -190,6 +213,85 @@ function applyRemovedTabsToPanes(runtime, controllers, removed) {
 }
 
 /**
+ * Clears active pane editor state matching a deleted entity ID across visible panes.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} entityId Deleted entity ID.
+ */
+function clearDeletedEntityFromPanes(runtime, controllers, entityId) {
+    const existingDoc = runtime.documentStore?.findByEntityId(entityId) ?? null;
+    for (const pane of runtime.getVisiblePanes()) {
+        if (pane.activeDetail?.file.entity.id === entityId || pane.document === existingDoc) {
+            controllers.save.clearAutoSaveTimer(pane.paneId);
+            controllers.renderer.disposeActiveDisplayView(pane.paneId);
+            detachPaneFromDocument(runtime, pane);
+            pane.activeDetail = null;
+            pane.activeLayer2Validation = null;
+            pane.activeRulesetErrors = [];
+            pane.draftFile = null;
+            pane.draftTitle = null;
+            pane.inlineTarget = null;
+            pane.inlineOriginFile = null;
+            pane.inlineAutoSaved = false;
+            hideExternalChangeBanner(runtime, controllers, pane.paneId);
+        }
+    }
+    if (existingDoc !== null && existingDoc.status !== DOCUMENT_STATES.CLOSED) {
+        existingDoc.close();
+    }
+}
+
+/**
+ * Clears active pane file and invalid-`.nom` state matching a deleted relative path across visible panes.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} normalizedPath Deleted normalized relative file path.
+ */
+function clearDeletedVaultFileFromPanes(runtime, controllers, normalizedPath) {
+    const existingDoc = runtime.documentStore?.findByPath(normalizedPath) ?? null;
+    for (const pane of runtime.getVisiblePanes()) {
+        const matchesVaultFile =
+            normalizeVaultRelativePath(pane.activeVaultFile?.relativePath) === normalizedPath;
+        const matchesInvalidNom =
+            normalizeVaultRelativePath(pane.activeInvalidNom?.relativePath) === normalizedPath;
+        if (matchesVaultFile) {
+            controllers.save.clearAutoSaveTimer(pane.paneId);
+            controllers.renderer.disposeActivePluginHost(pane.paneId);
+            detachPaneFromDocument(runtime, pane);
+            pane.activeVaultFile = null;
+            pane.rawTextEditor = null;
+            hideExternalChangeBanner(runtime, controllers, pane.paneId);
+        }
+        if (matchesInvalidNom) {
+            controllers.save.clearAutoSaveTimer(pane.paneId);
+            controllers.save.clearRawValidationTimer(pane.paneId);
+            detachPaneFromDocument(runtime, pane);
+            pane.activeInvalidNom = null;
+            pane.activeNomDiagnostic = null;
+            hideExternalChangeBanner(runtime, controllers, pane.paneId);
+        }
+    }
+    if (existingDoc !== null && existingDoc.status !== DOCUMENT_STATES.CLOSED) {
+        existingDoc.close();
+    }
+}
+
+/**
+ * Handles a `core:entity:created` envelope incrementally without triggering a full catalog reload.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
+ */
+function handleCoreEntityCreated(runtime, controllers, envelope) {
+    const delta = applyEntityCreatedCatalogDelta(runtime.state, envelope?.event);
+    if (delta.needsResync) {
+        scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
+        return;
+    }
+    commitCatalogDeltaUi(runtime, controllers, delta);
+}
+
+/**
  * Handles a `core:entity:deleted` envelope by clearing removed active entities across panes and updating tabs.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
@@ -198,41 +300,51 @@ function applyRemovedTabsToPanes(runtime, controllers, removed) {
 function handleCoreEntityDeleted(runtime, controllers, envelope) {
     const { state } = runtime;
     const entityId = envelope?.event?.entityId ?? null;
+    const relativePath = envelope?.event?.relativePath ?? null;
     if (entityId !== null) {
-        for (const pane of runtime.getVisiblePanes()) {
-            if (pane.activeDetail?.file.entity.id === entityId) {
-                controllers.save.clearAutoSaveTimer(pane.paneId);
-                controllers.renderer.disposeActiveDisplayView(pane.paneId);
-                pane.activeDetail = null;
-                pane.activeLayer2Validation = null;
-                pane.activeRulesetErrors = [];
-                pane.draftFile = null;
-                pane.draftTitle = null;
-                pane.inlineTarget = null;
-                pane.inlineOriginFile = null;
-                pane.inlineAutoSaved = false;
-                hideExternalChangeBanner(runtime, pane.paneId);
-            }
-        }
-        state.entityRevisions.delete(entityId);
+        clearDeletedEntityFromPanes(runtime, controllers, entityId);
+    }
+    const delta = applyEntityDeletedCatalogDelta(state, entityId, relativePath);
+    commitCatalogDeltaUi(runtime, controllers, delta);
+    if (entityId !== null) {
         const removed = removeEntityFromWorkspace(state.workspace, entityId);
         applyRemovedTabsToPanes(runtime, controllers, removed);
     }
-    scheduleReactiveSync(runtime, controllers);
 }
 
 /**
- * Handles a `core:entity:moved` envelope by updating active path/title chrome across panes and scheduling sync.
+ * Handles a `core:entity:moved` envelope by applying the incremental path/title delta and updating panes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
  */
 function handleCoreEntityMoved(runtime, controllers, envelope) {
     const entityId = envelope?.event?.entityId ?? null;
+    const oldRelativePath = envelope?.event?.oldRelativePath ?? null;
     const newRelativePath = envelope?.event?.newRelativePath ?? null;
+    const delta = applyEntityMovedCatalogDelta(runtime.state, {
+        entityId,
+        newRelativePath,
+        oldRelativePath,
+        title: typeof envelope?.event?.title === "string" ? envelope.event.title : null,
+    });
+    if (delta.needsResync) {
+        scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
+        return;
+    }
+    commitCatalogDeltaUi(runtime, controllers, delta);
+
+    const movedDoc = entityId !== null ? (runtime.documentStore?.findByEntityId(entityId) ?? null) : null;
+    if (movedDoc !== null && typeof newRelativePath === "string") {
+        runtime.documentStore?.rekey(movedDoc, {
+            entityId,
+            kind: "nom_entity",
+            relativePath: newRelativePath,
+        });
+    }
+
     let matchedAny = false;
     let hasOtherActiveEntity = false;
-
     for (const pane of runtime.getVisiblePanes()) {
         const isActive = entityId !== null && pane.activeDetail?.file.entity.id === entityId;
         if (isActive) {
@@ -253,15 +365,67 @@ function handleCoreEntityMoved(runtime, controllers, envelope) {
 }
 
 /**
- * Handles a `core:entity:updated` envelope and avoids redundant reloads for self-initiated UI saves.
+ * Handles a `core:entity:updated` envelope incrementally and avoids redundant reloads for self-initiated saves.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
  */
 function handleCoreEntityUpdated(runtime, controllers, envelope) {
+    const { state } = runtime;
     const entityId = envelope?.event?.entityId ?? null;
     const eventRevision =
         typeof envelope?.event?.revision === "string" ? envelope.event.revision : null;
+    const previousKnownRevision =
+        entityId !== null ? (state.entityRevisions.get(entityId) ?? null) : null;
+
+    const delta = applyEntityUpdatedCatalogDelta(state, envelope?.event);
+    if (delta.needsResync) {
+        scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
+        return;
+    }
+    commitCatalogDeltaUi(runtime, controllers, delta);
+
+    const openDoc =
+        entityId !== null ? (runtime.documentStore?.findByEntityId(entityId) ?? null) : null;
+    if (openDoc !== null && openDoc.status !== DOCUMENT_STATES.CLOSED) {
+        reconcileDocumentDirtyFromPanes(runtime, controllers, openDoc);
+        if (
+            envelope?.source === "ui" &&
+            (openDoc.status === DOCUMENT_STATES.SAVING || eventRevision === null)
+        ) {
+            return;
+        }
+        if (
+            eventRevision !== null &&
+            previousKnownRevision === eventRevision &&
+            openDoc.revision === eventRevision
+        ) {
+            return;
+        }
+        const transition = openDoc.transition({
+            deleted: false,
+            entityId,
+            relativePath: envelope?.event?.relativePath ?? openDoc.state.relativePath,
+            revision: eventRevision,
+            source: envelope?.source ?? null,
+            type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+            vaultGeneration: state.vaultGeneration,
+        });
+        if (
+            transition.ignoredReason === "same_revision" ||
+            transition.ignoredReason === "deferred_while_saving" ||
+            transition.toState === DOCUMENT_STATES.CONFLICT
+        ) {
+            return;
+        }
+        if (transition.toState === DOCUMENT_STATES.LOADING) {
+            scheduleReactiveSync(runtime, controllers, {
+                refreshActiveEntity: true,
+            });
+        }
+        return;
+    }
+
     const matchingPanes =
         entityId !== null
             ? runtime
@@ -273,14 +437,17 @@ function handleCoreEntityUpdated(runtime, controllers, envelope) {
         eventRevision !== null &&
         isActive &&
         matchingPanes.every((pane) => pane.activeDetail?.revision === eventRevision);
-    const isOwnUiSave = (envelope?.source === "ui" && isActive) || matchesLoadedRevision;
+    const isOwnUiSave =
+        (envelope?.source === "ui" && isActive) ||
+        matchesLoadedRevision ||
+        (eventRevision !== null && previousKnownRevision === eventRevision && isActive);
     scheduleReactiveSync(runtime, controllers, {
         refreshActiveEntity: isActive && !isOwnUiSave,
     });
 }
 
 /**
- * Handles a `core:file:changed` envelope for non-`.nom` vault files and invalid `.nom` files across panes.
+ * Handles a `core:file:changed` envelope for non-`.nom` vault files and invalid `.nom` files incrementally.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
@@ -288,12 +455,55 @@ function handleCoreEntityUpdated(runtime, controllers, envelope) {
 function handleCoreFileChanged(runtime, controllers, envelope) {
     const relativePath = envelope?.event?.relativePath ?? null;
     const changeKind = envelope?.event?.changeKind ?? null;
+    const delta = applyVaultFileChangedCatalogDelta(runtime.state, envelope?.event);
+    if (delta.needsResync) {
+        scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
+        return;
+    }
+    commitCatalogDeltaUi(runtime, controllers, delta);
+
     if (changeKind === "deleted" && typeof relativePath === "string") {
         handleCoreFileDeleted(runtime, controllers, relativePath);
         return;
     }
 
     const isOwnUiSave = envelope?.source === "ui";
+    const openDoc =
+        relativePath !== null ? (runtime.documentStore?.findByPath(relativePath) ?? null) : null;
+    if (openDoc !== null && openDoc.status !== DOCUMENT_STATES.CLOSED) {
+        if (isOwnUiSave) {
+            return;
+        }
+        reconcileDocumentDirtyFromPanes(runtime, controllers, openDoc);
+        const eventRevision =
+            typeof envelope?.event?.revision === "string" ? envelope.event.revision : null;
+        const transition = openDoc.transition({
+            deleted: false,
+            entityId: openDoc.state.entityId,
+            relativePath,
+            revision: eventRevision,
+            source: envelope?.source ?? null,
+            type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+            vaultGeneration: runtime.state.vaultGeneration,
+        });
+        if (
+            transition.ignoredReason === "same_revision" ||
+            transition.ignoredReason === "deferred_while_saving" ||
+            transition.toState === DOCUMENT_STATES.CONFLICT
+        ) {
+            return;
+        }
+        if (transition.toState === DOCUMENT_STATES.LOADING) {
+            const isNomKind =
+                openDoc.state.kind === "nom_entity" || openDoc.state.kind === "invalid_nom";
+            scheduleReactiveSync(runtime, controllers, {
+                refreshActiveEntity: isNomKind,
+                refreshActiveFile: !isNomKind,
+            });
+        }
+        return;
+    }
+
     let refreshDoc = false;
     let refreshFile = false;
 
@@ -328,38 +538,19 @@ function handleCoreFileChanged(runtime, controllers, envelope) {
  */
 function handleCoreFileDeleted(runtime, controllers, relativePath) {
     const normalizedPath = normalizeVaultRelativePath(relativePath);
-    if (normalizedPath.length > 0) {
-        for (const pane of runtime.getVisiblePanes()) {
-            const matchesVaultFile =
-                normalizeVaultRelativePath(pane.activeVaultFile?.relativePath) === normalizedPath;
-            const matchesInvalidNom =
-                normalizeVaultRelativePath(pane.activeInvalidNom?.relativePath) === normalizedPath;
-            if (matchesVaultFile) {
-                controllers.save.clearAutoSaveTimer(pane.paneId);
-                controllers.renderer.disposeActivePluginHost(pane.paneId);
-                pane.activeVaultFile = null;
-                pane.rawTextEditor = null;
-                hideExternalChangeBanner(runtime, pane.paneId);
-            }
-            if (matchesInvalidNom) {
-                controllers.save.clearAutoSaveTimer(pane.paneId);
-                controllers.save.clearRawValidationTimer(pane.paneId);
-                pane.activeInvalidNom = null;
-                pane.activeNomDiagnostic = null;
-                hideExternalChangeBanner(runtime, pane.paneId);
-            }
-        }
-        const removed = removeVaultFileFromWorkspace(runtime.state.workspace, normalizedPath);
-        if (removed.removedAny || removed.touchedPanes.length > 0) {
-            applyRemovedTabsToPanes(runtime, controllers, removed);
-            runtime.markSessionStateDirty();
-        }
+    if (normalizedPath.length === 0) {
+        return;
     }
-    scheduleReactiveSync(runtime, controllers);
+    clearDeletedVaultFileFromPanes(runtime, controllers, normalizedPath);
+    const removed = removeVaultFileFromWorkspace(runtime.state.workspace, normalizedPath);
+    if (removed.removedAny || removed.touchedPanes.length > 0) {
+        applyRemovedTabsToPanes(runtime, controllers, removed);
+        runtime.markSessionStateDirty();
+    }
 }
 
 /**
- * Handles a `core:file:moved` envelope for non-`.nom` vault files moved via UI, HTTP, or MCP.
+ * Handles a `core:file:moved` envelope for non-`.nom` vault files moved via UI, HTTP, or MCP incrementally.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
@@ -368,9 +559,15 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
     const { state } = runtime;
     const oldRelativePath = envelope?.event?.oldRelativePath ?? null;
     const newRelativePath = envelope?.event?.newRelativePath ?? null;
+    const delta = applyVaultFileMovedCatalogDelta(state, oldRelativePath, newRelativePath);
+    if (delta.needsResync) {
+        scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
+        return;
+    }
+    commitCatalogDeltaUi(runtime, controllers, delta);
+
     let matchedFile = false;
     let matchedInvalidNom = false;
-
     if (typeof oldRelativePath === "string" && typeof newRelativePath === "string") {
         const tabsChanged = updateVaultFilePathInWorkspace(
             state.workspace,
@@ -392,6 +589,17 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
                     nextActiveFile.folderPath = parentFolderPath(newRelativePath);
                 }
                 pane.activeVaultFile = nextActiveFile;
+                if (pane.document !== null) {
+                    runtime.documentStore?.rekey(pane.document, {
+                        entityId: null,
+                        kind: pane.document.state.kind,
+                        relativePath: newRelativePath,
+                    });
+                    pane.document.updateMetadata({
+                        relativePath: newRelativePath,
+                        vaultFile: nextActiveFile,
+                    });
+                }
             } else if (pane.activeInvalidNom?.relativePath === oldRelativePath) {
                 matchedInvalidNom = true;
                 pane.activeInvalidNom = {
@@ -400,6 +608,17 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
                     relativePath: newRelativePath,
                     title: extractTitleFromRelativePath(newRelativePath),
                 };
+                if (pane.document !== null) {
+                    runtime.documentStore?.rekey(pane.document, {
+                        entityId: null,
+                        kind: "invalid_nom",
+                        relativePath: newRelativePath,
+                    });
+                    pane.document.updateMetadata({
+                        invalidNom: pane.activeInvalidNom,
+                        relativePath: newRelativePath,
+                    });
+                }
                 controllers.renderer.syncEntityChrome(pane.paneId, false);
             }
         }
@@ -416,7 +635,57 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
 }
 
 /**
- * Handles a `core:folder:renamed` envelope by rewriting nested tab, active resource, and collapsed folder paths.
+ * Handles a `core:folder:created` envelope incrementally without triggering a full catalog reload.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
+ */
+function handleCoreFolderCreated(runtime, controllers, envelope) {
+    const delta = applyFolderCreatedCatalogDelta(runtime.state, envelope?.event?.relativePath);
+    if (delta.needsResync) {
+        scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
+        return;
+    }
+    commitCatalogDeltaUi(runtime, controllers, delta);
+}
+
+/**
+ * Handles a `core:folder:deleted` envelope by pruning the deleted folder subtree from the catalog,
+ * active panes, and open tabs without a full catalog reload.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
+ */
+function handleCoreFolderDeleted(runtime, controllers, envelope) {
+    const { state } = runtime;
+    const relativePath = envelope?.event?.relativePath ?? null;
+    const delta = applyFolderDeletedCatalogDelta(state, relativePath);
+    if (delta.needsResync) {
+        scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
+        return;
+    }
+    if (typeof relativePath === "string") {
+        if (isPathInsideFolder(state.renamingFolderPath, relativePath)) {
+            state.renamingFolderPath = null;
+        }
+        if (isPathInsideFolder(state.renamingFilePath, relativePath)) {
+            state.renamingFilePath = null;
+        }
+    }
+    for (const deletedId of delta.deletedEntityIds ?? []) {
+        clearDeletedEntityFromPanes(runtime, controllers, deletedId);
+        const removed = removeEntityFromWorkspace(state.workspace, deletedId);
+        applyRemovedTabsToPanes(runtime, controllers, removed);
+    }
+    for (const deletedPath of delta.deletedFilePaths ?? []) {
+        handleCoreFileDeleted(runtime, controllers, deletedPath);
+    }
+    commitCatalogDeltaUi(runtime, controllers, delta);
+}
+
+/**
+ * Handles a `core:folder:renamed` envelope by rewriting the affected subtree in the catalog,
+ * tabs, active panes, and collapsed folder paths without triggering a full catalog reload.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
@@ -425,8 +694,9 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
     const { state } = runtime;
     const oldRelativePath = envelope?.event?.oldRelativePath ?? null;
     const newRelativePath = envelope?.event?.newRelativePath ?? null;
-    if (typeof oldRelativePath !== "string" || typeof newRelativePath !== "string") {
-        scheduleReactiveSync(runtime, controllers);
+    const delta = applyFolderRenamedCatalogDelta(state, oldRelativePath, newRelativePath);
+    if (delta.needsResync) {
+        scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
         return;
     }
 
@@ -464,6 +734,7 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
         }
     }
 
+    commitCatalogDeltaUi(runtime, controllers, delta);
     if (activeFileInside || activeInvalidNomInside || tabsChanged) {
         controllers.navigation.pushTabsToShell();
     }
@@ -476,7 +747,35 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
 }
 
 /**
- * Handles a `core:index:rebuilt` envelope by updating stats and scheduling reactive refresh.
+ * Tracks `core:index:health_changed` transitions and triggers one controlled full catalog resync
+ * when the disposable `SQLite` index finishes recovering (`rebuilding` or `degraded` -> `current`).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
+ */
+function handleCoreIndexHealthChanged(runtime, controllers, envelope) {
+    const nextStatus = envelope?.event?.health?.status ?? null;
+    if (typeof nextStatus !== "string") {
+        return;
+    }
+    const previousStatus = runtime.state.lastIndexHealthStatus;
+    runtime.state.lastIndexHealthStatus = /** @type {IndexHealthStatus} */ (nextStatus);
+    if (
+        (previousStatus === "rebuilding" || previousStatus === "degraded") &&
+        nextStatus === "current"
+    ) {
+        const hasOpenNom = runtime
+            .getVisiblePanes()
+            .some((pane) => pane.activeDetail !== null || pane.activeInvalidNom !== null);
+        scheduleReactiveSync(runtime, controllers, {
+            fullCatalogResync: true,
+            refreshActiveEntity: hasOpenNom,
+        });
+    }
+}
+
+/**
+ * Handles a `core:index:rebuilt` envelope by updating stats and scheduling a coalesced full catalog resync.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
@@ -490,7 +789,34 @@ function handleCoreIndexRebuilt(runtime, controllers, envelope) {
         .getVisiblePanes()
         .some((pane) => pane.activeDetail !== null || pane.activeInvalidNom !== null);
     scheduleReactiveSync(runtime, controllers, {
+        fullCatalogResync: true,
         refreshActiveEntity: hasOpenNom,
+    });
+}
+
+/**
+ * Handles a `core:resync` envelope by refreshing editor config, schema, and scheduling a single
+ * coalesced full catalog resync unless the shell already hydrated a newly switched vault snapshot.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {CoreEventEnvelope | null | undefined} envelope Core resync envelope.
+ */
+function handleCoreResyncEvent(runtime, controllers, envelope) {
+    if (Number.isFinite(envelope?.seq) && envelope.seq > runtime.state.lastObservedEventSeq) {
+        runtime.state.lastObservedEventSeq = envelope.seq;
+    }
+    void controllers.save.refreshEditorConfig();
+    void controllers.save.refreshActiveSchema();
+    if (envelope?.catalogAlreadyHydrated) {
+        return;
+    }
+    const visiblePanes = runtime.getVisiblePanes();
+    scheduleReactiveSync(runtime, controllers, {
+        fullCatalogResync: true,
+        refreshActiveEntity: visiblePanes.some(
+            (pane) => pane.activeDetail !== null || pane.activeInvalidNom !== null
+        ),
+        refreshActiveFile: visiblePanes.some((pane) => pane.activeVaultFile !== null),
     });
 }
 
@@ -541,6 +867,12 @@ async function handlePluginsChangedEvent(runtime, controllers) {
             activeVaultFile?.kind === "plugin_handled" ||
             activeVaultFile?.kind === "binary_unsupported"
         ) {
+            if (pane.document !== null && pane.document.status !== DOCUMENT_STATES.LOADING) {
+                pane.document.transition({
+                    type: DOCUMENT_EVENTS.RELOAD_REQUESTED,
+                    vaultGeneration: runtime.state.vaultGeneration,
+                });
+            }
             await controllers.navigation.loadVaultFileIntoActiveTab(
                 activeVaultFile.relativePath,
                 pane.paneId
@@ -571,5 +903,49 @@ function handleThemeChangedEvent(runtime, controllers, payload) {
         if (pane.activeDetail !== null && !pane.rawMode) {
             controllers.renderer.updateActiveWorkspaceTheme(pane.paneId, nextTheme);
         }
+    }
+}
+
+/**
+ * Tracks monotonic event sequence numbers across all `core:event` envelopes and triggers one
+ * controlled full catalog resync if a sequence gap (`receivedSeq > lastObservedEventSeq + 1`) occurs
+ * without already being handled by the App Shell.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
+ */
+function observeCoreEventSequence(runtime, controllers, envelope) {
+    const { state } = runtime;
+    const eventType = envelope?.event?.type;
+    if (
+        typeof eventType !== "string" ||
+        eventType === "resync_required" ||
+        eventType === "vault_opened" ||
+        eventType === "vault_closed" ||
+        !Number.isFinite(envelope?.seq) ||
+        envelope.seq <= 0
+    ) {
+        return;
+    }
+    if (envelope.sequenceGapHandled) {
+        if (envelope.seq > state.lastObservedEventSeq) {
+            state.lastObservedEventSeq = envelope.seq;
+        }
+        return;
+    }
+    if (state.lastObservedEventSeq > 0 && envelope.seq > state.lastObservedEventSeq + 1) {
+        state.lastObservedEventSeq = envelope.seq;
+        const visiblePanes = runtime.getVisiblePanes();
+        scheduleReactiveSync(runtime, controllers, {
+            fullCatalogResync: true,
+            refreshActiveEntity: visiblePanes.some(
+                (pane) => pane.activeDetail !== null || pane.activeInvalidNom !== null
+            ),
+            refreshActiveFile: visiblePanes.some((pane) => pane.activeVaultFile !== null),
+        });
+        return;
+    }
+    if (envelope.seq > state.lastObservedEventSeq) {
+        state.lastObservedEventSeq = envelope.seq;
     }
 }

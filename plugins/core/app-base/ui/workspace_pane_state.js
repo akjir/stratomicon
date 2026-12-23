@@ -35,6 +35,9 @@ export function createWorkspacePaneRuntime(paneId) {
         displayRenderPromise: null,
         displayRenderSeq: 0,
         disposers: [],
+        document: null,
+        documentKey: null,
+        documentUnsubscribe: null,
         draftFile: null,
         draftTitle: null,
         editMode: false,
@@ -61,6 +64,7 @@ export function createWorkspacePaneRuntime(paneId) {
         rawTextEditor: null,
         rawValidationSeq: 0,
         rawValidationTimerId: null,
+        viewId: `pane:${paneId}`,
         viewport: null,
     };
 }
@@ -83,6 +87,16 @@ export function isPaneRuntimeEmpty(pane) {
  * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  */
 export function resetPaneRuntimeState(pane) {
+    if (pane.documentUnsubscribe !== null) {
+        pane.documentUnsubscribe();
+        pane.documentUnsubscribe = null;
+    }
+    if (pane.document !== null) {
+        const previousDoc = pane.document;
+        pane.document = null;
+        pane.documentKey = null;
+        previousDoc.release(pane.viewId);
+    }
     if (pane.autoSaveTimerId !== null) {
         clearTimeout(pane.autoSaveTimerId);
         pane.autoSaveTimerId = null;
@@ -165,6 +179,10 @@ export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPa
                 nextActiveFile.folderPath = parentFolderPath(rewrittenFilePath);
             }
             pane.activeVaultFile = nextActiveFile;
+            pane.document?.updateMetadata({
+                relativePath: rewrittenFilePath,
+                vaultFile: nextActiveFile,
+            });
             fileChanged = true;
         }
     }
@@ -180,6 +198,10 @@ export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPa
                 ...pane.activeInvalidNom,
                 relativePath: rewrittenInvalidPath,
             };
+            pane.document?.updateMetadata({
+                invalidNom: pane.activeInvalidNom,
+                relativePath: rewrittenInvalidPath,
+            });
             if (pane.viewport) {
                 pane.viewport.docPathButton.textContent = rewrittenInvalidPath;
             }
@@ -198,6 +220,10 @@ export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPa
                 ...pane.activeDetail,
                 relativePath: rewrittenDocPath,
             };
+            pane.document?.updateMetadata({
+                detail: pane.activeDetail,
+                relativePath: rewrittenDocPath,
+            });
             if (pane.viewport) {
                 pane.viewport.docPathButton.textContent = rewrittenDocPath;
                 pane.viewport.movePathInput.value = rewrittenDocPath;
@@ -260,7 +286,15 @@ export function transferPaneRuntimeState(sourcePane, targetPane) {
               "This file changed outside the editor. Unsaved local edits are preserved.")
             : null;
 
+    const sourceDocument = sourcePane.document;
+    // Retain on target BEFORE resetting either pane so shared DocumentInstance refCount never hits zero.
+    if (sourceDocument !== null) {
+        sourceDocument.retain(targetPane.viewId);
+    }
+
     resetPaneRuntimeState(targetPane);
+    targetPane.document = sourceDocument;
+    targetPane.documentKey = sourceDocument?.key ?? null;
     targetPane.activeDetail = sourcePane.activeDetail;
     targetPane.activeInvalidNom = sourcePane.activeInvalidNom;
     targetPane.activeLayer2Validation = sourcePane.activeLayer2Validation;

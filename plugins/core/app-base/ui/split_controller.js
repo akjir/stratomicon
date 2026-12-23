@@ -6,6 +6,7 @@
  * promotion (preserving conflict banner text/controls and raw-text autosave timers) for `app-base`.
  */
 
+import { attachPaneToDocument } from "./document_pane_sync.js";
 import { clearEmptyTabWorkspaceState, loadActiveTabFromBackend } from "./pane_loader.js";
 import {
     closeSplitPane,
@@ -207,6 +208,9 @@ export async function handleSplitPane(runtime, controllers, sourcePaneId, source
  */
 export function renderPromotedLeftPane(runtime, controllers, transferred) {
     const leftPane = runtime.panes.left;
+    if (leftPane.document !== null) {
+        attachPaneToDocument(runtime, controllers, leftPane, leftPane.document);
+    }
     if (leftPane.activeVaultFile !== null) {
         controllers.renderer.renderActiveVaultFilePane("left");
         if (
@@ -215,7 +219,10 @@ export function renderPromotedLeftPane(runtime, controllers, transferred) {
         ) {
             leftPane.rawTextEditor.textarea.value = transferred.preservedRawTextFileContent;
         }
-        if (transferred.preservedRawTextDirty || leftPane.rawTextEditor?.isDirty()) {
+        if (
+            (transferred.preservedRawTextDirty || leftPane.rawTextEditor?.isDirty()) &&
+            (leftPane.document === null || leftPane.document.canAutoSave())
+        ) {
             controllers.save.scheduleAutoSave("left");
         }
     } else if (leftPane.activeDetail !== null || leftPane.activeInvalidNom !== null) {

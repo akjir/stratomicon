@@ -337,13 +337,16 @@ fn sample_entity_and_log_events(stats: IndexStats) -> Vec<CoreEvent> {
             scope: ConfigScope::Module("global".to_owned()),
         },
         CoreEvent::EntityCreated {
+            block_count: Some(2),
             entity_directive: "document".to_owned(),
             entity_id: "4wElC0mE1a".to_owned(),
+            modified: Some("2026-12-23T00:00:00Z".to_owned()),
             relative_path: "Notes/Alpha.nom".to_owned(),
             revision: Some(
                 "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                     .to_owned(),
             ),
+            title: "Alpha".to_owned(),
         },
         CoreEvent::EntityDeleted {
             entity_id: "4wElC0mE1a".to_owned(),
@@ -353,14 +356,19 @@ fn sample_entity_and_log_events(stats: IndexStats) -> Vec<CoreEvent> {
             entity_id: "4wElC0mE1a".to_owned(),
             new_relative_path: "Archive/Alpha.nom".to_owned(),
             old_relative_path: "Notes/Alpha.nom".to_owned(),
+            title: "Alpha".to_owned(),
         },
         CoreEvent::EntityUpdated {
+            block_count: Some(3),
+            entity_directive: "document".to_owned(),
             entity_id: "4wElC0mE1a".to_owned(),
+            modified: Some("2026-12-23T00:01:00Z".to_owned()),
             relative_path: "Archive/Alpha.nom".to_owned(),
             revision: Some(
                 "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                     .to_owned(),
             ),
+            title: "Alpha".to_owned(),
         },
         CoreEvent::FolderCreated {
             relative_path: "Archive".to_owned(),
@@ -466,6 +474,19 @@ fn core_event_dto_exhaustively_maps_every_core_event_without_fallback() {
             encoded["event"]["type"], expected_type,
             "wire discriminator mismatch for {expected_type}"
         );
+        if expected_type == "entity_created" || expected_type == "entity_updated" {
+            assert_eq!(encoded["event"]["entityId"], "4wElC0mE1a");
+            assert_eq!(encoded["event"]["entityDirective"], "document");
+            assert_eq!(encoded["event"]["title"], "Alpha");
+            assert!(encoded["event"]["blockCount"].is_u64());
+            assert!(encoded["event"]["modified"].is_string());
+            assert!(encoded["event"]["revision"].is_string());
+        } else if expected_type == "entity_moved" {
+            assert_eq!(encoded["event"]["entityId"], "4wElC0mE1a");
+            assert_eq!(encoded["event"]["oldRelativePath"], "Notes/Alpha.nom");
+            assert_eq!(encoded["event"]["newRelativePath"], "Archive/Alpha.nom");
+            assert_eq!(encoded["event"]["title"], "Alpha");
+        }
     }
 }
 

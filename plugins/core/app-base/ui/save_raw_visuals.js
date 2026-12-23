@@ -6,6 +6,7 @@
  * metrics, and toolbar visual synchronization for `app-base`.
  */
 
+import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import {
     isRawModeLocked,
     jumpToRawDiagnostic,
@@ -179,6 +180,34 @@ export function revertRawEntity(runtime, controllers, paneId) {
     pane.activeNomDiagnostic = pane.activeInvalidNom?.diagnostic ?? null;
     pane.activeLayer2Validation = pane.activeDetail?.validation ?? null;
     pane.activeRulesetErrors = pane.activeDetail?.rulesetErrors ?? [];
+    const doc = pane.document ?? null;
+    if (
+        doc !== null &&
+        (doc.status === DOCUMENT_STATES.DIRTY || doc.status === DOCUMENT_STATES.CONFLICT)
+    ) {
+        const discarded = doc.transition({
+            sourceViewId: pane.viewId,
+            type: DOCUMENT_EVENTS.DISCARD_REQUESTED,
+            vaultGeneration: runtime.state.vaultGeneration,
+        });
+        if (discarded.accepted) {
+            doc.transition({
+                detail: pane.activeDetail,
+                draftRawNom: null,
+                invalidNom: pane.activeInvalidNom,
+                lastSavedRawSource: restoredText,
+                layer2Validation: pane.activeLayer2Validation,
+                loadSeq: discarded.loadSeq,
+                nomDiagnostic: pane.activeNomDiagnostic,
+                renderViews: false,
+                revision: doc.revision,
+                rulesetErrors: pane.activeRulesetErrors,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                vaultGeneration: runtime.state.vaultGeneration,
+            });
+        }
+    }
     refreshRawMetrics(runtime, pane.paneId);
     syncRawEditorVisuals(
         runtime,

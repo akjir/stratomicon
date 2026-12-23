@@ -42,7 +42,7 @@ export function renderDisplayWorkspace(
     const headerMetaContainer = containers.headerMetaContainer ?? null;
     const readOnly = Boolean(viewState.readOnly);
     const editingTarget = readOnly ? null : viewState.editingTarget;
-    const activeFile = !readOnly && draftFile ? draftFile : detail.file;
+    const activeFile = draftFile ?? detail.file;
     const activeEntity = activeFile.entity;
     let currentTheme = viewState.theme ?? "dark";
 

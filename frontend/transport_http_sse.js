@@ -86,8 +86,10 @@ export function subscribeHttpCoreEvents(parameters) {
             Number.isFinite(options?.retryDelayMs) && options.retryDelayMs > 0
                 ? Math.floor(options.retryDelayMs)
                 : DEFAULT_SSE_RETRY_DELAY_MS,
+        hasConnectedOnce: false,
         lastSeq:
             Number.isFinite(options?.since) && options.since >= 0 ? Math.floor(options.since) : 0,
+        lastVaultEpoch: 0,
         maxRetryDelayMs: DEFAULT_SSE_MAX_RETRY_DELAY_MS,
         retryAttempt: 0,
         retryTimerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
@@ -97,6 +99,9 @@ export function subscribeHttpCoreEvents(parameters) {
     const deliverEnvelope = (envelope) => {
         if (envelope.seq > state.lastSeq) {
             state.lastSeq = envelope.seq;
+        }
+        if (Number.isFinite(envelope.vaultEpoch) && envelope.vaultEpoch > state.lastVaultEpoch) {
+            state.lastVaultEpoch = envelope.vaultEpoch;
         }
         state.retryAttempt = 0;
         try {
@@ -148,6 +153,17 @@ export function subscribeHttpCoreEvents(parameters) {
             if (!response?.ok || !response.body || typeof response.body.getReader !== "function") {
                 scheduleReconnect();
                 return;
+            }
+
+            const isReconnect = state.hasConnectedOnce;
+            state.hasConnectedOnce = true;
+            if (isReconnect) {
+                deliverEnvelope({
+                    event: { reason: "sse_reconnected", type: "resync_required" },
+                    seq: state.lastSeq,
+                    source: "core",
+                    vaultEpoch: state.lastVaultEpoch,
+                });
             }
 
             const reader = response.body.getReader();

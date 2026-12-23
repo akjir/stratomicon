@@ -6,6 +6,12 @@
  * and desktop explorer reveal actions for `app-base` across single and split panes.
  */
 
+import {
+    applyEntityMovedCatalogDelta,
+    applyFolderRenamedCatalogDelta,
+    applyVaultFileMovedCatalogDelta,
+    commitCatalogDeltaUi,
+} from "./catalog_store.js";
 import { cloneNomFile, extractTitleFromRelativePath } from "./editor_model.js";
 import {
     buildMovedVaultFilePath,
@@ -225,10 +231,26 @@ export async function moveVaultFileToPath(
         uncollapseAncestorFolders(state.collapsedFolders, moved.newRelativePath);
         syncWorkspaceAfterVaultFileMove(runtime, moved);
 
-        await controllers.save.refreshCatalogAndStats();
-        if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
-            return false;
-        }
+        const moveDelta =
+            moved.isNom && moved.entity
+                ? applyEntityMovedCatalogDelta(state, {
+                      detail: moved.entity,
+                      entityId: moved.entityId,
+                      newRelativePath: moved.newRelativePath,
+                      oldRelativePath: moved.oldRelativePath,
+                      title: moved.entity.title,
+                  })
+                : applyVaultFileMovedCatalogDelta(
+                      state,
+                      moved.oldRelativePath,
+                      moved.newRelativePath,
+                      {
+                          fileName: moved.fileName,
+                          isNom: moved.isNom,
+                          sizeBytes: moved.sizeBytes,
+                      }
+                  );
+        commitCatalogDeltaUi(runtime, controllers, moveDelta);
         controllers.save.refreshStatsBar();
         rerenderVisiblePanesAfterMove(runtime, controllers);
         const verb = options.actionVerb || "Moved";
@@ -297,12 +319,16 @@ export async function renameVaultFolder(
         );
         uncollapseAncestorFolders(state.collapsedFolders, renamed.newRelativePath);
         syncWorkspaceAfterFolderRename(runtime, renamed.oldRelativePath, renamed.newRelativePath);
-        state.vaultFolders = renamed.folders;
-
-        await controllers.save.refreshCatalogAndStats();
-        if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
-            return false;
-        }
+        commitCatalogDeltaUi(
+            runtime,
+            controllers,
+            applyFolderRenamedCatalogDelta(
+                state,
+                renamed.oldRelativePath,
+                renamed.newRelativePath,
+                renamed.folders
+            )
+        );
         await refreshActiveEntitiesAfterFolderRename(runtime, controllers, expectedGeneration);
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return false;
@@ -495,9 +521,19 @@ function rerenderVisiblePanesAfterMove(runtime, controllers) {
 function syncWorkspaceAfterFolderRename(runtime, oldFolderPath, newFolderPath) {
     updateFolderPrefixInWorkspace(runtime.state.workspace, oldFolderPath, newFolderPath);
     for (const pane of runtime.getVisiblePanes()) {
-        rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPath, {
+        const rewritten = rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPath, {
             hideMoveForm: true,
         });
+        if (
+            pane.document !== null &&
+            (rewritten.docChanged || rewritten.fileChanged || rewritten.invalidNomChanged)
+        ) {
+            runtime.documentStore?.rekey(pane.document, {
+                entityId: pane.document.state.entityId,
+                kind: pane.document.state.kind,
+                relativePath: pane.document.state.relativePath,
+            });
+        }
     }
 }
 
@@ -509,6 +545,20 @@ function syncWorkspaceAfterFolderRename(runtime, oldFolderPath, newFolderPath) {
 function syncWorkspaceAfterVaultFileMove(runtime, moved) {
     const { state } = runtime;
     if (moved.isNom && moved.entity) {
+        const movedDoc = runtime.documentStore?.findByEntityId(moved.entityId) ?? null;
+        if (movedDoc !== null) {
+            runtime.documentStore?.rekey(movedDoc, {
+                entityId: moved.entity.file.entity.id,
+                kind: "nom_entity",
+                relativePath: moved.entity.relativePath,
+            });
+            movedDoc.updateMetadata({
+                detail: moved.entity,
+                draftFile: cloneNomFile(moved.entity.file),
+                lastSavedRawSource: moved.entity.rawNom,
+                relativePath: moved.entity.relativePath,
+            });
+        }
         for (const pane of runtime.getVisiblePanes()) {
             if (pane.activeDetail?.file.entity.id === moved.entityId) {
                 pane.activeDetail = moved.entity;
@@ -527,6 +577,7 @@ function syncWorkspaceAfterVaultFileMove(runtime, moved) {
     }
 
     updateVaultFilePathInWorkspace(state.workspace, moved.oldRelativePath, moved.newRelativePath);
+    const movedPathDoc = runtime.documentStore?.findByPath(moved.oldRelativePath) ?? null;
     for (const pane of runtime.getVisiblePanes()) {
         if (pane.activeInvalidNom?.relativePath === moved.oldRelativePath) {
             pane.activeInvalidNom = {
@@ -535,6 +586,17 @@ function syncWorkspaceAfterVaultFileMove(runtime, moved) {
                 relativePath: moved.newRelativePath,
                 title: extractTitleFromRelativePath(moved.newRelativePath),
             };
+            if (movedPathDoc !== null) {
+                runtime.documentStore?.rekey(movedPathDoc, {
+                    entityId: null,
+                    kind: "invalid_nom",
+                    relativePath: moved.newRelativePath,
+                });
+                movedPathDoc.updateMetadata({
+                    invalidNom: pane.activeInvalidNom,
+                    relativePath: moved.newRelativePath,
+                });
+            }
         }
         if (pane.activeVaultFile?.relativePath === moved.oldRelativePath) {
             const nextActiveFile = {
@@ -546,6 +608,17 @@ function syncWorkspaceAfterVaultFileMove(runtime, moved) {
                 nextActiveFile.folderPath = parentFolderPath(moved.newRelativePath);
             }
             pane.activeVaultFile = nextActiveFile;
+            if (movedPathDoc !== null) {
+                runtime.documentStore?.rekey(movedPathDoc, {
+                    entityId: null,
+                    kind: movedPathDoc.state.kind,
+                    relativePath: moved.newRelativePath,
+                });
+                movedPathDoc.updateMetadata({
+                    relativePath: moved.newRelativePath,
+                    vaultFile: nextActiveFile,
+                });
+            }
         }
     }
 }

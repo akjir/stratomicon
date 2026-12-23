@@ -74,9 +74,18 @@ enum PersistedCopyFile {
     },
 }
 
+/// Minimal entity summary metadata emitted when copying a valid `.nom` file.
+struct CopiedEntityMeta {
+    block_count: usize,
+    entity_directive: String,
+    entity_id: String,
+    modified: String,
+    title: String,
+}
+
 /// Completed Stage 4 output for copying a vault file.
 struct CopiedFileOutput {
-    created_entity: Option<(String, String)>,
+    created_entity: Option<CopiedEntityMeta>,
     entry: VaultFileEntry,
     non_nom_source: Option<String>,
     revision: String,
@@ -293,7 +302,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         Err(error) => return Stage4Outcome::Failed(error),
                     };
                     let output = CopiedFileOutput {
-                        created_entity: Some((entity_id, directive)),
+                        created_entity: Some(CopiedEntityMeta {
+                            block_count: parsed.entity.blocks.len(),
+                            entity_directive: directive,
+                            entity_id,
+                            modified: parsed.entity.modified.to_string(),
+                            title: target_nom.title().to_owned(),
+                        }),
                         entry,
                         non_nom_source: None,
                         revision,
@@ -323,12 +338,15 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }),
             },
             |sink, output| {
-                if let Some((entity_id, entity_directive)) = &output.created_entity {
+                if let Some(created_entity) = &output.created_entity {
                     sink.emit(CoreEvent::EntityCreated {
-                        entity_directive: entity_directive.clone(),
-                        entity_id: entity_id.clone(),
+                        block_count: Some(created_entity.block_count),
+                        entity_directive: created_entity.entity_directive.clone(),
+                        entity_id: created_entity.entity_id.clone(),
+                        modified: Some(created_entity.modified.clone()),
                         relative_path: output.entry.relative_path.clone(),
                         revision: Some(output.revision.clone()),
+                        title: created_entity.title.clone(),
                     });
                     return;
                 }

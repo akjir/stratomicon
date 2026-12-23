@@ -8,8 +8,8 @@
 import {
     applyEditorConfig,
     refreshActiveSchema,
-    refreshCatalogAndStats,
     refreshEditorConfig,
+    runCoalescedCatalogResync,
     syncSiblingPaneAfterEntitySave,
 } from "./save_entity_lifecycle.js";
 import {
@@ -73,7 +73,7 @@ export function createSaveController(runtime, controllers) {
         isTitleDirty: (paneId) => isTitleDirty(runtime, paneId),
         jumpToRawError: (paneId) => jumpToRawError(runtime, paneId),
         refreshActiveSchema: () => refreshActiveSchema(runtime, controllers),
-        refreshCatalogAndStats: () => refreshCatalogAndStats(runtime, controllers),
+        refreshCatalogAndStats: () => runCoalescedCatalogResync(runtime, controllers),
         refreshEditorConfig: () => refreshEditorConfig(runtime, controllers),
         refreshRawMetrics: (paneId) => refreshRawMetrics(runtime, paneId),
         refreshStatsBar: () => refreshStatsBar(runtime),

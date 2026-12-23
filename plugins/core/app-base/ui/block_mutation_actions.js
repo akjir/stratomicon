@@ -6,6 +6,7 @@
  * block/file commits) with post-await entity and vault-generation guards for `app-base`.
  */
 
+import { DOCUMENT_EVENTS } from "./document_state_machine.js";
 import {
     cloneNomFile,
     createBlockForEntity,
@@ -72,6 +73,12 @@ export async function handleDisplayAddBlock(
         draft.entity.blocks.push(newBlock);
     }
     pane.draftFile = draft;
+    pane.document?.transition({
+        draftFile: draft,
+        sourceViewId: pane.viewId,
+        type: DOCUMENT_EVENTS.LOCAL_EDIT,
+        vaultGeneration: runtime.state.vaultGeneration,
+    });
     pane.draftTitle = null;
     pane.inlineOriginFile = originFile;
     pane.inlineAutoSaved = false;
@@ -225,6 +232,7 @@ export async function handleQuickMoveBlock(runtime, controllers, blockIndex, del
         isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)
     ) {
         pane.draftFile = cloneNomFile(pane.activeDetail.file);
+        pane.document?.updateMetadata({ draftFile: pane.draftFile });
         pane.inlineOriginFile = cloneNomFile(pane.activeDetail.file);
         pane.inlineAutoSaved = false;
         pane.inlineTarget = { blockId: movedBlockId, focusHint: null, kind: "block" };

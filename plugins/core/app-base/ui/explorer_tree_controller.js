@@ -7,6 +7,14 @@
  */
 
 import {
+    applyEntityDetailCatalogDelta,
+    applyEntityMovedCatalogDelta,
+    commitCatalogDeltaUi,
+    syncCatalogIndexes,
+} from "./catalog_store.js";
+import { attachPaneToDocument } from "./document_pane_sync.js";
+import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
+import {
     cloneNomFile,
     extractTitleFromRelativePath,
     validateEntityFilenameTitle,
@@ -222,8 +230,32 @@ export async function handleMoveEntitySubmit(runtime, controllers, event, paneId
     }
     const capturedGeneration = state.vaultGeneration;
     const expectedEntityId = pane.activeDetail.file.entity.id;
-    const expectedRevision = pane.activeDetail.revision ?? null;
+    const oldRelativePath = pane.activeDetail.relativePath;
+    const expectedRevision = pane.document?.revision ?? pane.activeDetail.revision ?? null;
+    const doc =
+        pane.document?.state.entityId === expectedEntityId
+            ? pane.document
+            : (runtime.documentStore?.findByEntityId(expectedEntityId) ?? null);
+    let activeSaveSeq = 0;
     try {
+        if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+            if (doc.status === DOCUMENT_STATES.CLEAN) {
+                doc.transition({
+                    sourceViewId: pane.viewId,
+                    type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                    vaultGeneration: capturedGeneration,
+                });
+            }
+            const started = doc.transition({
+                expectedRevision,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.SAVE_STARTED,
+                vaultGeneration: capturedGeneration,
+            });
+            if (started.accepted) {
+                activeSaveSeq = started.saveSeq;
+            }
+        }
         const moved = await transport.moveEntity(
             expectedEntityId,
             pane.viewport.movePathInput.value.trim(),
@@ -236,22 +268,56 @@ export async function handleMoveEntitySubmit(runtime, controllers, event, paneId
         ) {
             return;
         }
-        pane.activeDetail = moved;
         recordEntityRevision(state, moved);
-        pane.draftFile = cloneNomFile(moved.file);
+        state.stats = moved.stats;
+        if (doc !== null && activeSaveSeq > 0) {
+            runtime.documentStore?.rekey(doc, {
+                entityId: moved.file.entity.id,
+                kind: "nom_entity",
+                relativePath: moved.relativePath,
+            });
+            doc.transition({
+                detail: moved,
+                draftFile: cloneNomFile(moved.file),
+                entityId: moved.file.entity.id,
+                indexStatus: moved.indexStatus ?? moved.stats?.indexStatus ?? "current",
+                invalidNom: null,
+                kind: "nom_entity",
+                lastSavedRawSource: moved.rawNom,
+                layer2Validation: moved.validation ?? null,
+                nomDiagnostic: null,
+                relativePath: moved.relativePath,
+                revision: moved.revision,
+                rulesetErrors: moved.rulesetErrors ?? [],
+                saveSeq: activeSaveSeq,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.SAVE_SUCCEEDED,
+                vaultFile: null,
+                vaultGeneration: capturedGeneration,
+            });
+        } else {
+            pane.activeDetail = moved;
+            pane.draftFile = cloneNomFile(moved.file);
+        }
         pane.draftTitle = null;
         pane.inlineTarget = null;
         pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
-        state.stats = moved.stats;
         if (pane.viewport) {
             pane.viewport.moveFileForm.hidden = true;
         }
         uncollapseAncestorFolders(state.collapsedFolders, moved.relativePath);
-        await controllers.save.refreshCatalogAndStats();
-        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
-            return;
-        }
+        commitCatalogDeltaUi(
+            runtime,
+            controllers,
+            applyEntityMovedCatalogDelta(state, {
+                detail: moved,
+                entityId: moved.file.entity.id,
+                newRelativePath: moved.relativePath,
+                oldRelativePath,
+                title: moved.title,
+            })
+        );
         controllers.save.refreshStatsBar();
         if (pane.activeDetail?.file.entity.id === expectedEntityId) {
             controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
@@ -269,6 +335,16 @@ export async function handleMoveEntitySubmit(runtime, controllers, event, paneId
                     relativePath: pane.activeDetail?.relativePath ?? null,
                 });
             } else {
+                if (doc !== null && activeSaveSeq > 0) {
+                    doc.transition({
+                        code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+                        message: formatErrorMessage(error),
+                        saveSeq: activeSaveSeq,
+                        sourceViewId: pane.viewId,
+                        type: DOCUMENT_EVENTS.SAVE_FAILED,
+                        vaultGeneration: capturedGeneration,
+                    });
+                }
                 controllers.save.setNotice(formatErrorMessage(error), "error");
             }
         }
@@ -324,11 +400,7 @@ export function openFolderDrawer(runtime, folderPrefix = "") {
  */
 export function rebuildLookupAndSelectors(runtime, controllers) {
     const { documentObject, elements, state } = runtime;
-    const lookup = new Map();
-    for (const summary of state.allEntities) {
-        lookup.set(summary.id, summary);
-    }
-    state.entityLookup = lookup;
+    syncCatalogIndexes(state);
     state.fileTree = buildVaultFileTree(
         state.allEntities,
         state.vaultFolders,
@@ -499,17 +571,55 @@ async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created
     setActiveTabEditMode(state.workspace, true, targetPane.paneId);
     setActiveTabRawMode(state.workspace, false, targetPane.paneId);
 
-    targetPane.activeDetail = created;
     recordEntityRevision(state, created);
-    targetPane.activeInvalidNom = null;
-    targetPane.activeNomDiagnostic = null;
-    targetPane.activeLayer2Validation = created.validation ?? null;
-    targetPane.activeRulesetErrors = created.rulesetErrors ?? [];
-    targetPane.activeVaultFile = null;
     targetPane.rawTextEditor = null;
     controllers.renderer.disposeActivePluginHost(targetPane.paneId);
     controllers.save.clearRawValidationTimer(targetPane.paneId);
-    targetPane.draftFile = cloneNomFile(created.file);
+    if (runtime.documentStore) {
+        const { instance: doc } = runtime.documentStore.acquire(
+            {
+                entityId: created.file.entity.id,
+                kind: "nom_entity",
+                relativePath: created.relativePath,
+            },
+            targetPane.viewId
+        );
+        attachPaneToDocument(runtime, controllers, targetPane, doc);
+        if (doc.status !== DOCUMENT_STATES.LOADING) {
+            doc.transition({
+                type: DOCUMENT_EVENTS.RELOAD_REQUESTED,
+                vaultGeneration: state.vaultGeneration,
+            });
+        }
+        doc.transition({
+            detail: created,
+            draftFile: cloneNomFile(created.file),
+            entityId: created.file.entity.id,
+            indexStatus: created.indexStatus ?? created.stats?.indexStatus ?? "current",
+            invalidNom: null,
+            kind: "nom_entity",
+            lastSavedRawSource: created.rawNom,
+            layer2Validation: created.validation ?? null,
+            loadSeq: doc.loadSeq,
+            nomDiagnostic: null,
+            relativePath: created.relativePath,
+            renderViews: false,
+            revision: created.revision,
+            rulesetErrors: created.rulesetErrors ?? [],
+            sourceViewId: targetPane.viewId,
+            type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+            vaultFile: null,
+            vaultGeneration: state.vaultGeneration,
+        });
+    } else {
+        targetPane.activeDetail = created;
+        targetPane.activeInvalidNom = null;
+        targetPane.activeNomDiagnostic = null;
+        targetPane.activeLayer2Validation = created.validation ?? null;
+        targetPane.activeRulesetErrors = created.rulesetErrors ?? [];
+        targetPane.activeVaultFile = null;
+        targetPane.draftFile = cloneNomFile(created.file);
+    }
     targetPane.draftTitle = options.focusTitle
         ? created.title || extractTitleFromRelativePath(created.relativePath)
         : null;
@@ -525,7 +635,7 @@ async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created
           ? { blockId: firstBlock.id, focusHint: null, kind: "block" }
           : null;
     uncollapseAncestorFolders(state.collapsedFolders, created.relativePath);
-    await controllers.save.refreshCatalogAndStats();
+    commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, created));
     controllers.save.refreshStatsBar();
     controllers.renderer.renderActiveWorkspace(targetPane.paneId, {
         focusInlineTarget: true,

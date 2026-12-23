@@ -56,6 +56,7 @@ export async function refreshActiveSchema(runtime, controllers) {
 
 /**
  * Reloads entity, folder, and file catalogs from the backend while discarding stale cross-vault responses.
+ * Intended strictly for controlled full resynchronization (event gaps, SSE reconnect, index rebuild).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
@@ -99,18 +100,36 @@ export async function refreshCatalogAndStats(runtime, controllers) {
 }
 
 /**
- * Reloads entity, folder, and file catalogs after a committed disk save without failing the save
- * if the disposable index is currently degraded or unavailable.
+ * Coalesces concurrent full catalog resync requests so at most one full reload runs at a time
+ * and bursts collapse into a single trailing resync pass.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
  */
-export async function refreshCatalogAndStatsBestEffort(runtime, controllers) {
-    try {
-        await refreshCatalogAndStats(runtime, controllers);
-    } catch {
-        // Disk commit already succeeded and updated active revision; index health events surface index faults.
+export function runCoalescedCatalogResync(runtime, controllers) {
+    const { state } = runtime;
+    if (state.catalogResyncInFlight !== null && state.catalogResyncInFlight !== undefined) {
+        state.catalogResyncQueued = true;
+        return state.catalogResyncInFlight;
     }
+    const runLoop = async () => {
+        do {
+            state.catalogResyncQueued = false;
+            const capturedGeneration = state.vaultGeneration;
+            await refreshCatalogAndStats(runtime, controllers);
+            if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+                state.catalogResyncQueued = false;
+                break;
+            }
+        } while (state.catalogResyncQueued);
+    };
+    const promise = runLoop().finally(() => {
+        if (state.catalogResyncInFlight === promise) {
+            state.catalogResyncInFlight = null;
+        }
+    });
+    state.catalogResyncInFlight = promise;
+    return promise;
 }
 
 /**
@@ -154,6 +173,10 @@ export function syncSiblingPaneAfterEntitySave(runtime, controllers, sourcePane,
     }
     const siblingPaneId = sourcePane.paneId === "left" ? "right" : "left";
     const siblingPane = runtime.getPane(siblingPaneId);
+    // When both panes subscribe to the same shared DocumentInstance, DocumentStore already synchronized them.
+    if (sourcePane.document !== null && siblingPane.document === sourcePane.document) {
+        return;
+    }
     const sameEntity =
         siblingPane.activeDetail?.file.entity.id === savedDetail.file.entity.id ||
         siblingPane.activeDetail?.relativePath === savedDetail.relativePath ||
@@ -206,6 +229,9 @@ export function syncSiblingPaneAfterInvalidNomSave(runtime, controllers, sourceP
     }
     const siblingPaneId = sourcePane.paneId === "left" ? "right" : "left";
     const siblingPane = runtime.getPane(siblingPaneId);
+    if (sourcePane.document !== null && siblingPane.document === sourcePane.document) {
+        return;
+    }
     const sameFile =
         siblingPane.activeDetail?.relativePath === invalidPayload.relativePath ||
         siblingPane.activeInvalidNom?.relativePath === invalidPayload.relativePath;
@@ -259,6 +285,9 @@ export function syncSiblingPaneAfterRawTextSave(runtime, controllers, sourcePane
     }
     const siblingPaneId = sourcePane.paneId === "left" ? "right" : "left";
     const siblingPane = runtime.getPane(siblingPaneId);
+    if (sourcePane.document !== null && siblingPane.document === sourcePane.document) {
+        return;
+    }
     if (
         siblingPane.activeVaultFile?.kind !== "raw_text" ||
         siblingPane.activeVaultFile.relativePath !== saved.relativePath

@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Bridges per-pane viewport runtimes (`left` / `right`) to shared `DocumentInstance` records
+ * in `DocumentStore`, projecting document lifecycle state onto panes and broadcasting split-view
+ * edits, saves, reloads, and conflict banners without duplicating document state.
+ */
+
+import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
+import { cloneNomFile, extractTitleFromRelativePath, nomFilesEqual } from "./editor_model.js";
+import { getActiveTab } from "./workspace_model.js";
+
+/**
+ * @typedef {import("./document_state_machine.js").DocumentTransitionEvent} DocumentTransitionEvent
+ * @typedef {import("./document_state_machine.js").DocumentTransitionResult} DocumentTransitionResult
+ * @typedef {import("./document_store.js").DocumentInstance} DocumentInstance
+ * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
+ * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
+ */
+
+/**
+ * Binds `pane` to a shared `DocumentInstance`, subscribing `pane` to lifecycle updates and
+ * releasing any previously retained document on `pane`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {DocumentInstance} doc Shared document instance to retain.
+ */
+export function attachPaneToDocument(runtime, controllers, pane, doc) {
+    if (pane.document === doc && pane.documentUnsubscribe !== null) {
+        doc.retain(pane.viewId);
+        pane.documentKey = doc.key;
+        projectDocumentToPane(pane, doc);
+        syncPaneConflictBannerDom(pane);
+        return;
+    }
+    doc.retain(pane.viewId);
+    if (pane.document !== null && pane.document !== doc) {
+        detachPaneFromDocument(runtime, pane);
+    } else if (pane.documentUnsubscribe !== null) {
+        pane.documentUnsubscribe();
+        pane.documentUnsubscribe = null;
+    }
+    pane.document = doc;
+    pane.documentKey = doc.key;
+    pane.documentUnsubscribe = doc.subscribe((instance, result, event) => {
+        handleDocumentUpdateForPane(runtime, controllers, pane, instance, result, event);
+    });
+    projectDocumentToPane(pane, doc);
+    syncPaneConflictBannerDom(pane);
+}
+
+/**
+ * Unsubscribes `pane` from its currently retained `DocumentInstance` and decrements its refCount,
+ * transitioning the document to `Closed` when `pane` was the final active view.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ */
+export function detachPaneFromDocument(runtime, pane) {
+    const previousDoc = pane.document;
+    if (pane.documentUnsubscribe !== null) {
+        pane.documentUnsubscribe();
+        pane.documentUnsubscribe = null;
+    }
+    pane.document = null;
+    pane.documentKey = null;
+    if (previousDoc !== null) {
+        if (runtime.documentStore) {
+            runtime.documentStore.release(previousDoc, pane.viewId);
+        } else {
+            previousDoc.release(pane.viewId);
+        }
+    }
+}
+
+/**
+ * Returns every visible pane currently attached to `doc`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {DocumentInstance} doc Target shared document instance.
+ * @returns {Array<AppBasePaneRuntime>}
+ */
+export function getPanesForDocument(runtime, doc) {
+    return runtime.getVisiblePanes().filter((pane) => pane.document === doc);
+}
+
+/**
+ * Transfers retention of `sourcePane.document` onto `targetPane` without letting `refCount` hit zero
+ * when collapsing a vertical split promotes the right pane into the left pane.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} sourcePane Pane being collapsed (`"right"`).
+ * @param {AppBasePaneRuntime} targetPane Pane receiving the promoted document (`"left"`).
+ */
+export function promotePaneDocument(runtime, controllers, sourcePane, targetPane) {
+    const doc = sourcePane.document;
+    if (doc === null) {
+        detachPaneFromDocument(runtime, targetPane);
+        return;
+    }
+    // Retain on target BEFORE detaching source so refCount never drops to 0.
+    attachPaneToDocument(runtime, controllers, targetPane, doc);
+    detachPaneFromDocument(runtime, sourcePane);
+}
+
+/**
+ * Projects shared document fields from `doc.state` onto `pane`'s read-only view fields.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {DocumentInstance} doc Shared document instance.
+ */
+export function projectDocumentToPane(pane, doc) {
+    const docState = doc.state;
+    pane.documentKey = doc.key;
+    pane.activeDetail = docState.detail;
+    pane.activeInvalidNom = docState.invalidNom;
+    pane.activeVaultFile = docState.vaultFile;
+    pane.activeLayer2Validation = docState.layer2Validation;
+    pane.activeNomDiagnostic = docState.nomDiagnostic;
+    pane.activeRulesetErrors = docState.rulesetErrors;
+    pane.draftFile = docState.draftFile;
+    pane.lastSavedRawSource = docState.lastSavedRawSource;
+    pane.externalChangeConflict = docState.conflict !== null ? { ...docState.conflict } : null;
+    pane.autoSaveTimerId = doc.autoSaveTimerId;
+}
+
+/**
+ * Checks whether any pane retaining `doc` currently has uncommitted local edits in its DOM or draft
+ * buffers and, if `doc` is still `Clean`, transitions `doc` via `LOCAL_EDIT` (`Clean -> Dirty`).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {DocumentInstance} doc Shared document instance.
+ * @returns {boolean} True when any retaining pane holds unsaved edits.
+ */
+export function reconcileDocumentDirtyFromPanes(runtime, controllers, doc) {
+    const retainingPanes = getPanesForDocument(runtime, doc);
+    for (const pane of retainingPanes) {
+        if (pane.activeVaultFile?.kind === "raw_text" && pane.rawTextEditor?.isDirty()) {
+            const rawText = pane.rawTextEditor.getContent();
+            if (doc.status === DOCUMENT_STATES.CLEAN || doc.status === DOCUMENT_STATES.ERROR) {
+                doc.transition({
+                    draftRawText: rawText,
+                    sourceViewId: pane.viewId,
+                    type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                    vaultGeneration: runtime.state.vaultGeneration,
+                });
+            }
+            return true;
+        }
+        if (pane.activeDetail !== null || pane.activeInvalidNom !== null) {
+            const isDirty = isSinglePaneLocallyDirty(runtime, controllers, pane);
+            if (isDirty) {
+                if (doc.status === DOCUMENT_STATES.CLEAN || doc.status === DOCUMENT_STATES.ERROR) {
+                    const editPayload = {
+                        sourceViewId: pane.viewId,
+                        type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                        vaultGeneration: runtime.state.vaultGeneration,
+                    };
+                    if (pane.rawMode && pane.viewport?.rawNomEditor) {
+                        editPayload.draftRawNom = pane.viewport.rawNomEditor.value;
+                    } else if (pane.draftFile !== null) {
+                        editPayload.draftFile = pane.draftFile;
+                    }
+                    doc.transition(editPayload);
+                }
+                return true;
+            }
+        }
+    }
+    return doc.isDirty();
+}
+
+/**
+ * Synchronizes `pane.viewport.externalChangeBanner` DOM visibility and text from `pane.externalChangeConflict`.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ */
+export function syncPaneConflictBannerDom(pane) {
+    const viewport = pane.viewport;
+    if (!viewport?.externalChangeBanner) {
+        return;
+    }
+    const conflict = pane.externalChangeConflict;
+    if (conflict === null) {
+        viewport.externalChangeBanner.hidden = true;
+        return;
+    }
+    viewport.externalChangeMessage.textContent =
+        conflict.message ??
+        (conflict.deleted
+            ? "This file was deleted outside the editor. Unsaved local edits are preserved."
+            : "This file changed outside the editor. Unsaved local edits are preserved.");
+    viewport.externalChangeReloadButton.hidden = Boolean(conflict.deleted);
+    viewport.externalChangeBanner.hidden = false;
+}
+
+/**
+ * Synchronizes a subscribed `pane` whenever its shared `DocumentInstance` transitions or updates metadata.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Subscribed viewport pane runtime.
+ * @param {DocumentInstance} doc Shared document instance.
+ * @param {DocumentTransitionResult} result Completed transition outcome.
+ * @param {DocumentTransitionEvent} event Dispatched event.
+ */
+function handleDocumentUpdateForPane(runtime, controllers, pane, doc, result, event) {
+    if (runtime.disposed || pane.document !== doc) {
+        return;
+    }
+    projectDocumentToPane(pane, doc);
+    syncPaneConflictBannerDom(pane);
+
+    if (result.toState === DOCUMENT_STATES.CLOSED) {
+        return;
+    }
+
+    const isOriginView = event.sourceViewId === pane.viewId;
+    if (event.type === DOCUMENT_EVENTS.LOCAL_EDIT) {
+        if (!isOriginView) {
+            syncSiblingViewOnLocalEdit(controllers, pane, doc);
+        }
+        return;
+    }
+
+    if (event.type === DOCUMENT_EVENTS.SAVE_SUCCEEDED) {
+        if (!isOriginView) {
+            syncSiblingViewOnSaveSucceeded(runtime, controllers, pane, doc, result);
+        }
+        return;
+    }
+
+    if (event.type === DOCUMENT_EVENTS.LOAD_SUCCEEDED) {
+        if (!isOriginView && event.renderViews !== false) {
+            syncViewOnLoadSucceeded(runtime, controllers, pane, doc);
+        }
+        return;
+    }
+
+    if (event.type === "METADATA_UPDATED" && !isOriginView) {
+        syncSiblingViewOnMetadataUpdated(controllers, pane, doc);
+    }
+}
+
+/**
+ * Checks whether a single pane holds uncommitted local edits in its live editor controls.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @returns {boolean}
+ */
+function isSinglePaneLocallyDirty(runtime, controllers, pane) {
+    if (!pane.editMode) {
+        return false;
+    }
+    if (pane.rawMode) {
+        return (
+            pane.viewport !== null &&
+            pane.viewport.rawNomEditor.value !== pane.lastSavedRawSource
+        );
+    }
+    if (
+        pane.activeDetail !== null &&
+        pane.draftFile !== null &&
+        !nomFilesEqual(pane.draftFile, pane.activeDetail.file)
+    ) {
+        return true;
+    }
+    if (
+        pane.activeDetail !== null &&
+        pane.inlineTarget?.kind === "title" &&
+        typeof pane.draftTitle === "string"
+    ) {
+        const savedTitle =
+            typeof pane.activeDetail.title === "string" && pane.activeDetail.title.length > 0
+                ? pane.activeDetail.title
+                : extractTitleFromRelativePath(pane.activeDetail.relativePath);
+        if (pane.draftTitle.trim() !== savedTitle) {
+            return true;
+        }
+    }
+    if (pane.activeDetail !== null && pane.inlineTarget?.kind === "tags") {
+        const rawTags =
+            pane.viewport?.displayPane?.querySelector?.(".inline-tag-input")?.value ?? "";
+        if (typeof rawTags === "string" && rawTags.trim().length > 0) {
+            return true;
+        }
+    }
+    void runtime;
+    void controllers;
+    return false;
+}
+
+/**
+ * Mirrors a local edit made in another split view onto `pane` without disturbing `pane`'s own mode.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Sibling viewport pane runtime.
+ * @param {DocumentInstance} doc Shared document instance.
+ */
+function syncSiblingViewOnLocalEdit(controllers, pane, doc) {
+    const docState = doc.state;
+    if (pane.rawMode && typeof docState.draftRawNom === "string" && pane.viewport?.rawNomEditor) {
+        if (pane.viewport.rawNomEditor.value !== docState.draftRawNom) {
+            pane.viewport.rawNomEditor.value = docState.draftRawNom;
+            controllers.save?.refreshRawMetrics(pane.paneId);
+            controllers.save?.syncRawEditorVisuals({}, pane.paneId);
+        }
+        return;
+    }
+    if (
+        pane.activeVaultFile?.kind === "raw_text" &&
+        typeof docState.draftRawText === "string" &&
+        pane.rawTextEditor?.textarea
+    ) {
+        if (pane.rawTextEditor.textarea.value !== docState.draftRawText) {
+            pane.rawTextEditor.textarea.value = docState.draftRawText;
+        }
+        return;
+    }
+    if (!pane.rawMode && pane.activeDetail !== null && pane.inlineTarget === null) {
+        controllers.renderer?.renderActiveWorkspace(pane.paneId);
+    }
+}
+
+/**
+ * Mirrors metadata-only updates (such as file moves/renames) onto a sibling pane.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Sibling viewport pane runtime.
+ * @param {DocumentInstance} doc Shared document instance.
+ */
+function syncSiblingViewOnMetadataUpdated(controllers, pane, doc) {
+    if (doc.state.detail !== null && pane.viewport) {
+        pane.viewport.docPathButton.textContent = doc.state.detail.relativePath;
+        pane.viewport.movePathInput.value = doc.state.detail.relativePath;
+        if (!pane.rawMode && pane.inlineTarget === null) {
+            controllers.renderer?.renderActiveWorkspace(pane.paneId);
+        } else {
+            controllers.renderer?.syncEntityChrome(pane.paneId, false);
+        }
+    } else if (doc.state.invalidNom !== null && pane.viewport) {
+        pane.viewport.docPathButton.textContent = doc.state.invalidNom.relativePath;
+        controllers.renderer?.syncEntityChrome(pane.paneId, false);
+    } else if (doc.state.vaultFile !== null) {
+        controllers.renderer?.renderActiveVaultFilePane(pane.paneId);
+    }
+}
+
+/**
+ * Synchronizes a sibling split pane after the shared document committed a save.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Sibling viewport pane runtime.
+ * @param {DocumentInstance} doc Shared document instance.
+ * @param {DocumentTransitionResult} result Transition outcome (`Clean` or `Dirty`).
+ */
+function syncSiblingViewOnSaveSucceeded(runtime, controllers, pane, doc, result) {
+    const docState = doc.state;
+    const isClean = result.toState === DOCUMENT_STATES.CLEAN;
+
+    if (docState.kind === "raw_text" && docState.vaultFile?.kind === "raw_text") {
+        if (pane.rawTextEditor !== null) {
+            if (isClean) {
+                pane.rawTextEditor.markSaved(
+                    docState.vaultFile.content,
+                    docState.vaultFile.sizeBytes
+                );
+                if (pane.rawTextEditor.textarea) {
+                    pane.rawTextEditor.textarea.value = docState.vaultFile.content;
+                }
+            }
+        } else {
+            controllers.renderer?.renderActiveVaultFilePane(pane.paneId);
+        }
+        return;
+    }
+
+    const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
+    if (docState.kind === "invalid_nom" && docState.invalidNom !== null) {
+        controllers.renderer?.disposeActiveDisplayView(pane.paneId);
+        pane.inlineTarget = null;
+        pane.draftTitle = null;
+        pane.inlineOriginFile = null;
+        pane.inlineAutoSaved = false;
+        pane.rawMode = true;
+        if (activeTab !== null) {
+            activeTab.entityId = null;
+            activeTab.vaultFilePath = docState.invalidNom.relativePath;
+            activeTab.highlightedBlockId = null;
+        }
+        controllers.renderer?.renderActiveWorkspace(pane.paneId, { syncRawText: isClean });
+        return;
+    }
+
+    if (docState.kind === "nom_entity" && docState.detail !== null) {
+        if (isClean) {
+            pane.inlineTarget = null;
+            pane.draftTitle = null;
+            pane.inlineOriginFile = null;
+            pane.inlineAutoSaved = false;
+            if (pane.draftFile === null) {
+                pane.draftFile = cloneNomFile(docState.detail.file);
+            }
+        }
+        if (activeTab !== null && activeTab.vaultFilePath === docState.detail.relativePath) {
+            activeTab.entityId = docState.detail.file.entity.id;
+            activeTab.vaultFilePath = null;
+        }
+        controllers.renderer?.renderActiveWorkspace(pane.paneId, { syncRawText: isClean });
+    }
+}
+
+/**
+ * Synchronizes a non-origin pane after the shared document completed a load or reload.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Subscribed viewport pane runtime.
+ * @param {DocumentInstance} doc Shared document instance.
+ */
+function syncViewOnLoadSucceeded(runtime, controllers, pane, doc) {
+    const docState = doc.state;
+    const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
+    pane.inlineTarget = null;
+    pane.draftTitle = null;
+    pane.inlineOriginFile = null;
+    pane.inlineAutoSaved = false;
+
+    if (docState.kind === "nom_entity" && docState.detail !== null) {
+        if (activeTab !== null && activeTab.vaultFilePath === docState.detail.relativePath) {
+            activeTab.entityId = docState.detail.file.entity.id;
+            activeTab.vaultFilePath = null;
+        }
+        controllers.renderer?.renderActiveWorkspace(pane.paneId, { syncRawText: true });
+        return;
+    }
+
+    if (docState.kind === "invalid_nom" && docState.invalidNom !== null) {
+        controllers.renderer?.disposeActiveDisplayView(pane.paneId);
+        pane.rawMode = true;
+        if (activeTab !== null) {
+            activeTab.entityId = null;
+            activeTab.vaultFilePath = docState.invalidNom.relativePath;
+            activeTab.highlightedBlockId = null;
+        }
+        controllers.renderer?.renderActiveWorkspace(pane.paneId, {
+            scrollToError: false,
+            syncRawText: true,
+        });
+        return;
+    }
+
+    if (docState.vaultFile !== null) {
+        controllers.renderer?.renderActiveVaultFilePane(pane.paneId);
+    }
+}

@@ -357,6 +357,13 @@ async fn sse_events_endpoint_streams_live_events_replays_history_and_enforces_au
         .expect("read sse stream");
     assert!(streamed.contains("event: entity_created"));
     assert!(streamed.contains(entity_id) && streamed.contains("\"source\":\"api\""));
+    assert!(
+        streamed.contains("\"entityDirective\":\"document\"")
+            && streamed.contains("\"title\":\"api-note\"")
+            && streamed.contains("\"blockCount\":0")
+            && streamed.contains("\"revision\":\"sha256:"),
+        "SSE entity_created payload must carry full incremental delta metadata: {streamed}"
+    );
     assert!(streamed.contains("event: folder_created") && streamed.contains("\"source\":\"mcp\""));
 
     let resync_req = Request::builder()

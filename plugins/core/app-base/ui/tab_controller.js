@@ -6,7 +6,9 @@
  * and App Shell Titlebar tab synchronization for `app-base`.
  */
 
+import { applyEntityDeletedCatalogDelta, commitCatalogDeltaUi } from "./catalog_store.js";
 import { buildTabMenuItems } from "./context_menu_items.js";
+import { detachPaneFromDocument } from "./document_pane_sync.js";
 import { capturePaneScrollTop, loadActiveTabFromBackend, openEntityById } from "./pane_loader.js";
 import { collapseSplitInShell } from "./split_controller.js";
 import {
@@ -53,9 +55,11 @@ export async function deleteEntityById(runtime, controllers, targetId) {
     try {
         state.stats = await transport.deleteEntity(targetId);
         controllers.save.refreshStatsBar();
+        const deletedDoc = runtime.documentStore?.findByEntityId(targetId) ?? null;
         for (const pane of [runtime.panes.left, runtime.panes.right]) {
-            if (pane.activeDetail?.file.entity.id === targetId) {
+            if (pane.activeDetail?.file.entity.id === targetId || pane.document === deletedDoc) {
                 controllers.renderer.disposeActiveDisplayView(pane.paneId);
+                detachPaneFromDocument(runtime, pane);
                 pane.activeDetail = null;
                 pane.activeLayer2Validation = null;
                 pane.activeRulesetErrors = [];
@@ -69,8 +73,9 @@ export async function deleteEntityById(runtime, controllers, targetId) {
                 pane.viewport.deleteDocButton.hidden = false;
             }
         }
+        deletedDoc?.close();
         const removed = removeEntityFromWorkspace(state.workspace, targetId);
-        await controllers.save.refreshCatalogAndStats();
+        commitCatalogDeltaUi(runtime, controllers, applyEntityDeletedCatalogDelta(state, targetId));
         if (removed.collapsedSplit) {
             collapseSplitInShell(runtime, controllers, removed.promotedRightToLeft);
             if (

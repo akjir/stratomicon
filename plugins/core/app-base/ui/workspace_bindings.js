@@ -5,6 +5,7 @@
  * DOM event listener wiring for the Files explorer, Search panel, and each mounted Workspace viewport pane.
  */
 
+import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { RAW_EDITOR_LINE_HEIGHT_PX, syncRawEditorScroll } from "./raw_editor.js";
 import {
     applyRawCloseBraceEdit,
@@ -330,6 +331,7 @@ function bindRawEditorListeners(runtime, controllers, pane) {
                 }
                 return;
             }
+            syncRawInputToDocument(runtime, pane, viewport.rawNomEditor.value);
             controllers.save.refreshRawMetrics(paneId);
             controllers.save.syncRawEditorVisuals({}, paneId);
             controllers.save.scheduleRawValidation(paneId);
@@ -360,7 +362,7 @@ function bindRawEditorListeners(runtime, controllers, pane) {
  * @param {import("./raw_editor_editing.js").RawTextEditResult} edit Computed text and selection update.
  * @param {boolean} keepCaretVisible Whether to scroll the caret line into view when outside viewport bounds.
  */
-function applyRawKeyboardEdit(controllers, pane, edit, keepCaretVisible) {
+function applyRawKeyboardEdit(runtime, controllers, pane, edit, keepCaretVisible) {
     const viewport = pane.viewport;
     if (!viewport || !edit) {
         return;
@@ -378,6 +380,9 @@ function applyRawKeyboardEdit(controllers, pane, edit, keepCaretVisible) {
     textarea.scrollLeft = previousScrollLeft;
     if (keepCaretVisible) {
         ensureRawCaretVisible(viewport, edit.nextText, edit.selectionStart);
+    }
+    if (edit.changed) {
+        syncRawInputToDocument(runtime, pane, textarea.value);
     }
     controllers.save.refreshRawMetrics(pane.paneId);
     controllers.save.syncRawEditorVisuals({}, pane.paneId);
@@ -459,7 +464,7 @@ function handleRawEditorKeydown(runtime, controllers, pane, event) {
             Boolean(event.shiftKey)
         );
         if (edit.changed) {
-            applyRawKeyboardEdit(controllers, pane, edit, false);
+            applyRawKeyboardEdit(runtime, controllers, pane, edit, false);
         }
         return;
     }
@@ -473,7 +478,7 @@ function handleRawEditorKeydown(runtime, controllers, pane, event) {
         );
         if (edit !== null) {
             event.preventDefault();
-            applyRawKeyboardEdit(controllers, pane, edit, true);
+            applyRawKeyboardEdit(runtime, controllers, pane, edit, true);
         }
         return;
     }
@@ -487,7 +492,7 @@ function handleRawEditorKeydown(runtime, controllers, pane, event) {
         );
         if (edit !== null) {
             event.preventDefault();
-            applyRawKeyboardEdit(controllers, pane, edit, false);
+            applyRawKeyboardEdit(runtime, controllers, pane, edit, false);
         }
     }
 }
@@ -651,6 +656,47 @@ function bindViewportHeaderListeners(controllers, pane) {
         },
         pane.disposers
     );
+}
+
+/**
+ * Synchronizes raw `.nom` editor buffer edits into the pane's shared `DocumentInstance`.
+ * Transitions `Clean -> Dirty` on divergence and cleanly restores `Clean` when edited back to saved source.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {string} currentValue Live raw `.nom` textarea text.
+ */
+function syncRawInputToDocument(runtime, pane, currentValue) {
+    const doc = pane.document ?? null;
+    if (doc === null || doc.status === DOCUMENT_STATES.CLOSED) {
+        return;
+    }
+    if (currentValue !== pane.lastSavedRawSource) {
+        doc.transition({
+            draftRawNom: currentValue,
+            sourceViewId: pane.viewId,
+            type: DOCUMENT_EVENTS.LOCAL_EDIT,
+            vaultGeneration: runtime.state.vaultGeneration,
+        });
+        return;
+    }
+    if (doc.status === DOCUMENT_STATES.DIRTY) {
+        const discarded = doc.transition({
+            sourceViewId: pane.viewId,
+            type: DOCUMENT_EVENTS.DISCARD_REQUESTED,
+            vaultGeneration: runtime.state.vaultGeneration,
+        });
+        if (discarded.accepted) {
+            doc.transition({
+                draftRawNom: null,
+                loadSeq: discarded.loadSeq,
+                renderViews: false,
+                revision: doc.revision,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                vaultGeneration: runtime.state.vaultGeneration,
+            });
+        }
+    }
 }
 
 /**

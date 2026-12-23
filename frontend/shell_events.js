@@ -96,7 +96,40 @@ export function createShellEventController(options) {
     const handleExternalPluginsChanged = (envelope) =>
         reconcileExternalPluginsChanged(runtimeContext, envelope);
 
-    const handleCoreResync = (envelope) => reconcileCoreResync(runtimeContext, envelope);
+    let resyncInFlight = /** @type {Promise<void> | null} */ (null);
+    let pendingResyncEnvelope = /** @type {CoreEventEnvelope | null} */ (null);
+
+    const handleCoreResync = (envelope) => {
+        if (resyncInFlight !== null) {
+            pendingResyncEnvelope = envelope;
+            return resyncInFlight;
+        }
+        const runResyncPass = async (initialEnvelope) => {
+            let currentEnvelope = initialEnvelope;
+            while (currentEnvelope !== null && !runtimeState.disposed) {
+                pendingResyncEnvelope = null;
+                const seqBefore = state.lastCoreEventSeq;
+                await reconcileCoreResync(runtimeContext, currentEnvelope);
+                const queued = pendingResyncEnvelope;
+                pendingResyncEnvelope = null;
+                if (
+                    queued !== null &&
+                    !runtimeState.disposed &&
+                    (queued.seq > state.lastCoreEventSeq ||
+                        (queued.seq > seqBefore && queued.seq > state.lastCoreEventSeq))
+                ) {
+                    currentEnvelope = queued;
+                } else {
+                    currentEnvelope = null;
+                }
+            }
+        };
+        resyncInFlight = runResyncPass(envelope).finally(() => {
+            resyncInFlight = null;
+            pendingResyncEnvelope = null;
+        });
+        return resyncInFlight;
+    };
 
     const handleVaultClosedEvent = (envelope, topic) => {
         const closedPath =
@@ -130,9 +163,19 @@ export function createShellEventController(options) {
             return;
         }
         const eventType = envelope.event.type;
+        const isVaultLifecycleReset =
+            eventType === "vault_opened" || eventType === "vault_closed";
+        let hasSequenceGap = false;
         if (eventType !== "resync_required" && Number.isFinite(envelope.seq) && envelope.seq > 0) {
             if (envelope.seq <= state.lastCoreEventSeq) {
                 return;
+            }
+            if (
+                !isVaultLifecycleReset &&
+                state.lastCoreEventSeq > 0 &&
+                envelope.seq > state.lastCoreEventSeq + 1
+            ) {
+                hasSequenceGap = true;
             }
             state.lastCoreEventSeq = envelope.seq;
         }
@@ -140,6 +183,16 @@ export function createShellEventController(options) {
             state.activeVaultEpoch = envelope.vaultEpoch;
         }
 
+        if (hasSequenceGap) {
+            emit("core:event", { ...envelope, sequenceGapHandled: true });
+            void handleCoreResync({
+                event: { reason: "sequence_gap", type: "resync_required" },
+                seq: envelope.seq,
+                source: "core",
+                vaultEpoch: envelope.vaultEpoch,
+            });
+            return;
+        }
         emit("core:event", envelope);
         const topic = CORE_EVENT_TOPIC_MAP.get(eventType) ?? null;
 
@@ -408,23 +461,39 @@ async function reconcileCoreResync(context, envelope) {
         if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
             return;
         }
+        let catalogAlreadyHydrated = false;
         if (runtime.vaultState === "open" && typeof runtime.vaultPath === "string") {
             settingsController.setExternalPluginsPath(
                 runtime.externalPluginsPath ?? deriveExternalPluginsPath(runtime.vaultPath)
             );
-            const hydrated = await hydrateVaultSnapshot(
-                context,
-                runtime.vaultPath,
-                state.vaultSnapshot?.stats ?? null,
-                transitionGeneration
-            );
-            if (!isStaleVaultTransition(runtimeState, transitionGeneration) && hydrated !== null) {
-                vaultController.closeVaultManager();
+            const sameOpenVault =
+                state.vaultSnapshot !== null && state.vaultSnapshot.vaultPath === runtime.vaultPath;
+            if (!sameOpenVault) {
+                const hydrated = await hydrateVaultSnapshot(
+                    context,
+                    runtime.vaultPath,
+                    state.vaultSnapshot?.stats ?? null,
+                    transitionGeneration
+                );
+                if (
+                    !isStaleVaultTransition(runtimeState, transitionGeneration) &&
+                    hydrated !== null
+                ) {
+                    catalogAlreadyHydrated = true;
+                    vaultController.closeVaultManager();
+                }
             }
         } else {
             clearOpenVaultState();
             vaultController.openVaultManager();
         }
+        if (!runtimeState.disposed) {
+            emit(
+                "core:resync",
+                catalogAlreadyHydrated ? { ...envelope, catalogAlreadyHydrated: true } : envelope
+            );
+        }
+        return;
     } catch {
         // Best-effort resync; plugins also receive `core:resync` below.
     }

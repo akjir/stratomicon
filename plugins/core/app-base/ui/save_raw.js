@@ -6,11 +6,16 @@
  * and active-target staleness guards for `app-base`.
  */
 
+import {
+    applyEntityDetailCatalogDelta,
+    applyInvalidNomCatalogDelta,
+    commitCatalogDeltaUi,
+} from "./catalog_store.js";
+import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile } from "./editor_model.js";
 import { parseFallbackDiagnosticFromError } from "./raw_editor.js";
 import { resolvePreservedCursorOffset } from "./raw_editor_editing.js";
 import {
-    refreshCatalogAndStatsBestEffort,
     syncSiblingPaneAfterEntitySave,
     syncSiblingPaneAfterInvalidNomSave,
     syncSiblingPaneAfterRawTextSave,
@@ -118,17 +123,18 @@ export async function saveRawEntity(runtime, controllers, saveOptions = {}, pane
  * @param {RawNomSaveInvalidResult} outcome Backend invalid-save outcome payload.
  * @param {string} submittedSource Raw `.nom` text submitted to the backend.
  * @param {boolean} fromAutoSave Whether invoked from debounced autosave or blur.
- * @param {number} capturedGeneration Vault lifecycle generation captured before persistence.
- * @returns {Promise<boolean>}
+ * @returns {boolean}
  */
-async function applyInvalidRawSave(
+function applyInvalidRawSave(
     runtime,
     controllers,
     pane,
     outcome,
     submittedSource,
     fromAutoSave,
-    capturedGeneration
+    doc = null,
+    activeSaveSeq = 0,
+    capturedGeneration = runtime.state.vaultGeneration
 ) {
     const { state } = runtime;
     /** @type {OpenedInvalidNomFile} */
@@ -143,18 +149,50 @@ async function applyInvalidRawSave(
         title: outcome.title,
     };
     controllers.renderer.disposeActiveDisplayView(pane.paneId);
-    pane.activeDetail = null;
-    pane.activeLayer2Validation = null;
-    pane.activeRulesetErrors = [];
-    pane.draftFile = null;
+    const textareaValue = pane.viewport?.rawNomEditor?.value ?? submittedSource;
+    const userTypedDuringSave = textareaValue !== submittedSource;
+    if (doc !== null && activeSaveSeq > 0) {
+        runtime.documentStore?.rekey(doc, {
+            entityId: null,
+            kind: "invalid_nom",
+            relativePath: outcome.relativePath,
+        });
+        doc.transition({
+            detail: null,
+            draftFile: null,
+            draftRawNom: userTypedDuringSave ? textareaValue : null,
+            entityId: null,
+            hasPendingLocalEdits: userTypedDuringSave,
+            indexStatus: outcome.stats?.indexStatus ?? "current",
+            invalidNom: invalidPayload,
+            kind: "invalid_nom",
+            lastSavedRawSource: submittedSource,
+            layer2Validation: null,
+            nomDiagnostic: outcome.diagnostic,
+            relativePath: outcome.relativePath,
+            revision: outcome.revision,
+            rulesetErrors: [],
+            saveSeq: activeSaveSeq,
+            sourceViewId: pane.viewId,
+            type: DOCUMENT_EVENTS.SAVE_SUCCEEDED,
+            vaultFile: null,
+            vaultGeneration: capturedGeneration,
+        });
+    } else {
+        pane.activeDetail = null;
+        pane.activeLayer2Validation = null;
+        pane.activeRulesetErrors = [];
+        pane.draftFile = null;
+        pane.activeInvalidNom = invalidPayload;
+        pane.activeNomDiagnostic = outcome.diagnostic;
+        pane.lastSavedRawSource = submittedSource;
+        controllers.reactive.hideExternalChangeBanner(pane.paneId);
+    }
     pane.draftTitle = null;
     pane.inlineTarget = null;
     pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
-    pane.activeInvalidNom = invalidPayload;
-    pane.activeNomDiagnostic = outcome.diagnostic;
     state.stats = outcome.stats;
-    pane.lastSavedRawSource = submittedSource;
     pane.rawMode = true;
     const activeTab = getActiveTab(state.workspace, pane.paneId);
     if (activeTab !== null) {
@@ -162,11 +200,11 @@ async function applyInvalidRawSave(
         activeTab.vaultFilePath = outcome.relativePath;
         activeTab.highlightedBlockId = null;
     }
-    controllers.reactive.hideExternalChangeBanner(pane.paneId);
-    await refreshCatalogAndStatsBestEffort(runtime, controllers);
-    if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
-        return false;
-    }
+    commitCatalogDeltaUi(
+        runtime,
+        controllers,
+        applyInvalidNomCatalogDelta(state, outcome.relativePath, invalidPayload.sizeBytes)
+    );
     refreshStatsBar(runtime);
     if (getActiveNomRelativePath(pane) === outcome.relativePath) {
         controllers.renderer.renderActiveWorkspace(pane.paneId, {
@@ -196,36 +234,75 @@ async function applyInvalidRawSave(
  * @param {EntityDetail} saved Saved canonical entity detail.
  * @param {string} submittedSource Raw `.nom` text submitted to the backend.
  * @param {boolean} fromAutoSave Whether invoked from auto-save path.
- * @param {number} capturedGeneration Vault lifecycle generation captured before persistence.
- * @returns {Promise<boolean>}
+ * @param {import("./document_store.js").DocumentInstance | null} [doc] Shared document instance.
+ * @param {number} [activeSaveSeq] Save sequence captured at `SAVE_STARTED`.
+ * @param {number} [capturedGeneration] Vault generation captured before queuing.
+ * @returns {boolean}
  */
-async function applyValidRawSave(
+function applyValidRawSave(
     runtime,
     controllers,
     pane,
     saved,
     submittedSource,
     fromAutoSave,
-    capturedGeneration
+    doc = null,
+    activeSaveSeq = 0,
+    capturedGeneration = runtime.state.vaultGeneration
 ) {
     const { state } = runtime;
     const textarea = pane.viewport?.rawNomEditor ?? null;
     const previousCaret = Number.isFinite(textarea?.selectionStart) ? textarea.selectionStart : 0;
     const previousScrollTop = Number.isFinite(textarea?.scrollTop) ? textarea.scrollTop : 0;
     const previousScrollLeft = Number.isFinite(textarea?.scrollLeft) ? textarea.scrollLeft : 0;
+    const userTypedDuringSave =
+        Boolean(doc?.dirtyWhileSaving) ||
+        (textarea !== null &&
+            textarea.value !== submittedSource &&
+            textarea.value !== saved.rawNom);
 
-    pane.activeDetail = saved;
     recordEntityRevision(state, saved);
-    pane.activeInvalidNom = null;
-    pane.activeNomDiagnostic = null;
-    pane.activeLayer2Validation = saved.validation ?? null;
-    pane.activeRulesetErrors = saved.rulesetErrors ?? [];
-    pane.draftFile = cloneNomFile(saved.file);
     state.stats = saved.stats;
+    if (doc !== null && activeSaveSeq > 0) {
+        runtime.documentStore?.rekey(doc, {
+            entityId: saved.file.entity.id,
+            kind: "nom_entity",
+            relativePath: saved.relativePath,
+        });
+        doc.transition({
+            detail: saved,
+            draftFile: cloneNomFile(saved.file),
+            draftRawNom: userTypedDuringSave && textarea !== null ? textarea.value : null,
+            entityId: saved.file.entity.id,
+            hasPendingLocalEdits: userTypedDuringSave,
+            indexStatus: saved.indexStatus ?? saved.stats?.indexStatus ?? "current",
+            invalidNom: null,
+            kind: "nom_entity",
+            lastSavedRawSource: saved.rawNom,
+            layer2Validation: saved.validation ?? null,
+            nomDiagnostic: null,
+            relativePath: saved.relativePath,
+            revision: saved.revision,
+            rulesetErrors: saved.rulesetErrors ?? [],
+            saveSeq: activeSaveSeq,
+            sourceViewId: pane.viewId,
+            type: DOCUMENT_EVENTS.SAVE_SUCCEEDED,
+            vaultFile: null,
+            vaultGeneration: capturedGeneration,
+        });
+    } else {
+        pane.activeDetail = saved;
+        pane.activeInvalidNom = null;
+        pane.activeNomDiagnostic = null;
+        pane.activeLayer2Validation = saved.validation ?? null;
+        pane.activeRulesetErrors = saved.rulesetErrors ?? [];
+        pane.draftFile = cloneNomFile(saved.file);
+        pane.lastSavedRawSource = saved.rawNom;
+        controllers.reactive.hideExternalChangeBanner(pane.paneId);
+    }
     pane.inlineTarget = null;
     pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
-    pane.lastSavedRawSource = saved.rawNom;
     const activeTab = getActiveTab(state.workspace, pane.paneId);
     if (activeTab !== null && activeTab.vaultFilePath === saved.relativePath) {
         activeTab.entityId = saved.file.entity.id;
@@ -241,18 +318,10 @@ async function applyValidRawSave(
         }
     }
     clearRawError(runtime, pane.paneId);
-    controllers.reactive.hideExternalChangeBanner(pane.paneId);
-    await refreshCatalogAndStatsBestEffort(runtime, controllers);
-    if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
-        return false;
-    }
+    commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, saved));
     refreshStatsBar(runtime);
 
     if (getActiveNomRelativePath(pane) === saved.relativePath) {
-        const userTypedDuringSave =
-            textarea !== null &&
-            textarea.value !== submittedSource &&
-            textarea.value !== saved.rawNom;
         if (userTypedDuringSave) {
             controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: false });
             scheduleRawValidation(runtime, controllers, pane.paneId);
@@ -321,8 +390,36 @@ async function persistRawEntitySnapshot(
         return true;
     }
 
+    const doc = pane.document ?? runtime.documentStore?.findByPath(targetRelativePath) ?? null;
     const expectedRevision =
-        pane.activeDetail?.revision ?? pane.activeInvalidNom?.revision ?? "";
+        doc?.revision ?? pane.activeDetail?.revision ?? pane.activeInvalidNom?.revision ?? "";
+    let activeSaveSeq = 0;
+    if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+        if (doc.status === DOCUMENT_STATES.CONFLICT) {
+            doc.transition({
+                draftRawNom: submittedSource,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.CONFLICT_RESOLVED,
+                vaultGeneration: capturedGeneration,
+            });
+        } else if (doc.status === DOCUMENT_STATES.CLEAN) {
+            doc.transition({
+                draftRawNom: submittedSource,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                vaultGeneration: capturedGeneration,
+            });
+        }
+        const started = doc.transition({
+            expectedRevision,
+            sourceViewId: pane.viewId,
+            type: DOCUMENT_EVENTS.SAVE_STARTED,
+            vaultGeneration: capturedGeneration,
+        });
+        if (started.accepted) {
+            activeSaveSeq = started.saveSeq;
+        }
+    }
     if (typeof transport.saveRawNomFile === "function") {
         try {
             const outcome = await transport.saveRawNomFile(
@@ -345,6 +442,8 @@ async function persistRawEntitySnapshot(
                     outcome,
                     submittedSource,
                     fromAutoSave,
+                    doc,
+                    activeSaveSeq,
                     capturedGeneration
                 );
             }
@@ -355,6 +454,8 @@ async function persistRawEntitySnapshot(
                 outcome.detail,
                 submittedSource,
                 fromAutoSave,
+                doc,
+                activeSaveSeq,
                 capturedGeneration
             );
         } catch (error) {
@@ -367,6 +468,16 @@ async function persistRawEntitySnapshot(
                     showRawError(pane, message);
                 } else {
                     const message = formatErrorMessage(error);
+                    if (doc !== null && activeSaveSeq > 0) {
+                        doc.transition({
+                            code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+                            message,
+                            saveSeq: activeSaveSeq,
+                            sourceViewId: pane.viewId,
+                            type: DOCUMENT_EVENTS.SAVE_FAILED,
+                            vaultGeneration: capturedGeneration,
+                        });
+                    }
                     showRawError(pane, message);
                     setNotice(runtime, controllers, message, "error");
                 }
@@ -395,6 +506,8 @@ async function persistRawEntitySnapshot(
             saved,
             submittedSource,
             fromAutoSave,
+            doc,
+            activeSaveSeq,
             capturedGeneration
         );
     } catch (error) {
@@ -407,6 +520,16 @@ async function persistRawEntitySnapshot(
                 showRawError(pane, message);
             } else {
                 const fallbackDiagnostic = parseFallbackDiagnosticFromError(error, submittedSource);
+                if (doc !== null && activeSaveSeq > 0) {
+                    doc.transition({
+                        code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+                        message: fallbackDiagnostic.message,
+                        saveSeq: activeSaveSeq,
+                        sourceViewId: pane.viewId,
+                        type: DOCUMENT_EVENTS.SAVE_FAILED,
+                        vaultGeneration: capturedGeneration,
+                    });
+                }
                 pane.activeNomDiagnostic = fallbackDiagnostic;
                 pane.rawMode = true;
                 syncRawEditorVisuals(runtime, { scrollToError: true }, pane.paneId);
@@ -449,9 +572,34 @@ async function persistRawTextFileSnapshot(
     if (!pane.rawTextEditor.isDirty()) {
         return true;
     }
+    const doc = pane.document ?? runtime.documentStore?.findByPath(targetPath) ?? null;
+    if (doc !== null && doc.status === DOCUMENT_STATES.CONFLICT) {
+        return false;
+    }
     const submittedContent = pane.rawTextEditor.getContent();
-    const expectedRevision = pane.activeVaultFile.revision ?? "";
+    const expectedRevision = doc?.revision ?? pane.activeVaultFile.revision ?? "";
+    let activeSaveSeq = 0;
     try {
+        if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+            if (doc.status === DOCUMENT_STATES.CLEAN) {
+                doc.transition({
+                    draftRawText: submittedContent,
+                    sourceViewId: pane.viewId,
+                    type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                    vaultGeneration: capturedGeneration,
+                });
+            }
+            const started = doc.transition({
+                expectedRevision,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.SAVE_STARTED,
+                vaultGeneration: capturedGeneration,
+            });
+            if (!started.accepted) {
+                return false;
+            }
+            activeSaveSeq = started.saveSeq;
+        }
         const saved = await transport.saveRawTextFile(
             targetPath,
             submittedContent,
@@ -466,16 +614,36 @@ async function persistRawTextFileSnapshot(
         ) {
             return false;
         }
-        pane.activeVaultFile = {
+        const updatedVaultFile = {
             ...pane.activeVaultFile,
             content: saved.content,
             revision: saved.revision,
             sizeBytes: saved.sizeBytes,
         };
+        const currentContent = pane.rawTextEditor.getContent();
+        const userTypedDuringSave =
+            Boolean(doc?.dirtyWhileSaving) || currentContent !== submittedContent;
+        if (doc !== null && activeSaveSeq > 0) {
+            doc.transition({
+                draftRawText: userTypedDuringSave ? currentContent : null,
+                hasPendingLocalEdits: userTypedDuringSave,
+                indexStatus: "current",
+                kind: "raw_text",
+                relativePath: saved.relativePath,
+                revision: saved.revision,
+                saveSeq: activeSaveSeq,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.SAVE_SUCCEEDED,
+                vaultFile: updatedVaultFile,
+                vaultGeneration: capturedGeneration,
+            });
+        } else {
+            pane.activeVaultFile = updatedVaultFile;
+            controllers.reactive.hideExternalChangeBanner(pane.paneId);
+        }
         pane.rawTextEditor.markSaved(submittedContent, saved.sizeBytes);
-        controllers.reactive.hideExternalChangeBanner(pane.paneId);
         syncSiblingPaneAfterRawTextSave(runtime, controllers, pane, saved);
-        if (fromAutoSave && pane.rawTextEditor.getContent() !== submittedContent) {
+        if (userTypedDuringSave || (fromAutoSave && currentContent !== submittedContent)) {
             controllers.save.scheduleAutoSave(pane.paneId);
         }
         setNotice(runtime, controllers, `Saved raw text file ${saved.relativePath}.`, "success");
@@ -488,6 +656,16 @@ async function persistRawTextFileSnapshot(
                     relativePath: targetPath,
                 });
             } else {
+                if (doc !== null && activeSaveSeq > 0) {
+                    doc.transition({
+                        code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+                        message: formatErrorMessage(error),
+                        saveSeq: activeSaveSeq,
+                        sourceViewId: pane.viewId,
+                        type: DOCUMENT_EVENTS.SAVE_FAILED,
+                        vaultGeneration: capturedGeneration,
+                    });
+                }
                 setNotice(runtime, controllers, formatErrorMessage(error), "error");
             }
         }

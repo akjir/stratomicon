@@ -6,6 +6,7 @@
  */
 
 import { createLinkAutocomplete } from "./autocomplete.js";
+import { createDocumentStore } from "./document_store.js";
 import { DEFAULT_EDITOR_CONFIG } from "./raw_editor_editing.js";
 import { buildQuickSwitcherDom } from "./workspace_dom.js";
 import { createTabWorkspace } from "./workspace_model.js";
@@ -38,19 +39,25 @@ export function createWorkspaceRuntime(context) {
         activeSchema: null,
         allEntities: [],
         backlinksFilter: "",
+        catalogResyncInFlight: null,
+        catalogResyncQueued: false,
         collapsedFolders: new Set(),
         editorConfig: { ...DEFAULT_EDITOR_CONFIG },
         entityLookup: new Map(),
+        entityPathLookup: new Map(),
         entityRevisions: new Map(),
         fileTree: { files: [], folders: [] },
         filterDirective: "all",
         inFlightSavePromise: null,
         isCommittingRename: false,
+        lastIndexHealthStatus: null,
+        lastObservedEventSeq: 0,
         outgoingFilter: "",
         outlineFilter: "",
         pendingActiveEntityRefresh: false,
         pendingActiveFileRefresh: false,
         pendingActiveLinksRefresh: false,
+        pendingFullCatalogResync: false,
         quickSwitcherCandidates: [],
         quickSwitcherIndex: 0,
         quickSwitcherOpen: false,
@@ -72,6 +79,29 @@ export function createWorkspaceRuntime(context) {
         left: createWorkspacePaneRuntime("left"),
         right: createWorkspacePaneRuntime("right"),
     };
+
+    const documentStore = createDocumentStore({
+        getVaultGeneration: () => state.vaultGeneration,
+        onInvalidTransition: (result, event, instance) => {
+            try {
+                const pendingLog = context.log?.warn?.(
+                    "document_invalid_transition",
+                    {
+                        eventType: event.type,
+                        fromState: result.fromState,
+                        key: instance?.key ?? "",
+                        toState: result.toState,
+                    },
+                    `Ignored invalid document transition ${result.fromState} + ${event.type}.`
+                );
+                if (pendingLog && typeof pendingLog.catch === "function") {
+                    pendingLog.catch(() => {});
+                }
+            } catch {
+                // Diagnostic logging is best-effort and must never throw inside state transitions.
+            }
+        },
+    });
 
     const elements = {
         backlinks: null,
@@ -157,6 +187,7 @@ export function createWorkspaceRuntime(context) {
         contextMenuActions: null,
         disposed: false,
         documentObject,
+        documentStore,
         editorSettings: null,
         elements,
         fileDragController: null,
@@ -201,6 +232,12 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
     controllers.renderer?.disposeActiveDisplayView("all");
     controllers.renderer?.disposeActivePluginHost("all");
     for (const pane of [runtime.panes.left, runtime.panes.right]) {
+        if (pane.documentUnsubscribe !== null) {
+            pane.documentUnsubscribe();
+            pane.documentUnsubscribe = null;
+        }
+        pane.document = null;
+        pane.documentKey = null;
         pane.blockDragController?.dispose();
         pane.blockDragController = null;
         for (const disposeListener of pane.disposers) {
@@ -210,6 +247,7 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
         pane.viewport = null;
         pane.container = null;
     }
+    runtime.documentStore?.closeAll();
     runtime.fileDragController?.dispose();
     runtime.fileDragController = null;
     runtime.autocomplete.dispose();

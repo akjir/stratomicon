@@ -39,7 +39,8 @@ export function createReactiveSyncController(runtime, controllers) {
     return {
         applyVaultSnapshot: (snapshot) => applyVaultSnapshot(runtime, controllers, snapshot),
         clearReactiveRefreshTimer: () => clearReactiveRefreshTimer(runtime),
-        hideExternalChangeBanner: (paneId) => hideExternalChangeBanner(runtime, paneId),
+        hideExternalChangeBanner: (paneId) =>
+            hideExternalChangeBanner(runtime, controllers, paneId),
         openDefaultInitialTab: () => openDefaultInitialTab(runtime, controllers),
         registerCoreEventHandlers: (disposers) =>
             registerCoreEventHandlers(runtime, controllers, disposers),
@@ -95,6 +96,10 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     }
     state.vaultGeneration += 1;
     const expectedGeneration = state.vaultGeneration;
+    runtime.documentStore?.resetForVaultGeneration(expectedGeneration);
+    state.catalogResyncQueued = false;
+    state.lastIndexHealthStatus = snapshot.indexHealth?.status ?? "current";
+    state.lastObservedEventSeq = 0;
     state.renamingFilePath = null;
     state.renamingFolderPath = null;
     state.isCommittingRename = false;

@@ -556,13 +556,23 @@ test("promoting right pane to left preserves conflict banner message/reload stat
             .querySelector("textarea");
         assert.equal(promotedTextarea.value, "Final promoted autosave payload");
 
-        // Waiting past debounce must auto-save the promoted dirty raw text file!
+        // While the document remains in Conflict, autosave stays safely paused.
+        await new Promise((resolve) => setTimeout(resolve, 140));
+        await flushMicrotasks();
+        assert.equal(
+            baseTransport.calls.saveRawTextFile.length,
+            0,
+            "autosave must stay paused while the promoted document remains in Conflict"
+        );
+
+        // Resolving the conflict via Keep local edits (Conflict -> Dirty) reschedules debounced autosave.
+        documentObject.getElementById("external-change-keep-button").dispatchEvent({ type: "click" });
         await new Promise((resolve) => setTimeout(resolve, 160));
         await flushMicrotasks();
         assert.equal(
             baseTransport.calls.saveRawTextFile.length,
             1,
-            "promoting a dirty raw-text pane must reschedule debounced autosave"
+            "resolving conflict on a promoted dirty raw-text pane must reschedule debounced autosave"
         );
         assert.equal(
             baseTransport.calls.saveRawTextFile[0].content,

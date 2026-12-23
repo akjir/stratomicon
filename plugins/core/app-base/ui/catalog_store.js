@@ -1,0 +1,1112 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Pure incremental catalog state reducer and targeted UI synchronization helpers for `app-base`.
+ *
+ * Updates `allEntities`, `entityLookup`, `entityPathLookup`, `entityRevisions`, `vaultFiles`,
+ * and `vaultFolders` deterministically from committed mutation results and `CoreEvent` deltas
+ * without triggering full `listEntities`/`listFolders`/`listVaultFiles` reloads.
+ */
+
+import { extractTitleFromRelativePath } from "./editor_model.js";
+import { buildVaultFileTree } from "./file_tree_model.js";
+import {
+    collectAncestorFolders,
+    extractVaultFileName,
+    isPathInsideFolder,
+    normalizeVaultRelativePath,
+    populateEntityCreateSelect,
+    rewriteFolderPrefix,
+} from "./workspace_helpers.js";
+
+/**
+ * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
+ * @typedef {import("./workspace_types.js").AppBaseState} AppBaseState
+ */
+
+/**
+ * @typedef {{
+ *   changed: boolean,
+ *   deletedEntityIds?: Array<string>,
+ *   deletedFilePaths?: Array<string>,
+ *   needsResync?: boolean,
+ *   structureChanged: boolean,
+ *   templateAffected: boolean,
+ * }} CatalogDeltaOutcome
+ */
+
+const TEXT_ENCODER = new TextEncoder();
+
+/**
+ * Applies a committed `EntityDetail` mutation (create, structured save, or valid raw save) to
+ * the local catalog. Pure content edits update metadata in place with `structureChanged: false`
+ * so the file tree DOM is not rebuilt unnecessarily.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {EntityDetail | null | undefined} detail Committed entity detail returned by core.
+ * @returns {CatalogDeltaOutcome}
+ */
+export function applyEntityDetailCatalogDelta(state, detail) {
+    ensureCatalogMaps(state);
+    const entityId = detail?.file?.entity?.id;
+    const normalizedPath = normalizeVaultRelativePath(detail?.relativePath);
+    if (typeof entityId !== "string" || entityId.length === 0 || normalizedPath.length === 0) {
+        return createNoOpOutcome();
+    }
+
+    const existing = state.entityLookup.get(entityId) ?? null;
+    const previousPath = existing ? normalizeVaultRelativePath(existing.relativePath) : null;
+    const directive = detail.file.entity.directive || existing?.directive || "document";
+    const titlePlain =
+        typeof detail.title === "string" && detail.title.length > 0
+            ? detail.title
+            : extractTitleFromRelativePath(normalizedPath);
+    const nextSummary = {
+        blockCount: Array.isArray(detail.file.entity.blocks)
+            ? detail.file.entity.blocks.length
+            : (existing?.blockCount ?? 0),
+        directive,
+        fields: Array.isArray(detail.file.entity.fields)
+            ? detail.file.entity.fields
+            : (existing?.fields ?? []),
+        id: entityId,
+        modified:
+            typeof detail.file.entity.modified === "string"
+                ? detail.file.entity.modified
+                : (existing?.modified ?? ""),
+        relativePath: normalizedPath,
+        titlePlain,
+    };
+
+    const hadInvalidMarker = removeInvalidNomPlaceholder(state, normalizedPath);
+    const foldersChanged = ensureAncestorFoldersInCatalog(state, normalizedPath);
+    const displacedByPath = state.entityPathLookup.get(normalizedPath) ?? null;
+    let displacedAnotherEntity = false;
+    if (displacedByPath !== null && displacedByPath.id !== entityId) {
+        removeEntitySummaryRecord(state, displacedByPath.id);
+        displacedAnotherEntity = true;
+    }
+
+    const structureChanged =
+        existing === null ||
+        previousPath !== normalizedPath ||
+        existing.titlePlain !== titlePlain ||
+        existing.directive !== directive ||
+        hadInvalidMarker ||
+        foldersChanged ||
+        displacedAnotherEntity;
+    const templateAffected =
+        existing?.directive === "template" ||
+        directive === "template" ||
+        displacedByPath?.directive === "template";
+
+    upsertEntitySummaryRecord(state, nextSummary, previousPath);
+    if (typeof detail.revision === "string" && detail.revision.length > 0) {
+        state.entityRevisions.set(entityId, detail.revision);
+    }
+    const sizeBytes =
+        typeof detail.rawNom === "string" ? TEXT_ENCODER.encode(detail.rawNom).length : 0;
+    upsertNomVaultFileEntry(state, {
+        entityDirective: directive,
+        entityId,
+        fileName: extractVaultFileName(normalizedPath),
+        isNom: true,
+        relativePath: normalizedPath,
+        sizeBytes,
+    }, previousPath);
+
+    return {
+        changed: true,
+        structureChanged,
+        templateAffected,
+    };
+}
+
+/**
+ * Applies a `core:entity:created` domain event delta to the local catalog idempotently.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {CoreEvent | null | undefined} event Core event payload.
+ * @returns {CatalogDeltaOutcome}
+ */
+export function applyEntityCreatedCatalogDelta(state, event) {
+    ensureCatalogMaps(state);
+    const entityId = typeof event?.entityId === "string" ? event.entityId : "";
+    const normalizedPath = normalizeVaultRelativePath(event?.relativePath);
+    if (entityId.length === 0 || normalizedPath.length === 0) {
+        return { ...createNoOpOutcome(), needsResync: true };
+    }
+
+    const rawDirective =
+        typeof event?.entityDirective === "string" && event.entityDirective.length > 0
+            ? event.entityDirective
+            : typeof event?.directive === "string" && event.directive.length > 0
+              ? event.directive
+              : "document";
+    const titlePlain =
+        typeof event?.title === "string" && event.title.length > 0
+            ? event.title
+            : extractTitleFromRelativePath(normalizedPath);
+    const eventRevision = typeof event?.revision === "string" ? event.revision : null;
+    const existing = state.entityLookup.get(entityId) ?? null;
+
+    if (
+        existing !== null &&
+        normalizeVaultRelativePath(existing.relativePath) === normalizedPath &&
+        existing.directive === rawDirective &&
+        existing.titlePlain === titlePlain &&
+        (eventRevision === null || state.entityRevisions.get(entityId) === eventRevision)
+    ) {
+        return createNoOpOutcome();
+    }
+
+    const previousPath = existing ? normalizeVaultRelativePath(existing.relativePath) : null;
+    const hadInvalidMarker = removeInvalidNomPlaceholder(state, normalizedPath);
+    const foldersChanged = ensureAncestorFoldersInCatalog(state, normalizedPath);
+    const nextSummary = {
+        blockCount:
+            typeof event?.blockCount === "number" && Number.isFinite(event.blockCount)
+                ? event.blockCount
+                : (existing?.blockCount ?? 0),
+        directive: rawDirective,
+        fields: existing?.fields ?? [],
+        id: entityId,
+        modified:
+            typeof event?.modified === "string" && event.modified.length > 0
+                ? event.modified
+                : (existing?.modified ?? ""),
+        relativePath: normalizedPath,
+        titlePlain,
+    };
+
+    const structureChanged =
+        existing === null ||
+        previousPath !== normalizedPath ||
+        existing.titlePlain !== titlePlain ||
+        existing.directive !== rawDirective ||
+        hadInvalidMarker ||
+        foldersChanged;
+    const templateAffected = existing?.directive === "template" || rawDirective === "template";
+
+    upsertEntitySummaryRecord(state, nextSummary, previousPath);
+    if (eventRevision !== null && eventRevision.length > 0) {
+        state.entityRevisions.set(entityId, eventRevision);
+    }
+    upsertNomVaultFileEntry(
+        state,
+        {
+            entityDirective: rawDirective,
+            entityId,
+            fileName: extractVaultFileName(normalizedPath),
+            isNom: true,
+            relativePath: normalizedPath,
+            sizeBytes: 0,
+        },
+        previousPath
+    );
+
+    return {
+        changed: true,
+        structureChanged,
+        templateAffected,
+    };
+}
+
+/**
+ * Removes a deleted `.nom` entity from the local catalog idempotently.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string | null | undefined} entityId Deleted entity identifier.
+ * @param {string | null | undefined} [relativePath] Optional previously occupied relative path.
+ * @returns {CatalogDeltaOutcome}
+ */
+export function applyEntityDeletedCatalogDelta(state, entityId, relativePath = null) {
+    ensureCatalogMaps(state);
+    const normalizedPath = normalizeVaultRelativePath(relativePath);
+    const existingById =
+        typeof entityId === "string" && entityId.length > 0
+            ? (state.entityLookup.get(entityId) ?? null)
+            : null;
+    const existingByPath =
+        existingById === null && normalizedPath.length > 0
+            ? (state.entityPathLookup.get(normalizedPath) ?? null)
+            : null;
+    const target = existingById ?? existingByPath;
+    const targetId = target?.id ?? (typeof entityId === "string" ? entityId : "");
+    const targetPath =
+        target !== null ? normalizeVaultRelativePath(target.relativePath) : normalizedPath;
+
+    let removedAny = false;
+    if (targetId.length > 0 && removeEntitySummaryRecord(state, targetId)) {
+        removedAny = true;
+    }
+    if (targetId.length > 0) {
+        state.entityRevisions.delete(targetId);
+    }
+    if (removeVaultFileEntriesForEntityOrPath(state, targetId, targetPath)) {
+        removedAny = true;
+    }
+
+    return {
+        changed: removedAny,
+        structureChanged: removedAny,
+        templateAffected: target?.directive === "template",
+    };
+}
+
+/**
+ * Applies a `.nom` entity move or rename delta (from local move/rename or `core:entity:moved`).
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {{ detail?: EntityDetail | null, entityId?: string | null, newRelativePath?: string | null, oldRelativePath?: string | null, title?: string | null }} payload Move delta payload.
+ * @returns {CatalogDeltaOutcome}
+ */
+export function applyEntityMovedCatalogDelta(state, payload) {
+    ensureCatalogMaps(state);
+    const detail = payload?.detail ?? null;
+    const entityId =
+        typeof payload?.entityId === "string" && payload.entityId.length > 0
+            ? payload.entityId
+            : (detail?.file?.entity?.id ?? "");
+    const normalizedNewPath = normalizeVaultRelativePath(
+        payload?.newRelativePath ?? detail?.relativePath
+    );
+    const normalizedOldPath = normalizeVaultRelativePath(payload?.oldRelativePath);
+    if (entityId.length === 0 || normalizedNewPath.length === 0) {
+        return { ...createNoOpOutcome(), needsResync: true };
+    }
+
+    const existing = state.entityLookup.get(entityId) ?? null;
+    const previousPath =
+        existing !== null
+            ? normalizeVaultRelativePath(existing.relativePath)
+            : normalizedOldPath.length > 0
+              ? normalizedOldPath
+              : null;
+    const nextTitle =
+        typeof payload?.title === "string" && payload.title.length > 0
+            ? payload.title
+            : typeof detail?.title === "string" && detail.title.length > 0
+              ? detail.title
+              : extractTitleFromRelativePath(normalizedNewPath);
+
+    if (
+        existing !== null &&
+        previousPath === normalizedNewPath &&
+        existing.titlePlain === nextTitle &&
+        detail === null
+    ) {
+        return createNoOpOutcome();
+    }
+
+    const directive =
+        detail?.file?.entity?.directive || existing?.directive || "document";
+    const nextSummary = {
+        blockCount: Array.isArray(detail?.file?.entity?.blocks)
+            ? detail.file.entity.blocks.length
+            : (existing?.blockCount ?? 0),
+        directive,
+        fields: Array.isArray(detail?.file?.entity?.fields)
+            ? detail.file.entity.fields
+            : (existing?.fields ?? []),
+        id: entityId,
+        modified:
+            typeof detail?.file?.entity?.modified === "string"
+                ? detail.file.entity.modified
+                : (existing?.modified ?? ""),
+        relativePath: normalizedNewPath,
+        titlePlain: nextTitle,
+    };
+
+    removeInvalidNomPlaceholder(state, normalizedNewPath);
+    ensureAncestorFoldersInCatalog(state, normalizedNewPath);
+    upsertEntitySummaryRecord(state, nextSummary, previousPath);
+    if (typeof detail?.revision === "string" && detail.revision.length > 0) {
+        state.entityRevisions.set(entityId, detail.revision);
+    }
+    const sizeBytes =
+        typeof detail?.rawNom === "string" ? TEXT_ENCODER.encode(detail.rawNom).length : 0;
+    upsertNomVaultFileEntry(
+        state,
+        {
+            entityDirective: directive,
+            entityId,
+            fileName: extractVaultFileName(normalizedNewPath),
+            isNom: true,
+            relativePath: normalizedNewPath,
+            sizeBytes,
+        },
+        previousPath
+    );
+
+    return {
+        changed: true,
+        structureChanged: true,
+        templateAffected: existing?.directive === "template" || directive === "template",
+    };
+}
+
+/**
+ * Applies a `core:entity:updated` domain event delta idempotently without rebuilding the tree
+ * when path, title, and directive are unchanged.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {CoreEvent | null | undefined} event Core event payload.
+ * @returns {CatalogDeltaOutcome}
+ */
+export function applyEntityUpdatedCatalogDelta(state, event) {
+    ensureCatalogMaps(state);
+    const entityId = typeof event?.entityId === "string" ? event.entityId : "";
+    const normalizedPath = normalizeVaultRelativePath(event?.relativePath);
+    if (entityId.length === 0) {
+        return { ...createNoOpOutcome(), needsResync: true };
+    }
+
+    const existing = state.entityLookup.get(entityId) ?? null;
+    const eventRevision = typeof event?.revision === "string" ? event.revision : null;
+    const effectivePath =
+        normalizedPath.length > 0
+            ? normalizedPath
+            : existing !== null
+              ? normalizeVaultRelativePath(existing.relativePath)
+              : "";
+    if (effectivePath.length === 0) {
+        return { ...createNoOpOutcome(), needsResync: true };
+    }
+
+    const directive =
+        typeof event?.entityDirective === "string" && event.entityDirective.length > 0
+            ? event.entityDirective
+            : (existing?.directive ?? "document");
+    const titlePlain =
+        typeof event?.title === "string" && event.title.length > 0
+            ? event.title
+            : extractTitleFromRelativePath(effectivePath);
+    const nextBlockCount =
+        typeof event?.blockCount === "number" && Number.isFinite(event.blockCount)
+            ? event.blockCount
+            : (existing?.blockCount ?? 0);
+    const nextModified =
+        typeof event?.modified === "string" && event.modified.length > 0
+            ? event.modified
+            : (existing?.modified ?? "");
+
+    if (
+        existing !== null &&
+        normalizeVaultRelativePath(existing.relativePath) === effectivePath &&
+        existing.titlePlain === titlePlain &&
+        existing.directive === directive &&
+        existing.blockCount === nextBlockCount &&
+        existing.modified === nextModified &&
+        (eventRevision === null || state.entityRevisions.get(entityId) === eventRevision)
+    ) {
+        return createNoOpOutcome();
+    }
+
+    const previousPath = existing ? normalizeVaultRelativePath(existing.relativePath) : null;
+    const hadInvalidMarker = removeInvalidNomPlaceholder(state, effectivePath);
+    const foldersChanged = ensureAncestorFoldersInCatalog(state, effectivePath);
+    const nextSummary = {
+        blockCount: nextBlockCount,
+        directive,
+        fields: existing?.fields ?? [],
+        id: entityId,
+        modified: nextModified,
+        relativePath: effectivePath,
+        titlePlain,
+    };
+
+    const structureChanged =
+        existing === null ||
+        previousPath !== effectivePath ||
+        existing.titlePlain !== titlePlain ||
+        existing.directive !== directive ||
+        hadInvalidMarker ||
+        foldersChanged;
+    const templateAffected = existing?.directive === "template" || directive === "template";
+
+    upsertEntitySummaryRecord(state, nextSummary, previousPath);
+    if (eventRevision !== null && eventRevision.length > 0) {
+        state.entityRevisions.set(entityId, eventRevision);
+    }
+    if (structureChanged) {
+        upsertNomVaultFileEntry(
+            state,
+            {
+                entityDirective: directive,
+                entityId,
+                fileName: extractVaultFileName(effectivePath),
+                isNom: true,
+                relativePath: effectivePath,
+                sizeBytes: 0,
+            },
+            previousPath
+        );
+    }
+
+    return {
+        changed: true,
+        structureChanged,
+        templateAffected,
+    };
+}
+
+/**
+ * Applies a `core:folder:created` delta by inserting the folder and its ancestors into `vaultFolders`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string | null | undefined} relativePath Created folder relative path.
+ * @returns {CatalogDeltaOutcome}
+ */
+export function applyFolderCreatedCatalogDelta(state, relativePath) {
+    ensureCatalogMaps(state);
+    const normalized = normalizeVaultRelativePath(relativePath);
+    if (normalized.length === 0) {
+        return { ...createNoOpOutcome(), needsResync: true };
+    }
+    const added = insertFolderChainIntoCatalog(state, normalized);
+    return {
+        changed: added,
+        structureChanged: added,
+        templateAffected: false,
+    };
+}
+
+/**
+ * Applies a `core:folder:deleted` subtree delta across folders, entities, and vault files.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string | null | undefined} relativePath Deleted folder relative path.
+ * @returns {CatalogDeltaOutcome}
+ */
+export function applyFolderDeletedCatalogDelta(state, relativePath) {
+    ensureCatalogMaps(state);
+    const normalized = normalizeVaultRelativePath(relativePath);
+    if (normalized.length === 0) {
+        return { ...createNoOpOutcome(), needsResync: true };
+    }
+
+    const beforeFolderCount = state.vaultFolders.length;
+    state.vaultFolders = state.vaultFolders.filter(
+        (folderPath) => !isPathInsideFolder(folderPath, normalized)
+    );
+    let changed = state.vaultFolders.length !== beforeFolderCount;
+    let templateAffected = false;
+
+    /** @type {Array<string>} */
+    const deletedEntityIds = [];
+    const remainingEntities = [];
+    for (const summary of state.allEntities) {
+        const entryPath = normalizeVaultRelativePath(summary.relativePath);
+        if (isPathInsideFolder(entryPath, normalized)) {
+            deletedEntityIds.push(summary.id);
+            state.entityLookup.delete(summary.id);
+            state.entityPathLookup.delete(entryPath);
+            state.entityRevisions.delete(summary.id);
+            if (summary.directive === "template") {
+                templateAffected = true;
+            }
+            changed = true;
+        } else {
+            remainingEntities.push(summary);
+        }
+    }
+    if (deletedEntityIds.length > 0) {
+        state.allEntities = remainingEntities;
+    }
+
+    /** @type {Array<string>} */
+    const deletedFilePaths = [];
+    const remainingFiles = [];
+    for (const fileEntry of state.vaultFiles) {
+        const entryPath = normalizeVaultRelativePath(fileEntry?.relativePath);
+        if (isPathInsideFolder(entryPath, normalized)) {
+            deletedFilePaths.push(entryPath);
+            changed = true;
+        } else {
+            remainingFiles.push(fileEntry);
+        }
+    }
+    if (deletedFilePaths.length > 0) {
+        state.vaultFiles = remainingFiles;
+    }
+
+    for (const collapsedPath of [...state.collapsedFolders]) {
+        if (isPathInsideFolder(collapsedPath, normalized)) {
+            state.collapsedFolders.delete(collapsedPath);
+        }
+    }
+
+    return {
+        changed,
+        deletedEntityIds,
+        deletedFilePaths,
+        structureChanged: changed,
+        templateAffected,
+    };
+}
+
+/**
+ * Applies a folder rename or move subtree delta across `vaultFolders`, `allEntities`,
+ * `entityLookup`, `entityPathLookup`, and `vaultFiles`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string | null | undefined} oldRelativePath Previous folder path.
+ * @param {string | null | undefined} newRelativePath Updated folder path.
+ * @param {Array<string> | null} [explicitFolders] Optional authoritative folder list returned by `renameFolder`.
+ * @returns {CatalogDeltaOutcome}
+ */
+export function applyFolderRenamedCatalogDelta(
+    state,
+    oldRelativePath,
+    newRelativePath,
+    explicitFolders = null
+) {
+    ensureCatalogMaps(state);
+    const normalizedOld = normalizeVaultRelativePath(oldRelativePath);
+    const normalizedNew = normalizeVaultRelativePath(newRelativePath);
+    if (normalizedOld.length === 0 || normalizedNew.length === 0) {
+        return { ...createNoOpOutcome(), needsResync: true };
+    }
+    if (normalizedOld === normalizedNew && explicitFolders === null) {
+        return createNoOpOutcome();
+    }
+
+    let changed = false;
+    let templateAffected = false;
+    if (Array.isArray(explicitFolders)) {
+        state.vaultFolders = normalizeFolderArray(explicitFolders);
+        changed = true;
+    } else {
+        const nextFolderSet = new Set();
+        for (const folderPath of state.vaultFolders) {
+            const rewritten = rewriteFolderPrefix(folderPath, normalizedOld, normalizedNew);
+            if (rewritten !== null) {
+                nextFolderSet.add(rewritten);
+                changed = true;
+            } else {
+                nextFolderSet.add(folderPath);
+            }
+        }
+        nextFolderSet.add(normalizedNew);
+        for (const ancestor of collectAncestorFolders(`${normalizedNew}/placeholder.nom`)) {
+            nextFolderSet.add(ancestor);
+        }
+        const nextFolders = [...nextFolderSet].sort();
+        if (
+            nextFolders.length !== state.vaultFolders.length ||
+            nextFolders.some((entry, index) => entry !== state.vaultFolders[index])
+        ) {
+            state.vaultFolders = nextFolders;
+            changed = true;
+        }
+    }
+
+    for (let index = 0; index < state.allEntities.length; index += 1) {
+        const summary = state.allEntities[index];
+        const currentPath = normalizeVaultRelativePath(summary.relativePath);
+        const rewritten = rewriteFolderPrefix(currentPath, normalizedOld, normalizedNew);
+        if (rewritten === null) {
+            continue;
+        }
+        const updatedSummary = {
+            ...summary,
+            relativePath: rewritten,
+        };
+        state.allEntities[index] = updatedSummary;
+        state.entityLookup.set(updatedSummary.id, updatedSummary);
+        if (state.entityPathLookup.get(currentPath)?.id === updatedSummary.id) {
+            state.entityPathLookup.delete(currentPath);
+        }
+        state.entityPathLookup.set(rewritten, updatedSummary);
+        if (updatedSummary.directive === "template") {
+            templateAffected = true;
+        }
+        changed = true;
+    }
+
+    for (let index = 0; index < state.vaultFiles.length; index += 1) {
+        const entry = state.vaultFiles[index];
+        const currentPath = normalizeVaultRelativePath(entry?.relativePath);
+        const rewritten = rewriteFolderPrefix(currentPath, normalizedOld, normalizedNew);
+        if (rewritten === null) {
+            continue;
+        }
+        state.vaultFiles[index] = {
+            ...entry,
+            fileName: extractVaultFileName(rewritten),
+            relativePath: rewritten,
+        };
+        changed = true;
+    }
+
+    return {
+        changed,
+        structureChanged: changed,
+        templateAffected,
+    };
+}
+
+/**
+ * Transitions a `.nom` path in the catalog to an unindexed invalid-`.nom` file entry (`ERR` badge).
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string | null | undefined} relativePath Vault-relative `.nom` file path.
+ * @param {number} [sizeBytes] Optional byte size of the saved invalid `.nom` content.
+ * @returns {CatalogDeltaOutcome}
+ */
+export function applyInvalidNomCatalogDelta(state, relativePath, sizeBytes = 0) {
+    ensureCatalogMaps(state);
+    const normalizedPath = normalizeVaultRelativePath(relativePath);
+    if (normalizedPath.length === 0) {
+        return { ...createNoOpOutcome(), needsResync: true };
+    }
+
+    let removedEntity = false;
+    let templateAffected = false;
+    const existingEntity = state.entityPathLookup.get(normalizedPath) ?? null;
+    if (existingEntity !== null) {
+        removeEntitySummaryRecord(state, existingEntity.id);
+        state.entityRevisions.delete(existingEntity.id);
+        templateAffected = existingEntity.directive === "template";
+        removedEntity = true;
+    }
+
+    const foldersChanged = ensureAncestorFoldersInCatalog(state, normalizedPath);
+    const existingFileIndex = findVaultFileIndexByPath(state, normalizedPath);
+    const nextEntry = {
+        entityDirective: null,
+        entityId: null,
+        fileName: extractVaultFileName(normalizedPath),
+        isNom: true,
+        relativePath: normalizedPath,
+        sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : 0,
+    };
+    let fileChanged = false;
+    if (existingFileIndex === -1) {
+        state.vaultFiles.push(nextEntry);
+        fileChanged = true;
+    } else {
+        const previous = state.vaultFiles[existingFileIndex];
+        fileChanged = !previous.isNom || previous.entityId !== null;
+        state.vaultFiles[existingFileIndex] = { ...previous, ...nextEntry };
+    }
+
+    const structureChanged = removedEntity || foldersChanged || fileChanged;
+    return {
+        changed: structureChanged,
+        structureChanged,
+        templateAffected,
+    };
+}
+
+/**
+ * Applies a `core:file:changed` domain event delta for non-`.nom` and invalid `.nom` vault files.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {CoreEvent | null | undefined} event Core event payload.
+ * @returns {CatalogDeltaOutcome}
+ */
+export function applyVaultFileChangedCatalogDelta(state, event) {
+    ensureCatalogMaps(state);
+    const normalizedPath = normalizeVaultRelativePath(event?.relativePath);
+    const changeKind = typeof event?.changeKind === "string" ? event.changeKind : "";
+    if (normalizedPath.length === 0) {
+        return { ...createNoOpOutcome(), needsResync: true };
+    }
+
+    if (changeKind === "deleted") {
+        let removedAny = false;
+        let templateAffected = false;
+        const existingEntity = state.entityPathLookup.get(normalizedPath) ?? null;
+        if (existingEntity !== null) {
+            removeEntitySummaryRecord(state, existingEntity.id);
+            state.entityRevisions.delete(existingEntity.id);
+            templateAffected = existingEntity.directive === "template";
+            removedAny = true;
+        }
+        if (removeVaultFileEntriesForEntityOrPath(state, "", normalizedPath)) {
+            removedAny = true;
+        }
+        return {
+            changed: removedAny,
+            structureChanged: removedAny,
+            templateAffected,
+        };
+    }
+
+    if (normalizedPath.toLowerCase().endsWith(".nom")) {
+        return applyInvalidNomCatalogDelta(state, normalizedPath, 0);
+    }
+
+    const foldersChanged = ensureAncestorFoldersInCatalog(state, normalizedPath);
+    const existingIndex = findVaultFileIndexByPath(state, normalizedPath);
+    if (existingIndex !== -1) {
+        return {
+            changed: foldersChanged,
+            structureChanged: foldersChanged,
+            templateAffected: false,
+        };
+    }
+
+    state.vaultFiles.push({
+        entityDirective: null,
+        entityId: null,
+        fileName: extractVaultFileName(normalizedPath),
+        isNom: false,
+        relativePath: normalizedPath,
+        sizeBytes: 0,
+    });
+    return {
+        changed: true,
+        structureChanged: true,
+        templateAffected: false,
+    };
+}
+
+/**
+ * Applies a non-`.nom` or invalid `.nom` vault file move/rename delta to `state.vaultFiles`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string | null | undefined} oldRelativePath Source vault-relative path.
+ * @param {string | null | undefined} newRelativePath Destination vault-relative path.
+ * @param {{ fileName?: string, isNom?: boolean, sizeBytes?: number } | null} [metadata] Optional file metadata.
+ * @returns {CatalogDeltaOutcome}
+ */
+export function applyVaultFileMovedCatalogDelta(
+    state,
+    oldRelativePath,
+    newRelativePath,
+    metadata = null
+) {
+    ensureCatalogMaps(state);
+    const normalizedOld = normalizeVaultRelativePath(oldRelativePath);
+    const normalizedNew = normalizeVaultRelativePath(newRelativePath);
+    if (normalizedOld.length === 0 || normalizedNew.length === 0) {
+        return { ...createNoOpOutcome(), needsResync: true };
+    }
+    if (normalizedOld === normalizedNew) {
+        return createNoOpOutcome();
+    }
+
+    ensureAncestorFoldersInCatalog(state, normalizedNew);
+    const oldIndex = findVaultFileIndexByPath(state, normalizedOld);
+    const targetIndex = findVaultFileIndexByPath(state, normalizedNew);
+    const baseEntry = oldIndex !== -1 ? state.vaultFiles[oldIndex] : null;
+    const isNom =
+        typeof metadata?.isNom === "boolean"
+            ? metadata.isNom
+            : (baseEntry?.isNom ?? normalizedNew.toLowerCase().endsWith(".nom"));
+    const nextEntry = {
+        ...(baseEntry ?? {}),
+        entityDirective: baseEntry?.entityDirective ?? null,
+        entityId: baseEntry?.entityId ?? null,
+        fileName: metadata?.fileName || extractVaultFileName(normalizedNew),
+        isNom,
+        relativePath: normalizedNew,
+        sizeBytes:
+            typeof metadata?.sizeBytes === "number" && Number.isFinite(metadata.sizeBytes)
+                ? metadata.sizeBytes
+                : (baseEntry?.sizeBytes ?? 0),
+    };
+
+    if (oldIndex !== -1 && targetIndex === -1) {
+        state.vaultFiles[oldIndex] = nextEntry;
+    } else {
+        if (oldIndex !== -1) {
+            state.vaultFiles.splice(oldIndex, 1);
+        }
+        const refreshedTargetIndex = findVaultFileIndexByPath(state, normalizedNew);
+        if (refreshedTargetIndex !== -1) {
+            state.vaultFiles[refreshedTargetIndex] = nextEntry;
+        } else {
+            state.vaultFiles.push(nextEntry);
+        }
+    }
+
+    return {
+        changed: true,
+        structureChanged: true,
+        templateAffected: false,
+    };
+}
+
+/**
+ * Applies the minimal UI updates required after a catalog delta, skipping file-tree rebuilds
+ * when `delta.structureChanged` is false (for example on regular text block edits/autosaves).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {CatalogDeltaOutcome} delta Delta outcome returned by an `apply*CatalogDelta` function.
+ */
+export function commitCatalogDeltaUi(runtime, controllers, delta) {
+    const { documentObject, elements, state } = runtime;
+    if (!delta || !delta.changed) {
+        return;
+    }
+    if (delta.structureChanged) {
+        state.fileTree = buildVaultFileTree(
+            state.allEntities,
+            state.vaultFolders,
+            state.vaultFiles
+        );
+        if (delta.templateAffected && elements.files) {
+            populateEntityCreateSelect(
+                documentObject,
+                elements.files.createTemplateSelect,
+                state.activeSchema,
+                state.allEntities
+            );
+        }
+        controllers.explorer?.renderFileTree?.();
+        controllers.navigation?.pushTabsToShell?.();
+    }
+    if (state.quickSwitcherOpen) {
+        controllers.explorer?.updateQuickSwitcherList?.();
+    }
+}
+
+/**
+ * Rebuilds `entityLookup` and `entityPathLookup` maps from `state.allEntities`.
+ * @param {AppBaseState} state Shared workspace state.
+ */
+export function syncCatalogIndexes(state) {
+    const idLookup = new Map();
+    const pathLookup = new Map();
+    for (const summary of state.allEntities ?? []) {
+        if (!summary || typeof summary.id !== "string") {
+            continue;
+        }
+        idLookup.set(summary.id, summary);
+        const normalizedPath = normalizeVaultRelativePath(summary.relativePath);
+        if (normalizedPath.length > 0) {
+            pathLookup.set(normalizedPath, summary);
+        }
+    }
+    state.entityLookup = idLookup;
+    state.entityPathLookup = pathLookup;
+}
+
+/**
+ * Returns an inert delta outcome indicating no catalog state changed.
+ * @returns {CatalogDeltaOutcome}
+ */
+function createNoOpOutcome() {
+    return {
+        changed: false,
+        structureChanged: false,
+        templateAffected: false,
+    };
+}
+
+/**
+ * Ensures catalog lookup maps and arrays exist on `state` even for minimal unit test fixtures.
+ * @param {AppBaseState} state Shared workspace state.
+ */
+function ensureCatalogMaps(state) {
+    if (!(state.entityLookup instanceof Map)) {
+        state.entityLookup = new Map();
+    }
+    if (!(state.entityPathLookup instanceof Map)) {
+        state.entityPathLookup = new Map();
+    }
+    if (!(state.entityRevisions instanceof Map)) {
+        state.entityRevisions = new Map();
+    }
+    if (!Array.isArray(state.allEntities)) {
+        state.allEntities = [];
+    }
+    if (!Array.isArray(state.vaultFiles)) {
+        state.vaultFiles = [];
+    }
+    if (!Array.isArray(state.vaultFolders)) {
+        state.vaultFolders = [];
+    }
+}
+
+/**
+ * Ensures every ancestor folder of `relativePath` exists in `state.vaultFolders`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string} relativePath Normalized vault-relative file path.
+ * @returns {boolean}
+ */
+function ensureAncestorFoldersInCatalog(state, relativePath) {
+    const ancestors = collectAncestorFolders(relativePath);
+    if (ancestors.length === 0) {
+        return false;
+    }
+    const existing = new Set(state.vaultFolders);
+    let added = false;
+    for (const ancestor of ancestors) {
+        if (!existing.has(ancestor)) {
+            existing.add(ancestor);
+            added = true;
+        }
+    }
+    if (added) {
+        state.vaultFolders = [...existing].sort();
+    }
+    return added;
+}
+
+/**
+ * Finds the array index of a `VaultFileEntry` matching `normalizedPath` in `state.vaultFiles`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string} normalizedPath Normalized vault-relative file path.
+ * @returns {number}
+ */
+function findVaultFileIndexByPath(state, normalizedPath) {
+    for (let index = 0; index < state.vaultFiles.length; index += 1) {
+        if (normalizeVaultRelativePath(state.vaultFiles[index]?.relativePath) === normalizedPath) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+/**
+ * Inserts `folderPath` and all of its ancestors into `state.vaultFolders` while maintaining sorted uniqueness.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string} folderPath Normalized relative folder path.
+ * @returns {boolean}
+ */
+function insertFolderChainIntoCatalog(state, folderPath) {
+    const existing = new Set(state.vaultFolders);
+    let added = false;
+    const segments = folderPath.split("/");
+    let current = "";
+    for (const segment of segments) {
+        current = current.length === 0 ? segment : `${current}/${segment}`;
+        if (!existing.has(current)) {
+            existing.add(current);
+            added = true;
+        }
+    }
+    if (added) {
+        state.vaultFolders = [...existing].sort();
+    }
+    return added;
+}
+
+/**
+ * Normalizes and sorts an array of vault-relative folder paths.
+ * @param {Array<string>} rawFolders Raw folder path list.
+ * @returns {Array<string>}
+ */
+function normalizeFolderArray(rawFolders) {
+    const unique = new Set();
+    for (const rawPath of rawFolders) {
+        const normalized = normalizeVaultRelativePath(rawPath);
+        if (normalized.length > 0) {
+            unique.add(normalized);
+        }
+    }
+    return [...unique].sort();
+}
+
+/**
+ * Removes an entity summary from `allEntities`, `entityLookup`, and `entityPathLookup`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string} entityId Target entity ID.
+ * @returns {boolean}
+ */
+function removeEntitySummaryRecord(state, entityId) {
+    const existing = state.entityLookup.get(entityId) ?? null;
+    if (existing === null) {
+        return false;
+    }
+    state.entityLookup.delete(entityId);
+    const normalizedPath = normalizeVaultRelativePath(existing.relativePath);
+    if (state.entityPathLookup.get(normalizedPath)?.id === entityId) {
+        state.entityPathLookup.delete(normalizedPath);
+    }
+    const index = state.allEntities.findIndex((entry) => entry.id === entityId);
+    if (index !== -1) {
+        state.allEntities.splice(index, 1);
+    }
+    return true;
+}
+
+/**
+ * Removes an unindexed invalid-`.nom` placeholder from `state.vaultFiles` at `normalizedPath`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string} normalizedPath Normalized `.nom` file path.
+ * @returns {boolean}
+ */
+function removeInvalidNomPlaceholder(state, normalizedPath) {
+    const index = findVaultFileIndexByPath(state, normalizedPath);
+    if (index === -1) {
+        return false;
+    }
+    const entry = state.vaultFiles[index];
+    if (entry?.isNom && !entry.entityId) {
+        state.vaultFiles.splice(index, 1);
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Removes matching `vaultFiles` entries by `entityId` or `normalizedPath`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string} entityId Optional entity ID.
+ * @param {string} normalizedPath Optional normalized relative path.
+ * @returns {boolean}
+ */
+function removeVaultFileEntriesForEntityOrPath(state, entityId, normalizedPath) {
+    const before = state.vaultFiles.length;
+    state.vaultFiles = state.vaultFiles.filter((entry) => {
+        if (!entry) {
+            return false;
+        }
+        if (entityId.length > 0 && entry.entityId === entityId) {
+            return false;
+        }
+        if (
+            normalizedPath.length > 0 &&
+            normalizeVaultRelativePath(entry.relativePath) === normalizedPath
+        ) {
+            return false;
+        }
+        return true;
+    });
+    return state.vaultFiles.length !== before;
+}
+
+/**
+ * Upserts an `EntitySummary` in `allEntities`, `entityLookup`, and `entityPathLookup`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {EntitySummary} summary Updated entity summary.
+ * @param {string | null} previousPath Prior normalized path if renamed or moved.
+ */
+function upsertEntitySummaryRecord(state, summary, previousPath) {
+    if (previousPath !== null && previousPath !== summary.relativePath) {
+        if (state.entityPathLookup.get(previousPath)?.id === summary.id) {
+            state.entityPathLookup.delete(previousPath);
+        }
+    }
+    const existingIndex = state.allEntities.findIndex((entry) => entry.id === summary.id);
+    if (existingIndex !== -1) {
+        state.allEntities[existingIndex] = summary;
+    } else {
+        state.allEntities.push(summary);
+    }
+    state.entityLookup.set(summary.id, summary);
+    state.entityPathLookup.set(summary.relativePath, summary);
+}
+
+/**
+ * Upserts a valid `.nom` entry in `state.vaultFiles`, replacing any prior path entry for the same entity.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {VaultFileEntry} nextEntry Updated `.nom` file entry.
+ * @param {string | null} previousPath Prior relative path when moved.
+ */
+function upsertNomVaultFileEntry(state, nextEntry, previousPath) {
+    const existingIndex = state.vaultFiles.findIndex(
+        (entry) =>
+            entry?.entityId === nextEntry.entityId ||
+            normalizeVaultRelativePath(entry?.relativePath) === nextEntry.relativePath ||
+            (previousPath !== null &&
+                normalizeVaultRelativePath(entry?.relativePath) === previousPath)
+    );
+    if (existingIndex !== -1) {
+        const previous = state.vaultFiles[existingIndex];
+        state.vaultFiles[existingIndex] = {
+            ...previous,
+            ...nextEntry,
+            sizeBytes: nextEntry.sizeBytes > 0 ? nextEntry.sizeBytes : (previous?.sizeBytes ?? 0),
+        };
+        return;
+    }
+    state.vaultFiles.push(nextEntry);
+}
