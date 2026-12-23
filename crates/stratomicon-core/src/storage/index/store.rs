@@ -4,19 +4,21 @@
 //! Low-level `SQLite` v5 index connection and transaction layer ([`VaultIndex`]).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, ErrorCode, OptionalExtension};
 use stratomicon_library::nom_base::FileNode;
 use stratomicon_library::rewrite_relative_path_prefix;
 use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
 use crate::fs_util::FileStatSignature;
+use crate::index_health::IndexHealthStatus;
 use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
 use crate::runtime::RelativeNomPath;
 
 use super::extract::prepare_entity_rows;
+use super::fingerprint::compute_ruleset_fingerprint;
 use super::query::{
     attach_fields_to_summaries, build_list_entities_query, collect_rows, folder_prefix_bounds,
     map_backlink_row, map_entity_summary_row, map_outgoing_link_row, query_count,
@@ -25,14 +27,13 @@ use super::query::{
 use super::schema::{
     wrap_sqlite_error, EntityFilter, EntityPathMetadata, InsertStatements,
     INDEX_CONNECTION_PRAGMAS_SQL, INDEX_RESET_SQL, INDEX_SCHEMA_SQL, INDEX_SCHEMA_VERSION,
-    MAX_VAULT_FILES,
+    MAX_VAULT_FILES, RULESET_FINGERPRINT_META_KEY,
 };
 use super::sync::{rebuild_connection_from_vault_directory, sync_connection_from_vault_directory};
 
 /// Manages the local disposable `SQLite` cache for a single Stratomicon vault.
 pub struct VaultIndex {
     connection: Connection,
-    database_path: PathBuf,
 }
 
 impl VaultIndex {
@@ -41,34 +42,16 @@ impl VaultIndex {
     /// # Errors
     ///
     /// Returns [`CoreError`] when the parent directory or `SQLite` schema cannot be initialized.
-    pub fn open(database_path: PathBuf) -> Result<Self, CoreError> {
+    pub fn open(database_path: &Path) -> Result<Self, CoreError> {
         if let Some(parent_directory) = database_path.parent() {
             fs::create_dir_all(parent_directory)?;
         }
-        let connection = Connection::open(&database_path).map_err(wrap_sqlite_error)?;
+        let connection = Connection::open(database_path).map_err(wrap_sqlite_error)?;
         connection
             .execute_batch(INDEX_CONNECTION_PRAGMAS_SQL)
             .map_err(wrap_sqlite_error)?;
         initialize_index_schema(&connection)?;
-        Ok(Self {
-            connection,
-            database_path,
-        })
-    }
-
-    /// Opens an ephemeral in-memory `SQLite` connection used briefly as a swap placeholder when
-    /// atomically replacing an on-disk database file during rebuilds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::IndexFailure`] if `SQLite` cannot initialize an in-memory handle.
-    pub(crate) fn open_in_memory() -> Result<Self, CoreError> {
-        let connection = Connection::open_in_memory().map_err(wrap_sqlite_error)?;
-        initialize_index_schema(&connection)?;
-        Ok(Self {
-            connection,
-            database_path: PathBuf::new(),
-        })
+        Ok(Self { connection })
     }
 
     /// Applies pre-validated `(entity_id, new_relative_path)` rewrites inside one atomic transaction.
@@ -116,10 +99,22 @@ impl VaultIndex {
         Ok(())
     }
 
-    /// Returns the filesystem path of the active `SQLite` database file.
-    #[must_use]
-    pub fn database_path(&self) -> &Path {
-        self.database_path.as_path()
+    /// Runs a lightweight `PRAGMA quick_check(1)` integrity check against the active `SQLite` database.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] when the database reports corruption or fails the check.
+    pub(crate) fn check_integrity(&self) -> Result<(), CoreError> {
+        let result: String = self
+            .connection
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .map_err(wrap_sqlite_error)?;
+        if result.eq_ignore_ascii_case("ok") {
+            return Ok(());
+        }
+        Err(CoreError::IndexFailure(Box::new(std::io::Error::other(
+            "SQLite quick_check reported index corruption.",
+        ))))
     }
 
     /// Removes all indexed entities located directly or recursively inside `folder_prefix` using
@@ -288,8 +283,30 @@ impl VaultIndex {
             broken_link_count,
             entity_count,
             entity_counts_by_directive,
+            index_status: IndexHealthStatus::Current,
             link_count,
         })
+    }
+
+    /// Returns true when the stored `SQLite` ruleset fingerprint matches the active `registry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] when reading `index_meta` fails.
+    pub(crate) fn is_ruleset_fingerprint_current(
+        &self,
+        registry: &CompiledRegistry,
+    ) -> Result<bool, CoreError> {
+        let expected = compute_ruleset_fingerprint(registry);
+        let mut statement = self
+            .connection
+            .prepare("SELECT value FROM index_meta WHERE key = ?1")
+            .map_err(wrap_sqlite_error)?;
+        let stored: Option<String> = statement
+            .query_row(params![RULESET_FINGERPRINT_META_KEY], |row| row.get(0))
+            .optional()
+            .map_err(wrap_sqlite_error)?;
+        Ok(stored.as_deref() == Some(expected.as_str()))
     }
 
     /// Lists all indexed entities up to [`MAX_VAULT_FILES`] for full vault snapshots without
@@ -359,6 +376,33 @@ impl VaultIndex {
                     id: row.get(1)?,
                     relative_path: row.get(0)?,
                 })
+            })
+            .map_err(wrap_sqlite_error)?;
+        collect_rows(rows)
+    }
+
+    /// Lists `(entity_id, relative_path)` for all indexed `.nom` files nested under `folder_prefix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] when reading indexed paths fails.
+    pub(crate) fn list_entity_paths_in_folder(
+        &self,
+        folder_prefix: &str,
+    ) -> Result<Vec<(String, String)>, CoreError> {
+        let (lower, upper) = folder_prefix_bounds(folder_prefix);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id, relative_path
+                 FROM entities
+                 WHERE relative_path >= ?1 AND relative_path < ?2
+                 ORDER BY relative_path ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let rows = statement
+            .query_map(params![lower, upper], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(wrap_sqlite_error)?;
         collect_rows(rows)
@@ -544,6 +588,35 @@ impl VaultIndex {
     }
 }
 
+/// Returns true when `error` indicates a structural or unrecoverable `SQLite` database failure
+/// (corruption, non-database header, read-only/unopenable database, disk full, or system I/O error)
+/// that warrants transitioning to [`IndexHealthStatus::Degraded`] and escalating to a full rebuild.
+#[must_use]
+pub(crate) fn is_structural_sqlite_error(error: &CoreError) -> bool {
+    match error {
+        CoreError::IndexDegraded => true,
+        CoreError::IndexFailure(source) => {
+            if let Some(sqlite_error) = source.downcast_ref::<rusqlite::Error>() {
+                return matches!(
+                    sqlite_error.sqlite_error_code(),
+                    Some(
+                        ErrorCode::CannotOpen
+                            | ErrorCode::DatabaseCorrupt
+                            | ErrorCode::DiskFull
+                            | ErrorCode::FileLockingProtocolFailed
+                            | ErrorCode::NotADatabase
+                            | ErrorCode::ReadOnly
+                            | ErrorCode::SchemaChanged
+                            | ErrorCode::SystemIoFailure
+                    )
+                );
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Upgrades or initializes the disposable `SQLite` schema to [`INDEX_SCHEMA_VERSION`].
 fn initialize_index_schema(connection: &Connection) -> Result<(), CoreError> {
     let user_version: i64 = connection
@@ -567,6 +640,7 @@ fn initialize_index_schema(connection: &Connection) -> Result<(), CoreError> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use stratomicon_library::nom_base::parse_nom_base_str;
@@ -590,7 +664,7 @@ mod tests {
     fn universal_sqlite_index_queries_custom_plugin_entities_fields_blocks_and_field_ref_backlinks()
     {
         let db_path = temp_index_path("universal");
-        let mut index = VaultIndex::open(db_path.clone()).expect("open sqlite v4");
+        let mut index = VaultIndex::open(&db_path).expect("open sqlite v4");
 
         let ruleset_ast = parse_nom_base_str(
             r"NOM 1.0.0
@@ -707,7 +781,7 @@ acme_board 5bOaRd0002 2026-12-06T12:00:00Z {
     #[test]
     fn folder_prefix_range_matches_strict_descendants_without_sibling_leaks() {
         let db_path = temp_index_path("prefix-range");
-        let mut index = VaultIndex::open(db_path.clone()).expect("open sqlite v4");
+        let mut index = VaultIndex::open(&db_path).expect("open sqlite v4");
         let registry = CompiledRegistry::empty();
 
         let paths = [
@@ -747,7 +821,7 @@ acme_board 5bOaRd0002 2026-12-06T12:00:00Z {
     fn fts5_trigram_search_handles_substrings_unicode_operators_renames_deletes_and_short_fallback()
     {
         let db_path = temp_index_path("fts5-trigram");
-        let mut index = VaultIndex::open(db_path.clone()).expect("open sqlite v5");
+        let mut index = VaultIndex::open(&db_path).expect("open sqlite v5");
         let registry = CompiledRegistry::empty();
 
         let alpha = parse_nom_base_str(
@@ -844,7 +918,7 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
             .to_path_buf();
         fs::create_dir_all(&vault_root).expect("vault dir");
         let db_path = vault_root.join(".stratomicon").join(INDEX_FILE_NAME);
-        let mut index = VaultIndex::open(db_path).expect("open sqlite v5");
+        let mut index = VaultIndex::open(&db_path).expect("open sqlite v5");
         let registry = CompiledRegistry::empty();
 
         let long_padding = "x".repeat(2_048);

@@ -11,25 +11,30 @@
 //! 1. **Prepare & Validate** (read-only over `FileStore`, `IndexService`, and `CompiledRegistry`).
 //! 2. **Revision Check** (`OptimisticRevisionGuard` enforcing `expected_revision` / `MustNotExist`
 //!    per [`MutationKind`]).
-//! 3. **Persist (`FileStore`)** (pre-commit SHA-256 verification + atomic disk write/rename/delete
-//!    commit point for Step 04; no-op for external reconciliation).
-//! 4. **Index Update (`IndexService`)** (`SQLite` synchronization with structured failure hook for
-//!    Step 04 `IndexHealthStatus`).
-//! 5. **Event & Log Publication (`EventBus` / `LogStore`)** (only after Stages 1 through 4 succeed).
+//! 3. **Persist (`FileStore`)** (pre-Stage-3 recovery-ledger bracket + pre-commit SHA-256
+//!    verification + atomic disk write/rename/delete authoritative commit point; no-op for external
+//!    reconciliation).
+//! 4. **Index Update (`IndexService`)** (`SQLite` synchronization preserving the Stage 3 commit
+//!    point on failure by keeping affected paths in the durable recovery ledger and transitioning
+//!    `IndexHealthStatus` to `Dirty` or `Degraded`).
+//! 5. **Event & Log Publication (`EventBus` / `LogStore`)** (always runs after Stage 3 commits,
+//!    emitting both the regular domain event and `CoreEvent::IndexHealthChanged` when health changes).
 
 use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
-use crate::events::EventBus;
-use crate::logging::LogStore;
+use crate::events::{CoreEvent, EventBus};
+use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus};
+use crate::logging::{LogLevel, LogSource, LogStore, LogSubsystem};
 use crate::services::telemetry::EventLogSink;
 use crate::storage::files::FileStore;
-use crate::storage::index::IndexService;
+use crate::storage::index::{IndexService, PendingCommitToken};
 use crate::storage::vault::OpenVault;
 
 use super::types::{
-    IndexHealthObserver, MutationKind, MutationOrigin, NoopIndexHealthObserver,
-    OptimisticRevisionGuard, PersistedStage, PreparedStage, RevisionCheck, RevisionGuard,
+    IndexHealthObserver, MutationKind, MutationOrigin, OptimisticRevisionGuard, PersistedStage,
+    PreparedStage, RevisionCheck, RevisionGuard, Stage4Outcome, VaultIndexHealthObserver,
+    WithIndexStatus,
 };
 
 /// Single authoritative write coordinator for all vault file, entity, folder, and reconciliation
@@ -37,7 +42,7 @@ use super::types::{
 pub(crate) struct MutationCoordinator<
     'a,
     R: RevisionGuard = OptimisticRevisionGuard,
-    H: IndexHealthObserver = NoopIndexHealthObserver,
+    H: IndexHealthObserver = VaultIndexHealthObserver,
 > {
     events: &'a mut EventBus,
     files: &'a FileStore,
@@ -50,9 +55,9 @@ pub(crate) struct MutationCoordinator<
     vault_epoch: u64,
 }
 
-impl<'a> MutationCoordinator<'a, OptimisticRevisionGuard, NoopIndexHealthObserver> {
-    /// Creates a coordinator backed by the strict [`OptimisticRevisionGuard`] and default Step 02
-    /// index-health observer.
+impl<'a> MutationCoordinator<'a, OptimisticRevisionGuard, VaultIndexHealthObserver> {
+    /// Creates a coordinator backed by the strict [`OptimisticRevisionGuard`] and productive
+    /// [`VaultIndexHealthObserver`] recovery-ledger tracker.
     #[must_use]
     pub(crate) fn new(
         open_vault: &'a mut OpenVault,
@@ -67,7 +72,7 @@ impl<'a> MutationCoordinator<'a, OptimisticRevisionGuard, NoopIndexHealthObserve
             events,
             files,
             index,
-            index_observer: NoopIndexHealthObserver,
+            index_observer: VaultIndexHealthObserver,
             logger,
             origin,
             revision_guard: OptimisticRevisionGuard,
@@ -106,13 +111,14 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
     }
 
     /// Executes one mutation through the fixed five-stage pipeline:
-    /// Prepare/Validate -> Revision Check -> `FileStore` Persist -> `IndexService` Update -> `EventBus` Publish.
+    /// Prepare/Validate -> Revision Check -> `FileStore` Persist (Commit Point) -> `IndexService` Update -> `EventBus` Publish.
     ///
     /// Borrow constraints enforce stage isolation at compile time: Stage 1 receives only shared
-    /// `&IndexService` (cannot mutate index or emit events), Stage 2 receives an explicit
-    /// `revision_check` verified by [`RevisionGuard`], Stage 3 receives only `&FileStore`
-    /// (cannot touch index or events), Stage 4 receives no `EventBus`, and Stage 5 executes only
-    /// when Stages 1 through 4 all succeed.
+    /// `&IndexService`, Stage 2 verifies `revision_check` via [`RevisionGuard`], pre-Stage-3
+    /// brackets affected paths in the durable recovery ledger, Stage 3 receives only `&FileStore`
+    /// (aborting cleanly if it fails), Stage 4 updates `SQLite` without rolling back or masking a
+    /// committed Stage 3 disk write, and Stage 5 publishes regular domain events plus
+    /// [`CoreEvent::IndexHealthChanged`] whenever observable index health transitions.
     pub(super) fn run_five_stage_pipeline<
         Prepared,
         Persisted,
@@ -131,6 +137,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         publish: PublishFn,
     ) -> Result<Output, CoreError>
     where
+        Output: WithIndexStatus,
         PrepareFn: FnOnce(
             &FileStore,
             &IndexService,
@@ -142,7 +149,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             &mut IndexService,
             &CompiledRegistry,
             Persisted,
-        ) -> Result<Output, CoreError>,
+        ) -> Stage4Outcome<Output>,
         PublishFn: FnOnce(&mut EventLogSink<'_>, &Output),
     {
         // Stage 1: Prepare & Validate (read-only; zero disk, index, or event side effects).
@@ -157,40 +164,140 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             &prepared.observed_revision,
         )?;
 
-        // Stage 3: Persist via FileStore (Step 04 commit point).
-        let persisted = persist(self.files, prepared.payload)?;
+        // Crash-safe pre-Stage-3 bracket: durably mark affected paths before disk commit.
+        let pending_token =
+            if kind != MutationKind::ExternalReconciliation && !prepared.dirty_scope.is_empty() {
+                self.index_observer.on_before_disk_commit(
+                    self.index.health_tracker_mut(),
+                    kind,
+                    &prepared.dirty_scope,
+                )
+            } else {
+                PendingCommitToken::default()
+            };
+
+        // Stage 3: Persist via FileStore (authoritative commit point).
+        let persisted = match persist(self.files, prepared.payload) {
+            Ok(persisted) => persisted,
+            Err(stage3_error) => {
+                self.index_observer
+                    .on_disk_commit_aborted(self.index.health_tracker_mut(), pending_token);
+                return Err(stage3_error);
+            }
+        };
         if persisted.committed_to_disk {
             self.index_observer
                 .on_disk_committed(kind, &prepared.target_path);
         }
 
-        // Stage 4: Update SQLite via IndexService (Step 04 index-health boundary).
-        let output = match update_index(self.files, self.index, self.rulesets, persisted.payload) {
-            Ok(output) => {
-                self.index_observer
-                    .on_index_updated(kind, &prepared.target_path);
-                output
-            }
-            Err(index_error) => {
-                self.index_observer.on_index_update_failed(
-                    kind,
-                    &prepared.target_path,
-                    &index_error,
-                );
-                return Err(index_error);
-            }
-        };
+        // Stage 4: Update SQLite via IndexService (never masks a committed Stage 3 disk write).
+        let (mut output, health_change, stage4_error) =
+            match update_index(self.files, self.index, self.rulesets, persisted.payload) {
+                Stage4Outcome::Synced(output) => {
+                    let token = if kind == MutationKind::ExternalReconciliation
+                        && !prepared.dirty_scope.is_empty()
+                        && self.index.health_status() == IndexHealthStatus::Dirty
+                    {
+                        self.index_observer.on_before_disk_commit(
+                            self.index.health_tracker_mut(),
+                            kind,
+                            &prepared.dirty_scope,
+                        )
+                    } else {
+                        pending_token
+                    };
+                    let changed = self.index_observer.on_index_updated(
+                        self.index.health_tracker_mut(),
+                        kind,
+                        &prepared.target_path,
+                        token,
+                    );
+                    (output, changed, None)
+                }
+                Stage4Outcome::CommittedWithIndexError { error, output } => {
+                    let changed = self.index_observer.on_index_update_failed(
+                        self.index.health_tracker_mut(),
+                        kind,
+                        &prepared.target_path,
+                        pending_token,
+                        &error,
+                    );
+                    (output, changed, Some(error))
+                }
+                Stage4Outcome::Failed(error) => {
+                    let token = if pending_token.is_empty() && !prepared.dirty_scope.is_empty() {
+                        self.index_observer.on_before_disk_commit(
+                            self.index.health_tracker_mut(),
+                            kind,
+                            &prepared.dirty_scope,
+                        )
+                    } else {
+                        pending_token
+                    };
+                    let changed = self.index_observer.on_index_update_failed(
+                        self.index.health_tracker_mut(),
+                        kind,
+                        &prepared.target_path,
+                        token,
+                        &error,
+                    );
+                    if let Some(health) = changed {
+                        let mut sink = EventLogSink::new(
+                            self.events,
+                            self.logger,
+                            self.vault_epoch,
+                            self.origin.event_source(),
+                        );
+                        log_stage4_index_failure(&mut sink, &prepared.target_path, &error, &health);
+                        sink.emit(CoreEvent::IndexHealthChanged { health });
+                    }
+                    return Err(error);
+                }
+            };
 
-        // Stage 5: Publish structured logs and domain events via EventBus.
+        output.set_index_status(self.index.health_status());
+
+        // Stage 5: Publish structured logs, domain events, and any index-health transition.
         let mut sink = EventLogSink::new(
             self.events,
             self.logger,
             self.vault_epoch,
             self.origin.event_source(),
         );
+        if let Some(error) = stage4_error.as_ref() {
+            let snapshot = self.index.health_snapshot();
+            log_stage4_index_failure(&mut sink, &prepared.target_path, error, &snapshot);
+        }
         publish(&mut sink, &output);
+        if let Some(health) = health_change {
+            sink.emit(CoreEvent::IndexHealthChanged { health });
+        }
         Ok(output)
     }
+}
+
+/// Logs a sanitized structured error entry when Stage 4 `SQLite` indexing fails after Stage 3 commit.
+fn log_stage4_index_failure(
+    sink: &mut EventLogSink<'_>,
+    target_path: &str,
+    error: &CoreError,
+    health: &IndexHealthSnapshot,
+) {
+    sink.record_log_lazy(
+        LogLevel::Error,
+        &LogSource::CoreSubsystem(LogSubsystem::Index),
+        "index.stage4_update_failed",
+        None,
+        |fields| {
+            fields.insert("target".to_owned(), target_path.to_owned());
+            fields.insert("code".to_owned(), error.code().to_owned());
+            fields.insert("index_status".to_owned(), health.status.as_str().to_owned());
+            fields.insert(
+                "dirty_count".to_owned(),
+                (health.dirty_paths.len() + health.dirty_prefixes.len()).to_string(),
+            );
+        },
+    );
 }
 
 #[cfg(test)]
@@ -213,14 +320,16 @@ mod tests {
         CoreEvent, CoreEventEnvelope, EventBus, EventReplay, ExternalFileReconcileOutcome,
         MutationSource, VaultFileChangeKind,
     };
+    use crate::index_health::{DirtyLedgerScope, IndexHealthSnapshot};
     use crate::logging::LogStore;
     use crate::nom::{CreateEntityRequest, RawNomSaveResult};
     use crate::revision::Revision;
+    use crate::storage::index::{IndexHealthTracker, PendingCommitToken};
     use crate::storage::vault::OpenVault;
 
     use super::super::types::{
         IndexHealthObserver, MutationKind, MutationOrigin, ObservedRevision,
-        OptimisticRevisionGuard, RevisionCheck, RevisionGuard,
+        OptimisticRevisionGuard, RevisionCheck, RevisionGuard, VaultIndexHealthObserver,
     };
     use super::MutationCoordinator;
 
@@ -324,6 +433,23 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
     }
 
     impl IndexHealthObserver for RecordingIndexObserver {
+        fn on_before_disk_commit(
+            &mut self,
+            tracker: &mut IndexHealthTracker,
+            kind: MutationKind,
+            scope: &DirtyLedgerScope,
+        ) -> PendingCommitToken {
+            VaultIndexHealthObserver.on_before_disk_commit(tracker, kind, scope)
+        }
+
+        fn on_disk_commit_aborted(
+            &mut self,
+            tracker: &mut IndexHealthTracker,
+            token: PendingCommitToken,
+        ) {
+            VaultIndexHealthObserver.on_disk_commit_aborted(tracker, token);
+        }
+
         fn on_disk_committed(&mut self, kind: MutationKind, target_path: &str) {
             self.trace
                 .borrow_mut()
@@ -332,20 +458,36 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
 
         fn on_index_update_failed(
             &mut self,
+            tracker: &mut IndexHealthTracker,
             kind: MutationKind,
             target_path: &str,
+            token: PendingCommitToken,
             error: &CoreError,
-        ) {
+        ) -> Option<IndexHealthSnapshot> {
             self.trace.borrow_mut().push(format!(
                 "stage4:index_failed:{kind:?}:{target_path}:{}",
                 error.code()
             ));
+            VaultIndexHealthObserver.on_index_update_failed(
+                tracker,
+                kind,
+                target_path,
+                token,
+                error,
+            )
         }
 
-        fn on_index_updated(&mut self, kind: MutationKind, target_path: &str) {
+        fn on_index_updated(
+            &mut self,
+            tracker: &mut IndexHealthTracker,
+            kind: MutationKind,
+            target_path: &str,
+            token: PendingCommitToken,
+        ) -> Option<IndexHealthSnapshot> {
             self.trace
                 .borrow_mut()
                 .push(format!("stage4:index_updated:{kind:?}:{target_path}"));
+            VaultIndexHealthObserver.on_index_updated(tracker, kind, target_path, token)
         }
     }
 
@@ -353,7 +495,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
     fn five_stage_pipeline_executes_in_strict_order_for_structured_create_and_save() {
         let vault_dir = unique_temp_vault("strict-order");
         let rulesets = CompiledRegistry::empty();
-        let mut open_vault =
+        let (mut open_vault, _) =
             OpenVault::open(vault_dir.to_str().expect("utf8"), &[], &rulesets).expect("open vault");
         let mut events = EventBus::new();
         let mut logger = LogStore::new();
@@ -477,7 +619,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
     fn stage_two_revision_rejection_aborts_before_disk_index_and_events() {
         let vault_dir = unique_temp_vault("stage2-reject");
         let rulesets = CompiledRegistry::empty();
-        let mut open_vault =
+        let (mut open_vault, _) =
             OpenVault::open(vault_dir.to_str().expect("utf8"), &[], &rulesets).expect("open vault");
         let mut events = EventBus::new();
         let mut logger = LogStore::new();
@@ -606,7 +748,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
     fn stage_one_validation_failure_leaves_disk_index_hooks_and_events_untouched() {
         let vault_dir = unique_temp_vault("stage1-fail");
         let rulesets = strict_registry();
-        let mut open_vault =
+        let (mut open_vault, _) =
             OpenVault::open(vault_dir.to_str().expect("utf8"), &[], &rulesets).expect("open vault");
         let mut events = EventBus::new();
         let mut logger = LogStore::new();
@@ -665,7 +807,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
     fn external_reconciliation_skips_disk_commit_and_updates_index_and_events() {
         let vault_dir = unique_temp_vault("external-reconcile");
         let rulesets = CompiledRegistry::empty();
-        let mut open_vault =
+        let (mut open_vault, _) =
             OpenVault::open(vault_dir.to_str().expect("utf8"), &[], &rulesets).expect("open vault");
         let mut events = EventBus::new();
         let mut logger = LogStore::new();
@@ -736,7 +878,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
     fn raw_nom_and_raw_text_modes_enforce_distinct_rules_through_coordinator() {
         let vault_dir = unique_temp_vault("raw-modes");
         let rulesets = strict_registry();
-        let mut open_vault =
+        let (mut open_vault, _) =
             OpenVault::open(vault_dir.to_str().expect("utf8"), &[], &rulesets).expect("open vault");
         let mut events = EventBus::new();
         let mut logger = LogStore::new();
@@ -945,7 +1087,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
     fn stage_three_pre_commit_toctou_verification_rejects_external_race_and_cleans_temp_file() {
         let vault_dir = unique_temp_vault("stage3-toctou");
         let rulesets = CompiledRegistry::empty();
-        let mut open_vault =
+        let (mut open_vault, _) =
             OpenVault::open(vault_dir.to_str().expect("utf8"), &[], &rulesets).expect("open vault");
         let mut events = EventBus::new();
         let mut logger = LogStore::new();

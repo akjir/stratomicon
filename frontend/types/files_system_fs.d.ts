@@ -24,6 +24,7 @@ interface VaultFileEntry {
 interface DeletedFolder {
     deletedEntityCount: number;
     folders: string[];
+    indexStatus?: IndexHealthStatus;
     relativePath: string;
 }
 
@@ -247,6 +248,7 @@ interface MovedVaultFile {
     entity: EntityDetail | null;
     entityId: string | null;
     fileName: string;
+    indexStatus?: IndexHealthStatus;
     isNom: boolean;
     newRelativePath: string;
     oldRelativePath: string;
@@ -346,6 +348,7 @@ interface RawTextFileDetail {
 /** Outcome DTO returned after renaming a folder inside the open vault. */
 interface RenamedFolder {
     folders: string[];
+    indexStatus?: IndexHealthStatus;
     movedEntityCount: number;
     newRelativePath: string;
     oldRelativePath: string;

@@ -23,6 +23,7 @@ use crate::error::CoreError;
 use crate::events::CoreEvent;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::runtime::{EXTERNAL_PLUGINS_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY};
+use crate::storage::index::sanitize_index_error;
 use crate::storage::vault::OpenVault;
 
 use super::config::ConfigService;
@@ -626,6 +627,7 @@ impl PluginService {
         if let Err(error) =
             index.rebuild_from_vault_directory(files.root_directory(), self.rulesets.as_ref())
         {
+            let transition = index.mark_degraded(sanitize_index_error(&error));
             sink.record_log_lazy(
                 LogLevel::Error,
                 &LogSource::CoreSubsystem(LogSubsystem::Index),
@@ -635,6 +637,9 @@ impl PluginService {
                     fields.insert("error_code".to_owned(), error.code().to_owned());
                 },
             );
+            if let Some(health) = transition {
+                sink.emit(CoreEvent::IndexHealthChanged { health });
+            }
         }
     }
 }

@@ -15,6 +15,8 @@ import {
 
 const BACKSLASH_PATTERN = /\\/g;
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const VALID_INDEX_HEALTH_STATUSES = new Set(["current", "degraded", "dirty", "rebuilding"]);
+const VALID_INDEX_REPAIR_ACTIONS = new Set(["full_rebuild", "none", "single_file_repair"]);
 
 /**
  * Derives an entity display title from its relative `.nom` path filename stem.
@@ -84,15 +86,17 @@ export function normalizeEntityDetail(payload, transportKind) {
             ? record.title
             : extractTitleFromRelativePath(/** @type {string} */ (record.relativePath));
 
+    const stats = normalizeIndexStats(record.stats, transportKind);
     return {
         backlinks: /** @type {Array<BacklinkEntry>} */ (record.backlinks),
         file: normalizeNomFile(record.file, transportKind),
+        indexStatus: normalizeIndexStatus(record.indexStatus ?? stats.indexStatus, transportKind),
         outgoingLinks: /** @type {Array<OutgoingLinkEntry>} */ (record.outgoingLinks),
         rawNom: /** @type {string} */ (record.rawNom),
         relativePath: /** @type {string} */ (record.relativePath),
         revision: /** @type {string} */ (record.revision),
         rulesetErrors: normalizeCompileErrorList(record.rulesetErrors ?? [], transportKind),
-        stats: normalizeIndexStats(record.stats, transportKind),
+        stats,
         title,
         validation: normalizeValidationReport(record.validation, transportKind),
     };
@@ -111,6 +115,88 @@ export function normalizeEntityList(payload, transportKind) {
         summaries.push(normalizeEntitySummary(entry, transportKind));
     }
     return summaries;
+}
+
+/**
+ * Validates an observable SQLite index consistency snapshot returned by `getIndexHealth`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {IndexHealthSnapshot}
+ */
+export function normalizeIndexHealthSnapshot(payload, transportKind) {
+    const message = "Backend returned an invalid index health snapshot.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        Array.isArray(record.dirtyPaths) &&
+        record.dirtyPaths.every((entry) => typeof entry === "string") &&
+        Array.isArray(record.dirtyPrefixes) &&
+        record.dirtyPrefixes.every((entry) => typeof entry === "string") &&
+        typeof record.fullRebuildRequired === "boolean" &&
+        (record.lastError === null ||
+            record.lastError === undefined ||
+            typeof record.lastError === "string") &&
+        typeof record.recoveryRequired === "boolean" &&
+        Number.isFinite(record.revision) &&
+        /** @type {number} */ (record.revision) >= 0 &&
+        typeof record.status === "string" &&
+        VALID_INDEX_HEALTH_STATUSES.has(record.status);
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        dirtyPaths: /** @type {Array<string>} */ (record.dirtyPaths),
+        dirtyPrefixes: /** @type {Array<string>} */ (record.dirtyPrefixes),
+        fullRebuildRequired: /** @type {boolean} */ (record.fullRebuildRequired),
+        lastError: /** @type {string | null} */ (record.lastError ?? null),
+        recoveryRequired: /** @type {boolean} */ (record.recoveryRequired),
+        revision: /** @type {number} */ (record.revision),
+        status: /** @type {IndexHealthStatus} */ (record.status),
+    };
+}
+
+/**
+ * Validates a SQLite index repair report returned by `repairIndex`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {IndexRepairReport}
+ */
+export function normalizeIndexRepairReport(payload, transportKind) {
+    const message = "Backend returned an invalid index repair report.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.action === "string" &&
+        VALID_INDEX_REPAIR_ACTIONS.has(record.action) &&
+        Array.isArray(record.repairedPaths) &&
+        record.repairedPaths.every((entry) => typeof entry === "string");
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        action: /** @type {IndexRepairAction} */ (record.action),
+        health: normalizeIndexHealthSnapshot(record.health, transportKind),
+        repairedPaths: /** @type {Array<string>} */ (record.repairedPaths),
+        stats: normalizeIndexStats(record.stats, transportKind),
+    };
+}
+
+/**
+ * Normalizes an optional SQLite index health status token, defaulting omitted fields to `"current"`.
+ * @param {unknown} value Candidate status token.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {IndexHealthStatus}
+ */
+export function normalizeIndexStatus(value, transportKind) {
+    if (value === undefined || value === null) {
+        return "current";
+    }
+    if (typeof value === "string" && VALID_INDEX_HEALTH_STATUSES.has(value)) {
+        return /** @type {IndexHealthStatus} */ (value);
+    }
+    throw new TransportError(
+        "invalid_response",
+        "Backend returned an unrecognized index health status.",
+        transportKind
+    );
 }
 
 /**
@@ -139,6 +225,7 @@ export function normalizeIndexStats(payload, transportKind) {
             record.entityCountsByDirective,
             transportKind
         ),
+        indexStatus: normalizeIndexStatus(record.indexStatus, transportKind),
         linkCount: /** @type {number} */ (record.linkCount),
     };
 }

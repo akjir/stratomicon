@@ -8,8 +8,8 @@ use tauri::State;
 use crate::commands;
 use crate::dto::{
     ActiveSchemaDto, CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto,
-    EntitySummaryDto, IndexStatsDto, NomFileDto, RawNomSaveResultDto, RawNomValidationDto,
-    RenamedFolderDto,
+    EntitySummaryDto, IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto, NomFileDto,
+    RawNomSaveResultDto, RawNomValidationDto, RenamedFolderDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -104,6 +104,20 @@ pub(crate) async fn get_entity(
         "vault",
         "Handled get_entity IPC request.",
         move |app_state| app_state.core().get_entity(&entity_id),
+    )
+    .await
+}
+
+/// Handles the `get_index_health` IPC command.
+#[tauri::command]
+pub(crate) async fn get_index_health(
+    state: State<'_, AppState>,
+) -> Result<IndexHealthSnapshotDto, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "index",
+        "Handled get_index_health IPC request.",
+        |app_state| app_state.core().get_index_health(),
     )
     .await
 }
@@ -269,6 +283,22 @@ pub(crate) async fn rename_folder(
                 .core()
                 .rename_folder(&old_relative_path, &new_name)
         },
+    )
+    .await
+}
+
+/// Handles the `repair_index` IPC command.
+#[tauri::command]
+pub(crate) async fn repair_index(
+    force_rebuild: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<IndexRepairReportDto, IpcError> {
+    let force = force_rebuild.unwrap_or(false);
+    commands::run_blocking_ipc(
+        state.inner(),
+        "index",
+        "Handled repair_index IPC request.",
+        move |app_state| app_state.core().repair_index(force),
     )
     .await
 }

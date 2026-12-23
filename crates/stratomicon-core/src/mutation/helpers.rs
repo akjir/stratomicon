@@ -11,9 +11,10 @@ use stratomicon_ruleset::{
 };
 
 use crate::error::CoreError;
+use crate::index_health::IndexHealthStatus;
 use crate::nom::{
     build_nom_base_diagnostic, build_nom_diagnostic, find_entity_id_span,
-    format_blocking_validation_detail, EntityDetail, NomDiagnostic,
+    format_blocking_validation_detail, EntityDetail, IndexStats, NomDiagnostic,
 };
 use crate::revision::Revision;
 use crate::runtime::RelativeNomPath;
@@ -50,11 +51,13 @@ pub(crate) fn assemble_entity_detail_with_validation(
     let backlinks = index.get_backlinks(&file.entity.id)?;
     let outgoing_links = index.get_outgoing_links(&file.entity.id)?;
     let stats = index.get_stats()?;
+    let index_status = stats.index_status;
     let ruleset_errors = collect_ruleset_authoring_errors(&file);
     let revision = Revision::from_bytes(raw_nom.as_bytes()).into_string();
     Ok(EntityDetail {
         backlinks,
         file,
+        index_status,
         outgoing_links,
         raw_nom,
         relative_path: relative_path.as_str().to_owned(),
@@ -64,6 +67,36 @@ pub(crate) fn assemble_entity_detail_with_validation(
         title: relative_path.title().to_owned(),
         validation,
     })
+}
+
+/// Builds an [`EntityDetail`] strictly from committed `.nom` source and Layer 2 validation when
+/// `SQLite` is dirty or degraded and link/stats queries cannot execute.
+#[must_use]
+pub(crate) fn assemble_entity_detail_degraded(
+    relative_path: &RelativeNomPath,
+    raw_nom: String,
+    file: FileNode,
+    validation: ValidationReport,
+    index_status: IndexHealthStatus,
+) -> EntityDetail {
+    let ruleset_errors = collect_ruleset_authoring_errors(&file);
+    let revision = Revision::from_bytes(raw_nom.as_bytes()).into_string();
+    EntityDetail {
+        backlinks: Vec::new(),
+        file,
+        index_status,
+        outgoing_links: Vec::new(),
+        raw_nom,
+        relative_path: relative_path.as_str().to_owned(),
+        revision,
+        ruleset_errors,
+        stats: IndexStats {
+            index_status,
+            ..IndexStats::default()
+        },
+        title: relative_path.title().to_owned(),
+        validation,
+    }
 }
 
 /// Collects isolated `STRAT-RULESET 0.5.0` authoring errors when `file.entity.directive == "ruleset"`.
@@ -110,15 +143,19 @@ pub(crate) fn validate_layer1_for_path(
         Err(nom_error) => return Ok(Err(build_nom_base_diagnostic(raw_source, &nom_error))),
     };
 
-    if let Some(existing_path) = index.find_relative_path(&file.entity.id)? {
-        let same_file = relative_path.is_some_and(|current| current == &existing_path);
-        if !same_file {
-            let id_span =
-                find_entity_id_span(raw_source, file.entity.location().line, &file.entity.id);
-            let diagnostic =
-                build_nom_diagnostic(raw_source, &CoreError::DuplicateEntityId, id_span);
-            return Ok(Err(diagnostic));
+    match index.find_relative_path(&file.entity.id) {
+        Ok(Some(existing_path)) => {
+            let same_file = relative_path.is_some_and(|current| current == &existing_path);
+            if !same_file {
+                let id_span =
+                    find_entity_id_span(raw_source, file.entity.location().line, &file.entity.id);
+                let diagnostic =
+                    build_nom_diagnostic(raw_source, &CoreError::DuplicateEntityId, id_span);
+                return Ok(Err(diagnostic));
+            }
         }
+        Ok(None) | Err(CoreError::IndexDegraded) => {}
+        Err(error) => return Err(error),
     }
     Ok(Ok(file))
 }

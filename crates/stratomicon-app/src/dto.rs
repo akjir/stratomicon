@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 pub use stratomicon_protocol::{
     ActiveSchemaDto, ConfigScopeDto, ConfigSnapshotDto, CoreEventEnvelopeDto,
     CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto, EntitySummaryDto,
-    FileHandlerPreferenceDto, IndexStatsDto, LogRecordResponseDto, LogSnapshotDto,
-    MemoryTrimReportDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto,
-    RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto,
-    RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultFileEntryDto,
-    VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
+    FileHandlerPreferenceDto, IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto,
+    LogRecordResponseDto, LogSnapshotDto, MemoryTrimReportDto, MovedVaultFileDto, NomFileDto,
+    OpenedVaultFileDto, PluginDescriptorDto, RawNomSaveResultDto, RawNomValidationDto,
+    RawTextFileDetailDto, RenamedFolderDto, RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto,
+    VaultFileEntryDto, VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
     WorkspaceStateBatchUpdateDto, WorkspaceStateEntryDto, WorkspaceStateMutationDto,
     WorkspaceStateSnapshotDto,
 };

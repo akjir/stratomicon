@@ -158,6 +158,7 @@ interface CoreEvent {
     entityDirective?: string;
     entityId?: string;
     errorCount?: number;
+    health?: IndexHealthSnapshot;
     keys?: string[];
     newRelativePath?: string;
     oldRelativePath?: string;

@@ -7,7 +7,7 @@ use serde::Serialize;
 use stratomicon_core::{ConfigScope, CoreEvent, CoreEventEnvelope};
 
 use crate::config::ConfigScopeDto;
-use crate::entities::IndexStatsDto;
+use crate::entities::{IndexHealthSnapshotDto, IndexStatsDto};
 
 /// Forwards identically structured [`CoreEvent`] variants into [`CoreEventDto`].
 macro_rules! forward_core_event {
@@ -94,6 +94,12 @@ pub enum CoreEventDto {
         new_relative_path: String,
         /// Normalized relative folder path before renaming.
         old_relative_path: String,
+    },
+    /// The disposable `SQLite` index consistency status or pending recovery set changed.
+    #[serde(rename_all = "camelCase")]
+    IndexHealthChanged {
+        /// Observable consistency snapshot of the active vault's `SQLite` index.
+        health: IndexHealthSnapshotDto,
     },
     /// The disposable `SQLite` index was rebuilt from canonical `.nom` files.
     #[serde(rename_all = "camelCase")]
@@ -198,6 +204,9 @@ impl From<CoreEvent> for CoreEventDto {
             },
             {
                 CoreEvent::ConfigChanged { keys, scope } => config_changed(keys, scope),
+                CoreEvent::IndexHealthChanged { health } => Self::IndexHealthChanged {
+                    health: IndexHealthSnapshotDto::from(health),
+                },
                 CoreEvent::IndexRebuilt { stats } => Self::IndexRebuilt {
                     stats: IndexStatsDto::from(stats),
                 },

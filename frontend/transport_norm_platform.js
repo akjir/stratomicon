@@ -12,6 +12,7 @@ import {
     requirePlainObject,
     requireRecord,
 } from "./transport_errors.js";
+import { normalizeIndexHealthSnapshot } from "./transport_norm_nom.js";
 
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -302,12 +303,18 @@ export function normalizeRuntimeStatus(payload, transportKind) {
               ? "open"
               : "closed";
 
+    const resolvedIndexHealth =
+        record.indexHealth === undefined || record.indexHealth === null
+            ? null
+            : normalizeIndexHealthSnapshot(record.indexHealth, transportKind);
+
     return {
         applicationName: /** @type {string} */ (record.applicationName),
         coreVersion: /** @type {string} */ (record.coreVersion),
         eventSeq: Number.isFinite(record.eventSeq) ? /** @type {number} */ (record.eventSeq) : 0,
         externalPluginsPath: resolvedExternalPluginsPath,
         health: /** @type {string} */ (record.health),
+        indexHealth: resolvedIndexHealth,
         mode: /** @type {string} */ (record.mode),
         vaultEpoch: Number.isFinite(record.vaultEpoch)
             ? /** @type {number} */ (record.vaultEpoch)

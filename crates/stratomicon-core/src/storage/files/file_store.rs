@@ -612,24 +612,6 @@ impl FileStore {
         )
     }
 
-    /// Best-effort reverses a directory rename on disk when the subsequent index update fails.
-    pub(crate) fn rollback_folder_rename_on_disk(&self, resolved: &ResolvedFolderRename) {
-        if self
-            .ensure_within_vault_root(&resolved.source_absolute)
-            .is_err()
-            || self
-                .ensure_within_vault_root(&resolved.target_absolute)
-                .is_err()
-        {
-            return;
-        }
-        let _ = rename_directory_on_disk(
-            &resolved.target_absolute,
-            &resolved.source_absolute,
-            resolved.is_case_only_same_dir,
-        );
-    }
-
     /// Atomically writes copied binary bytes to a new `target_absolute` enforcing `MustNotExist`.
     ///
     /// # Errors

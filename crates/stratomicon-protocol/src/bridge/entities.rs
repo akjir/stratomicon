@@ -7,8 +7,9 @@ use stratomicon_core::{CoreApi, EntityFilter};
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::entities::{
-    CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntitySummaryDto, IndexStatsDto,
-    RawNomSaveResultDto, RawNomValidationDto,
+    CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntitySummaryDto,
+    IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto, RawNomSaveResultDto,
+    RawNomValidationDto,
 };
 use crate::files::{DeletedFolderDto, RenamedFolderDto};
 use crate::nom_ast::NomFileDto;
@@ -84,6 +85,16 @@ impl CoreBridge {
     pub fn get_entity(&self, entity_id: &str) -> Result<EntityDetailDto, CoreBridgeError> {
         self.read_core(|core| core.get_entity(entity_id))
             .map(EntityDetailDto::from)
+    }
+
+    /// Returns the active vault's observable `SQLite` index consistency status and pending recovery report.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open or locking fails.
+    pub fn get_index_health(&self) -> Result<IndexHealthSnapshotDto, CoreBridgeError> {
+        self.read_core(CoreApi::get_index_health)
+            .map(IndexHealthSnapshotDto::from)
     }
 
     /// Lists or searches indexed `.nom` entities matching `filter_dto`.
@@ -192,10 +203,34 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open, the vault switches mid-flight, or rebuilding fails.
     pub fn rebuild_index(&self) -> Result<IndexStatsDto, CoreBridgeError> {
-        let prepared = self.read_core(CoreApi::prepare_index_rebuild)?;
-        let built = prepared.build_staging()?;
+        let prepared = self.mutate_core(CoreApi::begin_index_rebuild)?;
+        let vault_epoch = prepared.vault_epoch();
+        let built = match prepared.build_staging() {
+            Ok(built) => built,
+            Err(error) => {
+                let _ = self.mutate_core(|api| {
+                    api.fail_index_rebuild(vault_epoch, &error);
+                    Ok(())
+                });
+                return Err(CoreBridgeError::Core(error));
+            }
+        };
         self.mutate_core(|api| api.commit_index_rebuild(built))
             .map(IndexStatsDto::from)
+    }
+
+    /// Repairs pending dirty `SQLite` index paths (single-file/prefix repair) or escalates to a full
+    /// atomic staging rebuild (`force_rebuild = true` always performs a full rebuild).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open or repair and fallback rebuild both fail.
+    pub fn repair_index(
+        &self,
+        force_rebuild: bool,
+    ) -> Result<IndexRepairReportDto, CoreBridgeError> {
+        self.mutate_core(|api| api.repair_index(force_rebuild))
+            .map(IndexRepairReportDto::from)
     }
 
     /// Renames a folder in place inside the active vault while updating nested `.nom` index paths.

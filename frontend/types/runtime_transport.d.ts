@@ -59,12 +59,38 @@ declare var STRATOMICON_API_URL: string | undefined;
 declare var __TAURI__: TauriGlobal | undefined;
 declare var __TAURI_INTERNALS__: Record<string, unknown> | undefined;
 
+/** Observable SQLite index consistency state token. */
+type IndexHealthStatus = "current" | "degraded" | "dirty" | "rebuilding";
+
+/** Detailed observable SQLite index consistency report DTO. */
+interface IndexHealthSnapshot {
+    dirtyPaths: string[];
+    dirtyPrefixes: string[];
+    fullRebuildRequired: boolean;
+    lastError: string | null;
+    recoveryRequired: boolean;
+    revision: number;
+    status: IndexHealthStatus;
+}
+
+/** Recovery action token returned by `repairIndex`. */
+type IndexRepairAction = "full_rebuild" | "none" | "single_file_repair";
+
+/** Structured SQLite index repair report DTO returned by `repairIndex`. */
+interface IndexRepairReport {
+    action: IndexRepairAction;
+    health: IndexHealthSnapshot;
+    repairedPaths: string[];
+    stats: IndexStats;
+}
+
 /** Aggregate rule-blind SQLite index statistics DTO. */
 interface IndexStats {
     blockCount: number;
     brokenLinkCount: number;
     entityCount: number;
     entityCountsByDirective: Record<string, number>;
+    indexStatus?: IndexHealthStatus;
     linkCount: number;
 }
 
@@ -80,6 +106,7 @@ interface RuntimeStatus {
     eventSeq: number;
     externalPluginsPath: string | null;
     health: string;
+    indexHealth?: IndexHealthSnapshot | null;
     mode: string;
     vaultEpoch: number;
     vaultPath: string | null;
@@ -137,6 +164,7 @@ interface VaultSnapshot {
     entities: EntitySummary[];
     files: VaultFileEntry[];
     folders: string[];
+    indexHealth?: IndexHealthSnapshot | null;
     stats: IndexStats;
     vaultPath: string;
 }
@@ -190,6 +218,7 @@ interface StratomiconTransport {
     getActiveSchema: () => Promise<ActiveSchema>;
     getConfig: () => Promise<ConfigSnapshot>;
     getEntity: (entityId: string) => Promise<EntityDetail>;
+    getIndexHealth?: () => Promise<IndexHealthSnapshot>;
     getLogs: () => Promise<LogSnapshot>;
     getPlatformCapabilities: () => Promise<PlatformCapabilities>;
     getRuntimeStatus: () => Promise<RuntimeStatus>;
@@ -395,6 +424,7 @@ interface StratomiconTransport {
     removeVaultFromList: (vaultId: string) => Promise<VaultRegistrySnapshot>;
     renameFolder: (oldRelativePath: string, newName: string) => Promise<RenamedFolder>;
     renameVault: (vaultId: string, newName: string) => Promise<VaultMutationResult>;
+    repairIndex?: (forceRebuild?: boolean) => Promise<IndexRepairReport>;
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
     resolveVaultFileUrl: (relativePath: string) => string | null;
     revealFileInExplorer: (relativePath: string) => Promise<null>;

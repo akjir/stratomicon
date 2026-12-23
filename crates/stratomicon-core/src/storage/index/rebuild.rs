@@ -98,7 +98,7 @@ impl PreparedIndexRebuild {
     /// removing any temporary staging files before returning.
     pub fn build_staging(self) -> Result<BuiltIndexRebuild, CoreError> {
         cleanup_sqlite_files(&self.staging_path);
-        let mut staging_index = VaultIndex::open(self.staging_path.clone())?;
+        let mut staging_index = VaultIndex::open(&self.staging_path)?;
         let stats = match staging_index
             .rebuild_from_vault_directory(&self.root_directory, self.rulesets.as_ref())
         {

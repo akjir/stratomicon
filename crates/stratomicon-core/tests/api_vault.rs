@@ -142,6 +142,7 @@ fn core_api_rejects_vault_operations_until_vault_is_open() {
             event_seq: 0,
             external_plugins_path: None,
             health: RuntimeHealth::Ready,
+            index_health: None,
             mode: RuntimeMode::LocalVault,
             vault_epoch: 0,
             vault_path: None,

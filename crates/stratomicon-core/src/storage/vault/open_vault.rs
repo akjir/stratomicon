@@ -8,9 +8,10 @@ use stratomicon_plugin::ActiveCoreVaultSeed;
 use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
+use crate::index_health::IndexHealthSnapshot;
 use crate::nom::{EntitySummary, IndexStats};
 use crate::storage::files::{FileStore, VaultFileEntry};
-use crate::storage::index::IndexService;
+use crate::storage::index::{IndexService, StartupRecoveryOutcome};
 
 /// High-level vault snapshot returned after opening or switching a vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -21,6 +22,8 @@ pub struct VaultSnapshot {
     pub files: Vec<VaultFileEntry>,
     /// Sorted normalized relative paths of all non-hidden folders in the vault.
     pub folders: Vec<String>,
+    /// Current `SQLite` index consistency status and pending recovery report.
+    pub index_health: IndexHealthSnapshot,
     /// Aggregate `SQLite` index statistics.
     pub stats: IndexStats,
     /// Normalized local vault directory path.
@@ -38,19 +41,20 @@ pub(crate) struct OpenVault {
 
 impl OpenVault {
     /// Opens the vault root via [`FileStore`], seeds optional starter `.nom` files when empty,
-    /// and synchronizes the disposable `SQLite` cache via [`IndexService`].
+    /// and initializes the disposable `SQLite` cache with automatic crash recovery.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when path validation, directory setup, seeding, or indexing fails.
+    /// Returns [`CoreError`] when path validation, directory setup, or seeding fails. `SQLite`
+    /// index failures are recovered automatically or reported through [`StartupRecoveryOutcome`].
     pub(crate) fn open(
         raw_vault_path: &str,
         core_seeds: &[ActiveCoreVaultSeed],
         registry: &CompiledRegistry,
-    ) -> Result<Self, CoreError> {
+    ) -> Result<(Self, StartupRecoveryOutcome), CoreError> {
         let files = FileStore::open(raw_vault_path, core_seeds)?;
-        let index = IndexService::open_and_sync(files.root_directory(), registry)?;
-        Ok(Self { files, index })
+        let (index, recovery) = IndexService::open_with_recovery(files.root_directory(), registry);
+        Ok((Self { files, index }, recovery))
     }
 
     /// Borrows the encapsulated [`FileStore`] for physical vault operations.

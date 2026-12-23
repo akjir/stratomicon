@@ -2511,6 +2511,7 @@ test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaul
         entity: null,
         entityId: null,
         fileName: "renamed.pdf",
+        indexStatus: "current",
         isNom: false,
         newRelativePath: "archive/renamed.pdf",
         oldRelativePath: "notes/report.pdf",
@@ -2647,6 +2648,7 @@ test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaul
 test("transport adapters maintain exact parity for renameFolder, pluginRenameFolder, error codes, and payload guards", async () => {
     const renamedPayload = {
         folders: ["initiatives", "initiatives/q4", "templates"],
+        indexStatus: "current",
         movedEntityCount: 2,
         newRelativePath: "initiatives",
         oldRelativePath: "projects",
@@ -3788,4 +3790,106 @@ test("transport parity: Tauri IPC and HTTP adapters forward expectedRevision and
     assert.equal(httpRecorded[0].body.expectedRevision, rev1);
     assert.equal(tauriRecorded[1].args.expectedRevision, rev1);
     assert.equal(httpRecorded[1].body.expectedRevision, rev1);
+});
+
+test("transport adapters maintain exact parity for getIndexHealth, repairIndex, and index_health_changed events", async () => {
+    const dirtyHealth = {
+        dirtyPaths: ["notes/Alpha.nom"],
+        dirtyPrefixes: [],
+        fullRebuildRequired: false,
+        lastError: "SQLite index write failed: constraint failed",
+        recoveryRequired: true,
+        revision: 3,
+        status: "dirty",
+    };
+    const repairedReport = {
+        action: "single_file_repair",
+        health: {
+            dirtyPaths: [],
+            dirtyPrefixes: [],
+            fullRebuildRequired: false,
+            lastError: null,
+            recoveryRequired: false,
+            revision: 4,
+            status: "current",
+        },
+        repairedPaths: ["notes/Alpha.nom"],
+        stats: {
+            blockCount: 2,
+            brokenLinkCount: 0,
+            entityCount: 1,
+            entityCountsByDirective: Object.assign(Object.create(null), { document: 1 }),
+            indexStatus: "current",
+            linkCount: 0,
+        },
+    };
+    const healthEnvelope = {
+        event: {
+            health: dirtyHealth,
+            type: "index_health_changed",
+        },
+        seq: 19,
+        source: "core",
+        vaultEpoch: 2,
+    };
+
+    let tauriEventHandler = null;
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                if (command === "get_index_health") {
+                    assert.equal(args, undefined);
+                    return dirtyHealth;
+                }
+                if (command === "repair_index") {
+                    assert.deepEqual(args, { forceRebuild: false });
+                    return repairedReport;
+                }
+                if (command === "replay_core_events") {
+                    return { events: [healthEnvelope], gapDetected: false, latestSeq: 19, vaultEpoch: 2 };
+                }
+                throw new Error(`Unexpected Tauri command: ${command}`);
+            },
+        },
+        event: {
+            async listen(name, handler) {
+                assert.equal(name, "stratomicon://core-event");
+                tauriEventHandler = handler;
+                return () => {};
+            },
+        },
+    });
+
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url, init = {}) {
+            const routePath = new URL(url).pathname;
+            const parsedBody = init.body ? JSON.parse(init.body) : null;
+            if (routePath === "/api/index/health" && (!init.method || init.method === "GET")) {
+                return { ok: true, async json() { return dirtyHealth; } };
+            }
+            if (routePath === "/api/index/repair" && init.method === "POST") {
+                assert.deepEqual(parsedBody, { forceRebuild: false });
+                return { ok: true, async json() { return repairedReport; } };
+            }
+            throw new Error(`Unexpected HTTP call: ${init.method} ${routePath}`);
+        },
+    });
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        const health = await adapter.getIndexHealth();
+        assert.deepEqual(health, dirtyHealth);
+
+        const report = await adapter.repairIndex(false);
+        assert.deepEqual(report, repairedReport);
+    }
+
+    const received = [];
+    const unlisten = await tauriAdapter.subscribeEvents((envelope) => {
+        received.push(envelope);
+    });
+    assert.equal(typeof tauriEventHandler, "function");
+    tauriEventHandler({ payload: healthEnvelope });
+    assert.deepEqual(received, [healthEnvelope]);
+    unlisten();
 });

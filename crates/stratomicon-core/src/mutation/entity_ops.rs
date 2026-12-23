@@ -12,12 +12,13 @@ use stratomicon_library::nom_base::{
     NOM_BASE_VERSION,
 };
 use stratomicon_library::{is_valid_directive_name, NomUtcTimestamp};
-use stratomicon_ruleset::ValidationReport;
+use stratomicon_ruleset::{validate, ValidationReport};
 
 use crate::config::NomFormatOptions;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, VaultFileChangeKind};
 use crate::fs_util::FileStatSignature;
+use crate::index_health::{DirtyLedgerScope, IndexHealthStatus};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::nom::{
     format_nom_base_source, reconcile_local_save, CreateEntityRequest, EntityDetail, IndexStats,
@@ -26,15 +27,16 @@ use crate::nom::{
 use crate::revision::Revision;
 use crate::runtime::RelativeNomPath;
 use crate::storage::files::FileStore;
+use crate::storage::index::IndexService;
 
 use super::coordinator::MutationCoordinator;
 use super::helpers::{
-    assemble_entity_detail, assemble_entity_detail_with_validation,
+    assemble_entity_detail, assemble_entity_detail_degraded, collect_ruleset_authoring_errors,
     enforce_structured_ruleset_validation, validate_layer1_for_path,
 };
 use super::types::{
     IndexHealthObserver, MutationKind, ObservedRevision, PersistedStage, PreparedStage,
-    RevisionCheck, RevisionGuard,
+    RevisionCheck, RevisionGuard, Stage4Outcome, WithIndexStatus,
 };
 
 /// Validated Stage 1 payload for [`MutationCoordinator::create_entity`].
@@ -175,6 +177,12 @@ struct MovedEntityOutput {
     old_relative_path: String,
 }
 
+impl WithIndexStatus for MovedEntityOutput {
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        self.detail.set_index_status(status);
+    }
+}
+
 /// Validated Stage 1 payload for [`MutationCoordinator::delete_entity`].
 struct PreparedDeleteEntity {
     absolute_path: Option<PathBuf>,
@@ -185,6 +193,12 @@ struct PreparedDeleteEntity {
 struct DeletedEntityOutput {
     relative_path: String,
     stats: IndexStats,
+}
+
+impl WithIndexStatus for DeletedEntityOutput {
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        self.stats.index_status = status;
+    }
 }
 
 impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
@@ -236,7 +250,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 let validation = enforce_structured_ruleset_validation(&reconciled, rulesets)?;
                 let target_path = relative_path.as_str().to_owned();
                 Ok(PreparedStage::new(
-                    target_path,
+                    target_path.clone(),
                     observed,
                     PreparedCreateEntity {
                         output_source,
@@ -244,7 +258,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         relative_path,
                         validation,
                     },
-                ))
+                )
+                .with_dirty_scope(DirtyLedgerScope::SinglePath(target_path)))
             },
             |files, prepared| {
                 let absolute_path =
@@ -260,18 +275,19 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }))
             },
             |_files, index, rulesets, persisted| {
-                index.upsert_entity(
+                let write_result = index.upsert_entity(
                     &persisted.relative_path,
                     &persisted.reconciled,
                     rulesets,
                     persisted.stat,
-                )?;
-                assemble_entity_detail_with_validation(
+                );
+                finish_committed_entity_detail(
                     index,
                     &persisted.relative_path,
                     persisted.output_source,
                     persisted.reconciled,
                     persisted.validation,
+                    write_result,
                 )
             },
             |sink, detail| {
@@ -332,13 +348,14 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     };
                 let target_path = relative_path.as_str().to_owned();
                 Ok(PreparedStage::new(
-                    target_path,
+                    target_path.clone(),
                     observed_revision,
                     PreparedDeleteEntity {
                         absolute_path,
                         relative_path,
                     },
-                ))
+                )
+                .with_dirty_scope(DirtyLedgerScope::SinglePath(target_path)))
             },
             |files, prepared| {
                 let committed = if let Some(path) = prepared.absolute_path {
@@ -358,12 +375,23 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             },
             |_files, index, _rulesets, relative_path| {
-                index.delete_entity(&entity_id_owned)?;
-                let stats = index.get_stats()?;
-                Ok(DeletedEntityOutput {
-                    relative_path: relative_path.as_str().to_owned(),
-                    stats,
-                })
+                let relative_path_str = relative_path.as_str().to_owned();
+                match index
+                    .delete_entity(&entity_id_owned)
+                    .and_then(|()| index.get_stats())
+                {
+                    Ok(stats) => Stage4Outcome::Synced(DeletedEntityOutput {
+                        relative_path: relative_path_str,
+                        stats,
+                    }),
+                    Err(error) => Stage4Outcome::CommittedWithIndexError {
+                        error,
+                        output: DeletedEntityOutput {
+                            relative_path: relative_path_str,
+                            stats: IndexStats::default(),
+                        },
+                    },
+                }
             },
             |sink, output| {
                 sink.record_log_lazy(
@@ -441,6 +469,10 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 )?;
                 let source_absolute = files.absolute_path_for_nom(&current_relative);
                 let target_path = current_relative.as_str().to_owned();
+                let dirty_scope = DirtyLedgerScope::PairPaths(
+                    current_relative.as_str().to_owned(),
+                    target_relative.as_str().to_owned(),
+                );
                 Ok(PreparedStage::new(
                     target_path,
                     observed,
@@ -452,7 +484,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         source_absolute,
                         target_relative,
                     },
-                ))
+                )
+                .with_dirty_scope(dirty_scope))
             },
             |files, prepared| match prepared {
                 PreparedMoveEntity::MissingOnDisk => Err(CoreError::FileNotFound),
@@ -500,12 +533,14 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     raw_nom,
                 } => {
                     let old_relative_path = current_relative.as_str().to_owned();
-                    let detail =
-                        assemble_entity_detail(index, &current_relative, raw_nom, file, rulesets)?;
-                    Ok(MovedEntityOutput {
-                        detail,
-                        old_relative_path,
-                    })
+                    match assemble_entity_detail(index, &current_relative, raw_nom, file, rulesets)
+                    {
+                        Ok(detail) => Stage4Outcome::Synced(MovedEntityOutput {
+                            detail,
+                            old_relative_path,
+                        }),
+                        Err(error) => Stage4Outcome::Failed(error),
+                    }
                 }
                 PersistedMoveEntity::Moved {
                     file,
@@ -514,13 +549,32 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     stat,
                     target_relative,
                 } => {
-                    index.update_entity_path(&entity_id_owned, &target_relative, stat)?;
-                    let detail =
-                        assemble_entity_detail(index, &target_relative, raw_nom, file, rulesets)?;
-                    Ok(MovedEntityOutput {
-                        detail,
-                        old_relative_path: old_relative,
-                    })
+                    let write_result =
+                        index.update_entity_path(&entity_id_owned, &target_relative, stat);
+                    let validation = validate(&file, rulesets);
+                    match finish_committed_entity_detail(
+                        index,
+                        &target_relative,
+                        raw_nom,
+                        file,
+                        validation,
+                        write_result,
+                    ) {
+                        Stage4Outcome::Synced(detail) => Stage4Outcome::Synced(MovedEntityOutput {
+                            detail,
+                            old_relative_path: old_relative,
+                        }),
+                        Stage4Outcome::CommittedWithIndexError { error, output } => {
+                            Stage4Outcome::CommittedWithIndexError {
+                                error,
+                                output: MovedEntityOutput {
+                                    detail: output,
+                                    old_relative_path: old_relative,
+                                },
+                            }
+                        }
+                        Stage4Outcome::Failed(error) => Stage4Outcome::Failed(error),
+                    }
                 }
             },
             |sink, output| {
@@ -618,7 +672,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 let output_source = serialize_nom_base_with_indent(&reconciled, indent_width)?;
                 let validation = enforce_structured_ruleset_validation(&reconciled, rulesets)?;
                 Ok(PreparedStage::new(
-                    target_path,
+                    target_path.clone(),
                     observed,
                     PreparedSaveEntity::Ready(Box::new(ReadySaveEntity {
                         absolute_path,
@@ -627,7 +681,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         relative_path,
                         validation,
                     })),
-                ))
+                )
+                .with_dirty_scope(DirtyLedgerScope::SinglePath(target_path)))
             },
             |files, prepared| match prepared {
                 PreparedSaveEntity::MissingOnDisk => Err(CoreError::FileNotFound),
@@ -658,18 +713,19 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             },
             |_files, index, rulesets, persisted| {
-                index.upsert_entity(
+                let write_result = index.upsert_entity(
                     &persisted.relative_path,
                     &persisted.reconciled,
                     rulesets,
                     persisted.stat,
-                )?;
-                assemble_entity_detail_with_validation(
+                );
+                finish_committed_entity_detail(
                     index,
                     &persisted.relative_path,
                     persisted.output_source,
                     persisted.reconciled,
                     persisted.validation,
+                    write_result,
                 )
             },
             |sink, detail| {
@@ -769,7 +825,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     parse_nom_base_str(&output_source)?
                 };
                 Ok(PreparedStage::new(
-                    target_path,
+                    target_path.clone(),
                     observed,
                     PreparedSaveRawNom::Ready(Box::new(ReadySaveRawNom {
                         absolute_path,
@@ -777,7 +833,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         output_source,
                         relative_path,
                     })),
-                ))
+                )
+                .with_dirty_scope(DirtyLedgerScope::SinglePath(target_path)))
             },
             |files, prepared| match prepared {
                 PreparedSaveRawNom::MissingOnDisk => Err(CoreError::FileNotFound),
@@ -803,18 +860,20 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             },
             |_files, index, rulesets, persisted| {
-                index.upsert_entity(
+                let write_result = index.upsert_entity(
                     &persisted.relative_path,
                     &persisted.final_file,
                     rulesets,
                     persisted.stat,
-                )?;
-                assemble_entity_detail(
+                );
+                let validation = validate(&persisted.final_file, rulesets);
+                finish_committed_entity_detail(
                     index,
                     &persisted.relative_path,
                     persisted.output_source,
                     persisted.final_file,
-                    rulesets,
+                    validation,
+                    write_result,
                 )
             },
             |sink, detail| {
@@ -887,7 +946,11 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         ));
                     }
                 };
-                let previous_id_at_path = index.find_entity_id_by_path(validated.as_str())?;
+                let previous_id_at_path = match index.find_entity_id_by_path(validated.as_str()) {
+                    Ok(id) => id,
+                    Err(CoreError::IndexDegraded) => None,
+                    Err(error) => return Err(error),
+                };
                 let outcome = match validate_layer1_for_path(index, Some(&validated), raw_source)? {
                     Ok(file) => {
                         let output_source = if format_options.auto_format {
@@ -911,7 +974,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     },
                 };
                 Ok(PreparedStage::new(
-                    target_path,
+                    target_path.clone(),
                     observed,
                     PreparedSaveRawNomFile::Ready(Box::new(ReadySaveRawNomFile {
                         absolute_path,
@@ -919,7 +982,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         previous_id_at_path,
                         relative_path: validated,
                     })),
-                ))
+                )
+                .with_dirty_scope(DirtyLedgerScope::SinglePath(target_path)))
             },
             |files, prepared| match prepared {
                 PreparedSaveRawNomFile::MissingOnDisk => Err(CoreError::FileNotFound),
@@ -957,45 +1021,76 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     final_file,
                     output_source,
                 } => {
-                    if let Some(previous_id) = persisted.previous_id_at_path {
-                        if previous_id != final_file.entity.id {
-                            index.delete_entity(&previous_id)?;
+                    let write_result = (|| -> Result<(), CoreError> {
+                        if let Some(previous_id) = persisted.previous_id_at_path {
+                            if previous_id != final_file.entity.id {
+                                index.delete_entity(&previous_id)?;
+                            }
                         }
-                    }
-                    index.upsert_entity(
-                        &persisted.relative_path,
-                        &final_file,
-                        rulesets,
-                        persisted.stat,
-                    )?;
-                    let detail = assemble_entity_detail(
+                        index.upsert_entity(
+                            &persisted.relative_path,
+                            &final_file,
+                            rulesets,
+                            persisted.stat,
+                        )
+                    })();
+                    let validation = validate(&final_file, rulesets);
+                    match finish_committed_entity_detail(
                         index,
                         &persisted.relative_path,
                         output_source,
                         final_file,
-                        rulesets,
-                    )?;
-                    Ok(RawNomSaveResult::Valid {
-                        detail: Box::new(detail),
-                    })
+                        validation,
+                        write_result,
+                    ) {
+                        Stage4Outcome::Synced(detail) => {
+                            Stage4Outcome::Synced(RawNomSaveResult::Valid {
+                                detail: Box::new(detail),
+                            })
+                        }
+                        Stage4Outcome::CommittedWithIndexError { error, output } => {
+                            Stage4Outcome::CommittedWithIndexError {
+                                error,
+                                output: RawNomSaveResult::Valid {
+                                    detail: Box::new(output),
+                                },
+                            }
+                        }
+                        Stage4Outcome::Failed(error) => Stage4Outcome::Failed(error),
+                    }
                 }
                 PreparedRawNomFileOutcome::Invalid {
                     diagnostic,
                     raw_source,
                 } => {
-                    if let Some(previous_id) = persisted.previous_id_at_path {
-                        index.delete_entity(&previous_id)?;
-                    }
-                    let stats = index.get_stats()?;
                     let revision = Revision::from_bytes(raw_source.as_bytes()).into_string();
-                    Ok(RawNomSaveResult::Invalid {
-                        diagnostic: Box::new(diagnostic),
-                        raw_nom: raw_source,
-                        relative_path: persisted.relative_path.as_str().to_owned(),
-                        revision,
-                        stats: Box::new(stats),
-                        title: persisted.relative_path.title().to_owned(),
-                    })
+                    let index_result = (|| -> Result<IndexStats, CoreError> {
+                        if let Some(previous_id) = persisted.previous_id_at_path {
+                            index.delete_entity(&previous_id)?;
+                        }
+                        index.get_stats()
+                    })();
+                    match index_result {
+                        Ok(stats) => Stage4Outcome::Synced(RawNomSaveResult::Invalid {
+                            diagnostic: Box::new(diagnostic),
+                            raw_nom: raw_source,
+                            relative_path: persisted.relative_path.as_str().to_owned(),
+                            revision,
+                            stats: Box::new(stats),
+                            title: persisted.relative_path.title().to_owned(),
+                        }),
+                        Err(error) => Stage4Outcome::CommittedWithIndexError {
+                            error,
+                            output: RawNomSaveResult::Invalid {
+                                diagnostic: Box::new(diagnostic),
+                                raw_nom: raw_source,
+                                relative_path: persisted.relative_path.as_str().to_owned(),
+                                revision,
+                                stats: Box::new(IndexStats::default()),
+                                title: persisted.relative_path.title().to_owned(),
+                            },
+                        },
+                    }
                 }
             },
             |sink, outcome| match outcome {
@@ -1051,5 +1146,54 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             },
         )
+    }
+}
+
+/// Assembles [`EntityDetail`] after a committed Stage 3 disk write, returning
+/// [`Stage4Outcome::CommittedWithIndexError`] rather than failing the write if Stage 4 `SQLite`
+/// indexing or link/stats queries fail.
+fn finish_committed_entity_detail(
+    index: &IndexService,
+    relative_path: &RelativeNomPath,
+    raw_nom: String,
+    file: FileNode,
+    validation: ValidationReport,
+    stage4_write_result: Result<(), CoreError>,
+) -> Stage4Outcome<EntityDetail> {
+    let query_result = stage4_write_result.and_then(|()| {
+        let backlinks = index.get_backlinks(&file.entity.id)?;
+        let outgoing_links = index.get_outgoing_links(&file.entity.id)?;
+        let stats = index.get_stats()?;
+        Ok((backlinks, outgoing_links, stats))
+    });
+    match query_result {
+        Ok((backlinks, outgoing_links, stats)) => {
+            let index_status = stats.index_status;
+            let ruleset_errors = collect_ruleset_authoring_errors(&file);
+            let revision = Revision::from_bytes(raw_nom.as_bytes()).into_string();
+            Stage4Outcome::Synced(EntityDetail {
+                backlinks,
+                file,
+                index_status,
+                outgoing_links,
+                raw_nom,
+                relative_path: relative_path.as_str().to_owned(),
+                revision,
+                ruleset_errors,
+                stats,
+                title: relative_path.title().to_owned(),
+                validation,
+            })
+        }
+        Err(error) => Stage4Outcome::CommittedWithIndexError {
+            error,
+            output: assemble_entity_detail_degraded(
+                relative_path,
+                raw_nom,
+                file,
+                validation,
+                IndexHealthStatus::Dirty,
+            ),
+        },
     }
 }

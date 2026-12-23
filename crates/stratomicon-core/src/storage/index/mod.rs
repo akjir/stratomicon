@@ -7,6 +7,7 @@
 
 mod extract;
 mod fingerprint;
+mod ledger;
 mod query;
 mod rebuild;
 mod schema;
@@ -19,5 +20,8 @@ pub use self::schema::{
     EntityFilter, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,
     MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES, MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
 };
+pub use self::service::IndexRepairReport;
 
-pub(crate) use self::service::IndexService;
+pub(crate) use self::ledger::{sanitize_index_error, IndexHealthTracker, PendingCommitToken};
+pub(crate) use self::service::{IndexService, StartupRecoveryOutcome};
+pub(crate) use self::store::is_structural_sqlite_error;

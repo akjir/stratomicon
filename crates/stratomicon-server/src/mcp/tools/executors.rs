@@ -89,6 +89,14 @@ struct RenameFolderArguments {
     old_relative_path: String,
 }
 
+/// Arguments for `repair_index`.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RepairIndexArguments {
+    #[serde(default)]
+    force_rebuild: bool,
+}
+
 /// Arguments for `save_entity`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,6 +181,15 @@ pub(super) fn execute_get_entity(
     let parsed: EntityIdArguments = decode_tool_arguments(arguments)?;
     let detail = state.core().get_entity(&parsed.entity_id)?;
     to_json_value(detail)
+}
+
+/// Executes `get_index_health`.
+pub(super) fn execute_get_index_health(
+    state: &ServerState,
+    arguments: &JsonValue,
+) -> Result<JsonValue, ServerError> {
+    ensure_empty_arguments(arguments)?;
+    to_json_value(state.core().get_index_health()?)
 }
 
 /// Executes `get_runtime_status`.
@@ -350,6 +367,15 @@ pub(super) fn execute_rename_folder(
         .core()
         .rename_folder(&parsed.old_relative_path, &parsed.new_name)?;
     to_json_value(renamed)
+}
+
+/// Executes `repair_index`.
+pub(super) fn execute_repair_index(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: RepairIndexArguments = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().repair_index(parsed.force_rebuild)?)
 }
 
 /// Executes `save_entity`.

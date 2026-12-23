@@ -8,6 +8,7 @@ use stratomicon_plugin::PluginPermission;
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
+use crate::index_health::IndexHealthSnapshot;
 use crate::mutation::MutationOrigin;
 use crate::nom::{
     CreateEntityRequest, EntityDetail, EntitySummary, FileNode, IndexStats, RawNomSaveResult,
@@ -16,9 +17,28 @@ use crate::nom::{
 use crate::revision::Revision;
 use crate::services::{DocumentService, QueryService};
 use crate::storage::files::{DeletedFolder, RenamedFolder};
-use crate::storage::index::{BuiltIndexRebuild, EntityFilter, PreparedIndexRebuild};
+use crate::storage::index::{
+    BuiltIndexRebuild, EntityFilter, IndexRepairReport, PreparedIndexRebuild,
+};
 
 impl CoreApi {
+    /// Transitions the active vault index into [`crate::IndexHealthStatus::Rebuilding`], records
+    /// the durable rebuild marker, emits [`crate::CoreEvent::IndexHealthChanged`], and captures an
+    /// immutable off-lock staging rebuild plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is currently open.
+    pub fn begin_index_rebuild(&mut self) -> Result<PreparedIndexRebuild, CoreError> {
+        self.vault_session.begin_index_rebuild(
+            self.events.content_revision(),
+            &self.plugins,
+            &mut self.events,
+            &mut self.logging,
+            self.active_source,
+        )
+    }
+
     /// Atomically commits a finalized off-lock staging index rebuild after verifying the active
     /// vault lifecycle epoch still matches, catching up any concurrent edits incrementally.
     ///
@@ -103,6 +123,18 @@ impl CoreApi {
         DocumentService::delete_folder(&mut coordinator, relative_path, recursive)
     }
 
+    /// Marks the active vault index [`crate::IndexHealthStatus::Degraded`] when an off-lock
+    /// staging rebuild fails for `vault_epoch`.
+    pub fn fail_index_rebuild(&mut self, vault_epoch: u64, error: &CoreError) {
+        self.vault_session.fail_index_rebuild(
+            vault_epoch,
+            error,
+            &mut self.events,
+            &mut self.logging,
+            self.active_source,
+        );
+    }
+
     /// Loads one entity together with live backlinks, outgoing links, Layer 2 validation, and stats.
     ///
     /// # Errors
@@ -111,6 +143,15 @@ impl CoreApi {
     pub fn get_entity(&self, entity_id: &str) -> Result<EntityDetail, CoreError> {
         let open_vault = self.vault_session.open_vault_ref()?;
         DocumentService::get_entity(open_vault, entity_id, self.plugins.ruleset_registry())
+    }
+
+    /// Returns the active vault's observable `SQLite` index consistency status and pending recovery report.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is currently open.
+    pub fn get_index_health(&self) -> Result<IndexHealthSnapshot, CoreError> {
+        self.vault_session.get_index_health()
     }
 
     /// Lists or searches indexed entities matching `filter`.
@@ -245,9 +286,33 @@ impl CoreApi {
     ///
     /// Returns [`CoreError`] when no vault is open or rebuilding fails.
     pub fn rebuild_index(&mut self) -> Result<IndexStats, CoreError> {
-        let prepared = self.prepare_index_rebuild()?;
-        let built = prepared.build_staging()?;
+        let prepared = self.begin_index_rebuild()?;
+        let vault_epoch = prepared.vault_epoch();
+        let built = match prepared.build_staging() {
+            Ok(built) => built,
+            Err(error) => {
+                self.fail_index_rebuild(vault_epoch, &error);
+                return Err(error);
+            }
+        };
         self.commit_index_rebuild(built)
+    }
+
+    /// Repairs pending dirty `SQLite` index paths (targeted single-file/prefix repair) or escalates
+    /// automatically to a full atomic staging rebuild (`force_rebuild = true` always rebuilds).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, or [`CoreError`] when repair
+    /// and fallback rebuild both fail (leaving the index in [`crate::IndexHealthStatus::Degraded`]).
+    pub fn repair_index(&mut self, force_rebuild: bool) -> Result<IndexRepairReport, CoreError> {
+        self.vault_session.repair_index(
+            force_rebuild,
+            &self.plugins,
+            &mut self.events,
+            &mut self.logging,
+            self.active_source,
+        )
     }
 
     /// Renames a folder in place inside the open vault, updating nested `.nom` index entries

@@ -106,6 +106,7 @@ impl Drop for RunningServerHandle {
 struct HealthResponse {
     application_name: &'static str,
     core_version: &'static str,
+    index_status: Option<&'static str>,
     status: &'static str,
     vault_open: bool,
 }
@@ -227,9 +228,11 @@ async fn handle_events_sse(
 async fn handle_health(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let runtime = run_blocking(move || state.get_runtime_status()).await?;
     let vault_open = runtime.vault_state == "open";
+    let index_status = runtime.index_health.as_ref().map(|health| health.status);
     Ok(Json(HealthResponse {
         application_name: APPLICATION_NAME,
         core_version: runtime.core_version,
+        index_status,
         status: runtime.health,
         vault_open,
     })

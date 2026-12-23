@@ -33,6 +33,7 @@ mod config;
 mod error;
 mod events;
 mod fs_util;
+mod index_health;
 mod logging;
 mod mutation;
 mod nom;
@@ -85,6 +86,10 @@ pub use crate::events::{
     ExternalFileReconcileOutcome, MutationSource, VaultFileChangeKind, MAX_EVENT_SUBSCRIBERS,
     MAX_RETAINED_EVENTS,
 };
+pub use crate::index_health::{
+    IndexHealthSnapshot, IndexHealthStatus, IndexRepairAction, INDEX_RECOVERY_LEDGER_FILE_NAME,
+    MAX_RECOVERY_LEDGER_BYTES, MAX_RECOVERY_LEDGER_ENTRIES,
+};
 pub use crate::logging::{
     LogFilterGate, LogLevel, LogLineEntry, LogMetadata, LogSnapshot, LogSource, LogSubsystem,
     MAX_LOG_FILE_BYTES, MAX_LOG_LINES, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
@@ -104,7 +109,7 @@ pub use crate::storage::files::{
     MAX_PLUGIN_ASSET_BYTES, MAX_VAULT_BINARY_BYTES,
 };
 pub use crate::storage::index::{
-    EntityFilter, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,
+    EntityFilter, IndexRepairReport, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,
     MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES, MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
 };
 pub use crate::storage::vault::{

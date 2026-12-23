@@ -149,6 +149,8 @@ pub enum CoreError {
     FolderNotEmpty,
     /// Requested vault folder does not exist on disk.
     FolderNotFound,
+    /// `SQLite` index is degraded and cannot serve index-dependent queries until repaired or rebuilt.
+    IndexDegraded,
     /// `SQLite` index operation failed with a wrapped cause.
     IndexFailure(Box<dyn Error + Send + Sync>),
     /// Selected file handler value was invalid or targeted an inactive or non-matching plugin.
@@ -460,6 +462,10 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
             "event_subscriber_limit_exceeded",
             MSG_EVENT_SUBSCRIBER_LIMIT,
         ),
+        CoreError::IndexDegraded => ErrorPresentation::new(
+            "index_degraded",
+            "SQLite index is degraded and requires repair or rebuild.",
+        ),
         CoreError::IndexFailure(_) => {
             ErrorPresentation::new("index_failure", "SQLite index operation failed.")
         }
@@ -711,6 +717,7 @@ mod tests {
             CoreError::FolderMoveIntoSelf => "folder_move_into_self",
             CoreError::FolderNotEmpty => "folder_not_empty",
             CoreError::FolderNotFound => "folder_not_found",
+            CoreError::IndexDegraded => "index_degraded",
             CoreError::IndexFailure(_) => "index_failure",
             CoreError::InvalidFileHandlerSelection => "invalid_file_handler_selection",
             CoreError::InvalidFolderName => "invalid_folder_name",
@@ -777,6 +784,7 @@ mod tests {
             CoreError::FolderMoveIntoSelf => "Folder cannot be moved inside itself.",
             CoreError::FolderNotEmpty => "Folder is not empty.",
             CoreError::FolderNotFound => "Requested vault folder was not found.",
+            CoreError::IndexDegraded => "SQLite index is degraded and requires repair or rebuild.",
             CoreError::IndexFailure(_) => "SQLite index operation failed.",
             CoreError::InvalidFileHandlerSelection => MSG_INVALID_FILE_HANDLER,
             CoreError::InvalidFolderName => "Folder name must be a single valid folder name.",
@@ -862,6 +870,7 @@ mod tests {
             CoreError::FolderMoveIntoSelf,
             CoreError::FolderNotEmpty,
             CoreError::FolderNotFound,
+            CoreError::IndexDegraded,
             CoreError::IndexFailure(Box::new(IoError::other("raw sql text"))),
             CoreError::InvalidFileHandlerSelection,
             CoreError::InvalidFolderName,
@@ -950,6 +959,7 @@ mod tests {
             ),
             (CoreError::EntityIdMismatch, "entity_id_mismatch", "match"),
             (CoreError::EntityNotFound, "entity_not_found", "found"),
+            (CoreError::IndexDegraded, "index_degraded", "degraded"),
             (
                 CoreError::IndexFailure(Box::new(IoError::other("raw sql text"))),
                 "index_failure",

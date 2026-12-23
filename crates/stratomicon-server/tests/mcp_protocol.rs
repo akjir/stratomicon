@@ -223,7 +223,7 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(tool_names.len(), 22);
+        assert_eq!(tool_names.len(), 24);
         let mut sorted_names = tool_names.clone();
         sorted_names.sort_unstable();
         assert_eq!(
@@ -1100,6 +1100,64 @@ mod tests {
         assert_eq!(
             fs::read_to_string(vault_dir.join("scratch.txt")).expect("read scratch.txt"),
             "external change"
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_exposes_get_index_health_and_repair_index_tools() {
+        let vault_dir = unique_temp_vault("mcp-index-health");
+        let vault_str = vault_dir.to_str().expect("utf8 path");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        state.open_vault(Some(vault_str), true).expect("open vault");
+        let router = build_router(state);
+
+        let mut health_params = JsonMap::new();
+        health_params.insert("name".to_owned(), json!("get_index_health"));
+        health_params.insert("arguments".to_owned(), json!({}));
+        let (health_status, _, health_body) = post_mcp(
+            &router,
+            &mcp_request(json!(201), "tools/call", health_params),
+            "tools/call",
+            Some("get_index_health"),
+            &[],
+        )
+        .await;
+        assert_eq!(health_status, StatusCode::OK);
+        assert_eq!(health_body["result"]["isError"], json!(false));
+        assert_eq!(
+            health_body["result"]["structuredContent"]["status"],
+            json!("current")
+        );
+        assert_eq!(
+            health_body["result"]["structuredContent"]["recoveryRequired"],
+            json!(false)
+        );
+
+        let mut repair_params = JsonMap::new();
+        repair_params.insert("name".to_owned(), json!("repair_index"));
+        repair_params.insert("arguments".to_owned(), json!({ "forceRebuild": true }));
+        let (repair_status, _, repair_body) = post_mcp(
+            &router,
+            &mcp_request(json!(202), "tools/call", repair_params),
+            "tools/call",
+            Some("repair_index"),
+            &[],
+        )
+        .await;
+        assert_eq!(repair_status, StatusCode::OK);
+        assert_eq!(repair_body["result"]["isError"], json!(false));
+        assert_eq!(
+            repair_body["result"]["structuredContent"]["action"],
+            json!("full_rebuild")
+        );
+        assert_eq!(
+            repair_body["result"]["structuredContent"]["health"]["status"],
+            json!("current")
         );
 
         let _ = fs::remove_dir_all(&vault_dir);

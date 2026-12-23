@@ -16,6 +16,8 @@ import {
     normalizeActiveSchema,
     normalizeEntityDetail,
     normalizeEntityList,
+    normalizeIndexHealthSnapshot,
+    normalizeIndexRepairReport,
     normalizeIndexStats,
     normalizeRawNomSaveResult,
     normalizeRawNomValidation,
@@ -109,6 +111,7 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (entityId) => ({ entityId }),
         normalize: normalizeEntityDetail,
     },
+    getIndexHealth: { normalize: normalizeIndexHealthSnapshot },
     getLogs: { normalize: normalizeLogSnapshot },
     getRuntimeStatus: { normalize: normalizeRuntimeStatus },
     getServerStatus: { normalize: normalizeServerStatus },
@@ -316,6 +319,10 @@ const SHARED_RPC_SPECS = Object.freeze({
     renameVault: {
         buildArgs: (vaultId, newName) => ({ newName, vaultId }),
         normalize: normalizeVaultMutationResult,
+    },
+    repairIndex: {
+        buildArgs: (forceRebuild = false) => ({ forceRebuild: Boolean(forceRebuild) }),
+        normalize: normalizeIndexRepairReport,
     },
     revealFileInExplorer: {
         buildArgs: (relativePath) => ({ relativePath }),

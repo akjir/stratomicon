@@ -290,6 +290,9 @@ fn sample_entity_and_log_events(stats: IndexStats) -> Vec<CoreEvent> {
             new_relative_path: "Projects".to_owned(),
             old_relative_path: "Archive".to_owned(),
         },
+        CoreEvent::IndexHealthChanged {
+            health: stratomicon_core::IndexHealthSnapshot::current(),
+        },
         CoreEvent::IndexRebuilt { stats },
         CoreEvent::LogsCleared,
         CoreEvent::LogsUpdated {
@@ -348,6 +351,7 @@ fn core_event_dto_exhaustively_maps_every_core_event_without_fallback() {
         broken_link_count: 1,
         entity_count: 2,
         entity_counts_by_directive,
+        index_status: stratomicon_core::IndexHealthStatus::Current,
         link_count: 3,
     };
 
@@ -355,8 +359,8 @@ fn core_event_dto_exhaustively_maps_every_core_event_without_fallback() {
     events.extend(sample_runtime_and_vault_events(stats));
     assert_eq!(
         events.len(),
-        20,
-        "all 20 CoreEvent variants must be covered"
+        21,
+        "all 21 CoreEvent variants must be covered"
     );
 
     for (index, event) in events.into_iter().enumerate() {

@@ -11,7 +11,9 @@ import {
     extractTitleFromRelativePath,
     normalizeEntityDetail,
     normalizeEntityList,
+    normalizeIndexHealthSnapshot,
     normalizeIndexStats,
+    normalizeIndexStatus,
     normalizeNomDiagnostic,
 } from "./transport_norm_nom.js";
 
@@ -34,6 +36,7 @@ export function normalizeDeletedFolder(payload, transportKind) {
     return {
         deletedEntityCount: /** @type {number} */ (record.deletedEntityCount),
         folders: normalizeFolderList(record.folders, transportKind),
+        indexStatus: normalizeIndexStatus(record.indexStatus, transportKind),
         relativePath: /** @type {string} */ (record.relativePath),
     };
 }
@@ -105,6 +108,10 @@ export function normalizeMovedVaultFile(payload, transportKind) {
         entity: entityDetail,
         entityId: /** @type {string | null} */ (record.entityId ?? null),
         fileName: /** @type {string} */ (record.fileName),
+        indexStatus: normalizeIndexStatus(
+            record.indexStatus ?? entityDetail?.indexStatus,
+            transportKind
+        ),
         isNom: /** @type {boolean} */ (record.isNom),
         newRelativePath: /** @type {string} */ (record.newRelativePath),
         oldRelativePath: /** @type {string} */ (record.oldRelativePath),
@@ -193,6 +200,7 @@ export function normalizeRenamedFolder(payload, transportKind) {
     }
     return {
         folders: normalizeFolderList(record.folders, transportKind),
+        indexStatus: normalizeIndexStatus(record.indexStatus, transportKind),
         movedEntityCount: /** @type {number} */ (record.movedEntityCount),
         newRelativePath: /** @type {string} */ (record.newRelativePath),
         oldRelativePath: /** @type {string} */ (record.oldRelativePath),
@@ -356,10 +364,16 @@ export function normalizeVaultSnapshot(payload, transportKind) {
             ? []
             : normalizeFolderList(record.folders, transportKind);
 
+    const indexHealth =
+        record.indexHealth === undefined || record.indexHealth === null
+            ? null
+            : normalizeIndexHealthSnapshot(record.indexHealth, transportKind);
+
     return {
         entities: normalizeEntityList(record.entities, transportKind),
         files,
         folders,
+        indexHealth,
         stats: normalizeIndexStats(record.stats, transportKind),
         vaultPath: record.vaultPath,
     };

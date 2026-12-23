@@ -105,6 +105,14 @@ struct RenameFolderBody {
     old_relative_path: String,
 }
 
+/// Request wrapper for `POST /api/index/repair`.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RepairIndexBody {
+    #[serde(default)]
+    force_rebuild: bool,
+}
+
 /// Request wrapper for `POST /api/entities/save`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,7 +178,9 @@ pub(super) fn router() -> Router<ServerState> {
             "/api/plugins/folders/rename",
             post(handle_plugin_rename_folder),
         )
+        .route("/api/index/health", get(handle_get_index_health))
         .route("/api/index/rebuild", post(handle_rebuild_index))
+        .route("/api/index/repair", post(handle_repair_index))
 }
 
 /// Handles `POST /api/entities/create`.
@@ -246,6 +256,15 @@ async fn handle_get_entity(
     let detail = run_blocking(move || Ok(state.core().get_entity(&entity_id)?)).await?;
     middleware::log_debug("transport", "Handled GET /api/entities/{entity_id}.");
     Ok(Json(detail).into_response())
+}
+
+/// Handles `GET /api/index/health`.
+async fn handle_get_index_health(
+    State(state): State<ServerState>,
+) -> Result<Response, ServerError> {
+    let health = run_blocking(move || Ok(state.core().get_index_health()?)).await?;
+    middleware::log_debug("index", "Handled GET /api/index/health.");
+    Ok(Json(health).into_response())
 }
 
 /// Handles `POST /api/entities/list`.
@@ -354,6 +373,17 @@ async fn handle_rebuild_index(State(state): State<ServerState>) -> Result<Respon
     let index_stats = run_blocking(move || Ok(state.core().rebuild_index()?)).await?;
     middleware::log_debug("index", "Handled POST /api/index/rebuild.");
     Ok(Json(index_stats).into_response())
+}
+
+/// Handles `POST /api/index/repair`.
+async fn handle_repair_index(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(payload): BoundedOptionalJson<RepairIndexBody>,
+) -> Result<Response, ServerError> {
+    let report =
+        run_blocking(move || Ok(state.core().repair_index(payload.force_rebuild)?)).await?;
+    middleware::log_debug("index", "Handled POST /api/index/repair.");
+    Ok(Json(report).into_response())
 }
 
 /// Handles `POST /api/folders/rename`.

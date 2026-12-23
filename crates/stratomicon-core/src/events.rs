@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::config::ConfigScope;
 use crate::error::CoreError;
+use crate::index_health::IndexHealthSnapshot;
 use crate::nom::IndexStats;
 
 /// Maximum concurrent synchronous event subscribers registered on a single [`crate::CoreApi`].
@@ -78,6 +79,11 @@ pub enum CoreEvent {
         new_relative_path: String,
         /// Normalized relative folder path before renaming.
         old_relative_path: String,
+    },
+    /// The disposable `SQLite` index consistency state or pending dirty set changed.
+    IndexHealthChanged {
+        /// Observable consistency snapshot of the active vault's `SQLite` index.
+        health: IndexHealthSnapshot,
     },
     /// The disposable `SQLite` index was rebuilt from canonical `.nom` files.
     IndexRebuilt {
@@ -165,6 +171,7 @@ impl CoreEvent {
             Self::FolderCreated { .. } => "folder_created",
             Self::FolderDeleted { .. } => "folder_deleted",
             Self::FolderRenamed { .. } => "folder_renamed",
+            Self::IndexHealthChanged { .. } => "index_health_changed",
             Self::IndexRebuilt { .. } => "index_rebuilt",
             Self::LogsCleared => "logs_cleared",
             Self::LogsUpdated { .. } => "logs_updated",
@@ -563,6 +570,12 @@ mod tests {
                 },
                 "folder_renamed",
             ),
+            (
+                CoreEvent::IndexHealthChanged {
+                    health: IndexHealthSnapshot::current(),
+                },
+                "index_health_changed",
+            ),
             (CoreEvent::IndexRebuilt { stats }, "index_rebuilt"),
             (CoreEvent::LogsCleared, "logs_cleared"),
             (
@@ -639,6 +652,7 @@ mod tests {
             broken_link_count: 0,
             entity_count: 1,
             entity_counts_by_directive: std::collections::BTreeMap::new(),
+            index_status: crate::index_health::IndexHealthStatus::Current,
             link_count: 0,
         };
         let mut events = sample_entity_and_log_events(stats.clone());

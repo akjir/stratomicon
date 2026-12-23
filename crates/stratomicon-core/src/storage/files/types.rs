@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use stratomicon_plugin::{FileDispatchResult, PluginOrigin, ResolvedSyncRules};
 
+use crate::index_health::IndexHealthStatus;
 use crate::nom::{EntityDetail, NomDiagnostic};
 
 /// Maximum permitted plugin asset file size served through host protocols (4 MiB).
@@ -25,6 +26,8 @@ pub struct DeletedFolder {
     pub deleted_entity_count: usize,
     /// Refreshed sorted list of all non-hidden relative folder paths in the vault.
     pub folders: Vec<String>,
+    /// Consistency status of the disposable `SQLite` index after committing the folder deletion.
+    pub index_status: IndexHealthStatus,
     /// Normalized relative folder path removed from disk.
     pub relative_path: String,
 }
@@ -68,6 +71,8 @@ pub struct MovedVaultFile {
     pub entity_id: Option<String>,
     /// Base file name after moving or renaming.
     pub file_name: String,
+    /// Consistency status of the disposable `SQLite` index after committing the file move.
+    pub index_status: IndexHealthStatus,
     /// True when the moved file ends with `.nom`.
     pub is_nom: bool,
     /// Normalized relative vault path after moving or renaming.
@@ -193,6 +198,8 @@ pub struct RawTextFileDetail {
 pub struct RenamedFolder {
     /// Refreshed sorted list of all non-hidden relative folder paths in the vault.
     pub folders: Vec<String>,
+    /// Consistency status of the disposable `SQLite` index after committing the folder rename.
+    pub index_status: IndexHealthStatus,
     /// Number of indexed `.nom` entities whose relative paths updated inside the renamed subtree.
     pub moved_entity_count: usize,
     /// Normalized relative folder path after renaming.

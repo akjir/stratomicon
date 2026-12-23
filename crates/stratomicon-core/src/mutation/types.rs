@@ -2,12 +2,21 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Typed mutation classification, origin attribution, optimistic-concurrency enforcement
-//! ([`OptimisticRevisionGuard`], [`RevisionCheck`], [`ObservedRevision`]), and commit-point /
-//! index-health observer hooks (Step 04) for [`super::coordinator::MutationCoordinator`].
+//! ([`OptimisticRevisionGuard`], [`RevisionCheck`], [`ObservedRevision`]), Stage 3 commit-point
+//! outcomes ([`Stage4Outcome`], [`WithIndexStatus`]), and productive index-health observation
+//! ([`VaultIndexHealthObserver`]) for [`super::coordinator::MutationCoordinator`].
 
 use crate::error::CoreError;
 use crate::events::MutationSource;
+use crate::index_health::{DirtyLedgerScope, IndexHealthSnapshot, IndexHealthStatus};
+use crate::nom::{EntityDetail, IndexStats, RawNomSaveResult};
 use crate::revision::Revision;
+use crate::storage::files::{
+    DeletedFolder, MovedVaultFile, RawTextFileDetail, RenamedFolder, VaultFileEntry,
+};
+use crate::storage::index::{
+    is_structural_sqlite_error, sanitize_index_error, IndexHealthTracker, PendingCommitToken,
+};
 
 /// Categorizes the semantic validation and persistence rules enforced by [`super::coordinator::MutationCoordinator`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -239,41 +248,102 @@ fn verify_exact_revision(
     }
 }
 
-/// Lifecycle hook observing the Stage 3 (`FileStore`) commit point and Stage 4 (`IndexService`) outcome.
-///
-/// Step 02 installs [`NoopIndexHealthObserver`]. Step 04 will connect `IndexHealthStatus` state
-/// transitions (`Current` / `Dirty` / `Rebuilding` / `Degraded`) and crash-recovery tracking here.
+/// Lifecycle hook observing the crash-safe Stage 3 (`FileStore`) commit bracket and Stage 4
+/// (`IndexService`) outcome against [`IndexHealthTracker`].
 pub(crate) trait IndexHealthObserver {
+    /// Pre-marks `scope` in the durable recovery ledger immediately before Stage 3 disk commit.
+    fn on_before_disk_commit(
+        &mut self,
+        tracker: &mut IndexHealthTracker,
+        kind: MutationKind,
+        scope: &DirtyLedgerScope,
+    ) -> PendingCommitToken;
+
+    /// Rolls back newly pre-marked ledger entries when Stage 3 aborts before committing to disk.
+    fn on_disk_commit_aborted(
+        &mut self,
+        tracker: &mut IndexHealthTracker,
+        token: PendingCommitToken,
+    );
+
     /// Called immediately after Stage 3 (`FileStore`) commits a physical write or path mutation to disk.
     fn on_disk_committed(&mut self, kind: MutationKind, target_path: &str);
 
-    /// Called when Stage 4 (`IndexService`) fails after Stage 3 already executed.
-    fn on_index_update_failed(&mut self, kind: MutationKind, target_path: &str, error: &CoreError);
+    /// Called when Stage 4 (`IndexService`) fails after Stage 3 committed (or during reconciliation),
+    /// returning `Some(snapshot)` whenever observable index health changed.
+    fn on_index_update_failed(
+        &mut self,
+        tracker: &mut IndexHealthTracker,
+        kind: MutationKind,
+        target_path: &str,
+        token: PendingCommitToken,
+        error: &CoreError,
+    ) -> Option<IndexHealthSnapshot>;
 
-    /// Called after Stage 4 (`IndexService`) completes cleanly.
-    fn on_index_updated(&mut self, kind: MutationKind, target_path: &str);
+    /// Called after Stage 4 (`IndexService`) completes cleanly, removing pending/previously dirty
+    /// paths and returning `Some(snapshot)` whenever observable index health changed.
+    fn on_index_updated(
+        &mut self,
+        tracker: &mut IndexHealthTracker,
+        kind: MutationKind,
+        target_path: &str,
+        token: PendingCommitToken,
+    ) -> Option<IndexHealthSnapshot>;
 }
 
-/// Default Step 02 Stage 3/4 observer performing no extra state transitions.
+/// Productive [`IndexHealthObserver`] driving [`IndexHealthTracker`] and the durable recovery ledger.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct NoopIndexHealthObserver;
+pub(crate) struct VaultIndexHealthObserver;
 
-impl IndexHealthObserver for NoopIndexHealthObserver {
+impl IndexHealthObserver for VaultIndexHealthObserver {
+    fn on_before_disk_commit(
+        &mut self,
+        tracker: &mut IndexHealthTracker,
+        _kind: MutationKind,
+        scope: &DirtyLedgerScope,
+    ) -> PendingCommitToken {
+        tracker.mark_pending_commit(scope)
+    }
+
+    fn on_disk_commit_aborted(
+        &mut self,
+        tracker: &mut IndexHealthTracker,
+        token: PendingCommitToken,
+    ) {
+        tracker.rollback_pending_commit(&token);
+    }
+
     fn on_disk_committed(&mut self, _kind: MutationKind, _target_path: &str) {}
 
     fn on_index_update_failed(
         &mut self,
+        tracker: &mut IndexHealthTracker,
         _kind: MutationKind,
         _target_path: &str,
-        _error: &CoreError,
-    ) {
+        token: PendingCommitToken,
+        error: &CoreError,
+    ) -> Option<IndexHealthSnapshot> {
+        let structural = is_structural_sqlite_error(error);
+        let sanitized = sanitize_index_error(error);
+        tracker.record_commit_index_failure(token, structural, sanitized)
     }
 
-    fn on_index_updated(&mut self, _kind: MutationKind, _target_path: &str) {}
+    fn on_index_updated(
+        &mut self,
+        tracker: &mut IndexHealthTracker,
+        _kind: MutationKind,
+        _target_path: &str,
+        token: PendingCommitToken,
+    ) -> Option<IndexHealthSnapshot> {
+        tracker.complete_commit_synced(&token)
+    }
 }
 
-/// Output produced by Stage 1 (Prepare & Validate) carrying the validated plan and revision snapshot.
+/// Output produced by Stage 1 (Prepare & Validate) carrying the validated plan, revision snapshot,
+/// and recovery-ledger scope.
 pub(crate) struct PreparedStage<T> {
+    /// Vault-relative `.nom` file path(s) or folder prefix(es) tracked across the Stage 3->4 bracket.
+    pub(crate) dirty_scope: DirtyLedgerScope,
     /// Observed target revision captured before persistence for Stage 2 verification.
     pub(crate) observed_revision: ObservedRevision,
     /// Validated Stage 1 payload passed into Stage 3 (`FileStore`).
@@ -291,10 +361,18 @@ impl<T> PreparedStage<T> {
         payload: T,
     ) -> Self {
         Self {
+            dirty_scope: DirtyLedgerScope::None,
             observed_revision,
             payload,
             target_path,
         }
+    }
+
+    /// Attaches the affected `.nom` path or folder-prefix [`DirtyLedgerScope`] to this prepared stage.
+    #[must_use]
+    pub(crate) fn with_dirty_scope(mut self, dirty_scope: DirtyLedgerScope) -> Self {
+        self.dirty_scope = dirty_scope;
+        self
     }
 }
 
@@ -324,4 +402,85 @@ impl<T> PersistedStage<T> {
             payload,
         }
     }
+}
+
+/// Result of Stage 4 (`IndexService` update) preserving the authoritative Stage 3 disk commit point.
+pub(crate) enum Stage4Outcome<Output> {
+    /// Stage 3 committed on disk while Stage 4 (`SQLite`) failed; caller receives `output` stamped
+    /// with the resulting `Dirty` or `Degraded` index status and Stage 5 still emits domain events.
+    CommittedWithIndexError {
+        /// Underlying `SQLite` or index error recorded into logs and index health diagnostics.
+        error: CoreError,
+        /// Committed Stage 3 output returned to the caller instead of a misleading write error.
+        output: Output,
+    },
+    /// Stage 4 failed without a committed Stage 3 disk write (for example external reconciliation).
+    Failed(CoreError),
+    /// Stage 4 synchronized `SQLite` cleanly.
+    Synced(Output),
+}
+
+/// Stamps the post-Stage-4 [`IndexHealthStatus`] onto mutation outputs that surface index consistency.
+pub(crate) trait WithIndexStatus {
+    /// Applies `status` to the mutation output before Stage 5 event publication and return.
+    fn set_index_status(&mut self, status: IndexHealthStatus);
+}
+
+impl WithIndexStatus for EntityDetail {
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        self.index_status = status;
+        self.stats.index_status = status;
+    }
+}
+
+impl WithIndexStatus for IndexStats {
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        self.index_status = status;
+    }
+}
+
+impl WithIndexStatus for RawNomSaveResult {
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        match self {
+            Self::Invalid { stats, .. } => {
+                stats.index_status = status;
+            }
+            Self::Valid { detail } => {
+                detail.set_index_status(status);
+            }
+        }
+    }
+}
+
+impl WithIndexStatus for DeletedFolder {
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        self.index_status = status;
+    }
+}
+
+impl WithIndexStatus for RenamedFolder {
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        self.index_status = status;
+    }
+}
+
+impl WithIndexStatus for MovedVaultFile {
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        self.index_status = status;
+        if let Some(detail) = self.entity.as_mut() {
+            detail.set_index_status(status);
+        }
+    }
+}
+
+impl WithIndexStatus for RawTextFileDetail {
+    fn set_index_status(&mut self, _status: IndexHealthStatus) {}
+}
+
+impl WithIndexStatus for VaultFileEntry {
+    fn set_index_status(&mut self, _status: IndexHealthStatus) {}
+}
+
+impl WithIndexStatus for Vec<String> {
+    fn set_index_status(&mut self, _status: IndexHealthStatus) {}
 }

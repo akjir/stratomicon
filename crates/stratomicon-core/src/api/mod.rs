@@ -20,6 +20,7 @@ mod workspace_state;
 
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
+use crate::index_health::IndexHealthSnapshot;
 use crate::mutation::{MutationCoordinator, MutationOrigin};
 use crate::runtime::{
     CoreSession, CoreVaultPhase, RuntimeHealth, RuntimeMode, EXTERNAL_PLUGINS_SUBDIRECTORY,
@@ -122,6 +123,8 @@ pub struct RuntimeStatus {
     pub external_plugins_path: Option<String>,
     /// Current health state of the core runtime.
     pub health: RuntimeHealth,
+    /// Current `SQLite` index consistency report when a vault is open.
+    pub index_health: Option<IndexHealthSnapshot>,
     /// Active runtime execution mode.
     pub mode: RuntimeMode,
     /// Monotonic vault lifecycle epoch counter incremented on vault open and close transitions.
@@ -133,9 +136,13 @@ pub struct RuntimeStatus {
 }
 
 impl RuntimeStatus {
-    /// Constructs a runtime status snapshot from an internal [`CoreSession`] and event sequence.
+    /// Constructs a runtime status snapshot from an internal [`CoreSession`], event sequence, and optional index health.
     #[must_use]
-    pub(crate) fn from_session(session: &CoreSession, event_seq: u64) -> Self {
+    pub(crate) fn from_session(
+        session: &CoreSession,
+        event_seq: u64,
+        index_health: Option<IndexHealthSnapshot>,
+    ) -> Self {
         let descriptor = session.descriptor();
         let vault_path = session.vault_path().map(|path| path.as_str().to_owned());
         let external_plugins_path = if session.vault_phase() == CoreVaultPhase::Open {
@@ -151,6 +158,7 @@ impl RuntimeStatus {
             event_seq,
             external_plugins_path,
             health: CoreSession::health(),
+            index_health,
             mode: descriptor.mode(),
             vault_epoch: session.vault_epoch(),
             vault_path,

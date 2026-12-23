@@ -13,6 +13,7 @@ use stratomicon_plugin::has_nom_extension;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, ExternalFileReconcileOutcome, VaultFileChangeKind};
 use crate::fs_util::FileStatSignature;
+use crate::index_health::{DirtyLedgerScope, IndexHealthStatus};
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::storage::files::FileStore;
@@ -21,7 +22,7 @@ use crate::storage::index::IndexService;
 use super::coordinator::MutationCoordinator;
 use super::types::{
     IndexHealthObserver, MutationKind, ObservedRevision, PersistedStage, PreparedStage,
-    RevisionCheck, RevisionGuard,
+    RevisionCheck, RevisionGuard, Stage4Outcome, WithIndexStatus,
 };
 
 /// Planned Stage 1 reconciliation action derived from inspecting disk and `SQLite` without writing.
@@ -58,6 +59,10 @@ struct ReconciledExternalOutput {
     revision: Option<String>,
 }
 
+impl WithIndexStatus for ReconciledExternalOutput {
+    fn set_index_status(&mut self, _status: IndexHealthStatus) {}
+}
+
 impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
     /// Reconciles an externally created, modified, moved, or deleted vault file against disk and
     /// `SQLite` through the five-stage pipeline without rewriting the external file back to disk.
@@ -81,32 +86,36 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 Ok(PersistedStage::no_disk_commit(prepared))
             },
             |_files, index, rulesets, plan| match plan {
-                PreparedExternalReconcile::Unchanged => Ok(ReconciledExternalOutput {
-                    outcome: ExternalFileReconcileOutcome::Unchanged,
-                    revision: None,
-                }),
+                PreparedExternalReconcile::Unchanged => {
+                    Stage4Outcome::Synced(ReconciledExternalOutput {
+                        outcome: ExternalFileReconcileOutcome::Unchanged,
+                        revision: None,
+                    })
+                }
                 PreparedExternalReconcile::DeleteIndexedNom {
                     entity_id,
                     relative_path,
-                } => {
-                    index.delete_entity(&entity_id)?;
-                    Ok(ReconciledExternalOutput {
+                } => match index.delete_entity(&entity_id) {
+                    Ok(()) => Stage4Outcome::Synced(ReconciledExternalOutput {
                         outcome: ExternalFileReconcileOutcome::EntityDeleted {
                             entity_id,
                             relative_path,
                         },
                         revision: None,
-                    })
-                }
+                    }),
+                    Err(error) => Stage4Outcome::Failed(error),
+                },
                 PreparedExternalReconcile::InvalidateIndexedNom {
                     existing_id,
                     relative_path,
                     revision,
                 } => {
                     if let Some(id) = existing_id {
-                        index.delete_entity(&id)?;
+                        if let Err(error) = index.delete_entity(&id) {
+                            return Stage4Outcome::Failed(error);
+                        }
                     }
-                    Ok(ReconciledExternalOutput {
+                    Stage4Outcome::Synced(ReconciledExternalOutput {
                         outcome: ExternalFileReconcileOutcome::FileChanged {
                             change_kind: VaultFileChangeKind::Modified,
                             relative_path,
@@ -117,7 +126,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 PreparedExternalReconcile::NonNomFileChanged {
                     change_kind,
                     relative_path,
-                } => Ok(ReconciledExternalOutput {
+                } => Stage4Outcome::Synced(ReconciledExternalOutput {
                     outcome: ExternalFileReconcileOutcome::FileChanged {
                         change_kind,
                         relative_path,
@@ -136,10 +145,14 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 } => {
                     if let Some(old_id_at_path) = previous_id_at_path {
                         if old_id_at_path != entity_id {
-                            index.delete_entity(&old_id_at_path)?;
+                            if let Err(error) = index.delete_entity(&old_id_at_path) {
+                                return Stage4Outcome::Failed(error);
+                            }
                         }
                     }
-                    index.upsert_entity(&relative_path, &file, rulesets, stat)?;
+                    if let Err(error) = index.upsert_entity(&relative_path, &file, rulesets, stat) {
+                        return Stage4Outcome::Failed(error);
+                    }
                     let path_string = relative_path.as_str().to_owned();
                     let outcome = match previous_path {
                         None => ExternalFileReconcileOutcome::EntityCreated {
@@ -159,7 +172,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             relative_path: path_string,
                         },
                     };
-                    Ok(ReconciledExternalOutput {
+                    Stage4Outcome::Synced(ReconciledExternalOutput {
                         outcome,
                         revision: Some(revision),
                     })
@@ -271,9 +284,10 @@ fn prepare_external_nom_reconcile(
                     ObservedRevision::absent(),
                     PreparedExternalReconcile::DeleteIndexedNom {
                         entity_id: existing_id,
-                        relative_path: path_str,
+                        relative_path: path_str.clone(),
                     },
-                ));
+                )
+                .with_dirty_scope(DirtyLedgerScope::SinglePath(path_str)));
             }
             return Ok(PreparedStage::new(
                 path_str,
@@ -288,10 +302,11 @@ fn prepare_external_nom_reconcile(
                     ObservedRevision::absent(),
                     PreparedExternalReconcile::InvalidateIndexedNom {
                         existing_id: Some(existing_id),
-                        relative_path: path_str,
+                        relative_path: path_str.clone(),
                         revision: None,
                     },
-                ));
+                )
+                .with_dirty_scope(DirtyLedgerScope::SinglePath(path_str)));
             }
             return Ok(PreparedStage::new(
                 path_str,
@@ -346,6 +361,13 @@ fn prepare_external_nom_reconcile(
         }
     }
 
+    let dirty_scope = match &previous_path {
+        Some(old_path) if old_path != &relative_path => {
+            DirtyLedgerScope::PairPaths(old_path.as_str().to_owned(), path_str.clone())
+        }
+        _ => DirtyLedgerScope::SinglePath(path_str.clone()),
+    };
+
     Ok(PreparedStage::new(
         path_str,
         observed,
@@ -359,5 +381,6 @@ fn prepare_external_nom_reconcile(
             revision: file_revision.into_string(),
             stat,
         },
-    ))
+    )
+    .with_dirty_scope(dirty_scope))
 }

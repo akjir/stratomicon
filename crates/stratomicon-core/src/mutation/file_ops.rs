@@ -15,6 +15,7 @@ use stratomicon_plugin::{has_nom_extension, ResolvedSyncRules, MAX_RAW_TEXT_FILE
 use crate::error::CoreError;
 use crate::events::{CoreEvent, VaultFileChangeKind};
 use crate::fs_util::FileStatSignature;
+use crate::index_health::{DirtyLedgerScope, IndexHealthStatus};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::nom::IndexStats;
 use crate::revision::Revision;
@@ -27,7 +28,7 @@ use crate::storage::files::{
 use super::coordinator::MutationCoordinator;
 use super::types::{
     IndexHealthObserver, MutationKind, ObservedRevision, PersistedStage, PreparedStage,
-    RevisionCheck, RevisionGuard,
+    RevisionCheck, RevisionGuard, Stage4Outcome, WithIndexStatus,
 };
 
 /// Validated Stage 1 payload for copying a `.nom` or non-`.nom` vault file.
@@ -79,6 +80,10 @@ struct CopiedFileOutput {
     entry: VaultFileEntry,
     non_nom_source: Option<String>,
     revision: String,
+}
+
+impl WithIndexStatus for CopiedFileOutput {
+    fn set_index_status(&mut self, _status: IndexHealthStatus) {}
 }
 
 /// Validated Stage 1 plan for moving an unindexed `.nom` or non-`.nom` vault file.
@@ -176,7 +181,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         let directive = parsed.entity.directive.clone();
                         let formatted = serialize_nom_base_with_indent(&parsed, indent_width)?;
                         return Ok(PreparedStage::new(
-                            target_path,
+                            target_path.clone(),
                             observed,
                             PreparedCopyFile::NomValid {
                                 directive,
@@ -186,7 +191,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                                 target,
                                 target_nom,
                             },
-                        ));
+                        )
+                        .with_dirty_scope(DirtyLedgerScope::SinglePath(target_path)));
                     }
 
                     return Ok(PreparedStage::new(
@@ -277,31 +283,39 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     target_absolute,
                     target_nom,
                 } => {
-                    index.upsert_entity(&target_nom, &parsed, rulesets, stat)?;
-                    let entry = FileStore::build_file_entry(
+                    let entry = match FileStore::build_file_entry(
                         &target_absolute,
                         target_nom.as_str(),
                         Some(entity_id.clone()),
                         Some(directive.clone()),
-                    )?;
-                    Ok(CopiedFileOutput {
+                    ) {
+                        Ok(entry) => entry,
+                        Err(error) => return Stage4Outcome::Failed(error),
+                    };
+                    let output = CopiedFileOutput {
                         created_entity: Some((entity_id, directive)),
+                        entry,
+                        non_nom_source: None,
+                        revision,
+                    };
+                    match index.upsert_entity(&target_nom, &parsed, rulesets, stat) {
+                        Ok(()) => Stage4Outcome::Synced(output),
+                        Err(error) => Stage4Outcome::CommittedWithIndexError { error, output },
+                    }
+                }
+                PersistedCopyFile::NomRaw { entry, revision } => {
+                    Stage4Outcome::Synced(CopiedFileOutput {
+                        created_entity: None,
                         entry,
                         non_nom_source: None,
                         revision,
                     })
                 }
-                PersistedCopyFile::NomRaw { entry, revision } => Ok(CopiedFileOutput {
-                    created_entity: None,
-                    entry,
-                    non_nom_source: None,
-                    revision,
-                }),
                 PersistedCopyFile::Binary {
                     entry,
                     revision,
                     source_path,
-                } => Ok(CopiedFileOutput {
+                } => Stage4Outcome::Synced(CopiedFileOutput {
                     created_entity: None,
                     entry,
                     non_nom_source: Some(source_path),
@@ -372,7 +386,10 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 files.create_folder(&folder_path)?;
                 Ok(PersistedStage::committed(()))
             },
-            |files, _index, _rulesets, ()| files.discover_folders(),
+            |files, _index, _rulesets, ()| match files.discover_folders() {
+                Ok(folders) => Stage4Outcome::Synced(folders),
+                Err(error) => Stage4Outcome::Failed(error),
+            },
             |sink, _folders| {
                 sink.record_log_lazy(
                     LogLevel::Info,
@@ -410,22 +427,39 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 files.verify_delete_folder_preconditions(&folder, recursive)?;
                 let target_path = folder.as_str().to_owned();
                 Ok(PreparedStage::new(
-                    target_path,
+                    target_path.clone(),
                     ObservedRevision::ExistingNonRegular,
                     folder,
-                ))
+                )
+                .with_dirty_scope(DirtyLedgerScope::FolderPrefix(target_path)))
             },
             |files, folder| {
                 files.delete_folder(&folder, recursive)?;
                 Ok(PersistedStage::committed(folder))
             },
             |files, index, _rulesets, folder| {
-                let deleted_entity_count = index.delete_entities_in_folder(folder.as_str())?;
-                Ok(DeletedFolder {
-                    deleted_entity_count,
-                    folders: files.discover_folders()?,
-                    relative_path: folder.as_str().to_owned(),
-                })
+                let folders = match files.discover_folders() {
+                    Ok(folders) => folders,
+                    Err(error) => return Stage4Outcome::Failed(error),
+                };
+                let relative_path = folder.as_str().to_owned();
+                match index.delete_entities_in_folder(folder.as_str()) {
+                    Ok(deleted_entity_count) => Stage4Outcome::Synced(DeletedFolder {
+                        deleted_entity_count,
+                        folders,
+                        index_status: index.health_status(),
+                        relative_path,
+                    }),
+                    Err(error) => Stage4Outcome::CommittedWithIndexError {
+                        error,
+                        output: DeletedFolder {
+                            deleted_entity_count: 0,
+                            folders,
+                            index_status: IndexHealthStatus::Dirty,
+                            relative_path,
+                        },
+                    },
+                }
             },
             |sink, deleted| {
                 sink.record_log_lazy(
@@ -462,12 +496,20 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         expected_revision: Option<&Revision>,
     ) -> Result<IndexStats, CoreError> {
         let validated = RelativeVaultPath::parse(relative_path)?;
-        if has_nom_extension(validated.as_str()) {
-            if let Some(entity_id) = self.index().find_entity_id_by_path(validated.as_str())? {
-                return self.delete_entity(&entity_id, expected_revision);
+        let is_nom = has_nom_extension(validated.as_str());
+        if is_nom {
+            match self.index().find_entity_id_by_path(validated.as_str()) {
+                Ok(Some(entity_id)) => return self.delete_entity(&entity_id, expected_revision),
+                Ok(None) | Err(CoreError::IndexDegraded) => {}
+                Err(error) => return Err(error),
             }
         }
         let target_path = validated.as_str().to_owned();
+        let dirty_scope = if is_nom {
+            DirtyLedgerScope::SinglePath(target_path.clone())
+        } else {
+            DirtyLedgerScope::None
+        };
         let check = RevisionCheck::OptionalExact(expected_revision.cloned());
         self.run_five_stage_pipeline(
             MutationKind::StructuralPathOperation,
@@ -489,17 +531,22 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     }
                     Err(error) => return Err(error),
                 };
-                Ok(PreparedStage::new(
-                    target_path.clone(),
-                    observed,
-                    validated.clone(),
-                ))
+                Ok(
+                    PreparedStage::new(target_path.clone(), observed, validated.clone())
+                        .with_dirty_scope(dirty_scope.clone()),
+                )
             },
             |files, target| {
                 files.delete_contained_file_checked(&target, expected_revision)?;
                 Ok(PersistedStage::committed(()))
             },
-            |_files, index, _rulesets, ()| index.get_stats(),
+            |_files, index, _rulesets, ()| match index.get_stats() {
+                Ok(stats) => Stage4Outcome::Synced(stats),
+                Err(error) => Stage4Outcome::CommittedWithIndexError {
+                    error,
+                    output: IndexStats::default(),
+                },
+            },
             |sink, _stats| {
                 sink.record_log_lazy(
                     LogLevel::Info,
@@ -558,18 +605,25 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             if !target_is_nom {
                 return Err(CoreError::InvalidRelativeNomPath);
             }
-            if let Some(entity_id) = self.index().find_entity_id_by_path(source.as_str())? {
-                let detail = self.move_entity(&entity_id, target.as_str(), expected_revision)?;
-                let size_bytes = u64::try_from(detail.raw_nom.len()).unwrap_or(u64::MAX);
-                return Ok(MovedVaultFile {
-                    entity_id: Some(detail.file.entity.id.clone()),
-                    file_name: extract_file_name(&detail.relative_path),
-                    is_nom: true,
-                    new_relative_path: detail.relative_path.clone(),
-                    old_relative_path: source.as_str().to_owned(),
-                    size_bytes,
-                    entity: Some(Box::new(detail)),
-                });
+            match self.index().find_entity_id_by_path(source.as_str()) {
+                Ok(Some(entity_id)) => {
+                    let detail =
+                        self.move_entity(&entity_id, target.as_str(), expected_revision)?;
+                    let size_bytes = u64::try_from(detail.raw_nom.len()).unwrap_or(u64::MAX);
+                    let index_status = detail.index_status;
+                    return Ok(MovedVaultFile {
+                        entity_id: Some(detail.file.entity.id.clone()),
+                        file_name: extract_file_name(&detail.relative_path),
+                        index_status,
+                        is_nom: true,
+                        new_relative_path: detail.relative_path.clone(),
+                        old_relative_path: source.as_str().to_owned(),
+                        size_bytes,
+                        entity: Some(Box::new(detail)),
+                    });
+                }
+                Ok(None) | Err(CoreError::IndexDegraded) => {}
+                Err(error) => return Err(error),
             }
         } else if target_is_nom {
             return Err(CoreError::InvalidRelativeVaultPath);
@@ -625,6 +679,14 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     source.as_str(),
                     target.as_str(),
                 )?;
+                let dirty_scope = if is_nom {
+                    DirtyLedgerScope::PairPaths(
+                        source.as_str().to_owned(),
+                        target.as_str().to_owned(),
+                    )
+                } else {
+                    DirtyLedgerScope::None
+                };
                 Ok(PreparedStage::new(
                     target_path,
                     observed,
@@ -634,7 +696,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         source_absolute,
                         target: target.clone(),
                     },
-                ))
+                )
+                .with_dirty_scope(dirty_scope))
             },
             |files, prepared| match prepared {
                 PreparedFileMove::MissingOnDisk => Err(CoreError::FileNotFound),
@@ -647,6 +710,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     entity: None,
                     entity_id: None,
                     file_name: extract_file_name(target.as_str()),
+                    index_status: IndexHealthStatus::Current,
                     is_nom,
                     new_relative_path: target.as_str().to_owned(),
                     old_relative_path: source.as_str().to_owned(),
@@ -674,6 +738,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         entity: None,
                         entity_id: None,
                         file_name: extract_file_name(target.as_str()),
+                        index_status: IndexHealthStatus::Current,
                         is_nom,
                         new_relative_path: target.as_str().to_owned(),
                         old_relative_path: source.as_str().to_owned(),
@@ -681,7 +746,18 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     }))
                 }
             },
-            |_files, _index, _rulesets, moved| Ok(moved),
+            |_files, index, _rulesets, moved| {
+                if moved.is_nom
+                    && moved.old_relative_path != moved.new_relative_path
+                    && index.is_degraded()
+                {
+                    return Stage4Outcome::CommittedWithIndexError {
+                        error: CoreError::IndexDegraded,
+                        output: moved,
+                    };
+                }
+                Stage4Outcome::Synced(moved)
+            },
             |sink, moved| {
                 if moved.old_relative_path == moved.new_relative_path {
                     return;
@@ -816,7 +892,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     }))
                 }
             },
-            |_files, _index, _rulesets, detail| Ok(detail),
+            |_files, _index, _rulesets, detail| Stage4Outcome::Synced(detail),
             |sink, detail| {
                 sink.emit(CoreEvent::VaultFileChanged {
                     change_kind: VaultFileChangeKind::Modified,
@@ -827,7 +903,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         )
     }
 
-    /// Shared five-stage folder move/rename implementation preserving exact disk rollback on `SQLite` error.
+    /// Shared five-stage folder move/rename implementation preserving the Stage 3 disk commit point
+    /// and recording both folder prefixes in the recovery ledger if `SQLite` updates fail.
     fn relocate_folder(
         &mut self,
         source_folder: &RelativeFolderPath,
@@ -865,8 +942,17 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     source_folder.as_str(),
                     target_folder.as_str(),
                 )?;
-                let planned_updates = index
-                    .plan_folder_prefix_rename(source_folder.as_str(), target_folder.as_str())?;
+                let planned_updates = match index
+                    .plan_folder_prefix_rename(source_folder.as_str(), target_folder.as_str())
+                {
+                    Ok(updates) => updates,
+                    Err(CoreError::IndexDegraded) => Vec::new(),
+                    Err(error) => return Err(error),
+                };
+                let dirty_scope = DirtyLedgerScope::FolderPrefixes(
+                    source_folder.as_str().to_owned(),
+                    target_folder.as_str().to_owned(),
+                );
                 Ok(PreparedStage::new(
                     target_path,
                     ObservedRevision::ExistingNonRegular,
@@ -876,7 +962,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         source_folder: source_folder.clone(),
                         target_folder: target_folder.clone(),
                     },
-                ))
+                )
+                .with_dirty_scope(dirty_scope))
             },
             |files, prepared| match prepared {
                 PreparedFolderRelocation::NoOp {
@@ -884,7 +971,6 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     source_folder,
                     target_folder,
                 } => Ok(PersistedStage::no_disk_commit((
-                    None,
                     Vec::new(),
                     Some(folders),
                     source_folder,
@@ -903,7 +989,6 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     };
                     files.rename_folder_on_disk(&resolved)?;
                     Ok(PersistedStage::committed((
-                        Some(resolved),
                         planned_updates,
                         None,
                         source_folder,
@@ -914,27 +999,51 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             |files,
              index,
              _rulesets,
-             (resolved, planned_updates, noop_folders, source_folder, target_folder)| {
+             (planned_updates, noop_folders, source_folder, target_folder)| {
                 if let Some(folders) = noop_folders {
-                    return Ok(RenamedFolder {
+                    return Stage4Outcome::Synced(RenamedFolder {
                         folders,
+                        index_status: index.health_status(),
                         moved_entity_count: 0,
                         new_relative_path: target_folder.as_str().to_owned(),
                         old_relative_path: source_folder.as_str().to_owned(),
                     });
                 }
-                if let Err(index_error) = index.apply_folder_prefix_rename(&planned_updates) {
-                    if let Some(ref resolved_rename) = resolved {
-                        files.rollback_folder_rename_on_disk(resolved_rename);
-                    }
-                    return Err(index_error);
+                let folders = match files.discover_folders() {
+                    Ok(folders) => folders,
+                    Err(error) => return Stage4Outcome::Failed(error),
+                };
+                if index.is_degraded() {
+                    return Stage4Outcome::CommittedWithIndexError {
+                        error: CoreError::IndexDegraded,
+                        output: RenamedFolder {
+                            folders,
+                            index_status: IndexHealthStatus::Degraded,
+                            moved_entity_count: 0,
+                            new_relative_path: target_folder.as_str().to_owned(),
+                            old_relative_path: source_folder.as_str().to_owned(),
+                        },
+                    };
                 }
-                Ok(RenamedFolder {
-                    folders: files.discover_folders()?,
-                    moved_entity_count: planned_updates.len(),
-                    new_relative_path: target_folder.as_str().to_owned(),
-                    old_relative_path: source_folder.as_str().to_owned(),
-                })
+                match index.apply_folder_prefix_rename(&planned_updates) {
+                    Ok(()) => Stage4Outcome::Synced(RenamedFolder {
+                        folders,
+                        index_status: index.health_status(),
+                        moved_entity_count: planned_updates.len(),
+                        new_relative_path: target_folder.as_str().to_owned(),
+                        old_relative_path: source_folder.as_str().to_owned(),
+                    }),
+                    Err(error) => Stage4Outcome::CommittedWithIndexError {
+                        error,
+                        output: RenamedFolder {
+                            folders,
+                            index_status: IndexHealthStatus::Dirty,
+                            moved_entity_count: 0,
+                            new_relative_path: target_folder.as_str().to_owned(),
+                            old_relative_path: source_folder.as_str().to_owned(),
+                        },
+                    },
+                }
             },
             |sink, renamed| {
                 if renamed.old_relative_path == renamed.new_relative_path {

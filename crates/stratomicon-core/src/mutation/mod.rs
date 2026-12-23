@@ -14,6 +14,7 @@ mod types;
 
 pub(crate) use self::coordinator::MutationCoordinator;
 pub(crate) use self::helpers::{
-    assemble_entity_detail, collect_ruleset_authoring_errors, validate_layer1_for_path,
+    assemble_entity_detail, assemble_entity_detail_degraded, collect_ruleset_authoring_errors,
+    validate_layer1_for_path,
 };
 pub(crate) use self::types::MutationOrigin;

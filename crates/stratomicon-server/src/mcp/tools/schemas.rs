@@ -16,9 +16,9 @@ pub(crate) fn list_tool_definitions() -> &'static [JsonValue] {
     TOOL_DEFINITIONS.get_or_init(build_tool_definitions)
 }
 
-/// Builds the complete static list of 22 MCP tool schema definitions sorted ascending by `name`.
+/// Builds the complete static list of 24 MCP tool schema definitions sorted ascending by `name`.
 fn build_tool_definitions() -> Vec<JsonValue> {
-    let mut definitions = Vec::with_capacity(22);
+    let mut definitions = Vec::with_capacity(24);
     definitions.extend(entity_read_tool_definitions());
     definitions.extend(entity_write_tool_definitions());
     definitions.extend(entity_mutation_tool_definitions());
@@ -135,10 +135,32 @@ fn entity_read_tool_definitions() -> Vec<JsonValue> {
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }),
         json!({
+            "name": "get_index_health",
+            "title": "Get index health",
+            "description": "Return the observable SQLite index consistency status (current, dirty, rebuilding, or degraded), pending dirty paths/prefixes, recovery flags, and last sanitized error.",
+            "inputSchema": { "type": "object", "additionalProperties": false },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
             "name": "rebuild_index",
             "title": "Rebuild SQLite index",
             "description": "Delete and rebuild the disposable SQLite index from canonical .nom files on disk.",
             "inputSchema": { "type": "object", "additionalProperties": false },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "repair_index",
+            "title": "Repair SQLite index",
+            "description": "Synchronize pending dirty paths/prefixes into SQLite without rebuilding unaffected files, escalating automatically to a full atomic rebuild if required or when forceRebuild is true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "forceRebuild": {
+                        "type": "boolean",
+                        "description": "When true, skip targeted single-file repair and execute a full atomic staging rebuild."
+                    }
+                }
+            },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }),
     ]
@@ -393,9 +415,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_is_sorted_has_22_entries_and_declares_strict_zero_param_schemas() {
+    fn tool_catalog_is_sorted_has_24_entries_and_declares_strict_zero_param_schemas() {
         let definitions = list_tool_definitions();
-        assert_eq!(definitions.len(), 22);
+        assert_eq!(definitions.len(), 24);
         let names: Vec<&str> = definitions
             .iter()
             .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
@@ -407,6 +429,7 @@ mod tests {
         let zero_param = [
             "get_active_schema",
             "get_config",
+            "get_index_health",
             "get_runtime_status",
             "list_folders",
             "list_plugins",

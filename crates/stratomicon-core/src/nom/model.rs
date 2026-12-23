@@ -11,6 +11,8 @@ pub use stratomicon_library::nom_base::{
 pub use stratomicon_library::NomUtcTimestamp;
 use stratomicon_ruleset::{CompileError, DiagnosticSeverity, ValidationReport};
 
+use crate::index_health::IndexHealthStatus;
+
 use super::diagnostic::NomDiagnostic;
 
 /// Incoming backlink pointing to a target entity from another entity's field or inline text.
@@ -54,6 +56,8 @@ pub struct EntityDetail {
     pub backlinks: Vec<BacklinkEntry>,
     /// Decoded canonical Layer 1 `NOM Base 1.0.0` AST.
     pub file: FileNode,
+    /// Consistency status of the disposable `SQLite` index after loading or committing this entity.
+    pub index_status: IndexHealthStatus,
     /// Outgoing interlinks and field references emitted by this entity with live target resolution.
     pub outgoing_links: Vec<OutgoingLinkEntry>,
     /// Exact UTF-8 `.nom` source text on disk.
@@ -119,6 +123,8 @@ pub struct IndexStats {
     pub entity_count: usize,
     /// Entity counts grouped deterministically by root `<entity_directive>`.
     pub entity_counts_by_directive: BTreeMap<String, usize>,
+    /// Current `SQLite` index consistency status at the time these statistics were read.
+    pub index_status: IndexHealthStatus,
     /// Total indexed outgoing links (`Inline` and `FieldRef`) across the vault.
     pub link_count: usize,
 }

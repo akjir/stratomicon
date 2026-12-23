@@ -307,7 +307,7 @@ impl McpRpcError {
 const fn is_internal_mcp_server_error(error: &ServerError) -> bool {
     matches!(
         error,
-        ServerError::Core(CoreError::IndexFailure(_) | CoreError::Io(_))
+        ServerError::Core(CoreError::IndexDegraded | CoreError::IndexFailure(_) | CoreError::Io(_))
             | ServerError::Io(_)
             | ServerError::StateUnavailable
     )
@@ -343,7 +343,9 @@ const fn core_error_limit_or_runtime_status(error: &CoreError) -> Option<StatusC
         | CoreError::VaultLimitExceeded { .. }
         | CoreError::VaultPathTooLong { .. }
         | CoreError::WorkspaceStateTooLarge { .. } => Some(StatusCode::PAYLOAD_TOO_LARGE),
-        CoreError::EventSubscriberLimitExceeded { .. } => Some(StatusCode::SERVICE_UNAVAILABLE),
+        CoreError::EventSubscriberLimitExceeded { .. } | CoreError::IndexDegraded => {
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        }
         CoreError::IndexFailure(_) | CoreError::Io(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
         CoreError::Plugin(plugin_error) => Some(status_code_for_plugin_error(plugin_error)),
         _ => None,
@@ -439,7 +441,9 @@ mod tests {
             | CoreError::VaultLimitExceeded { .. }
             | CoreError::VaultPathTooLong { .. }
             | CoreError::WorkspaceStateTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            CoreError::EventSubscriberLimitExceeded { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            CoreError::EventSubscriberLimitExceeded { .. } | CoreError::IndexDegraded => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             CoreError::IndexFailure(_) | CoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
             CoreError::Plugin(plugin_error) => {
                 assert_plugin_error_variants_classified(plugin_error)
@@ -611,6 +615,11 @@ mod tests {
                 }),
                 StatusCode::CONFLICT,
                 "revision_conflict",
+            ),
+            (
+                ServerError::Core(CoreError::IndexDegraded),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "index_degraded",
             ),
             (
                 ServerError::ExternalOpenUnsupported,

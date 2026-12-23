@@ -41,7 +41,15 @@ impl CoreApi {
     /// Returns a snapshot of core runtime metadata, health, and active vault configuration.
     #[must_use]
     pub fn get_runtime_status(&self) -> RuntimeStatus {
-        RuntimeStatus::from_session(self.vault_session.session(), self.events.current_seq())
+        let index_health = self
+            .vault_session
+            .optional_open_vault_ref()
+            .map(|vault| vault.index().health_snapshot());
+        RuntimeStatus::from_session(
+            self.vault_session.session(),
+            self.events.current_seq(),
+            index_health,
+        )
     }
 
     /// Lists all known registered vaults from `config.nom` together with the active selection.

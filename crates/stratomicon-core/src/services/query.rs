@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 
 use crate::error::CoreError;
-use crate::nom::EntitySummary;
+use crate::index_health::IndexHealthStatus;
+use crate::nom::{EntitySummary, IndexStats};
 use crate::storage::files::{FileStore, VaultFileEntry};
 use crate::storage::index::{EntityFilter, IndexService};
 use crate::storage::vault::{OpenVault, VaultSnapshot};
@@ -53,13 +54,18 @@ impl<'a> QueryService<'a> {
     }
 
     /// Lists all non-hidden regular files (`.nom` and non-`.nom`) in the open vault enriched with
-    /// complete indexed `.nom` entity metadata.
+    /// complete indexed `.nom` entity metadata when `SQLite` is healthy (degrading gracefully to
+    /// disk-only listings when the index is `Degraded`).
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when index lookup or directory traversal fails.
+    /// Returns [`CoreError`] when non-degraded index lookup or directory traversal fails.
     pub(crate) fn list_vault_files(&self) -> Result<Vec<VaultFileEntry>, CoreError> {
-        let metadata = self.index.list_entity_path_metadata()?;
+        let metadata = match self.index.list_entity_path_metadata() {
+            Ok(entries) => entries,
+            Err(CoreError::IndexDegraded) => Vec::new(),
+            Err(error) => return Err(error),
+        };
         let mut entity_meta_by_path = HashMap::with_capacity(metadata.len());
         for entry in &metadata {
             entity_meta_by_path.insert(
@@ -72,10 +78,32 @@ impl<'a> QueryService<'a> {
 
     /// Builds a complete untruncated [`VaultSnapshot`] using a single directory walk for files and folders.
     ///
+    /// When the `SQLite` index is `Degraded`, returns disk files and folders alongside an empty
+    /// indexed entity list and the `Degraded` [`crate::IndexHealthSnapshot`] so `.nom` files remain
+    /// directly accessible without crashing the vault view.
+    ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when index queries or vault traversal fail.
+    /// Returns [`CoreError`] when non-degraded index queries or vault traversal fail.
     pub(crate) fn snapshot(&self) -> Result<VaultSnapshot, CoreError> {
+        let index_health = self.index.health_snapshot();
+        if self.index.is_degraded() {
+            let empty_meta = HashMap::new();
+            let (files, folders) = self.files.discover_files_and_folders(&empty_meta)?;
+            let stats = IndexStats {
+                index_status: IndexHealthStatus::Degraded,
+                ..IndexStats::default()
+            };
+            return Ok(VaultSnapshot {
+                entities: Vec::new(),
+                files,
+                folders,
+                index_health,
+                stats,
+                vault_path: self.files.vault_path().as_str().to_owned(),
+            });
+        }
+
         let entities = self.index.list_all_entities()?;
         let mut entity_meta_by_path = HashMap::with_capacity(entities.len());
         for summary in &entities {
@@ -92,6 +120,7 @@ impl<'a> QueryService<'a> {
             entities,
             files,
             folders,
+            index_health,
             stats,
             vault_path: self.files.vault_path().as_str().to_owned(),
         })

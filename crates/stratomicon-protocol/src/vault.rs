@@ -11,7 +11,7 @@ use stratomicon_core::{
     VaultRegistrySnapshot, VaultSnapshot, DEFAULT_SERVER_BIND_ADDRESS,
 };
 
-use crate::entities::{EntitySummaryDto, IndexStatsDto};
+use crate::entities::{EntitySummaryDto, IndexHealthSnapshotDto, IndexStatsDto};
 use crate::files::VaultFileEntryDto;
 
 /// Serializable summary returned after trimming reclaimable WASM and `SQLite` runtime caches.
@@ -47,6 +47,8 @@ pub struct RuntimeStatusDto {
     pub external_plugins_path: Option<String>,
     /// Canonical lowercase health identifier.
     pub health: &'static str,
+    /// Observable `SQLite` index consistency snapshot when a vault is open.
+    pub index_health: Option<IndexHealthSnapshotDto>,
     /// Canonical lowercase execution mode identifier.
     pub mode: &'static str,
     /// Monotonic vault lifecycle epoch counter.
@@ -65,6 +67,7 @@ impl From<RuntimeStatus> for RuntimeStatusDto {
             event_seq: status.event_seq,
             external_plugins_path: status.external_plugins_path,
             health: status.health.as_str(),
+            index_health: status.index_health.map(IndexHealthSnapshotDto::from),
             mode: status.mode.as_str(),
             vault_epoch: status.vault_epoch,
             vault_path: status.vault_path,
@@ -181,6 +184,8 @@ pub struct VaultSnapshotDto {
     pub files: Vec<VaultFileEntryDto>,
     /// Sorted normalized relative paths of all non-hidden folders in the vault.
     pub folders: Vec<String>,
+    /// Current `SQLite` index consistency status and pending recovery report.
+    pub index_health: IndexHealthSnapshotDto,
     /// Aggregate `SQLite` index statistics.
     pub stats: IndexStatsDto,
     /// Normalized local vault directory path.
@@ -201,6 +206,7 @@ impl From<VaultSnapshot> for VaultSnapshotDto {
                 .map(VaultFileEntryDto::from)
                 .collect(),
             folders: snapshot.folders,
+            index_health: IndexHealthSnapshotDto::from(snapshot.index_health),
             stats: IndexStatsDto::from(snapshot.stats),
             vault_path: snapshot.vault_path,
         }

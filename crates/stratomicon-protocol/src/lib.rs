@@ -30,8 +30,8 @@ pub use crate::config::{
 };
 pub use crate::entities::{
     BacklinkEntryDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntitySummaryDto,
-    IndexStatsDto, NomDiagnosticDto, OutgoingLinkEntryDto, RawNomSaveResultDto,
-    RawNomValidationDto,
+    IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto, NomDiagnosticDto,
+    OutgoingLinkEntryDto, RawNomSaveResultDto, RawNomValidationDto,
 };
 pub use crate::events::{CoreEventDto, CoreEventEnvelopeDto};
 pub use crate::files::{

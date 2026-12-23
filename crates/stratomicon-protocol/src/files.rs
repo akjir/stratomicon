@@ -76,6 +76,8 @@ pub struct DeletedFolderDto {
     pub deleted_entity_count: usize,
     /// Refreshed sorted list of all non-hidden relative folder paths in the vault.
     pub folders: Vec<String>,
+    /// Consistency status of the disposable `SQLite` index after committing the folder deletion.
+    pub index_status: &'static str,
     /// Normalized relative folder path removed from disk.
     pub relative_path: String,
 }
@@ -85,6 +87,7 @@ impl From<DeletedFolder> for DeletedFolderDto {
         Self {
             deleted_entity_count: deleted.deleted_entity_count,
             folders: deleted.folders,
+            index_status: deleted.index_status.as_str(),
             relative_path: deleted.relative_path,
         }
     }
@@ -160,6 +163,8 @@ pub struct MovedVaultFileDto {
     pub entity_id: Option<String>,
     /// Base file name after moving or renaming.
     pub file_name: String,
+    /// Consistency status of the disposable `SQLite` index after committing the file move.
+    pub index_status: &'static str,
     /// True when the moved file ends with `.nom`.
     pub is_nom: bool,
     /// Normalized relative vault path after moving or renaming.
@@ -178,6 +183,7 @@ impl From<MovedVaultFile> for MovedVaultFileDto {
                 .map(|detail| Box::new(EntityDetailDto::from(*detail))),
             entity_id: moved.entity_id,
             file_name: moved.file_name,
+            index_status: moved.index_status.as_str(),
             is_nom: moved.is_nom,
             new_relative_path: moved.new_relative_path,
             old_relative_path: moved.old_relative_path,
@@ -376,6 +382,8 @@ impl From<RawTextFileDetail> for RawTextFileDetailDto {
 pub struct RenamedFolderDto {
     /// Refreshed sorted list of all non-hidden relative folder paths in the vault.
     pub folders: Vec<String>,
+    /// Consistency status of the disposable `SQLite` index after committing the folder rename.
+    pub index_status: &'static str,
     /// Number of indexed `.nom` entities whose relative paths updated inside the renamed subtree.
     pub moved_entity_count: usize,
     /// Normalized relative folder path after renaming.
@@ -388,6 +396,7 @@ impl From<RenamedFolder> for RenamedFolderDto {
     fn from(renamed: RenamedFolder) -> Self {
         Self {
             folders: renamed.folders,
+            index_status: renamed.index_status.as_str(),
             moved_entity_count: renamed.moved_entity_count,
             new_relative_path: renamed.new_relative_path,
             old_relative_path: renamed.old_relative_path,

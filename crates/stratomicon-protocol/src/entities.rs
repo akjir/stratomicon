@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
     BacklinkEntry, CoreError, CreateEntityRequest, EntityDetail, EntityFilter, EntitySummary,
-    IndexStats, NomDiagnostic, OutgoingLinkEntry, RawNomSaveResult, RawNomValidation,
+    IndexHealthSnapshot, IndexRepairReport, IndexStats, NomDiagnostic, OutgoingLinkEntry,
+    RawNomSaveResult, RawNomValidation,
 };
 
 use crate::nom_ast::{self, NomBlockDto, NomFieldDto, NomFileDto};
@@ -95,6 +96,8 @@ pub struct EntityDetailDto {
     pub backlinks: Vec<BacklinkEntryDto>,
     /// Complete Layer 1 `NOM Base 1.0.0` AST.
     pub file: NomFileDto,
+    /// Consistency status of the disposable `SQLite` index (`"current"`, `"dirty"`, `"rebuilding"`, `"degraded"`).
+    pub index_status: &'static str,
     /// Outgoing interlinks and ruleset-typed field references emitted by this entity.
     pub outgoing_links: Vec<OutgoingLinkEntryDto>,
     /// Exact UTF-8 `.nom` source text persisted on disk.
@@ -122,6 +125,7 @@ impl From<EntityDetail> for EntityDetailDto {
                 .map(BacklinkEntryDto::from)
                 .collect(),
             file: NomFileDto::from(detail.file),
+            index_status: detail.index_status.as_str(),
             outgoing_links: detail
                 .outgoing_links
                 .into_iter()
@@ -221,8 +225,67 @@ impl From<EntitySummary> for EntitySummaryDto {
     }
 }
 
+/// Detailed observable consistency snapshot DTO for the active vault's disposable `SQLite` index.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexHealthSnapshotDto {
+    /// Sorted unique vault-relative file paths awaiting targeted `SQLite` repair.
+    pub dirty_paths: Vec<String>,
+    /// Sorted unique vault-relative folder prefixes awaiting subtree reconciliation.
+    pub dirty_prefixes: Vec<String>,
+    /// True when targeted single-file repair is insufficient and a full rebuild is required.
+    pub full_rebuild_required: bool,
+    /// Sanitized diagnostic message of the most recent index error (`None` when `current`).
+    pub last_error: Option<String>,
+    /// True when the index requires targeted repair or a full rebuild to reach `"current"`.
+    pub recovery_required: bool,
+    /// Monotonic counter incremented on every observable index health state transition.
+    pub revision: u64,
+    /// Lowercase consistency status (`"current"`, `"dirty"`, `"rebuilding"`, or `"degraded"`).
+    pub status: &'static str,
+}
+
+impl From<IndexHealthSnapshot> for IndexHealthSnapshotDto {
+    fn from(snapshot: IndexHealthSnapshot) -> Self {
+        Self {
+            dirty_paths: snapshot.dirty_paths,
+            dirty_prefixes: snapshot.dirty_prefixes,
+            full_rebuild_required: snapshot.full_rebuild_required,
+            last_error: snapshot.last_error,
+            recovery_required: snapshot.recovery_required,
+            revision: snapshot.revision,
+            status: snapshot.status.as_str(),
+        }
+    }
+}
+
+/// Structured repair report DTO returned after executing `repair_index`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexRepairReportDto {
+    /// Recovery action performed (`"none"`, `"single_file_repair"`, or `"full_rebuild"`).
+    pub action: &'static str,
+    /// Updated observable consistency snapshot of the `SQLite` index.
+    pub health: IndexHealthSnapshotDto,
+    /// Vault-relative paths and folder prefixes repaired during targeted single-file repair.
+    pub repaired_paths: Vec<String>,
+    /// Refreshed aggregate `SQLite` index statistics.
+    pub stats: IndexStatsDto,
+}
+
+impl From<IndexRepairReport> for IndexRepairReportDto {
+    fn from(report: IndexRepairReport) -> Self {
+        Self {
+            action: report.action.as_str(),
+            health: IndexHealthSnapshotDto::from(report.health),
+            repaired_paths: report.repaired_paths,
+            stats: IndexStatsDto::from(report.stats),
+        }
+    }
+}
+
 /// Aggregate rule-blind `SQLite` index statistics DTO.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexStatsDto {
     /// Total indexed block nodes across the vault.
@@ -233,8 +296,23 @@ pub struct IndexStatsDto {
     pub entity_count: usize,
     /// Deterministic entity counts grouped by root `<entity_directive>`.
     pub entity_counts_by_directive: BTreeMap<String, usize>,
+    /// Current `SQLite` index consistency status (`"current"`, `"dirty"`, `"rebuilding"`, or `"degraded"`).
+    pub index_status: &'static str,
     /// Total indexed outgoing links (`inline` and `field_ref`) across the vault.
     pub link_count: usize,
+}
+
+impl Default for IndexStatsDto {
+    fn default() -> Self {
+        Self {
+            block_count: 0,
+            broken_link_count: 0,
+            entity_count: 0,
+            entity_counts_by_directive: BTreeMap::new(),
+            index_status: "current",
+            link_count: 0,
+        }
+    }
 }
 
 impl From<IndexStats> for IndexStatsDto {
@@ -244,6 +322,7 @@ impl From<IndexStats> for IndexStatsDto {
             broken_link_count: stats.broken_link_count,
             entity_count: stats.entity_count,
             entity_counts_by_directive: stats.entity_counts_by_directive,
+            index_status: stats.index_status.as_str(),
             link_count: stats.link_count,
         }
     }

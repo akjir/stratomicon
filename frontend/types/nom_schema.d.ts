@@ -302,6 +302,7 @@ interface ValidationReport {
 interface EntityDetail {
     backlinks: BacklinkEntry[];
     file: NomFile;
+    indexStatus?: IndexHealthStatus;
     outgoingLinks: OutgoingLinkEntry[];
     rawNom: string;
     relativePath: string;

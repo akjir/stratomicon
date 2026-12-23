@@ -468,7 +468,15 @@ pub(super) struct PreparedEntityRows {
 
 /// Discovers all non-hidden regular `.nom` files inside `vault_root` sorted by relative path.
 pub(super) fn discover_nom_files(vault_root: &Path) -> Result<Vec<DiscoveredNomFile>, CoreError> {
-    let mut pending = vec![vault_root.to_path_buf()];
+    discover_nom_files_under(vault_root, vault_root)
+}
+
+/// Discovers all non-hidden regular `.nom` files under `start_directory` relative to `vault_root`.
+pub(super) fn discover_nom_files_under(
+    vault_root: &Path,
+    start_directory: &Path,
+) -> Result<Vec<DiscoveredNomFile>, CoreError> {
+    let mut pending = vec![start_directory.to_path_buf()];
     let mut discovered = Vec::new();
     while let Some(directory) = pending.pop() {
         scan_dir_for_nom_files(vault_root, &directory, &mut pending, &mut discovered)?;

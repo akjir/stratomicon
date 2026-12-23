@@ -2759,4 +2759,177 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
 
         let _ = fs::remove_dir_all(&vault_dir);
     }
+
+    #[tokio::test]
+    async fn http_api_exposes_index_health_repair_degraded_commit_point_and_sse_events() {
+        let vault_dir = unique_temp_dir("http-index-health-commit");
+        let (router, vault_str) = setup_seeded_router(&vault_dir);
+
+        // 1. Open vault cleanly -> /health and /api/index/health report "current".
+        let (open_status, opened_vault) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+        assert_eq!(opened_vault["indexHealth"]["status"], json!("current"));
+
+        let (health_status, health_body) =
+            send_json(&router, Method::GET, "/health", None, &[]).await;
+        assert_eq!(health_status, StatusCode::OK);
+        assert_eq!(health_body["indexStatus"], json!("current"));
+
+        let (index_health_status, index_health_body) =
+            send_json(&router, Method::GET, "/api/index/health", None, &[]).await;
+        assert_eq!(index_health_status, StatusCode::OK);
+        assert_eq!(index_health_body["status"], json!("current"));
+        assert_eq!(index_health_body["recoveryRequired"], json!(false));
+
+        // 2. Close vault, block index.sqlite3 with a directory, and reopen -> Degraded state.
+        let (close_status, _) =
+            send_json(&router, Method::POST, "/api/vault/close", None, &[]).await;
+        assert_eq!(close_status, StatusCode::OK);
+
+        let db_path = vault_dir.join(".stratomicon").join("index.sqlite3");
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(db_path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(db_path.with_extension("sqlite3-shm"));
+        fs::create_dir_all(db_path.join("blocker")).expect("create sqlite blocker dir");
+
+        let (degraded_open_status, degraded_vault) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": false })),
+            &[],
+        )
+        .await;
+        assert_eq!(degraded_open_status, StatusCode::OK);
+        assert_eq!(degraded_vault["indexHealth"]["status"], json!("degraded"));
+        assert_eq!(
+            degraded_vault["indexHealth"]["recoveryRequired"],
+            json!(true)
+        );
+
+        let (degraded_probe_status, degraded_probe_body) =
+            send_json(&router, Method::GET, "/health", None, &[]).await;
+        assert_eq!(degraded_probe_status, StatusCode::OK);
+        assert_eq!(degraded_probe_body["indexStatus"], json!("degraded"));
+
+        // Index-dependent query returns 503 index_degraded.
+        let (list_status, list_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/entities/list",
+            Some(json!({ "filter": null })),
+            &[],
+        )
+        .await;
+        assert_eq!(list_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(list_body["code"], json!("index_degraded"));
+
+        // Stage 3 disk commit on /api/entities/save-raw-file still returns 200 OK with indexStatus "degraded"
+        // (never a misleading HTTP 500 write abort).
+        let welcome_path = "Welcome to Stratomicon.nom";
+        let (open_file_status, opened_file) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/open",
+            Some(json!({ "relativePath": welcome_path })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_file_status, StatusCode::OK);
+        assert_eq!(opened_file["kind"], json!("nom_entity"));
+        let rev1 = opened_file["detail"]["revision"]
+            .as_str()
+            .expect("opened nom revision")
+            .to_owned();
+        let raw_updated = format!(
+            "{}\n",
+            opened_file["detail"]["rawNom"]
+                .as_str()
+                .expect("rawNom")
+                .trim_end()
+        );
+        let raw_with_note = raw_updated.replacen(
+            "\n}\n",
+            "\n    text b1HtTp 2026-12-23T09:15:00Z {\n        body \"HTTP commit point while degraded\"\n    }\n}\n",
+            1,
+        );
+        let (save_raw_status, save_raw_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/entities/save-raw-file",
+            Some(json!({
+                "relativePath": welcome_path,
+                "rawSource": raw_with_note,
+                "expectedRevision": rev1
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(save_raw_status, StatusCode::OK);
+        assert_eq!(save_raw_body["status"], json!("valid"));
+        assert_eq!(save_raw_body["detail"]["indexStatus"], json!("degraded"));
+        assert_ne!(save_raw_body["detail"]["revision"], json!(rev1));
+        assert!(fs::read_to_string(vault_dir.join(welcome_path))
+            .expect("disk file")
+            .contains("HTTP commit point while degraded"));
+
+        // 3. Remove blocker and call POST /api/index/repair -> restores "current" and emits SSE event.
+        fs::remove_dir_all(&db_path).expect("remove sqlite blocker dir");
+        let (repair_status, repair_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/index/repair",
+            Some(json!({ "forceRebuild": false })),
+            &[],
+        )
+        .await;
+        assert_eq!(repair_status, StatusCode::OK);
+        assert_eq!(repair_body["action"], json!("full_rebuild"));
+        assert_eq!(repair_body["health"]["status"], json!("current"));
+        assert_eq!(repair_body["health"]["recoveryRequired"], json!(false));
+
+        // Verify GET /api/events?since=0 streams the index_health_changed SSE event frame.
+        let sse_request = Request::builder()
+            .method(Method::GET)
+            .uri("/api/events?since=0")
+            .body(Body::empty())
+            .expect("SSE request");
+        let sse_response = router
+            .clone()
+            .oneshot(sse_request)
+            .await
+            .expect("SSE oneshot");
+        assert_eq!(sse_response.status(), StatusCode::OK);
+        let mut sse_body = sse_response.into_body();
+        let mut collected_sse = String::new();
+        for _ in 0..32 {
+            let next_frame =
+                tokio::time::timeout(std::time::Duration::from_millis(250), sse_body.frame()).await;
+            let Ok(Some(Ok(frame))) = next_frame else {
+                break;
+            };
+            if let Some(chunk) = frame.data_ref() {
+                collected_sse.push_str(&String::from_utf8_lossy(chunk));
+                if collected_sse.contains("index_health_changed")
+                    && collected_sse.contains("\"status\":\"current\"")
+                {
+                    break;
+                }
+            }
+        }
+        assert!(
+            collected_sse.contains("index_health_changed")
+                && collected_sse.contains("\"status\":\"current\""),
+            "expected SSE stream to replay index_health_changed(current), got: {collected_sse}"
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
 }

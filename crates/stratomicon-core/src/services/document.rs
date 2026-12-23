@@ -18,8 +18,8 @@ use crate::events::{EventBus, ExternalFileReconcileOutcome};
 use crate::fs_util::{read_regular_file_range, stat_regular_file_etag};
 use crate::logging::LogStore;
 use crate::mutation::{
-    assemble_entity_detail, collect_ruleset_authoring_errors, validate_layer1_for_path,
-    MutationCoordinator, MutationOrigin,
+    assemble_entity_detail, assemble_entity_detail_degraded, collect_ruleset_authoring_errors,
+    validate_layer1_for_path, MutationCoordinator, MutationOrigin,
 };
 use crate::nom::{
     CreateEntityRequest, EntityDetail, IndexStats, RawNomSaveResult, RawNomValidation,
@@ -525,13 +525,18 @@ fn open_native_nom_file(
 
     match validate_layer1_for_path(open_vault.index(), Some(&relative_path), &raw_nom)? {
         Ok(file) => {
-            let detail = assemble_entity_detail(
-                open_vault.index(),
-                &relative_path,
-                raw_nom,
-                file,
-                rulesets,
-            )?;
+            let detail = if open_vault.index().is_degraded() {
+                let validation = validate(&file, rulesets);
+                assemble_entity_detail_degraded(
+                    &relative_path,
+                    raw_nom,
+                    file,
+                    validation,
+                    open_vault.index().health_status(),
+                )
+            } else {
+                assemble_entity_detail(open_vault.index(), &relative_path, raw_nom, file, rulesets)?
+            };
             Ok(OpenedVaultFile::NomEntity {
                 detail: Box::new(detail),
                 relative_path: relative_path.as_str().to_owned(),

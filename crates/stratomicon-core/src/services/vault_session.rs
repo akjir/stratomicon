@@ -12,6 +12,7 @@ use stratomicon_library::is_valid_entity_id;
 use crate::config::{delete_regular_config_file, CONFIG_FILE_NAME};
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
+use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus, IndexRepairAction};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::nom::IndexStats;
 use crate::runtime::{
@@ -19,7 +20,10 @@ use crate::runtime::{
     INTERNAL_METADATA_DIRECTORY,
 };
 use crate::storage::files::ensure_vault_directories;
-use crate::storage::index::{BuiltIndexRebuild, PreparedIndexRebuild};
+use crate::storage::index::{
+    sanitize_index_error, BuiltIndexRebuild, IndexRepairReport, PreparedIndexRebuild,
+    StartupRecoveryOutcome,
+};
 use crate::storage::vault::registry::{
     self, VaultEntry, VaultMutationResult, VaultRegistrySnapshot,
 };
@@ -69,6 +73,40 @@ impl VaultSession {
             active: None,
             session: CoreSession::new(mode),
         }
+    }
+
+    /// Marks the active vault index as [`IndexHealthStatus::Rebuilding`], writes the durable rebuild
+    /// marker, emits [`CoreEvent::IndexHealthChanged`], and prepares an off-lock staging rebuild plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open.
+    pub(crate) fn begin_index_rebuild(
+        &mut self,
+        content_revision: u64,
+        plugins: &PluginService,
+        events: &mut EventBus,
+        logging: &mut LogService,
+        active_source: MutationSource,
+    ) -> Result<PreparedIndexRebuild, CoreError> {
+        let vault_epoch = self.session.vault_epoch();
+        let (prepared, transition) = {
+            let vault = self.open_vault_mut()?;
+            let transition = vault.index_mut().begin_rebuilding();
+            let prepared = vault.index().prepare_rebuild(
+                vault_epoch,
+                content_revision,
+                vault.files().root_directory().to_path_buf(),
+                plugins.rulesets_arc(),
+            );
+            (prepared, transition)
+        };
+        if let Some(health) = transition {
+            let mut sink =
+                EventLogSink::new(events, logging.store_mut(), vault_epoch, active_source);
+            sink.emit(CoreEvent::IndexHealthChanged { health });
+        }
+        Ok(prepared)
     }
 
     /// Cleanly unloads the active vault and all vault-scoped subsystems (`SQLite`, external plugins,
@@ -147,43 +185,123 @@ impl VaultSession {
         logging: &mut LogService,
         active_source: MutationSource,
     ) -> Result<IndexStats, CoreError> {
-        if self.session.vault_epoch() != built.vault_epoch() {
+        let vault_epoch = self.session.vault_epoch();
+        if vault_epoch != built.vault_epoch() {
             return Err(CoreError::StaleVaultEpoch);
         }
         let content_changed = events.content_revision() != built.content_revision();
-        let stats = {
+        let commit_result = {
             let vault = self.active.as_mut().ok_or(CoreError::VaultNotOpen)?;
             let (files, index) = vault.parts_mut();
-            index.swap_built_staging_index(built.database_path(), built.staging_path())?;
-            built.mark_committed();
-            if content_changed {
-                index
-                    .sync_from_vault_directory(files.root_directory(), plugins.ruleset_registry())?
-            } else {
-                built.stats().clone()
+            let swap_result = index
+                .swap_built_staging_index(built.database_path(), built.staging_path())
+                .and_then(|()| {
+                    built.mark_committed();
+                    if content_changed {
+                        index.sync_from_vault_directory(
+                            files.root_directory(),
+                            plugins.ruleset_registry(),
+                        )
+                    } else {
+                        Ok(built.stats().clone())
+                    }
+                });
+            match swap_result {
+                Ok(mut stats) => {
+                    let health_change = index.mark_current();
+                    stats.index_status = index.health_status();
+                    Ok((stats, health_change))
+                }
+                Err(error) => {
+                    let health_change = if index.has_live_connection() {
+                        index.finish_aborted_rebuild_with_live_index()
+                    } else {
+                        index.mark_degraded(sanitize_index_error(&error))
+                    };
+                    Err((error, health_change))
+                }
             }
         };
-        let mut sink = EventLogSink::new(
-            events,
-            logging.store_mut(),
-            self.session.vault_epoch(),
-            active_source,
-        );
+
+        let mut sink = EventLogSink::new(events, logging.store_mut(), vault_epoch, active_source);
+        match commit_result {
+            Ok((stats, health_change)) => {
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "index.rebuild",
+                    None,
+                    |fields| {
+                        fields.insert("entities".to_owned(), stats.entity_count.to_string());
+                        fields.insert("blocks".to_owned(), stats.block_count.to_string());
+                        fields.insert("links".to_owned(), stats.link_count.to_string());
+                    },
+                );
+                if let Some(health) = health_change {
+                    sink.emit(CoreEvent::IndexHealthChanged { health });
+                }
+                sink.emit(CoreEvent::IndexRebuilt {
+                    stats: stats.clone(),
+                });
+                Ok(stats)
+            }
+            Err((error, health_change)) => {
+                sink.record_log_lazy(
+                    LogLevel::Error,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "index.rebuild_failed",
+                    Some(error.public_message()),
+                    |fields| {
+                        fields.insert("error_code".to_owned(), error.code().to_owned());
+                    },
+                );
+                if let Some(health) = health_change {
+                    sink.emit(CoreEvent::IndexHealthChanged { health });
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Transitions the active vault index to [`IndexHealthStatus::Degraded`] when an off-lock
+    /// staging rebuild fails for `vault_epoch`.
+    pub(crate) fn fail_index_rebuild(
+        &mut self,
+        vault_epoch: u64,
+        error: &CoreError,
+        events: &mut EventBus,
+        logging: &mut LogService,
+        active_source: MutationSource,
+    ) {
+        if self.session.vault_epoch() != vault_epoch {
+            return;
+        }
+        let Some(vault) = self.active.as_mut() else {
+            return;
+        };
+        let transition = vault.index_mut().mark_degraded(sanitize_index_error(error));
+        let mut sink = EventLogSink::new(events, logging.store_mut(), vault_epoch, active_source);
         sink.record_log_lazy(
-            LogLevel::Info,
+            LogLevel::Error,
             &LogSource::CoreSubsystem(LogSubsystem::Index),
-            "index.rebuild",
-            None,
+            "index.rebuild_failed",
+            Some(error.public_message()),
             |fields| {
-                fields.insert("entities".to_owned(), stats.entity_count.to_string());
-                fields.insert("blocks".to_owned(), stats.block_count.to_string());
-                fields.insert("links".to_owned(), stats.link_count.to_string());
+                fields.insert("error_code".to_owned(), error.code().to_owned());
             },
         );
-        sink.emit(CoreEvent::IndexRebuilt {
-            stats: stats.clone(),
-        });
-        Ok(stats)
+        if let Some(health) = transition {
+            sink.emit(CoreEvent::IndexHealthChanged { health });
+        }
+    }
+
+    /// Returns the active vault's observable `SQLite` index consistency snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open.
+    pub(crate) fn get_index_health(&self) -> Result<IndexHealthSnapshot, CoreError> {
+        Ok(self.open_vault_ref()?.index().health_snapshot())
     }
 
     /// Creates a new local vault directory under `parent_path`, opens it, and registers it in `config.nom`.
@@ -318,7 +436,7 @@ impl VaultSession {
         deps.logging.set_vault_context(Some(validated.as_str()));
         deps.logging.sync_from_config(deps.config.document());
 
-        let (snapshot, external_count) =
+        let (snapshot, external_count, recovery) =
             self.mount_vault_subsystems(&validated, Some(&registered.id), seed_if_empty, deps)?;
 
         let open_epoch = self.session.vault_epoch();
@@ -340,6 +458,10 @@ impl VaultSession {
                 );
                 fields.insert("files".to_owned(), snapshot.files.len().to_string());
                 fields.insert("external_plugins".to_owned(), external_count.to_string());
+                fields.insert(
+                    "index_status".to_owned(),
+                    snapshot.index_health.status.as_str().to_owned(),
+                );
             },
         );
         sink.emit(CoreEvent::VaultOpened {
@@ -347,6 +469,7 @@ impl VaultSession {
             vault_id: Some(registered.id),
             vault_path: snapshot.vault_path.clone(),
         });
+        record_startup_recovery_outcome(&mut sink, &recovery);
         sink.emit(CoreEvent::VaultRegistryChanged);
         sink.emit(CoreEvent::PluginsChanged);
         Ok(snapshot)
@@ -411,6 +534,78 @@ impl VaultSession {
             vault.files().root_directory().to_path_buf(),
             plugins.rulesets_arc(),
         ))
+    }
+
+    /// Runs targeted single-file/folder-prefix `SQLite` repair or escalates to a full atomic
+    /// staging rebuild (`force_rebuild = true` skips targeted repair and rebuilds directly).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, or [`CoreError`] when repair
+    /// and fallback rebuild both fail (leaving the index in [`IndexHealthStatus::Degraded`]).
+    pub(crate) fn repair_index(
+        &mut self,
+        force_rebuild: bool,
+        plugins: &PluginService,
+        events: &mut EventBus,
+        logging: &mut LogService,
+        active_source: MutationSource,
+    ) -> Result<IndexRepairReport, CoreError> {
+        let vault_epoch = self.session.vault_epoch();
+        let mut transitions = Vec::new();
+        let result = {
+            let vault = self.open_vault_mut()?;
+            vault
+                .index_mut()
+                .repair_index(plugins.ruleset_registry(), force_rebuild, |snapshot| {
+                    transitions.push(snapshot.clone());
+                })
+        };
+
+        let mut sink = EventLogSink::new(events, logging.store_mut(), vault_epoch, active_source);
+        for health in transitions {
+            sink.emit(CoreEvent::IndexHealthChanged { health });
+        }
+        match result {
+            Ok(report) => {
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "index.repair",
+                    None,
+                    |fields| {
+                        fields.insert("action".to_owned(), report.action.as_str().to_owned());
+                        fields.insert(
+                            "index_status".to_owned(),
+                            report.health.status.as_str().to_owned(),
+                        );
+                        fields.insert(
+                            "repaired_paths".to_owned(),
+                            report.repaired_paths.len().to_string(),
+                        );
+                    },
+                );
+                if report.action == IndexRepairAction::FullRebuild {
+                    sink.emit(CoreEvent::IndexRebuilt {
+                        stats: report.stats.clone(),
+                    });
+                }
+                Ok(report)
+            }
+            Err(error) => {
+                sink.record_log_lazy(
+                    LogLevel::Error,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "index.repair_failed",
+                    Some(error.public_message()),
+                    |fields| {
+                        fields.insert("error_code".to_owned(), error.code().to_owned());
+                        fields.insert("force_rebuild".to_owned(), force_rebuild.to_string());
+                    },
+                );
+                Err(error)
+            }
+        }
     }
 
     /// Removes `vault_id` from the saved vault registry without deleting vault contents on disk.
@@ -538,8 +733,12 @@ impl VaultSession {
         let cleared_wasm_modules = plugins.cached_wasm_module_count();
         plugins.clear_wasm_cache();
         let trimmed_index = if let Some(vault) = self.active.as_mut() {
-            vault.index_mut().trim_memory()?;
-            true
+            if vault.index().is_degraded() {
+                false
+            } else {
+                vault.index_mut().trim_memory()?;
+                true
+            }
         } else {
             false
         };
@@ -697,7 +896,7 @@ impl VaultSession {
         vault_id: Option<&str>,
         seed_if_empty: bool,
         deps: &mut VaultLifecycleDeps<'_>,
-    ) -> Result<(VaultSnapshot, usize), CoreError> {
+    ) -> Result<(VaultSnapshot, usize, StartupRecoveryOutcome), CoreError> {
         let external_plugins_dir = PathBuf::from(validated.as_str())
             .join(INTERNAL_METADATA_DIRECTORY)
             .join(EXTERNAL_PLUGINS_SUBDIRECTORY);
@@ -741,9 +940,9 @@ impl VaultSession {
         } else {
             Vec::new()
         };
-        let opened =
+        let (opened, recovery) =
             match OpenVault::open(validated.as_str(), &seeds, deps.plugins.ruleset_registry()) {
-                Ok(vault) => vault,
+                Ok(pair) => pair,
                 Err(error) => {
                     rollback_failed_vault_open(deps, pre_open_epoch);
                     return Err(error);
@@ -774,7 +973,7 @@ impl VaultSession {
             );
         }
         self.session.mark_vault_open(opened_vault_path);
-        Ok((snapshot, external_count))
+        Ok((snapshot, external_count, recovery))
     }
 
     /// Reopens a relocated active vault and refreshes session, logger, `vault_local`, and plugins.
@@ -797,7 +996,7 @@ impl VaultSession {
         deps.logging.configure_default_directory_under(log_root);
         deps.logging.set_vault_context(Some(validated.as_str()));
 
-        let (snapshot, _) =
+        let (snapshot, _, recovery) =
             self.mount_vault_subsystems(&validated, vault_id.as_deref(), false, deps)?;
 
         let mut sink = EventLogSink::new(
@@ -811,9 +1010,38 @@ impl VaultSession {
             vault_id,
             vault_path: snapshot.vault_path.clone(),
         });
+        record_startup_recovery_outcome(&mut sink, &recovery);
         sink.emit(CoreEvent::PluginsChanged);
         Ok(snapshot)
     }
+}
+
+/// Logs and publishes startup crash-recovery or degradation transitions when opening a vault.
+fn record_startup_recovery_outcome(sink: &mut EventLogSink<'_>, recovery: &StartupRecoveryOutcome) {
+    if !recovery.had_recovery_or_degradation {
+        return;
+    }
+    let level = if recovery.health.status == IndexHealthStatus::Degraded {
+        LogLevel::Error
+    } else {
+        LogLevel::Warn
+    };
+    sink.record_log_lazy(
+        level,
+        &LogSource::CoreSubsystem(LogSubsystem::Index),
+        "index.startup_recovery",
+        recovery.diagnostic.as_deref(),
+        |fields| {
+            fields.insert("action".to_owned(), recovery.action.as_str().to_owned());
+            fields.insert(
+                "index_status".to_owned(),
+                recovery.health.status.as_str().to_owned(),
+            );
+        },
+    );
+    sink.emit(CoreEvent::IndexHealthChanged {
+        health: recovery.health.clone(),
+    });
 }
 
 /// Best-effort deletes disposable device-local `workspace_state.json` and `vault_local` `config.nom`.

@@ -183,6 +183,7 @@ function createHttpCoreExecutors(sendJson) {
         getConfig: () => sendJson("GET", "/api/config"),
         getEntity: (args) =>
             sendJson("GET", `/api/entities/${encodeURIComponent(String(args.entityId ?? ""))}`),
+        getIndexHealth: () => sendJson("GET", "/api/index/health"),
         getLogs: () => sendJson("GET", "/api/logs"),
         getRuntimeStatus: () => sendJson("GET", "/api/runtime/status"),
         getServerStatus: () => sendJson("GET", "/api/server/status"),
@@ -232,6 +233,7 @@ function createHttpCoreExecutors(sendJson) {
         removeVaultFromList: (args) => sendJson("POST", "/api/vaults/remove", args),
         renameFolder: (args) => sendJson("POST", "/api/folders/rename", args),
         renameVault: (args) => sendJson("POST", "/api/vaults/rename", args),
+        repairIndex: (args) => sendJson("POST", "/api/index/repair", args),
         revealFileInExplorer: (args) => sendJson("POST", "/api/files/reveal", args),
         revealVaultInExplorer: (args) => sendJson("POST", "/api/vaults/reveal", args),
         saveEntity: (args) => sendJson("POST", "/api/entities/save", args),

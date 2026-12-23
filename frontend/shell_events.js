@@ -21,6 +21,7 @@ const CORE_EVENT_TOPIC_MAP = new Map([
     ["folder_created", "core:folder:created"],
     ["folder_deleted", "core:folder:deleted"],
     ["folder_renamed", "core:folder:renamed"],
+    ["index_health_changed", "core:index:health_changed"],
     ["index_rebuilt", "core:index:rebuilt"],
     ["logs_cleared", "core:logs:cleared"],
     ["logs_updated", "core:logs:updated"],
