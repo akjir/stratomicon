@@ -242,6 +242,7 @@ function createHttpCoreExecutors(sendJson) {
         pluginSetConfigOption: (args) => sendJson("POST", "/api/plugins/config/set", args),
         purgeDocumentHistory: (args) => sendJson("POST", "/api/history/purge-document", args),
         purgeVaultHistory: () => sendJson("POST", "/api/history/purge-vault", {}),
+        queryVault: (args) => sendJson("POST", "/api/query", args),
         readVaultFileBase64: (args) => sendJson("POST", "/api/files/read-base64", args),
         rebuildIndex: () => sendJson("POST", "/api/index/rebuild", {}),
         removeConfigOption: (args) => sendJson("POST", "/api/config/remove", args),

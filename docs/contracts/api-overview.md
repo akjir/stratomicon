@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0-draft` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `135` |
-| Tauri IPC commands (`tauri.enabled`) | `135` |
-| HTTP RPC commands (`http.enabled`) | `100` |
-| MCP tools (`mcp.enabled`, strict opt-in) | `38` |
+| Total public RPC commands | `136` |
+| Tauri IPC commands (`tauri.enabled`) | `136` |
+| HTTP RPC commands (`http.enabled`) | `101` |
+| MCP tools (`mcp.enabled`, strict opt-in) | `39` |
 | Auxiliary HTTP/streaming endpoints | `5` |
 | OCC preconditions (`required` / `optional`) | `12` / `7` |
-| Registered wire error codes | `161` |
+| Registered wire error codes | `162` |
 
 ## 2. Auxiliary Endpoints
 
@@ -129,6 +129,7 @@
 | `plugin_system_fs_watch_directory` | `system_fs` | `write` | `none` | `plugin_system_fs_watch_directory` | off | off | `pluginSystemFsWatchDirectory` | `string` | `desktop_host_only` |
 | `purge_document_history` | `history` | `write` | `none` | `purge_document_history` | `POST /api/history/purge-document` | off | `purgeDocumentHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |
 | `purge_vault_history` | `history` | `write` | `none` | `purge_vault_history` | `POST /api/history/purge-vault` | off | `purgeVaultHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |
+| `query_vault` | `entities` | `read` | `none` | `query_vault` | `POST /api/query` | `query_vault` | `queryVault` | `QueryResultDto` | `core_read` |
 | `read_vault_file_base64` | `files` | `read` | `none` | `read_vault_file_base64` | `POST /api/files/read-base64` | off | `readVaultFileBase64` | `VaultBinaryFileDto` | `core_read` |
 | `rebuild_index` | `index` | `write` | `none` | `rebuild_index` | `POST /api/index/rebuild` | `rebuild_index` | `rebuildIndex` | `IndexStatsDto` | `core_write` |
 | `remove_config_option` | `config` | `write` | `none` | `remove_config_option` | `POST /api/config/remove` | off | `removeConfigOption` | `ConfigSnapshotDto` | `privileged_config_mutation` |

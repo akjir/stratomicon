@@ -49,7 +49,8 @@ pub(super) fn rebuild_connection_from_vault_directory(
     let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
     transaction
         .execute_batch(
-            "DELETE FROM links;
+            "DELETE FROM entity_diagnostics;
+             DELETE FROM links;
              DELETE FROM block_fields;
              DELETE FROM blocks;
              DELETE FROM entity_fields;
@@ -74,6 +75,10 @@ pub(super) fn rebuild_connection_from_vault_directory(
             .map_err(wrap_sqlite_error)?;
     }
     transaction.commit().map_err(wrap_sqlite_error)?;
+    // Bounded query-planner statistics allow SQLite to pick selective covering indexes over table scans.
+    connection
+        .execute_batch("PRAGMA analysis_limit = 400; ANALYZE;")
+        .map_err(wrap_sqlite_error)?;
     Ok(())
 }
 
@@ -117,6 +122,7 @@ pub(super) fn sync_connection_from_vault_directory(
         }
     }
     transaction.commit().map_err(wrap_sqlite_error)?;
+    let _ = connection.execute_batch("PRAGMA analysis_limit = 400; PRAGMA optimize;");
     Ok(())
 }
 

@@ -12,7 +12,7 @@ use stratomicon_protocol::{
     DeleteBlockRequestDto, EntityFilterDto, ErrorEnvelopeDto, InsertBlockAfterRequestDto,
     ListDocumentHistoryRequestDto, MoveBlockRequestDto, NomFileDto, RemoveEntityFieldRequestDto,
     RestoreDocumentVersionRequestDto, SetEntityFieldRequestDto, UpdateBlockRequestDto,
-    VaultFileFilterDto,
+    VaultFileFilterDto, VaultQueryDto,
 };
 
 use crate::error::ServerError;
@@ -511,6 +511,15 @@ pub(super) fn execute_open_vault_file(
         .core()
         .open_vault_file(&parsed.relative_path, parsed.mime_type.as_deref())?;
     to_json_value(opened)
+}
+
+/// Executes `query_vault`.
+pub(super) fn execute_query_vault(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let query: VaultQueryDto = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().query_vault(query)?)
 }
 
 /// Executes `rebuild_index`.

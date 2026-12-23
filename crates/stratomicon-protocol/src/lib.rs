@@ -19,6 +19,7 @@ mod history;
 mod logging;
 mod nom_ast;
 mod plugins;
+mod query;
 mod ruleset_schema;
 mod ruleset_validation;
 mod telemetry;
@@ -69,6 +70,11 @@ pub use crate::nom_ast::{
     NomFieldDto, NomFileDto,
 };
 pub use crate::plugins::PluginDescriptorDto;
+pub use crate::query::{
+    BlockQueryHitDto, EntityQueryHitDto, FieldFilterOpDto, QueryComparisonOpDto, QueryFilterDto,
+    QueryPaginationDto, QueryResultDto, QueryResultItemDto, QuerySortByDto, QuerySortDirectionDto,
+    QuerySortDto, QueryTargetDto, QueryValueDto, VaultQueryDto,
+};
 pub use crate::ruleset_schema::{
     ActiveSchemaDto, ArgSlotRuleDto, BlockRefBoundDto, BlockRuleDto, DefaultValueDto,
     EntityRuleDto, FieldRuleDto, FloatRangeDto, IntRangeDto, LengthRangeDto, RulesetMetaDto,

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Universal `SQLite` v5 index schema (`FTS5` trigram search), DDL, filter/record types,
-//! and `.nom` directory discovery helpers.
+//! Universal `SQLite` v6 index schema (`FTS5` trigram search, typed field values, revision,
+//! Layer 2 validation diagnostics), DDL, filter/record types, and `.nom` directory discovery helpers.
 
 use std::fs::{self, DirEntry};
 use std::path::{Path, PathBuf};
 
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Statement, Transaction};
 
 use crate::error::CoreError;
@@ -94,6 +95,7 @@ PRAGMA foreign_keys = OFF;
 DROP TRIGGER IF EXISTS trg_entities_after_delete;
 DROP TABLE IF EXISTS entity_search_fts;
 DROP TABLE IF EXISTS index_meta;
+DROP TABLE IF EXISTS entity_diagnostics;
 DROP TABLE IF EXISTS links;
 DROP TABLE IF EXISTS block_fields;
 DROP TABLE IF EXISTS blocks;
@@ -105,7 +107,7 @@ DROP TABLE IF EXISTS documents;
 PRAGMA foreign_keys = ON;
 ";
 
-/// DDL statements initializing the universal rule-blind `SQLite` cache schema (`v5`).
+/// DDL statements initializing the universal `SQLite` cache schema (`v6`).
 pub(super) const INDEX_SCHEMA_SQL: &str = "
 PRAGMA foreign_keys = ON;
 
@@ -122,7 +124,13 @@ CREATE TABLE IF NOT EXISTS entities (
     modified TEXT NOT NULL,
     block_count INTEGER NOT NULL,
     file_mtime_ns INTEGER NOT NULL DEFAULT 0,
-    file_size_bytes INTEGER NOT NULL DEFAULT 0
+    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+    revision TEXT NOT NULL DEFAULT '',
+    validation_status TEXT NOT NULL DEFAULT 'unrecognized_entity',
+    validation_error_count INTEGER NOT NULL DEFAULT 0,
+    validation_warning_count INTEGER NOT NULL DEFAULT 0,
+    has_validation_errors INTEGER NOT NULL DEFAULT 0,
+    has_missing_required_fields INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS entity_fields (
@@ -133,6 +141,8 @@ CREATE TABLE IF NOT EXISTS entity_fields (
     token_kind TEXT NOT NULL,
     value_raw TEXT NOT NULL,
     value_plain TEXT NOT NULL,
+    value_num NUMERIC,
+    value_bool INTEGER,
     FOREIGN KEY (entity_id) REFERENCES entities(id) ON DELETE CASCADE
 );
 
@@ -153,11 +163,14 @@ CREATE TABLE IF NOT EXISTS block_fields (
     entity_id TEXT NOT NULL,
     block_path TEXT NOT NULL,
     block_directive TEXT NOT NULL,
+    field_index INTEGER NOT NULL DEFAULT 0,
     field_name TEXT NOT NULL,
     arg_index INTEGER NOT NULL,
     token_kind TEXT NOT NULL,
     value_raw TEXT NOT NULL,
     value_plain TEXT NOT NULL,
+    value_num NUMERIC,
+    value_bool INTEGER,
     FOREIGN KEY (entity_id) REFERENCES entities(id) ON DELETE CASCADE
 );
 
@@ -170,6 +183,19 @@ CREATE TABLE IF NOT EXISTS links (
     target_block_path TEXT,
     label TEXT,
     FOREIGN KEY (source_entity_id) REFERENCES entities(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS entity_diagnostics (
+    entity_id TEXT NOT NULL,
+    diagnostic_index INTEGER NOT NULL,
+    severity TEXT NOT NULL,
+    code TEXT NOT NULL,
+    address TEXT NOT NULL,
+    top_block_id TEXT,
+    field_name TEXT,
+    line INTEGER NOT NULL,
+    message TEXT NOT NULL,
+    FOREIGN KEY (entity_id) REFERENCES entities(id) ON DELETE CASCADE
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS entity_search_fts USING fts5(
@@ -185,24 +211,39 @@ AFTER DELETE ON entities BEGIN
     DELETE FROM entity_search_fts WHERE rowid = OLD.rowid;
 END;
 
-CREATE INDEX IF NOT EXISTS idx_entities_directive ON entities(directive);
-CREATE INDEX IF NOT EXISTS idx_entities_title_nocase ON entities(title_plain COLLATE NOCASE, relative_path);
-CREATE INDEX IF NOT EXISTS idx_entities_directive_title_nocase ON entities(directive, title_plain COLLATE NOCASE, relative_path);
-CREATE INDEX IF NOT EXISTS idx_entity_fields_lookup ON entity_fields(field_name, value_plain);
-CREATE INDEX IF NOT EXISTS idx_entity_fields_lookup_nocase ON entity_fields(field_name, value_plain COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_entities_modified ON entities(modified DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_entities_directive_modified ON entities(directive, modified DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_entities_validation ON entities(has_validation_errors, has_missing_required_fields, id);
+CREATE INDEX IF NOT EXISTS idx_entities_title_nocase ON entities(title_plain COLLATE NOCASE, relative_path, id);
+CREATE INDEX IF NOT EXISTS idx_entities_directive_title_nocase ON entities(directive, title_plain COLLATE NOCASE, relative_path, id);
+CREATE INDEX IF NOT EXISTS idx_entity_fields_lookup ON entity_fields(field_name, value_plain, entity_id);
+CREATE INDEX IF NOT EXISTS idx_entity_fields_lookup_nocase ON entity_fields(field_name, value_plain COLLATE NOCASE, entity_id);
+CREATE INDEX IF NOT EXISTS idx_entity_fields_num ON entity_fields(field_name, value_num, entity_id) WHERE value_num IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_entity_fields_bool ON entity_fields(field_name, value_bool, entity_id) WHERE value_bool IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entity_fields_entity ON entity_fields(entity_id, field_index, arg_index);
-CREATE INDEX IF NOT EXISTS idx_blocks_directive ON blocks(directive);
+CREATE INDEX IF NOT EXISTS idx_entity_fields_entity_name ON entity_fields(entity_id, field_name, field_index, arg_index, value_plain, value_num, value_bool);
+CREATE INDEX IF NOT EXISTS idx_blocks_top_modified ON blocks(modified DESC, entity_id ASC, position ASC, block_id ASC) WHERE parent_path IS NULL AND modified IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_blocks_top_directive_modified ON blocks(directive, modified DESC, entity_id ASC, position ASC, block_id ASC) WHERE parent_path IS NULL;
+CREATE INDEX IF NOT EXISTS idx_blocks_top_order ON blocks(entity_id, position, block_id) WHERE parent_path IS NULL;
 CREATE INDEX IF NOT EXISTS idx_blocks_entity_directive ON blocks(entity_id, directive);
-CREATE INDEX IF NOT EXISTS idx_block_fields_entity ON block_fields(entity_id);
-CREATE INDEX IF NOT EXISTS idx_block_fields_lookup ON block_fields(block_directive, field_name, value_plain);
-CREATE INDEX IF NOT EXISTS idx_block_fields_name_nocase ON block_fields(field_name, value_plain COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_block_fields_block ON block_fields(entity_id, block_path, field_index, arg_index);
+CREATE INDEX IF NOT EXISTS idx_block_fields_block_name ON block_fields(entity_id, block_path, field_name, field_index, arg_index, value_plain, value_num, value_bool);
+CREATE INDEX IF NOT EXISTS idx_block_fields_lookup ON block_fields(block_directive, field_name, value_plain, entity_id, block_path);
+CREATE INDEX IF NOT EXISTS idx_block_fields_name_nocase ON block_fields(field_name, value_plain COLLATE NOCASE, entity_id, block_path);
+CREATE INDEX IF NOT EXISTS idx_block_fields_num ON block_fields(field_name, value_num, entity_id, block_path) WHERE value_num IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_block_fields_bool ON block_fields(field_name, value_bool, entity_id, block_path) WHERE value_bool IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_block_fields_entity_lookup ON block_fields(entity_id, field_name, block_directive, value_plain COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_entity_id);
-CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_entity_id);
+CREATE INDEX IF NOT EXISTS idx_links_source_target ON links(source_entity_id, target_entity_id, source_block_path);
+CREATE INDEX IF NOT EXISTS idx_links_target_source ON links(target_entity_id, source_entity_id, target_block_path);
+CREATE INDEX IF NOT EXISTS idx_links_target_block ON links(target_entity_id, target_block_path, source_entity_id) WHERE target_block_path IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_links_source_block ON links(source_entity_id, source_block_path, target_entity_id) WHERE source_block_path IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_entity_diagnostics_entity ON entity_diagnostics(entity_id, top_block_id, severity, code);
+CREATE INDEX IF NOT EXISTS idx_entity_diagnostics_top_severity ON entity_diagnostics(severity, entity_id, top_block_id) WHERE top_block_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_entity_diagnostics_top_code ON entity_diagnostics(code, entity_id, top_block_id) WHERE top_block_id IS NOT NULL;
 ";
 
 /// Current `PRAGMA user_version` for the disposable `SQLite` cache schema.
-pub(super) const INDEX_SCHEMA_VERSION: i64 = 5;
+pub(super) const INDEX_SCHEMA_VERSION: i64 = 6;
 
 /// Metadata key storing the active [`stratomicon_ruleset::CompiledRegistry`] fingerprint in `index_meta`.
 pub(super) const RULESET_FINGERPRINT_META_KEY: &str = "ruleset_fingerprint";
@@ -307,26 +348,31 @@ pub(super) struct InsertStatements<'conn> {
     block_fields: Statement<'conn>,
     blocks: Statement<'conn>,
     entities: Statement<'conn>,
+    entity_diagnostics: Statement<'conn>,
     entity_fields: Statement<'conn>,
     entity_search_fts: Statement<'conn>,
     links: Statement<'conn>,
 }
 
 impl<'conn> InsertStatements<'conn> {
-    /// Prepares all six universal index `INSERT` statements once for `transaction`.
+    /// Prepares all seven universal index `INSERT` statements once for `transaction`.
     pub(super) fn prepare(transaction: &'conn Transaction<'conn>) -> Result<Self, CoreError> {
         let entities = transaction
             .prepare(
                 "INSERT INTO entities
-                    (id, relative_path, directive, title_plain, modified, block_count, file_mtime_ns, file_size_bytes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    (id, relative_path, directive, title_plain, modified, block_count,
+                     file_mtime_ns, file_size_bytes, revision, validation_status,
+                     validation_error_count, validation_warning_count,
+                     has_validation_errors, has_missing_required_fields)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )
             .map_err(wrap_sqlite_error)?;
         let entity_fields = transaction
             .prepare(
                 "INSERT INTO entity_fields
-                    (entity_id, field_index, field_name, arg_index, token_kind, value_raw, value_plain)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    (entity_id, field_index, field_name, arg_index, token_kind,
+                     value_raw, value_plain, value_num, value_bool)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )
             .map_err(wrap_sqlite_error)?;
         let entity_search_fts = transaction
@@ -346,8 +392,9 @@ impl<'conn> InsertStatements<'conn> {
         let block_fields = transaction
             .prepare(
                 "INSERT INTO block_fields
-                    (entity_id, block_path, block_directive, field_name, arg_index, token_kind, value_raw, value_plain)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    (entity_id, block_path, block_directive, field_index, field_name, arg_index,
+                     token_kind, value_raw, value_plain, value_num, value_bool)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )
             .map_err(wrap_sqlite_error)?;
         let links = transaction
@@ -357,10 +404,18 @@ impl<'conn> InsertStatements<'conn> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )
             .map_err(wrap_sqlite_error)?;
+        let entity_diagnostics = transaction
+            .prepare(
+                "INSERT INTO entity_diagnostics
+                    (entity_id, diagnostic_index, severity, code, address, top_block_id, field_name, line, message)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .map_err(wrap_sqlite_error)?;
         Ok(Self {
             block_fields,
             blocks,
             entities,
+            entity_diagnostics,
             entity_fields,
             entity_search_fts,
             links,
@@ -382,7 +437,13 @@ impl<'conn> InsertStatements<'conn> {
                 prepared.modified,
                 prepared.block_count,
                 prepared.stat.mtime_ns,
-                prepared.stat.size_bytes
+                prepared.stat.size_bytes,
+                prepared.revision,
+                prepared.validation_status,
+                prepared.validation_error_count,
+                prepared.validation_warning_count,
+                i64::from(prepared.has_validation_errors),
+                i64::from(prepared.has_missing_required_fields)
             ])
             .map_err(wrap_sqlite_error)?;
         self.entity_search_fts
@@ -398,6 +459,7 @@ impl<'conn> InsertStatements<'conn> {
         self.insert_blocks(&prepared.id, &prepared.blocks)?;
         self.insert_block_fields(&prepared.id, &prepared.block_fields)?;
         self.insert_links(&prepared.id, &prepared.links)?;
+        self.insert_diagnostics(&prepared.id, &prepared.diagnostics)?;
         Ok(())
     }
 
@@ -413,11 +475,14 @@ impl<'conn> InsertStatements<'conn> {
                     entity_id,
                     row.block_path,
                     row.block_directive,
+                    row.field_index,
                     row.field_name,
                     row.argument_index,
                     row.token_kind,
                     row.value_raw,
-                    row.value_plain
+                    row.value_plain,
+                    row.value_num,
+                    row.value_bool
                 ])
                 .map_err(wrap_sqlite_error)?;
         }
@@ -447,6 +512,30 @@ impl<'conn> InsertStatements<'conn> {
         Ok(())
     }
 
+    /// Inserts all prepared Layer 2 validation diagnostics for one entity (0 rows for conformant files).
+    fn insert_diagnostics(
+        &mut self,
+        entity_id: &str,
+        rows: &[PreparedDiagnosticRow],
+    ) -> Result<(), CoreError> {
+        for row in rows {
+            self.entity_diagnostics
+                .execute(params![
+                    entity_id,
+                    row.diagnostic_index,
+                    row.severity,
+                    row.code,
+                    row.address,
+                    row.top_block_id,
+                    row.field_name,
+                    row.line,
+                    row.message
+                ])
+                .map_err(wrap_sqlite_error)?;
+        }
+        Ok(())
+    }
+
     /// Inserts all prepared direct entity field rows for one entity.
     fn insert_entity_fields(
         &mut self,
@@ -462,7 +551,9 @@ impl<'conn> InsertStatements<'conn> {
                     row.argument_index,
                     row.token_kind,
                     row.value_raw,
-                    row.value_plain
+                    row.value_plain,
+                    row.value_num,
+                    row.value_bool
                 ])
                 .map_err(wrap_sqlite_error)?;
         }
@@ -489,13 +580,16 @@ impl<'conn> InsertStatements<'conn> {
 }
 
 /// Pre-extracted row ready for `block_fields` insertion without holding the source AST.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct PreparedBlockFieldRow {
     pub(super) argument_index: i64,
     pub(super) block_directive: String,
     pub(super) block_path: String,
+    pub(super) field_index: i64,
     pub(super) field_name: String,
     pub(super) token_kind: &'static str,
+    pub(super) value_bool: Option<i64>,
+    pub(super) value_num: SqlValue,
     pub(super) value_plain: String,
     pub(super) value_raw: String,
 }
@@ -512,32 +606,54 @@ pub(super) struct PreparedBlockRow {
     pub(super) position: i64,
 }
 
-/// Pre-extracted row ready for `entity_fields` insertion without holding the source AST.
+/// Pre-extracted Layer 2 validation diagnostic row ready for `entity_diagnostics` insertion.
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedDiagnosticRow {
+    pub(super) address: String,
+    pub(super) code: &'static str,
+    pub(super) diagnostic_index: i64,
+    pub(super) field_name: Option<String>,
+    pub(super) line: i64,
+    pub(super) message: String,
+    pub(super) severity: &'static str,
+    pub(super) top_block_id: Option<String>,
+}
+
+/// Pre-extracted row ready for `entity_fields` insertion without holding the source AST.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct PreparedEntityFieldRow {
     pub(super) argument_index: i64,
     pub(super) field_index: i64,
     pub(super) field_name: String,
     pub(super) token_kind: &'static str,
+    pub(super) value_bool: Option<i64>,
+    pub(super) value_num: SqlValue,
     pub(super) value_plain: String,
     pub(super) value_raw: String,
 }
 
 /// Complete pre-extracted `SQLite` row payload computed in parallel per `.nom` file.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct PreparedEntityRows {
     pub(super) block_count: i64,
     pub(super) block_fields: Vec<PreparedBlockFieldRow>,
     pub(super) blocks: Vec<PreparedBlockRow>,
+    pub(super) diagnostics: Vec<PreparedDiagnosticRow>,
     pub(super) directive: String,
     pub(super) entity_fields: Vec<PreparedEntityFieldRow>,
     pub(super) fts_body_lower: String,
+    pub(super) has_missing_required_fields: bool,
+    pub(super) has_validation_errors: bool,
     pub(super) id: String,
     pub(super) links: Vec<EntityLink>,
     pub(super) modified: String,
     pub(super) relative_path: String,
+    pub(super) revision: String,
     pub(super) stat: FileStatSignature,
     pub(super) title_plain: String,
+    pub(super) validation_error_count: i64,
+    pub(super) validation_status: &'static str,
+    pub(super) validation_warning_count: i64,
 }
 
 /// Discovers all non-hidden regular `.nom` files inside `vault_root` sorted by relative path.

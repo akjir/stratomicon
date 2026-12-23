@@ -188,6 +188,11 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map([
             ),
     ],
     [
+        "query_vault",
+        (scoped, parameters, transportKind) =>
+            invokeOptionalScoped(scoped, "queryVault", [parameters.query ?? {}], transportKind),
+    ],
+    [
         "read_vault_file_base64",
         (scoped, parameters) => scoped.pluginReadVaultFileBase64(null, parameters.relativePath),
     ],

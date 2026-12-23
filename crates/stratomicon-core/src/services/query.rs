@@ -6,9 +6,12 @@
 
 use std::collections::HashMap;
 
+use stratomicon_ruleset::CompiledRegistry;
+
 use crate::error::CoreError;
 use crate::index_health::IndexHealthStatus;
 use crate::nom::{EntitySummary, IndexStats};
+use crate::query_engine::{QueryResult, VaultQuery};
 use crate::runtime::RelativeFolderPath;
 use crate::storage::files::{
     FileStore, VaultFileEntry, VaultFileFilter, VaultFilePage, DEFAULT_VAULT_FILES_PAGE_LIMIT,
@@ -171,6 +174,20 @@ impl<'a> QueryService<'a> {
             offset: effective_offset,
             total_count,
         })
+    }
+
+    /// Executes a structured, schema-aware [`VaultQuery`] against the active index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`], [`CoreError::InvalidQuery`], or
+    /// [`CoreError::IndexFailure`].
+    pub(crate) fn query_vault(
+        &self,
+        query: &VaultQuery,
+        registry: &CompiledRegistry,
+    ) -> Result<QueryResult, CoreError> {
+        self.index.execute_vault_query(query, registry)
     }
 
     /// Builds a complete untruncated [`VaultSnapshot`] using a single directory walk for files and folders.

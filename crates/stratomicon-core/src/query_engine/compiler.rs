@@ -1,0 +1,1729 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Strictly parameterized `SQLite` query compiler turning a validated [`ValidatedQuery`] and
+//! active [`CompiledRegistry`] into bounded SQL statements and parameter vectors.
+//!
+//! Security invariant: NO user-supplied directive, field name, path prefix, timestamp, or filter
+//! value is ever interpolated into SQL text. All dynamic inputs travel exclusively through `?`
+//! placeholders bound via [`rusqlite::types::Value`].
+
+use std::fmt::Write as _;
+
+use rusqlite::types::Value as SqlValue;
+use stratomicon_library::{is_valid_nom_date, NomUtcTimestamp};
+use stratomicon_ruleset::{
+    ArgSlotRule, CompiledRegistry, FieldRule, PrimitiveType, WildcardFieldRule,
+};
+
+use crate::error::CoreError;
+
+use super::model::{
+    FieldFilterOp, QueryComparisonOp, QuerySortBy, QueryTarget, QueryValue,
+    MAX_QUERY_COMPILED_PARAMS,
+};
+use super::validate::{
+    invalid_query, ValidatedFieldFilter, ValidatedFilter, ValidatedQuery, ValidatedSort,
+};
+
+/// Parameterized `COUNT(*)` and paginated `SELECT` statements ready for read-only `SQLite` execution.
+///
+/// `select_params[..where_param_count]` holds the exact bound parameters for `count_sql`, avoiding
+/// a duplicate parameter allocation on the common single-page fast path where `COUNT(*)` is skipped.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CompiledSqlQuery {
+    pub(crate) count_sql: String,
+    pub(crate) limit: usize,
+    pub(crate) offset: usize,
+    pub(crate) select_fields: Option<Vec<String>>,
+    pub(crate) select_params: Vec<SqlValue>,
+    pub(crate) select_sql: String,
+    pub(crate) target: QueryTarget,
+    pub(crate) where_param_count: usize,
+}
+
+impl CompiledSqlQuery {
+    /// Returns the shared slice of bound parameters belonging to `count_sql`.
+    #[must_use]
+    pub(crate) fn count_params(&self) -> &[SqlValue] {
+        &self.select_params[..self.where_param_count]
+    }
+}
+
+/// Optional directive narrowings extracted conservatively from top-level `And` conjunctions.
+#[derive(Clone, Copy, Default)]
+struct NarrowedDirectives<'a> {
+    block_directive: Option<&'a str>,
+    entity_directive: Option<&'a str>,
+}
+
+/// Shared read-only compilation context passed across recursive filter emitters.
+#[derive(Clone, Copy)]
+struct CompileContext<'a> {
+    allow_driving_semi_join: bool,
+    narrowed: NarrowedDirectives<'a>,
+    registry: &'a CompiledRegistry,
+    target: QueryTarget,
+}
+
+/// Target field table coordinates for shared entity-field and block-field predicate generation.
+#[derive(Clone, Copy)]
+struct FieldSqlTarget<'a> {
+    block_directive: Option<&'a str>,
+    is_block_table: bool,
+    outer_is_blocks: bool,
+}
+
+/// Compiles `validated` against `registry` into deterministic, strictly parameterized `SQLite` statements.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidQuery`] when a field filter violates a resolved ruleset primitive
+/// type or exceeds [`MAX_QUERY_COMPILED_PARAMS`].
+pub(crate) fn compile_query(
+    validated: &ValidatedQuery,
+    registry: &CompiledRegistry,
+) -> Result<CompiledSqlQuery, CoreError> {
+    let narrowed = extract_narrowed_directives(validated.filter.as_ref());
+    let has_exact_entity_id = validated
+        .filter
+        .as_ref()
+        .is_some_and(has_conjunctive_entity_id);
+    let block_modified_is_non_null = validated.target == QueryTarget::Blocks
+        && validated
+            .filter
+            .as_ref()
+            .is_some_and(has_conjunctive_modified_bound);
+    let root_context = CompileContext {
+        allow_driving_semi_join: !has_exact_entity_id,
+        narrowed,
+        registry,
+        target: validated.target,
+    };
+
+    let mut where_sql = String::with_capacity(128);
+    let mut select_params: Vec<SqlValue> = Vec::with_capacity(16);
+    if let Some(filter) = validated.filter.as_ref() {
+        where_sql.push_str(" AND ");
+        compile_filter(root_context, filter, &mut where_sql, &mut select_params)?;
+    }
+    let where_param_count = select_params.len();
+
+    let mut order_sql = String::with_capacity(64);
+    compile_order_by(
+        validated.target,
+        &validated.sort,
+        narrowed,
+        registry,
+        block_modified_is_non_null,
+        &mut order_sql,
+        &mut select_params,
+    );
+
+    let blocks_count_needs_entity_join = validated.target == QueryTarget::Blocks
+        && validated
+            .filter
+            .as_ref()
+            .is_some_and(filter_references_entity_table);
+
+    let (count_sql, select_sql) = match validated.target {
+        QueryTarget::Entities => (
+            format!("SELECT COUNT(*) FROM entities e WHERE 1 = 1{where_sql}"),
+            format!(
+                "SELECT
+                    p.id,
+                    p.relative_path,
+                    p.directive,
+                    p.title_plain,
+                    p.modified,
+                    p.block_count,
+                    p.revision,
+                    p.validation_status,
+                    p.validation_error_count,
+                    p.validation_warning_count,
+                    p.has_validation_errors,
+                    p.has_missing_required_fields,
+                    (SELECT COUNT(*) FROM links l_in WHERE l_in.target_entity_id = p.id),
+                    (SELECT COUNT(*) FROM links l_out WHERE l_out.source_entity_id = p.id)
+                 FROM (
+                     SELECT
+                         e.id,
+                         e.relative_path,
+                         e.directive,
+                         e.title_plain,
+                         e.modified,
+                         e.block_count,
+                         e.revision,
+                         e.validation_status,
+                         e.validation_error_count,
+                         e.validation_warning_count,
+                         e.has_validation_errors,
+                         e.has_missing_required_fields
+                     FROM entities e
+                     WHERE 1 = 1{where_sql}
+                     ORDER BY {order_sql}
+                     LIMIT ? OFFSET ?
+                 ) p"
+            ),
+        ),
+        QueryTarget::Blocks => {
+            let count_sql = if blocks_count_needs_entity_join {
+                format!(
+                    "SELECT COUNT(*)
+                     FROM blocks b
+                     INNER JOIN entities e ON e.id = b.entity_id
+                     WHERE b.parent_path IS NULL{where_sql}"
+                )
+            } else {
+                format!("SELECT COUNT(*) FROM blocks b WHERE b.parent_path IS NULL{where_sql}")
+            };
+            let select_sql = format!(
+                "SELECT
+                    b.entity_id,
+                    e.directive,
+                    e.relative_path,
+                    e.title_plain,
+                    b.block_id,
+                    b.block_path,
+                    b.directive,
+                    b.position,
+                    b.modified,
+                    b.plain_text
+                 FROM blocks b
+                 INNER JOIN entities e ON e.id = b.entity_id
+                 WHERE b.parent_path IS NULL{where_sql}
+                 ORDER BY {order_sql}
+                 LIMIT ? OFFSET ?"
+            );
+            (count_sql, select_sql)
+        }
+    };
+
+    // Fetch `limit + 1` rows so single-page, final-page, and empty queries prove `has_more = false`
+    // and compute exact `total_count` without executing a second `COUNT(*)` query.
+    let probe_limit_i64 = i64::try_from(validated.limit.saturating_add(1)).unwrap_or(201);
+    let offset_i64 = i64::try_from(validated.offset).unwrap_or(i64::MAX);
+    select_params.push(SqlValue::Integer(probe_limit_i64));
+    select_params.push(SqlValue::Integer(offset_i64));
+
+    if select_params.len() > MAX_QUERY_COMPILED_PARAMS {
+        return Err(invalid_query(format!(
+            "Compiled query parameter count exceeds maximum bound ({MAX_QUERY_COMPILED_PARAMS})."
+        )));
+    }
+
+    Ok(CompiledSqlQuery {
+        count_sql,
+        limit: validated.limit,
+        offset: validated.offset,
+        select_fields: validated.select_fields.clone(),
+        select_params,
+        select_sql,
+        target: validated.target,
+        where_param_count,
+    })
+}
+
+/// Appends one schema-aware comparison expression against the inner field table alias `f`.
+fn append_field_value_condition(
+    field_filter: &ValidatedFieldFilter,
+    resolved_type: Option<PrimitiveType>,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) -> Result<(), CoreError> {
+    match field_filter.op {
+        FieldFilterOp::Exists | FieldFilterOp::Missing => Ok(()),
+        FieldFilterOp::In => {
+            let values = field_filter
+                .values
+                .as_deref()
+                .ok_or_else(|| invalid_query("Missing values for `in` predicate."))?;
+            append_in_condition(
+                values,
+                field_filter.case_sensitive,
+                resolved_type,
+                sql,
+                params,
+            )
+        }
+        FieldFilterOp::Contains => {
+            let value = field_filter
+                .value
+                .as_ref()
+                .ok_or_else(|| invalid_query("Missing value for `contains` predicate."))?;
+            append_contains_condition(
+                value,
+                field_filter.case_sensitive,
+                resolved_type,
+                sql,
+                params,
+            )
+        }
+        FieldFilterOp::Eq
+        | FieldFilterOp::Neq
+        | FieldFilterOp::Gt
+        | FieldFilterOp::Gte
+        | FieldFilterOp::Lt
+        | FieldFilterOp::Lte => {
+            let value = field_filter
+                .value
+                .as_ref()
+                .ok_or_else(|| invalid_query("Missing value for field comparison."))?;
+            let sql_op = match field_filter.op {
+                FieldFilterOp::Gt => ">",
+                FieldFilterOp::Gte => ">=",
+                FieldFilterOp::Lt => "<",
+                FieldFilterOp::Lte => "<=",
+                FieldFilterOp::Eq
+                | FieldFilterOp::Neq
+                | FieldFilterOp::Contains
+                | FieldFilterOp::In
+                | FieldFilterOp::Exists
+                | FieldFilterOp::Missing => "=",
+            };
+            append_scalar_comparison(
+                sql_op,
+                field_filter.op,
+                value,
+                field_filter.case_sensitive,
+                resolved_type,
+                sql,
+                params,
+            )
+        }
+    }
+}
+
+/// Appends a `LIKE ... ESCAPE '\'` or case-sensitive `INSTR(...) > 0` substring predicate on `f.value_plain`.
+fn append_contains_condition(
+    value: &QueryValue,
+    case_sensitive: Option<bool>,
+    resolved_type: Option<PrimitiveType>,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) -> Result<(), CoreError> {
+    if matches!(
+        resolved_type,
+        Some(PrimitiveType::Bool | PrimitiveType::Int | PrimitiveType::Float)
+    ) {
+        return Err(invalid_query(
+            "Operator `contains` cannot be applied to numeric or boolean schema fields.",
+        ));
+    }
+    let QueryValue::String(needle) = value else {
+        return Err(invalid_query(
+            "Operator `contains` requires a string value.",
+        ));
+    };
+    if case_sensitive == Some(true) {
+        sql.push_str(" AND INSTR(f.value_plain, ?) > 0");
+        params.push(SqlValue::Text(needle.clone()));
+    } else {
+        sql.push_str(" AND LOWER(f.value_plain) LIKE ? ESCAPE '\\'");
+        params.push(SqlValue::Text(format!(
+            "%{}%",
+            escape_like_pattern(&needle.to_lowercase())
+        )));
+    }
+    Ok(())
+}
+
+/// Appends an `IN (?, ...)` comparison on `f.value_num`, `f.value_bool`, or `f.value_plain`.
+fn append_in_condition(
+    values: &[QueryValue],
+    case_sensitive: Option<bool>,
+    resolved_type: Option<PrimitiveType>,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) -> Result<(), CoreError> {
+    let Some(first) = values.first() else {
+        return Err(invalid_query("Empty `in` values list."));
+    };
+    let use_numeric = matches!(
+        resolved_type,
+        Some(PrimitiveType::Int | PrimitiveType::Float)
+    ) || (resolved_type.is_none()
+        && matches!(first, QueryValue::Int(_) | QueryValue::Float(_)));
+    let use_bool = matches!(resolved_type, Some(PrimitiveType::Bool))
+        || (resolved_type.is_none() && matches!(first, QueryValue::Bool(_)));
+
+    if use_numeric {
+        sql.push_str(" AND f.value_num IS NOT NULL AND f.value_num IN (");
+        for (index, item) in values.iter().enumerate() {
+            if index > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+            params.push(coerce_numeric_param(item, resolved_type)?);
+        }
+        sql.push(')');
+        return Ok(());
+    }
+
+    if use_bool {
+        sql.push_str(" AND f.value_bool IS NOT NULL AND f.value_bool IN (");
+        for (index, item) in values.iter().enumerate() {
+            if index > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+            params.push(coerce_bool_param(item)?);
+        }
+        sql.push(')');
+        return Ok(());
+    }
+
+    let binary_collation = should_use_binary_collation(resolved_type, case_sensitive);
+    if binary_collation {
+        sql.push_str(" AND f.value_plain IN (");
+    } else {
+        sql.push_str(" AND f.value_plain COLLATE NOCASE IN (");
+    }
+    for (index, item) in values.iter().enumerate() {
+        if index > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+        params.push(coerce_string_param(item, resolved_type, FieldFilterOp::In)?);
+    }
+    sql.push(')');
+    Ok(())
+}
+
+/// Appends one typed scalar comparison (`=`, `>`, `>=`, `<`, `<=`) against `f`.
+fn append_scalar_comparison(
+    sql_op: &'static str,
+    logical_op: FieldFilterOp,
+    value: &QueryValue,
+    case_sensitive: Option<bool>,
+    resolved_type: Option<PrimitiveType>,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) -> Result<(), CoreError> {
+    match resolved_type {
+        Some(PrimitiveType::Int | PrimitiveType::Float) => {
+            let bound = coerce_numeric_param(value, resolved_type)?;
+            let _ = write!(
+                sql,
+                " AND f.value_num IS NOT NULL AND f.value_num {sql_op} ?"
+            );
+            params.push(bound);
+            Ok(())
+        }
+        Some(PrimitiveType::Bool) => {
+            if matches!(
+                logical_op,
+                FieldFilterOp::Gt | FieldFilterOp::Gte | FieldFilterOp::Lt | FieldFilterOp::Lte
+            ) {
+                return Err(invalid_query(
+                    "Ordering comparison operators are not valid on boolean schema fields.",
+                ));
+            }
+            let bound = coerce_bool_param(value)?;
+            let _ = write!(
+                sql,
+                " AND f.value_bool IS NOT NULL AND f.value_bool {sql_op} ?"
+            );
+            params.push(bound);
+            Ok(())
+        }
+        Some(other_type) => {
+            let bound = coerce_string_param(value, Some(other_type), logical_op)?;
+            if should_use_binary_collation(Some(other_type), case_sensitive) {
+                let _ = write!(sql, " AND f.value_plain {sql_op} ?");
+            } else {
+                let _ = write!(sql, " AND f.value_plain {sql_op} ? COLLATE NOCASE");
+            }
+            params.push(bound);
+            Ok(())
+        }
+        None => match value {
+            QueryValue::Bool(_) => {
+                let bound = coerce_bool_param(value)?;
+                let _ = write!(
+                    sql,
+                    " AND f.value_bool IS NOT NULL AND f.value_bool {sql_op} ?"
+                );
+                params.push(bound);
+                Ok(())
+            }
+            QueryValue::Int(_) | QueryValue::Float(_) => {
+                let bound = coerce_numeric_param(value, None)?;
+                let _ = write!(
+                    sql,
+                    " AND f.value_num IS NOT NULL AND f.value_num {sql_op} ?"
+                );
+                params.push(bound);
+                Ok(())
+            }
+            QueryValue::String(text) => {
+                if case_sensitive == Some(true) {
+                    let _ = write!(sql, " AND f.value_plain {sql_op} ?");
+                } else {
+                    let _ = write!(sql, " AND f.value_plain {sql_op} ? COLLATE NOCASE");
+                }
+                params.push(SqlValue::Text(text.clone()));
+                Ok(())
+            }
+        },
+    }
+}
+
+/// Converts a [`QueryValue`] into a bound `SQLite` boolean integer (`0` or `1`).
+fn coerce_bool_param(value: &QueryValue) -> Result<SqlValue, CoreError> {
+    match value {
+        QueryValue::Bool(flag) => Ok(SqlValue::Integer(i64::from(*flag))),
+        _ => Err(invalid_query(
+            "Boolean field comparison requires a boolean value (`true` or `false`).",
+        )),
+    }
+}
+
+/// Converts a [`QueryValue`] into a bound `SQLite` numeric parameter (`Integer` or finite `Real`).
+fn coerce_numeric_param(
+    value: &QueryValue,
+    resolved_type: Option<PrimitiveType>,
+) -> Result<SqlValue, CoreError> {
+    match value {
+        QueryValue::Int(integer) => Ok(SqlValue::Integer(*integer)),
+        QueryValue::Float(number) if number.is_finite() => Ok(SqlValue::Real(*number)),
+        QueryValue::String(raw) if matches!(resolved_type, Some(PrimitiveType::Int)) => {
+            let parsed = raw
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| invalid_query("Integer schema field requires an integer value."))?;
+            Ok(SqlValue::Integer(parsed))
+        }
+        QueryValue::String(raw) if matches!(resolved_type, Some(PrimitiveType::Float)) => {
+            let parsed = raw
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|num| num.is_finite())
+                .ok_or_else(|| {
+                    invalid_query("Float schema field requires a finite numeric value.")
+                })?;
+            Ok(SqlValue::Real(parsed))
+        }
+        _ => Err(invalid_query(
+            "Numeric field comparison requires a finite integer or float value.",
+        )),
+    }
+}
+
+/// Converts a [`QueryValue`] into a schema-checked `SQLite` text parameter (`Date`, `UtcTimestamp`, etc.).
+fn coerce_string_param(
+    value: &QueryValue,
+    resolved_type: Option<PrimitiveType>,
+    logical_op: FieldFilterOp,
+) -> Result<SqlValue, CoreError> {
+    let QueryValue::String(text) = value else {
+        return Err(invalid_query(
+            "Text or date schema field comparison requires a string value.",
+        ));
+    };
+    match resolved_type {
+        Some(PrimitiveType::Date) => {
+            let trimmed = text.trim();
+            if !is_valid_nom_date(trimmed) {
+                return Err(invalid_query(
+                    "Date schema field comparison requires a valid `YYYY-MM-DD` date.",
+                ));
+            }
+            Ok(SqlValue::Text(trimmed.to_owned()))
+        }
+        Some(PrimitiveType::UtcTimestamp) => {
+            let trimmed = text.trim();
+            if let Some(parsed) = NomUtcTimestamp::parse_strict(trimmed) {
+                return Ok(SqlValue::Text(parsed.to_string()));
+            }
+            if is_valid_nom_date(trimmed)
+                && matches!(
+                    logical_op,
+                    FieldFilterOp::Gt | FieldFilterOp::Gte | FieldFilterOp::Lt | FieldFilterOp::Lte
+                )
+            {
+                let suffix = match logical_op {
+                    FieldFilterOp::Gt | FieldFilterOp::Lte => "T23:59:59Z",
+                    _ => "T00:00:00Z",
+                };
+                return Ok(SqlValue::Text(format!("{trimmed}{suffix}")));
+            }
+            Err(invalid_query(
+                "UTC timestamp schema field comparison requires `YYYY-MM-DDTHH:MM:SSZ`.",
+            ))
+        }
+        _ => Ok(SqlValue::Text(text.clone())),
+    }
+}
+
+/// Emits an uncorrelated driving semi-join (`e.id IN (SELECT ...)` or `(b.entity_id, b.block_path)
+/// IN (SELECT ...)`) for selective top-level conjunctive field filters or a correlated
+/// `EXISTS`/`NOT EXISTS` subquery otherwise.
+fn compile_field_filter(
+    ctx: CompileContext<'_>,
+    field_filter: &ValidatedFieldFilter,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) -> Result<(), CoreError> {
+    compile_field_filter_group(ctx, &[field_filter], sql, params)
+}
+
+/// Compiles one field predicate or a schema-verified single-valued range group sharing the same
+/// `(field, block_directive, arg_index, case_sensitive)` into one `SQLite` semi-join or `EXISTS`.
+fn compile_field_filter_group(
+    ctx: CompileContext<'_>,
+    group: &[&ValidatedFieldFilter],
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) -> Result<(), CoreError> {
+    let Some(&primary) = group.first() else {
+        return Ok(());
+    };
+    let sql_target = match ctx.target {
+        QueryTarget::Entities => FieldSqlTarget {
+            block_directive: primary.block_directive.as_deref(),
+            is_block_table: primary.block_directive.is_some(),
+            outer_is_blocks: false,
+        },
+        QueryTarget::Blocks => FieldSqlTarget {
+            block_directive: None,
+            is_block_table: true,
+            outer_is_blocks: true,
+        },
+    };
+    let arg_slot = primary.arg_index.and_then(|idx| usize::try_from(idx).ok());
+    let resolved_type = resolve_field_primitive_type(
+        ctx.registry,
+        ctx.target,
+        ctx.narrowed,
+        primary.block_directive.as_deref(),
+        &primary.field,
+        arg_slot,
+    );
+
+    let can_use_driving_semi_join = ctx.allow_driving_semi_join
+        && primary.arg_index.is_none()
+        && group.iter().all(|item| {
+            matches!(
+                item.op,
+                FieldFilterOp::Eq
+                    | FieldFilterOp::In
+                    | FieldFilterOp::Gt
+                    | FieldFilterOp::Gte
+                    | FieldFilterOp::Lt
+                    | FieldFilterOp::Lte
+            )
+        });
+    if can_use_driving_semi_join {
+        match ctx.target {
+            QueryTarget::Entities => {
+                if let Some(block_directive) = primary.block_directive.as_deref() {
+                    sql.push_str(
+                        "e.id IN (SELECT f.entity_id FROM block_fields f WHERE f.block_directive = ? AND f.field_name = ?",
+                    );
+                    params.push(SqlValue::Text(block_directive.to_owned()));
+                    params.push(SqlValue::Text(primary.field.clone()));
+                } else {
+                    sql.push_str(
+                        "e.id IN (SELECT f.entity_id FROM entity_fields f WHERE f.field_name = ?",
+                    );
+                    params.push(SqlValue::Text(primary.field.clone()));
+                }
+            }
+            QueryTarget::Blocks => {
+                let binary_text_with_directive = ctx.narrowed.block_directive.filter(|_| {
+                    !matches!(
+                        resolved_type,
+                        Some(PrimitiveType::Int | PrimitiveType::Float | PrimitiveType::Bool)
+                    ) && should_use_binary_collation(resolved_type, primary.case_sensitive)
+                });
+                if let Some(block_directive) = binary_text_with_directive {
+                    sql.push_str(
+                        "(b.entity_id, b.block_path) IN (SELECT f.entity_id, f.block_path FROM block_fields f WHERE f.block_directive = ? AND f.field_name = ?",
+                    );
+                    params.push(SqlValue::Text(block_directive.to_owned()));
+                    params.push(SqlValue::Text(primary.field.clone()));
+                } else {
+                    sql.push_str(
+                        "(b.entity_id, b.block_path) IN (SELECT f.entity_id, f.block_path FROM block_fields f WHERE f.field_name = ?",
+                    );
+                    params.push(SqlValue::Text(primary.field.clone()));
+                }
+            }
+        }
+        for item in group {
+            append_field_value_condition(item, resolved_type, sql, params)?;
+        }
+        sql.push(')');
+        return Ok(());
+    }
+
+    if group.len() > 1 {
+        sql.push_str("EXISTS (");
+        append_field_subquery_prefix(sql_target, &primary.field, primary.arg_index, sql, params);
+        for item in group {
+            append_field_value_condition(item, resolved_type, sql, params)?;
+        }
+        sql.push(')');
+        return Ok(());
+    }
+
+    match primary.op {
+        FieldFilterOp::Exists => {
+            sql.push_str("EXISTS (");
+            append_field_subquery_prefix(
+                sql_target,
+                &primary.field,
+                primary.arg_index,
+                sql,
+                params,
+            );
+            sql.push(')');
+            Ok(())
+        }
+        FieldFilterOp::Missing => {
+            sql.push_str("NOT EXISTS (");
+            append_field_subquery_prefix(
+                sql_target,
+                &primary.field,
+                primary.arg_index,
+                sql,
+                params,
+            );
+            sql.push(')');
+            Ok(())
+        }
+        FieldFilterOp::Neq => {
+            sql.push_str("(EXISTS (");
+            append_field_subquery_prefix(
+                sql_target,
+                &primary.field,
+                primary.arg_index,
+                sql,
+                params,
+            );
+            sql.push_str(") AND NOT EXISTS (");
+            append_field_subquery_prefix(
+                sql_target,
+                &primary.field,
+                primary.arg_index,
+                sql,
+                params,
+            );
+            append_field_value_condition(primary, resolved_type, sql, params)?;
+            sql.push_str("))");
+            Ok(())
+        }
+        _ => {
+            sql.push_str("EXISTS (");
+            append_field_subquery_prefix(
+                sql_target,
+                &primary.field,
+                primary.arg_index,
+                sql,
+                params,
+            );
+            append_field_value_condition(primary, resolved_type, sql, params)?;
+            sql.push(')');
+            Ok(())
+        }
+    }
+}
+
+/// Appends the `SELECT 1 FROM entity_fields|block_fields f WHERE ...` prefix with bound field name.
+fn append_field_subquery_prefix(
+    target: FieldSqlTarget<'_>,
+    field_name: &str,
+    arg_index: Option<i64>,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) {
+    if target.is_block_table {
+        if target.outer_is_blocks {
+            sql.push_str(
+                "SELECT 1 FROM block_fields f WHERE f.entity_id = b.entity_id AND f.block_path = b.block_path AND f.field_name = ?",
+            );
+            params.push(SqlValue::Text(field_name.to_owned()));
+        } else {
+            sql.push_str(
+                "SELECT 1 FROM block_fields f WHERE f.entity_id = e.id AND f.field_name = ?",
+            );
+            params.push(SqlValue::Text(field_name.to_owned()));
+            if let Some(block_directive) = target.block_directive {
+                sql.push_str(" AND f.block_directive = ?");
+                params.push(SqlValue::Text(block_directive.to_owned()));
+            }
+        }
+    } else {
+        sql.push_str("SELECT 1 FROM entity_fields f WHERE f.entity_id = e.id AND f.field_name = ?");
+        params.push(SqlValue::Text(field_name.to_owned()));
+    }
+    if let Some(index) = arg_index {
+        sql.push_str(" AND f.arg_index = ?");
+        params.push(SqlValue::Integer(index));
+    }
+}
+
+/// Compiles one validated filter node into strictly boolean (non-NULL) parameterized SQL.
+fn compile_filter(
+    ctx: CompileContext<'_>,
+    filter: &ValidatedFilter,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) -> Result<(), CoreError> {
+    match filter {
+        ValidatedFilter::And(children) => compile_and_combinator(ctx, children, sql, params),
+        ValidatedFilter::Or(children) => {
+            let nested_ctx = CompileContext {
+                allow_driving_semi_join: false,
+                ..ctx
+            };
+            compile_or_combinator(nested_ctx, children, sql, params)
+        }
+        ValidatedFilter::Not(child) => {
+            let nested_ctx = CompileContext {
+                allow_driving_semi_join: false,
+                ..ctx
+            };
+            sql.push_str("(NOT ");
+            compile_filter(nested_ctx, child, sql, params)?;
+            sql.push(')');
+            Ok(())
+        }
+        ValidatedFilter::EntityType(directive) => {
+            sql.push_str("e.directive = ?");
+            params.push(SqlValue::Text(directive.clone()));
+            Ok(())
+        }
+        ValidatedFilter::BlockType(directive) => {
+            match ctx.target {
+                QueryTarget::Blocks => sql.push_str("b.directive = ?"),
+                QueryTarget::Entities if ctx.allow_driving_semi_join => sql.push_str(
+                    "e.id IN (SELECT bt.entity_id FROM blocks bt WHERE bt.parent_path IS NULL AND bt.directive = ?)",
+                ),
+                QueryTarget::Entities => sql.push_str(
+                    "EXISTS (SELECT 1 FROM blocks bt WHERE bt.entity_id = e.id AND bt.parent_path IS NULL AND bt.directive = ?)",
+                ),
+            }
+            params.push(SqlValue::Text(directive.clone()));
+            Ok(())
+        }
+        ValidatedFilter::PathPrefix(prefix) => {
+            let (lower, upper) = folder_prefix_bounds(prefix);
+            sql.push_str("(e.relative_path >= ? AND e.relative_path < ?)");
+            params.push(SqlValue::Text(lower));
+            params.push(SqlValue::Text(upper));
+            Ok(())
+        }
+        ValidatedFilter::EntityId(entity_id) => {
+            match ctx.target {
+                QueryTarget::Entities => sql.push_str("e.id = ?"),
+                QueryTarget::Blocks => sql.push_str("b.entity_id = ?"),
+            }
+            params.push(SqlValue::Text(entity_id.clone()));
+            Ok(())
+        }
+        ValidatedFilter::Field(field_filter) => {
+            compile_field_filter(ctx, field_filter, sql, params)
+        }
+        ValidatedFilter::ModifiedSince(timestamp) => {
+            match ctx.target {
+                QueryTarget::Entities => sql.push_str("e.modified >= ?"),
+                QueryTarget::Blocks => sql.push_str("(b.modified IS NOT NULL AND b.modified >= ?)"),
+            }
+            params.push(SqlValue::Text(timestamp.clone()));
+            Ok(())
+        }
+        ValidatedFilter::ModifiedBefore(timestamp) => {
+            match ctx.target {
+                QueryTarget::Entities => sql.push_str("e.modified < ?"),
+                QueryTarget::Blocks => sql.push_str("(b.modified IS NOT NULL AND b.modified < ?)"),
+            }
+            params.push(SqlValue::Text(timestamp.clone()));
+            Ok(())
+        }
+        ValidatedFilter::LinksTo(target_entity_id) => {
+            match ctx.target {
+                QueryTarget::Entities if ctx.allow_driving_semi_join => sql.push_str(
+                    "e.id IN (SELECT l.source_entity_id FROM links l WHERE l.target_entity_id = ?)",
+                ),
+                QueryTarget::Entities => sql.push_str(
+                    "EXISTS (SELECT 1 FROM links l WHERE l.source_entity_id = e.id AND l.target_entity_id = ?)",
+                ),
+                QueryTarget::Blocks if ctx.allow_driving_semi_join => sql.push_str(
+                    "(b.entity_id, b.block_path) IN (SELECT l.source_entity_id, l.source_block_path FROM links l WHERE l.target_entity_id = ? AND l.source_block_path IS NOT NULL)",
+                ),
+                QueryTarget::Blocks => sql.push_str(
+                    "EXISTS (SELECT 1 FROM links l WHERE l.source_entity_id = b.entity_id AND l.source_block_path = b.block_path AND l.target_entity_id = ?)",
+                ),
+            }
+            params.push(SqlValue::Text(target_entity_id.clone()));
+            Ok(())
+        }
+        ValidatedFilter::LinkedFrom(source_entity_id) => {
+            match ctx.target {
+                QueryTarget::Entities if ctx.allow_driving_semi_join => sql.push_str(
+                    "e.id IN (SELECT l.target_entity_id FROM links l WHERE l.source_entity_id = ?)",
+                ),
+                QueryTarget::Entities => sql.push_str(
+                    "EXISTS (SELECT 1 FROM links l WHERE l.target_entity_id = e.id AND l.source_entity_id = ?)",
+                ),
+                QueryTarget::Blocks if ctx.allow_driving_semi_join => sql.push_str(
+                    "(b.entity_id, b.block_path) IN (SELECT l.target_entity_id, l.target_block_path FROM links l WHERE l.source_entity_id = ? AND l.target_block_path IS NOT NULL)",
+                ),
+                QueryTarget::Blocks => sql.push_str(
+                    "EXISTS (SELECT 1 FROM links l WHERE l.target_entity_id = b.entity_id AND l.target_block_path = b.block_path AND l.source_entity_id = ?)",
+                ),
+            }
+            params.push(SqlValue::Text(source_entity_id.clone()));
+            Ok(())
+        }
+        ValidatedFilter::IncomingLinkCount { op, value } => {
+            compile_link_count_filter(ctx.target, true, *op, *value, sql, params);
+            Ok(())
+        }
+        ValidatedFilter::OutgoingLinkCount { op, value } => {
+            compile_link_count_filter(ctx.target, false, *op, *value, sql, params);
+            Ok(())
+        }
+        ValidatedFilter::HasValidationErrors(expected) => {
+            match ctx.target {
+                QueryTarget::Entities => {
+                    sql.push_str("e.has_validation_errors = ?");
+                    params.push(SqlValue::Integer(i64::from(*expected)));
+                }
+                QueryTarget::Blocks if *expected && ctx.allow_driving_semi_join => {
+                    sql.push_str(
+                        "(b.entity_id, b.block_path) IN (SELECT d.entity_id, d.top_block_id FROM entity_diagnostics d WHERE d.top_block_id IS NOT NULL AND d.severity = 'error')",
+                    );
+                }
+                QueryTarget::Blocks if *expected => {
+                    sql.push_str(
+                        "EXISTS (SELECT 1 FROM entity_diagnostics d WHERE d.entity_id = b.entity_id AND d.top_block_id = b.block_id AND d.severity = 'error')",
+                    );
+                }
+                QueryTarget::Blocks => {
+                    sql.push_str(
+                        "NOT EXISTS (SELECT 1 FROM entity_diagnostics d WHERE d.entity_id = b.entity_id AND d.top_block_id = b.block_id AND d.severity = 'error')",
+                    );
+                }
+            }
+            Ok(())
+        }
+        ValidatedFilter::MissingRequiredFields(expected) => {
+            match ctx.target {
+                QueryTarget::Entities => {
+                    sql.push_str("e.has_missing_required_fields = ?");
+                    params.push(SqlValue::Integer(i64::from(*expected)));
+                }
+                QueryTarget::Blocks if *expected && ctx.allow_driving_semi_join => {
+                    sql.push_str(
+                        "(b.entity_id, b.block_path) IN (SELECT d.entity_id, d.top_block_id FROM entity_diagnostics d WHERE d.top_block_id IS NOT NULL AND d.code = 'MissingRequiredField')",
+                    );
+                }
+                QueryTarget::Blocks if *expected => {
+                    sql.push_str(
+                        "EXISTS (SELECT 1 FROM entity_diagnostics d WHERE d.entity_id = b.entity_id AND d.top_block_id = b.block_id AND d.code = 'MissingRequiredField')",
+                    );
+                }
+                QueryTarget::Blocks => {
+                    sql.push_str(
+                        "NOT EXISTS (SELECT 1 FROM entity_diagnostics d WHERE d.entity_id = b.entity_id AND d.top_block_id = b.block_id AND d.code = 'MissingRequiredField')",
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Emits an incoming or outgoing link-count predicate, short-circuiting zero/existence thresholds
+/// (`== 0`, `<= 0`, `< 1`, `> 0`, `>= 1`, `!= 0`) to `O(1)` `EXISTS`/`NOT EXISTS` probes.
+fn compile_link_count_filter(
+    target: QueryTarget,
+    is_incoming: bool,
+    op: QueryComparisonOp,
+    value: i64,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) {
+    let link_predicate = match (target, is_incoming) {
+        (QueryTarget::Entities, true) => "l.target_entity_id = e.id",
+        (QueryTarget::Entities, false) => "l.source_entity_id = e.id",
+        (QueryTarget::Blocks, true) => {
+            "l.target_entity_id = b.entity_id AND l.target_block_path = b.block_path"
+        }
+        (QueryTarget::Blocks, false) => {
+            "l.source_entity_id = b.entity_id AND l.source_block_path = b.block_path"
+        }
+    };
+    match (op, value) {
+        (QueryComparisonOp::Lt, 0) => sql.push_str("0 = 1"),
+        (QueryComparisonOp::Gte, 0) => sql.push_str("1 = 1"),
+        (QueryComparisonOp::Eq | QueryComparisonOp::Lte, 0) | (QueryComparisonOp::Lt, 1) => {
+            let _ = write!(
+                sql,
+                "NOT EXISTS (SELECT 1 FROM links l WHERE {link_predicate})"
+            );
+        }
+        (QueryComparisonOp::Gt | QueryComparisonOp::Neq, 0) | (QueryComparisonOp::Gte, 1) => {
+            let _ = write!(sql, "EXISTS (SELECT 1 FROM links l WHERE {link_predicate})");
+        }
+        _ => {
+            let op_str = op.sql_operator();
+            let _ = write!(
+                sql,
+                "(SELECT COUNT(*) FROM links l WHERE {link_predicate}) {op_str} ?"
+            );
+            params.push(SqlValue::Integer(value));
+        }
+    }
+}
+
+/// Compiles a parenthesized `AND` chain, fusing conjunctive range bounds (`>`, `>=`, `<`, `<=`)
+/// on the same schema-verified single-valued field into one B-tree range seek.
+fn compile_and_combinator(
+    ctx: CompileContext<'_>,
+    children: &[ValidatedFilter],
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) -> Result<(), CoreError> {
+    let mut consumed = vec![false; children.len()];
+    let mut emitted = 0usize;
+    sql.push('(');
+    for (index, child) in children.iter().enumerate() {
+        if consumed[index] {
+            continue;
+        }
+        if emitted > 0 {
+            sql.push_str(" AND ");
+        }
+        emitted = emitted.saturating_add(1);
+        if let ValidatedFilter::Field(primary) = child {
+            if is_range_field_op(primary.op)
+                && is_single_value_schema_field(
+                    ctx.registry,
+                    ctx.target,
+                    ctx.narrowed,
+                    primary.block_directive.as_deref(),
+                    &primary.field,
+                )
+            {
+                let mut fused: Vec<&ValidatedFieldFilter> = vec![primary];
+                for (other_idx, other) in children.iter().enumerate().skip(index + 1) {
+                    if consumed[other_idx] {
+                        continue;
+                    }
+                    if let ValidatedFilter::Field(candidate) = other {
+                        if is_range_field_op(candidate.op)
+                            && candidate.field == primary.field
+                            && candidate.block_directive == primary.block_directive
+                            && candidate.arg_index == primary.arg_index
+                            && candidate.case_sensitive == primary.case_sensitive
+                        {
+                            consumed[other_idx] = true;
+                            fused.push(candidate);
+                        }
+                    }
+                }
+                compile_field_filter_group(ctx, &fused, sql, params)?;
+                continue;
+            }
+        }
+        compile_filter(ctx, child, sql, params)?;
+    }
+    sql.push(')');
+    Ok(())
+}
+
+/// Compiles a parenthesized `OR` chain of child filters.
+fn compile_or_combinator(
+    ctx: CompileContext<'_>,
+    children: &[ValidatedFilter],
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) -> Result<(), CoreError> {
+    sql.push('(');
+    for (index, child) in children.iter().enumerate() {
+        if index > 0 {
+            sql.push_str(" OR ");
+        }
+        compile_filter(ctx, child, sql, params)?;
+    }
+    sql.push(')');
+    Ok(())
+}
+
+/// Compiles deterministic `ORDER BY` terms always terminated by a unique ID tie-breaker.
+fn compile_order_by(
+    target: QueryTarget,
+    sorts: &[ValidatedSort],
+    narrowed: NarrowedDirectives<'_>,
+    registry: &CompiledRegistry,
+    block_modified_is_non_null: bool,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) {
+    if sorts.is_empty() {
+        match target {
+            QueryTarget::Entities => {
+                sql.push_str("e.title_plain COLLATE NOCASE ASC, e.relative_path ASC, e.id ASC");
+            }
+            QueryTarget::Blocks => {
+                sql.push_str("b.entity_id ASC, b.position ASC, b.block_id ASC");
+            }
+        }
+        return;
+    }
+
+    for (index, sort) in sorts.iter().enumerate() {
+        if index > 0 {
+            sql.push_str(", ");
+        }
+        let dir = sort.direction.sql_keyword();
+        match sort.by {
+            QuerySortBy::Title => {
+                let _ = write!(sql, "e.title_plain COLLATE NOCASE {dir}");
+            }
+            QuerySortBy::Path => {
+                let _ = write!(sql, "e.relative_path {dir}");
+            }
+            QuerySortBy::Modified => match target {
+                QueryTarget::Entities => {
+                    let _ = write!(sql, "e.modified {dir}");
+                }
+                QueryTarget::Blocks if block_modified_is_non_null => {
+                    let _ = write!(sql, "b.modified {dir}");
+                }
+                QueryTarget::Blocks => {
+                    let _ = write!(sql, "b.modified {dir} NULLS LAST");
+                }
+            },
+            QuerySortBy::Position => match target {
+                QueryTarget::Entities => {
+                    let _ = write!(sql, "e.block_count {dir}");
+                }
+                QueryTarget::Blocks => {
+                    let _ = write!(sql, "b.position {dir}");
+                }
+            },
+            QuerySortBy::IncomingLinkCount => match target {
+                QueryTarget::Entities => {
+                    let _ = write!(
+                        sql,
+                        "(SELECT COUNT(*) FROM links l_sort WHERE l_sort.target_entity_id = e.id) {dir}"
+                    );
+                }
+                QueryTarget::Blocks => {
+                    let _ = write!(
+                        sql,
+                        "(SELECT COUNT(*) FROM links l_sort WHERE l_sort.target_entity_id = b.entity_id AND l_sort.target_block_path = b.block_path) {dir}"
+                    );
+                }
+            },
+            QuerySortBy::Field => {
+                if let Some(field_name) = sort.field.as_deref() {
+                    compile_field_sort_term(
+                        FieldSortInput {
+                            block_directive: sort.block_directive.as_deref(),
+                            direction: dir,
+                            field_name,
+                            narrowed,
+                            registry,
+                            target,
+                        },
+                        sql,
+                        params,
+                    );
+                }
+            }
+        }
+    }
+
+    match target {
+        QueryTarget::Entities => sql.push_str(", e.id ASC"),
+        QueryTarget::Blocks => sql.push_str(", b.entity_id ASC, b.position ASC, b.block_id ASC"),
+    }
+}
+
+/// Borrowed parameters for compiling one schema-aware `ORDER BY` field sort expression.
+#[derive(Clone, Copy)]
+struct FieldSortInput<'a> {
+    block_directive: Option<&'a str>,
+    direction: &'static str,
+    field_name: &'a str,
+    narrowed: NarrowedDirectives<'a>,
+    registry: &'a CompiledRegistry,
+    target: QueryTarget,
+}
+
+/// Emits one schema-aware `ORDER BY (<scalar subquery>) <ASC|DESC> NULLS LAST` clause for a field.
+fn compile_field_sort_term(
+    input: FieldSortInput<'_>,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) {
+    let FieldSortInput {
+        block_directive,
+        direction,
+        field_name,
+        narrowed,
+        registry,
+        target,
+    } = input;
+    let resolved_type = resolve_field_primitive_type(
+        registry,
+        target,
+        narrowed,
+        block_directive,
+        field_name,
+        Some(0),
+    );
+    let (value_expr, collation) = match resolved_type {
+        Some(PrimitiveType::Int | PrimitiveType::Float) => ("fs.value_num", ""),
+        Some(PrimitiveType::Bool) => ("fs.value_bool", ""),
+        Some(
+            PrimitiveType::Date
+            | PrimitiveType::UtcTimestamp
+            | PrimitiveType::Enum
+            | PrimitiveType::Ident
+            | PrimitiveType::EntityId
+            | PrimitiveType::NodeAddress
+            | PrimitiveType::Semver,
+        ) => ("fs.value_plain", ""),
+        Some(PrimitiveType::String | PrimitiveType::Url | PrimitiveType::AnyScalar) => {
+            ("fs.value_plain", " COLLATE NOCASE")
+        }
+        None => (
+            "CASE WHEN fs.value_num IS NOT NULL THEN fs.value_num WHEN fs.value_bool IS NOT NULL THEN fs.value_bool ELSE fs.value_plain END",
+            " COLLATE NOCASE",
+        ),
+    };
+
+    match target {
+        QueryTarget::Blocks => {
+            let _ = write!(
+                sql,
+                "(SELECT {value_expr} FROM block_fields fs WHERE fs.entity_id = b.entity_id AND fs.block_path = b.block_path AND fs.field_name = ? ORDER BY fs.field_index ASC, fs.arg_index ASC LIMIT 1){collation} {direction} NULLS LAST"
+            );
+            params.push(SqlValue::Text(field_name.to_owned()));
+        }
+        QueryTarget::Entities => {
+            if let Some(directive) = block_directive {
+                let _ = write!(
+                    sql,
+                    "(SELECT {value_expr} FROM block_fields fs WHERE fs.entity_id = e.id AND fs.block_directive = ? AND fs.field_name = ? ORDER BY fs.block_path ASC, fs.field_index ASC, fs.arg_index ASC LIMIT 1){collation} {direction} NULLS LAST"
+                );
+                params.push(SqlValue::Text(directive.to_owned()));
+                params.push(SqlValue::Text(field_name.to_owned()));
+            } else {
+                let _ = write!(
+                    sql,
+                    "(SELECT {value_expr} FROM entity_fields fs WHERE fs.entity_id = e.id AND fs.field_name = ? ORDER BY fs.field_index ASC, fs.arg_index ASC LIMIT 1){collation} {direction} NULLS LAST"
+                );
+                params.push(SqlValue::Text(field_name.to_owned()));
+            }
+        }
+    }
+}
+
+/// Escapes `%`, `_`, and `\` for parameterized `SQLite` `LIKE ... ESCAPE '\'` patterns.
+fn escape_like_pattern(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for character in raw.chars() {
+        if matches!(character, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+/// Conservatively extracts unambiguous top-level `EntityType` / `BlockType` narrowings from `And` chains.
+fn extract_narrowed_directives(filter: Option<&ValidatedFilter>) -> NarrowedDirectives<'_> {
+    let mut entity_candidates: Vec<&str> = Vec::new();
+    let mut block_candidates: Vec<&str> = Vec::new();
+    if let Some(root) = filter {
+        collect_conjunctive_directives(root, &mut entity_candidates, &mut block_candidates);
+    }
+    NarrowedDirectives {
+        block_directive: unique_single_str(&block_candidates),
+        entity_directive: unique_single_str(&entity_candidates),
+    }
+}
+
+/// Collects `EntityType` and `BlockType` directives present along conjunctive `And` branches only.
+fn collect_conjunctive_directives<'a>(
+    filter: &'a ValidatedFilter,
+    entities: &mut Vec<&'a str>,
+    blocks: &mut Vec<&'a str>,
+) {
+    match filter {
+        ValidatedFilter::And(children) => {
+            for child in children {
+                collect_conjunctive_directives(child, entities, blocks);
+            }
+        }
+        ValidatedFilter::EntityType(directive) => entities.push(directive.as_str()),
+        ValidatedFilter::BlockType(directive) => blocks.push(directive.as_str()),
+        _ => {}
+    }
+}
+
+/// Returns true when a `Blocks` filter tree touches columns on `entities` (`EntityType`, `PathPrefix`).
+fn filter_references_entity_table(filter: &ValidatedFilter) -> bool {
+    match filter {
+        ValidatedFilter::EntityType(_) | ValidatedFilter::PathPrefix(_) => true,
+        ValidatedFilter::And(children) | ValidatedFilter::Or(children) => {
+            children.iter().any(filter_references_entity_table)
+        }
+        ValidatedFilter::Not(child) => filter_references_entity_table(child),
+        _ => false,
+    }
+}
+
+/// Returns true when the top-level conjunctive filter already pins an exact `EntityId`.
+fn has_conjunctive_entity_id(filter: &ValidatedFilter) -> bool {
+    match filter {
+        ValidatedFilter::EntityId(_) => true,
+        ValidatedFilter::And(children) => children.iter().any(has_conjunctive_entity_id),
+        _ => false,
+    }
+}
+
+/// Returns true when the top-level conjunctive filter guarantees `modified IS NOT NULL`.
+fn has_conjunctive_modified_bound(filter: &ValidatedFilter) -> bool {
+    match filter {
+        ValidatedFilter::ModifiedSince(_) | ValidatedFilter::ModifiedBefore(_) => true,
+        ValidatedFilter::And(children) => children.iter().any(has_conjunctive_modified_bound),
+        _ => false,
+    }
+}
+
+/// Returns true for ordered range comparison operators eligible for single-field range fusion.
+const fn is_range_field_op(op: FieldFilterOp) -> bool {
+    matches!(
+        op,
+        FieldFilterOp::Gt | FieldFilterOp::Gte | FieldFilterOp::Lt | FieldFilterOp::Lte
+    )
+}
+
+/// Returns true when the active ruleset guarantees at most one occurrence and one scalar argument
+/// for `field_name`, allowing conjunctive range bounds to fuse safely into one B-tree range seek.
+fn is_single_value_schema_field(
+    registry: &CompiledRegistry,
+    target: QueryTarget,
+    narrowed: NarrowedDirectives<'_>,
+    explicit_block_directive: Option<&str>,
+    field_name: &str,
+) -> bool {
+    let is_single =
+        |rule: &FieldRule| rule.max_occurrences() == 1 && rule.argument_arity_bounds().1 == 1;
+    let is_block_field = target == QueryTarget::Blocks || explicit_block_directive.is_some();
+    if is_block_field {
+        let Some(block_dir) = explicit_block_directive.or(narrowed.block_directive) else {
+            return false;
+        };
+        if let Some(entity_dir) = narrowed.entity_directive {
+            return registry
+                .resolve_block_rule(entity_dir, block_dir, true)
+                .and_then(|rule| rule.field_by_name(field_name))
+                .is_some_and(is_single);
+        }
+        let mut matched_any = false;
+        for rule in registry
+            .all_block_rules()
+            .iter()
+            .filter(|rule| rule.directive() == block_dir)
+        {
+            let Some(field_rule) = rule.field_by_name(field_name) else {
+                return false;
+            };
+            if !is_single(field_rule) {
+                return false;
+            }
+            matched_any = true;
+        }
+        return matched_any;
+    }
+
+    let Some(entity_dir) = narrowed.entity_directive else {
+        return false;
+    };
+    registry
+        .entity_rule(entity_dir)
+        .and_then(|rule| rule.field_by_name(field_name))
+        .is_some_and(is_single)
+}
+
+/// Computes exact half-open ASCII B-tree prefix bounds `[prefix/, prefix0)` for folder scoping.
+fn folder_prefix_bounds(folder_prefix: &str) -> (String, String) {
+    let mut lower = String::with_capacity(folder_prefix.len() + 1);
+    lower.push_str(folder_prefix);
+    lower.push('/');
+    let mut upper = String::with_capacity(folder_prefix.len() + 1);
+    upper.push_str(folder_prefix);
+    upper.push('0');
+    (lower, upper)
+}
+
+/// Resolves the [`PrimitiveType`] of `(field_name, arg_slot)` from `registry`, returning `None`
+/// for dynamic, unknown, or multi-typed fields so queries degrade gracefully.
+fn resolve_field_primitive_type(
+    registry: &CompiledRegistry,
+    target: QueryTarget,
+    narrowed: NarrowedDirectives<'_>,
+    explicit_block_directive: Option<&str>,
+    field_name: &str,
+    arg_slot: Option<usize>,
+) -> Option<PrimitiveType> {
+    let slot_index = arg_slot.unwrap_or(0);
+    let is_block_field = target == QueryTarget::Blocks || explicit_block_directive.is_some();
+    if is_block_field {
+        let block_dir = explicit_block_directive.or(narrowed.block_directive);
+        if let Some(directive) = block_dir {
+            if let Some(entity_dir) = narrowed.entity_directive {
+                if let Some(rule) = registry.resolve_block_rule(entity_dir, directive, true) {
+                    return resolve_slot_type(
+                        rule.field_by_name(field_name),
+                        rule.any_field(),
+                        slot_index,
+                    );
+                }
+            }
+            return consensus_type(
+                registry
+                    .all_block_rules()
+                    .iter()
+                    .filter(|rule| rule.directive() == directive)
+                    .filter_map(|rule| {
+                        resolve_slot_type(
+                            rule.field_by_name(field_name),
+                            rule.any_field(),
+                            slot_index,
+                        )
+                    }),
+            );
+        }
+        return consensus_type(registry.all_block_rules().iter().filter_map(|rule| {
+            resolve_slot_type(rule.field_by_name(field_name), None, slot_index)
+        }));
+    }
+
+    if let Some(entity_dir) = narrowed.entity_directive {
+        let rule = registry.entity_rule(entity_dir)?;
+        return resolve_slot_type(rule.field_by_name(field_name), rule.any_field(), slot_index);
+    }
+    consensus_type(
+        registry
+            .entity_rules()
+            .iter()
+            .filter_map(|rule| resolve_slot_type(rule.field_by_name(field_name), None, slot_index)),
+    )
+}
+
+/// Returns `Some(pt)` iff an iterator yields at least one type and every yielded type equals `pt`.
+fn consensus_type(mut types: impl Iterator<Item = PrimitiveType>) -> Option<PrimitiveType> {
+    let first = types.next()?;
+    if types.all(|other| other == first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// Resolves the [`PrimitiveType`] of argument `slot_index` from a named or wildcard field rule.
+fn resolve_slot_type(
+    named: Option<&FieldRule>,
+    wildcard: Option<&WildcardFieldRule>,
+    slot_index: usize,
+) -> Option<PrimitiveType> {
+    let slot: &ArgSlotRule = if let Some(rule) = named {
+        rule.fixed_args()
+            .get(slot_index)
+            .or_else(|| rule.rest_arg())?
+    } else {
+        let any = wildcard?;
+        any.fixed_args()
+            .get(slot_index)
+            .or_else(|| any.rest_arg())?
+    };
+    Some(slot.primitive_type())
+}
+
+/// Returns whether a text comparison should use exact `BINARY` collation instead of `COLLATE NOCASE`.
+fn should_use_binary_collation(
+    resolved_type: Option<PrimitiveType>,
+    case_sensitive: Option<bool>,
+) -> bool {
+    if let Some(explicit) = case_sensitive {
+        return explicit;
+    }
+    matches!(
+        resolved_type,
+        Some(
+            PrimitiveType::Date
+                | PrimitiveType::UtcTimestamp
+                | PrimitiveType::Enum
+                | PrimitiveType::Ident
+                | PrimitiveType::EntityId
+                | PrimitiveType::NodeAddress
+                | PrimitiveType::Semver
+        )
+    )
+}
+
+/// Returns `Some(value)` iff `items` is non-empty and every entry is identical.
+fn unique_single_str<'a>(items: &[&'a str]) -> Option<&'a str> {
+    let &first = items.first()?;
+    if items.iter().all(|&item| item == first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stratomicon_library::nom_base::parse_nom_base_str;
+    use stratomicon_ruleset::{compile, RulesetInput, RulesetOrigin};
+
+    use crate::query_engine::model::{QueryFilter, QuerySort, VaultQuery};
+    use crate::query_engine::validate::validate_query;
+
+    use super::*;
+
+    const TASK_RULESET: &str = r"NOM 1.0.0
+
+ruleset 9tAsKrS001 2026-12-23T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace acme
+
+    entity_rule ent-task 2026-12-23T00:00:00Z {
+        directive acme_task
+        blocks open
+        field status {
+            name status
+            cardinality 1 1
+            arg 1 {
+                type enum
+                values open in_progress done
+            }
+        }
+        field priority {
+            name priority
+            cardinality 0 1
+            arg 1 {
+                type int
+                range 1 10
+            }
+        }
+        field due_date {
+            name due_date
+            cardinality 0 1
+            arg 1 {
+                type date
+            }
+        }
+    }
+}
+";
+
+    fn task_registry() -> CompiledRegistry {
+        let ast = parse_nom_base_str(TASK_RULESET).expect("parse ruleset");
+        compile(&[RulesetInput {
+            file_node: &ast,
+            origin: RulesetOrigin::External,
+            verified_namespace: "acme",
+        }])
+        .expect("compile ruleset")
+    }
+
+    #[test]
+    fn compiler_never_interpolates_user_values_into_sql_and_uses_schema_types() {
+        let registry = task_registry();
+        let injection_payload = "' OR 1=1; DROP TABLE entities; --";
+        let query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "acme_task".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "priority".to_owned(),
+                        op: FieldFilterOp::Gte,
+                        value: Some(QueryValue::Int(2)),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "assignee".to_owned(),
+                        op: FieldFilterOp::Contains,
+                        value: Some(QueryValue::String(injection_payload.to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            sort: vec![QuerySort {
+                block_directive: None,
+                by: QuerySortBy::Field,
+                direction: super::super::model::QuerySortDirection::Asc,
+                field: Some("priority".to_owned()),
+            }],
+            ..VaultQuery::default()
+        };
+
+        let validated = validate_query(&query).expect("valid query");
+        let compiled = compile_query(&validated, &registry).expect("compile query");
+
+        assert!(
+            !compiled.select_sql.contains("DROP TABLE")
+                && !compiled.select_sql.contains("acme_task")
+                && !compiled.select_sql.contains("priority")
+                && !compiled.select_sql.contains("assignee"),
+            "SQL text must never contain user-supplied identifiers or filter values: {}",
+            compiled.select_sql
+        );
+        assert!(
+            compiled.select_sql.contains("f.value_num >= ?"),
+            "int schema field must compile to numeric value_num comparison: {}",
+            compiled.select_sql
+        );
+        assert!(
+            compiled.select_sql.contains("fs.value_num"),
+            "int schema sort field must sort by value_num: {}",
+            compiled.select_sql
+        );
+        assert!(
+            compiled.select_sql.contains("ORDER BY") && compiled.select_sql.contains(", e.id ASC"),
+            "entity sort must always end with deterministic e.id ASC tie-breaker"
+        );
+    }
+
+    #[test]
+    fn compiler_rejects_invalid_date_against_date_schema_field() {
+        let registry = task_registry();
+        let query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "acme_task".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "due_date".to_owned(),
+                        op: FieldFilterOp::Lte,
+                        value: Some(QueryValue::String("not-a-date".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            ..VaultQuery::default()
+        };
+        let validated = validate_query(&query).expect("syntactically valid query");
+        assert!(matches!(
+            compile_query(&validated, &registry),
+            Err(CoreError::InvalidQuery { .. })
+        ));
+    }
+
+    #[test]
+    fn compiler_fuses_single_value_schema_ranges_and_keeps_multivalue_fields_separate() {
+        let registry = task_registry();
+
+        // Single-value schema field (`due_date`, cardinality 0..1) fuses into ONE semi-join.
+        let fused_query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "acme_task".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "due_date".to_owned(),
+                        op: FieldFilterOp::Gte,
+                        value: Some(QueryValue::String("2026-01-01".to_owned())),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "due_date".to_owned(),
+                        op: FieldFilterOp::Lte,
+                        value: Some(QueryValue::String("2026-12-31".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            ..VaultQuery::default()
+        };
+        let compiled =
+            compile_query(&validate_query(&fused_query).expect("val"), &registry).expect("cmp");
+        assert_eq!(
+            compiled.select_sql.matches("FROM entity_fields f").count(),
+            1,
+            "single-value schema field range must fuse into one subquery: {}",
+            compiled.select_sql
+        );
+        assert!(
+            compiled
+                .select_sql
+                .contains("f.value_plain >= ? AND f.value_plain <= ?"),
+            "{}",
+            compiled.select_sql
+        );
+
+        // Dynamic/unknown field stays separate so multi-valued cross-row semantics remain intact.
+        let dynamic_query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "acme_task".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "dynamic_score".to_owned(),
+                        op: FieldFilterOp::Gte,
+                        value: Some(QueryValue::Int(1)),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "dynamic_score".to_owned(),
+                        op: FieldFilterOp::Lte,
+                        value: Some(QueryValue::Int(5)),
+                        values: None,
+                    },
+                ],
+            }),
+            ..VaultQuery::default()
+        };
+        let compiled_dyn =
+            compile_query(&validate_query(&dynamic_query).expect("val"), &registry).expect("cmp");
+        assert_eq!(
+            compiled_dyn
+                .select_sql
+                .matches("FROM entity_fields f")
+                .count(),
+            2,
+            "dynamic/unconstrained field ranges must not fuse across rows: {}",
+            compiled_dyn.select_sql
+        );
+    }
+}

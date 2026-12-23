@@ -20,6 +20,7 @@ use crate::entity_patches::{
 };
 use crate::files::{DeletedFolderDto, RenamedFolderDto};
 use crate::nom_ast::NomFileDto;
+use crate::query::{QueryResultDto, VaultQueryDto};
 use crate::ruleset_schema::ActiveSchemaDto;
 
 impl CoreBridge {
@@ -312,6 +313,22 @@ impl CoreBridge {
             api.plugin_rename_folder(plugin_id, old_relative_path, new_name)
         })
         .map(RenamedFolderDto::from)
+    }
+
+    /// Executes a structured, schema-aware vault query over the parallel read-only `SQLite` WAL pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, the index is degraded or rebuilding,
+    /// the query is invalid or exceeds resource bounds, or `SQLite` execution fails.
+    pub fn query_vault(&self, query_dto: VaultQueryDto) -> Result<QueryResultDto, CoreBridgeError> {
+        let query = query_dto.try_into_core()?;
+        self.read_parallel(
+            "query_vault",
+            |read| read.query_vault(&query),
+            |core| core.query_vault(&query),
+        )
+        .map(QueryResultDto::from)
     }
 
     /// Rebuilds the disposable `SQLite` index in a staging database off-lock and commits it atomically.

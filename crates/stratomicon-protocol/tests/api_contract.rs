@@ -97,6 +97,9 @@ mod tests {
             CoreError::InvalidIdentifier,
             CoreError::InvalidLogLevel,
             CoreError::InvalidLogSubsystem,
+            CoreError::InvalidQuery {
+                detail: "limit out of bounds".to_owned(),
+            },
             CoreError::InvalidRawTextPath,
             CoreError::InvalidRelativeFolderPath,
             CoreError::InvalidRelativeNomPath,

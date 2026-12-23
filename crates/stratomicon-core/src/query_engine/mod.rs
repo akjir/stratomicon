@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Entity-blind, schema-aware generic vault query model, resource-bounded validator,
+//! and strictly parameterized `SQLite` query compiler.
+
+mod compiler;
+mod model;
+mod validate;
+
+pub use self::model::{
+    BlockQueryHit, EntityQueryHit, FieldFilterOp, QueryComparisonOp, QueryFilter, QueryPagination,
+    QueryResult, QueryResultItem, QuerySort, QuerySortBy, QuerySortDirection, QueryTarget,
+    QueryValue, VaultQuery, DEFAULT_QUERY_LIMIT, MAX_QUERY_COMPILED_PARAMS, MAX_QUERY_FILTER_DEPTH,
+    MAX_QUERY_IN_VALUES, MAX_QUERY_LIMIT, MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES,
+    MAX_QUERY_SELECT_FIELDS, MAX_QUERY_SORT_TERMS, MAX_QUERY_VALUE_BYTES,
+};
+
+pub(crate) use self::compiler::{compile_query, CompiledSqlQuery};
+pub(crate) use self::validate::validate_query;

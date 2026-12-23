@@ -240,6 +240,7 @@ function createTauriCoreExecutors(invoke) {
         pluginSetConfigOption: (args) => invoke("plugin_set_config_option", args),
         purgeDocumentHistory: (args) => invoke("purge_document_history", args),
         purgeVaultHistory: () => invoke("purge_vault_history"),
+        queryVault: (args) => invoke("query_vault", args),
         readVaultFileBase64: (args) => invoke("read_vault_file_base64", args),
         rebuildIndex: () => invoke("rebuild_index"),
         removeConfigOption: (args) => invoke("remove_config_option", args),

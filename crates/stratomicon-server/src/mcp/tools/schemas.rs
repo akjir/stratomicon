@@ -16,9 +16,9 @@ pub(crate) fn list_tool_definitions() -> &'static [JsonValue] {
     TOOL_DEFINITIONS.get_or_init(build_tool_definitions)
 }
 
-/// Builds the complete static list of 38 MCP tool schema definitions sorted ascending by `name`.
+/// Builds the complete static list of 39 MCP tool schema definitions sorted ascending by `name`.
 fn build_tool_definitions() -> Vec<JsonValue> {
-    let mut definitions = Vec::with_capacity(38);
+    let mut definitions = Vec::with_capacity(39);
     definitions.extend(change_group_tool_definitions());
     definitions.extend(entity_patch_tool_definitions());
     definitions.extend(entity_read_tool_definitions());
@@ -487,6 +487,82 @@ fn entity_read_tool_definitions() -> Vec<JsonValue> {
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }),
         json!({
+            "name": "query_vault",
+            "title": "Query vault",
+            "description": "Execute a structured, schema-aware, read-only query over indexed .nom entities or Top-Level Blocks without raw SQL. Supports composable and/or/not filters (entity_type, block_type, path_prefix, entity_id, type-aware field eq/neq/gt/gte/lt/lte/contains/in/exists/missing, modified_since/modified_before, links_to/linked_from/incoming_link_count/outgoing_link_count, has_validation_errors, missing_required_fields), deterministic multi-key sorting, optional selectFields projection, and cursor/offset pagination (limit 1..=200, default 50). Rejects degraded or rebuilding indexes with index_degraded. Example 1 (open tasks sorted by due_date): { \"target\": \"entities\", \"filter\": { \"kind\": \"and\", \"filters\": [{ \"kind\": \"entity_type\", \"directive\": \"task\" }, { \"kind\": \"field\", \"field\": \"status\", \"op\": \"eq\", \"value\": \"open\" }, { \"kind\": \"field\", \"field\": \"assignee\", \"op\": \"eq\", \"value\": \"alice\" }] }, \"sort\": [{ \"by\": \"field\", \"field\": \"due_date\", \"direction\": \"asc\" }], \"selectFields\": [\"status\", \"assignee\", \"due_date\"], \"pagination\": { \"limit\": 50 } }. Example 2 (orphan documents): { \"target\": \"entities\", \"filter\": { \"kind\": \"and\", \"filters\": [{ \"kind\": \"entity_type\", \"directive\": \"document\" }, { \"kind\": \"incoming_link_count\", \"op\": \"eq\", \"value\": 0 }] } }. Example 3 (blocks modified since date): { \"target\": \"blocks\", \"filter\": { \"kind\": \"modified_since\", \"timestamp\": \"2026-12-01\" }, \"sort\": [{ \"by\": \"modified\", \"direction\": \"desc\" }] }.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": ["entities", "blocks"],
+                        "default": "entities",
+                        "description": "Query granularity: 'entities' (default) or 'blocks' (Top-Level Blocks)."
+                    },
+                    "filter": {
+                        "type": ["object", "null"],
+                        "description": "Optional composable filter tree tagged by 'kind'. Supported kinds: 'and' ({filters}), 'or' ({filters}), 'not' ({filter}), 'entity_type' ({directive}), 'block_type' ({directive}), 'path_prefix' ({prefix}), 'entity_id' ({entityId}), 'field' ({field, op, value?, values?, blockDirective?, argIndex?, caseSensitive?}), 'modified_since' ({timestamp}), 'modified_before' ({timestamp}), 'links_to' ({targetEntityId}), 'linked_from' ({sourceEntityId}), 'incoming_link_count' ({op, value}), 'outgoing_link_count' ({op, value}), 'has_validation_errors' ({value}), 'missing_required_fields' ({value}). Max nesting depth 8, max 64 predicates, max 64 values in 'in'."
+                    },
+                    "sort": {
+                        "type": "array",
+                        "maxItems": 4,
+                        "description": "Optional ordered sort clauses (max 4), always followed by deterministic entityId/blockId tie-breakers.",
+                        "items": {
+                            "type": "object",
+                            "required": ["by"],
+                            "properties": {
+                                "by": {
+                                    "type": "string",
+                                    "enum": ["field", "incoming_link_count", "modified", "path", "position", "title"]
+                                },
+                                "direction": {
+                                    "type": "string",
+                                    "enum": ["asc", "desc"],
+                                    "default": "asc"
+                                },
+                                "field": {
+                                    "type": ["string", "null"],
+                                    "description": "Required when by='field'."
+                                },
+                                "blockDirective": {
+                                    "type": ["string", "null"],
+                                    "description": "Optional Top-Level Block directive when sorting target='entities' by a block field (for example 'properties')."
+                                }
+                            }
+                        }
+                    },
+                    "selectFields": {
+                        "type": ["array", "null"],
+                        "maxItems": 64,
+                        "items": { "type": "string" },
+                        "description": "Optional field projection limiting returned fields per hit (omit or null for all fields; empty array [] omits fields)."
+                    },
+                    "pagination": {
+                        "type": "object",
+                        "properties": {
+                            "limit": {
+                                "type": ["integer", "null"],
+                                "minimum": 1,
+                                "maximum": 200,
+                                "description": "Maximum items per page (1..=200, default 50)."
+                            },
+                            "offset": {
+                                "type": ["integer", "null"],
+                                "minimum": 0,
+                                "maximum": 250_000,
+                                "description": "Zero-based result offset."
+                            },
+                            "cursor": {
+                                "type": ["string", "null"],
+                                "description": "Opaque continuation cursor ('offset:<N>') returned by a previous page; overrides offset."
+                            }
+                        }
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
             "name": "rebuild_index",
             "title": "Rebuild SQLite index",
             "description": "Delete and rebuild the disposable SQLite index from canonical .nom files on disk.",
@@ -773,9 +849,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_is_sorted_has_38_entries_and_declares_strict_zero_param_schemas() {
+    fn tool_catalog_is_sorted_has_39_entries_and_declares_strict_zero_param_schemas() {
         let definitions = list_tool_definitions();
-        assert_eq!(definitions.len(), 38);
+        assert_eq!(definitions.len(), 39);
         let names: Vec<&str> = definitions
             .iter()
             .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))

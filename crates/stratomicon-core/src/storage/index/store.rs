@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Low-level `SQLite` v5 index connection and transaction layer ([`VaultIndex`]).
+//! Low-level `SQLite` v6 index connection and transaction layer ([`VaultIndex`]).
 
 use std::fs;
 use std::path::Path;
@@ -15,6 +15,7 @@ use crate::error::CoreError;
 use crate::fs_util::FileStatSignature;
 use crate::index_health::IndexHealthStatus;
 use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
+use crate::query_engine::{QueryResult, VaultQuery};
 use crate::runtime::RelativeNomPath;
 
 use super::extract::prepare_entity_rows;
@@ -24,6 +25,7 @@ use super::query::{
     collect_rows, folder_prefix_bounds, map_backlink_row, map_entity_summary_row,
     map_outgoing_link_row, query_count, query_directive_counts,
 };
+use super::query_engine_exec::execute_vault_query_on_connection;
 use super::schema::{
     encode_offset_cursor, resolve_pagination_offset, wrap_sqlite_error, EntityFilter, EntityPage,
     EntityPathMetadata, InsertStatements, INDEX_CONNECTION_PRAGMAS_SQL,
@@ -55,6 +57,21 @@ impl ReadOnlyVaultIndex {
         Ok(Self {
             inner: VaultIndex { connection },
         })
+    }
+
+    /// Executes a structured, schema-aware [`VaultQuery`] strictly read-only over this WAL handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidQuery`] or [`CoreError::IndexFailure`].
+    pub(crate) fn execute_vault_query(
+        &self,
+        query: &VaultQuery,
+        registry: &CompiledRegistry,
+        index_status: IndexHealthStatus,
+    ) -> Result<QueryResult, CoreError> {
+        self.inner
+            .execute_vault_query(query, registry, index_status)
     }
 
     /// Looks up the current relative `.nom` path for a stable entity ID.
@@ -280,6 +297,21 @@ impl VaultIndex {
         }
         transaction.commit().map_err(wrap_sqlite_error)?;
         Ok(())
+    }
+
+    /// Executes a structured, schema-aware [`VaultQuery`] against the indexed vault tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidQuery`] on invalid query structure/limits or
+    /// [`CoreError::IndexFailure`] on `SQLite` execution failure.
+    pub(crate) fn execute_vault_query(
+        &self,
+        query: &VaultQuery,
+        registry: &CompiledRegistry,
+        index_status: IndexHealthStatus,
+    ) -> Result<QueryResult, CoreError> {
+        execute_vault_query_on_connection(&self.connection, query, registry, index_status)
     }
 
     /// Looks up the stable entity ID associated with a normalized relative `.nom` path.
@@ -781,8 +813,9 @@ impl VaultIndex {
         file: &FileNode,
         registry: &CompiledRegistry,
         stat: FileStatSignature,
+        revision: &str,
     ) -> Result<(), CoreError> {
-        let prepared = prepare_entity_rows(relative_path, file, registry, stat);
+        let prepared = prepare_entity_rows(relative_path, file, registry, stat, revision);
         let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
         {
             let mut delete_statement = transaction
@@ -960,6 +993,7 @@ acme_board 5bOaRd0002 2026-12-06T12:00:00Z {
                 &root_board,
                 &registry,
                 FileStatSignature::default(),
+                "sha256:root",
             )
             .expect("upsert root");
         index
@@ -968,6 +1002,7 @@ acme_board 5bOaRd0002 2026-12-06T12:00:00Z {
                 &child_board,
                 &registry,
                 FileStatSignature::default(),
+                "sha256:child",
             )
             .expect("upsert child");
 
@@ -1024,7 +1059,13 @@ acme_board 5bOaRd0002 2026-12-06T12:00:00Z {
             let file = parse_nom_base_str(&source).expect("parse fixture");
             let relative = RelativeNomPath::parse(raw_path).expect("parse path");
             index
-                .upsert_entity(&relative, &file, &registry, FileStatSignature::default())
+                .upsert_entity(
+                    &relative,
+                    &file,
+                    &registry,
+                    FileStatSignature::default(),
+                    "sha256:fixture",
+                )
                 .expect("upsert fixture");
         }
 
@@ -1077,10 +1118,22 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
         let alpha_path = RelativeNomPath::parse("notes/ProjectAtlas.nom").expect("alpha path");
         let beta_path = RelativeNomPath::parse("other/Backlog.nom").expect("beta path");
         index
-            .upsert_entity(&alpha_path, &alpha, &registry, FileStatSignature::default())
+            .upsert_entity(
+                &alpha_path,
+                &alpha,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:alpha",
+            )
             .expect("upsert alpha");
         index
-            .upsert_entity(&beta_path, &beta, &registry, FileStatSignature::default())
+            .upsert_entity(
+                &beta_path,
+                &beta,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:beta",
+            )
             .expect("upsert beta");
 
         let search = |idx: &VaultIndex, term: &str| -> Vec<String> {

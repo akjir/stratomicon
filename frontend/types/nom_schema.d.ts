@@ -599,3 +599,135 @@ interface PurgeHistoryResult {
     deletedEntries: number;
     reclaimedBytes: number;
 }
+
+/** Query granularity selector for declarative generic vault queries (`queryVault`). */
+type QueryTarget = "blocks" | "entities";
+
+/** Field predicate comparison operator token. */
+type FieldFilterOp =
+    | "contains"
+    | "eq"
+    | "exists"
+    | "gt"
+    | "gte"
+    | "in"
+    | "lt"
+    | "lte"
+    | "missing"
+    | "neq";
+
+/** Numeric comparison operator token for incoming and outgoing link counts. */
+type QueryComparisonOp = "eq" | "gt" | "gte" | "lt" | "lte" | "neq";
+
+/** Untagged JSON scalar operand accepted in field query predicates. */
+type QueryValue = boolean | number | string;
+
+/** Composable boolean filter AST evaluated over indexed entities or Top-Level Blocks. */
+type QueryFilter =
+    | { filters: QueryFilter[]; kind: "and" }
+    | { directive: string; kind: "block_type" }
+    | { entityId: string; kind: "entity_id" }
+    | { directive: string; kind: "entity_type" }
+    | {
+          argIndex?: number | null;
+          blockDirective?: string | null;
+          caseSensitive?: boolean | null;
+          field: string;
+          kind: "field";
+          op: FieldFilterOp;
+          value?: QueryValue | null;
+          values?: QueryValue[] | null;
+      }
+    | { kind: "has_validation_errors"; value: boolean }
+    | { kind: "incoming_link_count"; op: QueryComparisonOp; value: number }
+    | { kind: "linked_from"; sourceEntityId: string }
+    | { kind: "links_to"; targetEntityId: string }
+    | { kind: "missing_required_fields"; value: boolean }
+    | { kind: "modified_before"; timestamp: string }
+    | { kind: "modified_since"; timestamp: string }
+    | { filter: QueryFilter; kind: "not" }
+    | { filters: QueryFilter[]; kind: "or" }
+    | { kind: "outgoing_link_count"; op: QueryComparisonOp; value: number }
+    | { kind: "path_prefix"; prefix: string };
+
+/** Sort key selector inside `QuerySort`. */
+type QuerySortBy = "field" | "incoming_link_count" | "modified" | "path" | "position" | "title";
+
+/** Sort direction inside `QuerySort`. */
+type QuerySortDirection = "asc" | "desc";
+
+/** Single deterministic ordering clause inside `VaultQuery.sort`. */
+interface QuerySort {
+    blockDirective?: string | null;
+    by: QuerySortBy;
+    direction?: QuerySortDirection;
+    field?: string | null;
+}
+
+/** Deterministic pagination controls for `VaultQuery`. */
+interface QueryPagination {
+    cursor?: string | null;
+    limit?: number | null;
+    offset?: number | null;
+}
+
+/** Declarative, entity-blind vault query request accepted by `queryVault`. */
+interface VaultQuery {
+    filter?: QueryFilter | null;
+    pagination?: QueryPagination;
+    selectFields?: string[] | null;
+    sort?: QuerySort[];
+    target?: QueryTarget;
+}
+
+/** Single Top-Level Block hit returned when `VaultQuery.target === "blocks"`. */
+interface BlockQueryHit {
+    blockId: string;
+    blockPath: string;
+    directive: string;
+    entityDirective: string;
+    entityId: string;
+    entityTitlePlain: string;
+    fields: NomField[];
+    kind: "block";
+    modified: string | null;
+    plainText: string;
+    position: number;
+    relativePath: string;
+}
+
+/** Single entity hit returned when `VaultQuery.target === "entities"`. */
+interface EntityQueryHit {
+    blockCount: number;
+    directive: string;
+    fields: NomField[];
+    hasMissingRequiredFields: boolean;
+    hasValidationErrors: boolean;
+    id: string;
+    incomingLinkCount: number;
+    kind: "entity";
+    modified: string;
+    outgoingLinkCount: number;
+    relativePath: string;
+    revision: string;
+    titlePlain: string;
+    validationErrorCount: number;
+    validationStatus: string;
+    validationWarningCount: number;
+}
+
+/** Tagged single result row inside `QueryResult.items`. */
+type QueryResultItem = BlockQueryHit | EntityQueryHit;
+
+/** Paginated deterministic response returned by `queryVault`. */
+interface QueryResult {
+    hasMore: boolean;
+    indexStatus: IndexHealthStatus;
+    items: QueryResultItem[];
+    limit: number;
+    nextCursor: string | null;
+    nextOffset: number | null;
+    offset: number;
+    target: QueryTarget;
+    totalCount: number;
+}

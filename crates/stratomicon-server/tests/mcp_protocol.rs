@@ -223,7 +223,8 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(tool_names.len(), 38);
+        assert_eq!(tool_names.len(), 39);
+        assert!(tool_names.contains(&"query_vault"));
         let mut sorted_names = tool_names.clone();
         sorted_names.sort_unstable();
         assert_eq!(

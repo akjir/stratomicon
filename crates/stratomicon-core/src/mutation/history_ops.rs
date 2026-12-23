@@ -277,7 +277,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                                     index.delete_entity(&previous_id)?;
                                 }
                             }
-                            index.upsert_entity(&relative_nom, &file, rulesets, stat)
+                            index.upsert_entity(
+                                &relative_nom,
+                                &file,
+                                rulesets,
+                                stat,
+                                &restored_revision,
+                            )
                         })();
                         let event_output = RestoredEventOutput {
                             entity_event: Some(meta),

@@ -4105,6 +4105,47 @@
       }
     },
     {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "query_vault"
+      },
+      "errorCodes": [
+        "index_degraded",
+        "index_failure",
+        "invalid_query",
+        "invalid_tool_arguments",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "queryVault",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "query_vault",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ query?: VaultQueryDto }",
+      "responseType": "QueryResultDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/query"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "query_vault"
+        },
+        "tauri": {
+          "command": "query_vault",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "files",
       "coreBridge": {
         "exposed": true,
@@ -6187,6 +6228,12 @@
       "description": "Plugin version failed SemVer 2.0.0 validation.",
       "httpStatus": 400,
       "source": "plugin"
+    },
+    {
+      "code": "invalid_query",
+      "description": "Vault query payload failed validation, schema type checking, or resource-limit bounds.",
+      "httpStatus": 400,
+      "source": "core"
     },
     {
       "code": "invalid_raw_text_path",

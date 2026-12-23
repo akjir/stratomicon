@@ -474,6 +474,7 @@ interface StratomiconTransport {
     pluginSystemFsWatchDirectory?: (pluginId: string, path: string) => Promise<string | null>;
     purgeDocumentHistory?: (request: PurgeDocumentHistoryRequest) => Promise<PurgeHistoryResult>;
     purgeVaultHistory?: () => Promise<PurgeHistoryResult>;
+    queryVault: (query?: VaultQuery) => Promise<QueryResult>;
     readVaultFileBase64: (relativePath: string) => Promise<VaultBinaryFile>;
     rebuildIndex: () => Promise<IndexStats>;
     removeConfigOption: (scope: ConfigScope, key: string) => Promise<ConfigSnapshot>;
@@ -665,6 +666,7 @@ interface ScopedPluginTransport {
         value: ConfigValue,
         scope?: ConfigScope | null
     ) => Promise<unknown>;
+    queryVault?: (query?: VaultQuery) => Promise<QueryResult>;
     readVaultFileBase64?: (relativePath: string) => Promise<VaultBinaryFile>;
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
     resolveVaultFileUrl?: (relativePath: string) => string | null;

@@ -172,6 +172,10 @@ const TRANSPORT_CALL_HANDLERS = new Map([
             ),
     ],
     [
+        "query_vault",
+        (adapter, parameters) => adapter.queryVault(parameters.query ?? {}),
+    ],
+    [
         "read_vault_file_base64",
         (adapter, parameters) => adapter.readVaultFileBase64(parameters.relativePath),
     ],

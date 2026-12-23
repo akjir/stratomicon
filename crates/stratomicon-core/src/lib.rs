@@ -39,6 +39,7 @@ mod index_health;
 mod logging;
 mod mutation;
 mod nom;
+mod query_engine;
 mod revision;
 mod runtime;
 mod services;
@@ -121,6 +122,13 @@ pub use crate::nom::{
     OutgoingLinkEntry, RawNomSaveResult, RawNomValidation, RemoveEntityFieldRequest,
     SetEntityFieldRequest, UpdateBlockRequest, DEFAULT_TOMBSTONE_RETENTION_DAYS,
     MAX_TOMBSTONE_RETENTION_DAYS,
+};
+pub use crate::query_engine::{
+    BlockQueryHit, EntityQueryHit, FieldFilterOp, QueryComparisonOp, QueryFilter, QueryPagination,
+    QueryResult, QueryResultItem, QuerySort, QuerySortBy, QuerySortDirection, QueryTarget,
+    QueryValue, VaultQuery, DEFAULT_QUERY_LIMIT, MAX_QUERY_COMPILED_PARAMS, MAX_QUERY_FILTER_DEPTH,
+    MAX_QUERY_IN_VALUES, MAX_QUERY_LIMIT, MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES,
+    MAX_QUERY_SELECT_FIELDS, MAX_QUERY_SORT_TERMS, MAX_QUERY_VALUE_BYTES,
 };
 pub use crate::revision::{Revision, CONTENT_REVISION_LEN, CONTENT_REVISION_PREFIX};
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};

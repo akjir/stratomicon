@@ -409,6 +409,7 @@ mod tests {
                 &file,
                 &CompiledRegistry::empty(),
                 FileStatSignature::default(),
+                "sha256:waltest",
             )
             .expect("writer upsert");
 

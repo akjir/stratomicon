@@ -6,25 +6,29 @@
 //! Runs inside `rayon` worker threads so full [`FileNode`] ASTs are dropped immediately per file
 //! and each `QuotedString` argument is inline-scanned once via `extract_plain_text_and_links`.
 
+use rusqlite::types::Value as SqlValue;
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{
     parse_nom_base_str, ArgumentToken, BlockMember, BlockNode, EntityNode, FieldNode, FileNode,
 };
 use stratomicon_library::{is_valid_entity_id, parse_node_address, truncate_utf8};
 use stratomicon_ruleset::{
-    ArgSlotRule, BlockRule, BlocksMode, CompiledRegistry, EntityRule, FieldRule, PrimitiveType,
-    SubBlockRule, WildcardFieldRule,
+    validate, ArgSlotRule, BlockRule, BlocksMode, CompiledRegistry, DiagnosticCode,
+    DiagnosticSeverity, EntityRule, EntityValidationStatus, FieldRule, PrimitiveType, SubBlockRule,
+    WildcardFieldRule,
 };
 
 use crate::error::CoreError;
 use crate::fs_util::{read_regular_file_bounded_utf8, FileStatSignature};
 use crate::nom::{extract_plain_text_and_links, EntityLink, LinkKind};
+use crate::revision::Revision;
 use crate::runtime::RelativeNomPath;
 
 use super::schema::{
-    DiscoveredNomFile, PreparedBlockFieldRow, PreparedBlockRow, PreparedEntityFieldRow,
-    PreparedEntityRows, MAX_FTS_BODY_BYTES, MAX_INDEXED_BLOCK_FIELDS_PER_FILE,
-    MAX_INDEXED_ENTITY_FIELDS, MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES,
+    DiscoveredNomFile, PreparedBlockFieldRow, PreparedBlockRow, PreparedDiagnosticRow,
+    PreparedEntityFieldRow, PreparedEntityRows, MAX_FTS_BODY_BYTES,
+    MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS, MAX_INDEXED_LINKS_PER_FILE,
+    MAX_INDEXED_VALUE_BYTES,
 };
 
 /// Borrowed schema context active on an entity, block, or sub-block during single-pass extraction.
@@ -130,21 +134,24 @@ pub(super) fn parse_and_prepare_nom_file_for_index(
     )
     .ok()?;
     let file = parse_nom_base_str(&raw_nom).ok()?;
+    let revision = Revision::from_bytes(raw_nom.as_bytes()).into_string();
     Some(prepare_entity_rows(
         &entry.relative_path,
         &file,
         registry,
         entry.stat,
+        &revision,
     ))
 }
 
 /// Pre-extracts all bounded `SQLite` rows (`entities`, `entity_fields`, `blocks`, `block_fields`,
-/// and `links`) from `file` in a single pass, inline-scanning each `QuotedString` once.
+/// `links`, and `entity_diagnostics`) from `file` in a single pass, inline-scanning each `QuotedString` once.
 pub(super) fn prepare_entity_rows(
     relative_path: &RelativeNomPath,
     file: &FileNode,
     registry: &CompiledRegistry,
     stat: FileStatSignature,
+    revision: &str,
 ) -> PreparedEntityRows {
     let entity = &file.entity;
     let entity_rule = registry.entity_rule(&entity.directive);
@@ -173,19 +180,62 @@ pub(super) fn prepare_entity_rows(
         blocks.push(block_row);
     }
 
+    let validation = validate(file, registry);
+    let validation_status = match validation.entity_status {
+        EntityValidationStatus::Matched { .. } => "matched",
+        EntityValidationStatus::MetaRuleset => "meta_ruleset",
+        EntityValidationStatus::UnrecognizedEntity => "unrecognized_entity",
+    };
+    let mut error_count: usize = 0;
+    let mut warning_count: usize = 0;
+    let mut has_missing_required_fields = false;
+    let mut diagnostics = Vec::with_capacity(validation.diagnostics.len());
+    for (diag_index, diagnostic) in validation.diagnostics.iter().enumerate() {
+        let severity = match diagnostic.severity {
+            DiagnosticSeverity::Error => {
+                error_count = error_count.saturating_add(1);
+                "error"
+            }
+            DiagnosticSeverity::Warning => {
+                warning_count = warning_count.saturating_add(1);
+                "warning"
+            }
+        };
+        if diagnostic.code == DiagnosticCode::MissingRequiredField {
+            has_missing_required_fields = true;
+        }
+        diagnostics.push(PreparedDiagnosticRow {
+            address: diagnostic.address.clone(),
+            code: diagnostic.code.as_str(),
+            diagnostic_index: i64::try_from(diag_index).unwrap_or(i64::MAX),
+            field_name: diagnostic.field_name.clone(),
+            line: i64::try_from(diagnostic.line).unwrap_or(i64::MAX),
+            message: truncate_utf8(&diagnostic.message, MAX_INDEXED_VALUE_BYTES).to_owned(),
+            severity,
+            top_block_id: extract_top_block_id(&diagnostic.address),
+        });
+    }
+
     PreparedEntityRows {
         block_count: i64::try_from(entity.blocks.len()).unwrap_or(i64::MAX),
         block_fields,
         blocks,
+        diagnostics,
         directive: entity.directive.clone(),
         entity_fields,
         fts_body_lower,
+        has_missing_required_fields,
+        has_validation_errors: validation.has_errors(),
         id: entity.id.clone(),
         links,
         modified: entity.modified.to_string(),
         relative_path: relative_path.as_str().to_owned(),
+        revision: revision.to_owned(),
         stat,
         title_plain: relative_path.title().to_owned(),
+        validation_error_count: i64::try_from(error_count).unwrap_or(i64::MAX),
+        validation_status,
+        validation_warning_count: i64::try_from(warning_count).unwrap_or(i64::MAX),
     }
 }
 
@@ -223,12 +273,13 @@ fn append_plain_fragment(plain_buffer: &mut String, fragment: &str) {
 /// for one direct [`FieldNode`] of a block.
 fn extract_block_field(
     item: &FlattenedBlock<'_>,
+    field_index: usize,
     field: &FieldNode,
     sink: &mut BlockExtractionSink<'_>,
 ) {
     append_fts_fragment(sink.fts_buffer, &field.name);
     for (argument_index, token) in field.arguments.iter().enumerate() {
-        extract_block_field_argument(item, &field.name, argument_index, token, sink);
+        extract_block_field_argument(item, field_index, &field.name, argument_index, token, sink);
     }
 }
 
@@ -236,11 +287,13 @@ fn extract_block_field(
 /// and untruncated FTS body text (bounded globally by `MAX_FTS_BODY_BYTES`).
 fn extract_block_field_argument(
     item: &FlattenedBlock<'_>,
+    field_index: usize,
     field_name: &str,
     argument_index: usize,
     token: &ArgumentToken,
     sink: &mut BlockExtractionSink<'_>,
 ) {
+    let field_index_i64 = i64::try_from(field_index).unwrap_or(i64::MAX);
     let argument_index_i64 = i64::try_from(argument_index).unwrap_or(i64::MAX);
     let record_row = sink.block_fields.len() < MAX_INDEXED_BLOCK_FIELDS_PER_FILE;
     match token {
@@ -249,12 +302,16 @@ fn extract_block_field_argument(
             append_fts_fragment(sink.fts_buffer, raw);
             if record_row {
                 let capped = truncate_utf8(raw, MAX_INDEXED_VALUE_BYTES).to_owned();
+                let (value_num, value_bool) = parse_bare_word_typed_values(raw);
                 sink.block_fields.push(PreparedBlockFieldRow {
                     argument_index: argument_index_i64,
                     block_directive: item.block.directive.clone(),
                     block_path: item.block_path.clone(),
+                    field_index: field_index_i64,
                     field_name: field_name.to_owned(),
                     token_kind: "bare",
+                    value_bool,
+                    value_num,
                     value_plain: capped.clone(),
                     value_raw: capped,
                 });
@@ -282,8 +339,11 @@ fn extract_block_field_argument(
                     argument_index: argument_index_i64,
                     block_directive: item.block.directive.clone(),
                     block_path: item.block_path.clone(),
+                    field_index: field_index_i64,
                     field_name: field_name.to_owned(),
                     token_kind: "quoted",
+                    value_bool: None,
+                    value_num: SqlValue::Null,
                     value_plain: truncate_utf8(&plain, MAX_INDEXED_VALUE_BYTES).to_owned(),
                     value_raw: truncate_utf8(text, MAX_INDEXED_VALUE_BYTES).to_owned(),
                 });
@@ -328,11 +388,14 @@ fn extract_direct_entity_field_argument(
             append_fts_fragment(sink.fts_buffer, raw);
             if record_field_rows {
                 let capped = truncate_utf8(raw, MAX_INDEXED_VALUE_BYTES).to_owned();
+                let (value_num, value_bool) = parse_bare_word_typed_values(raw);
                 sink.entity_fields.push(PreparedEntityFieldRow {
                     argument_index: argument_index_i64,
                     field_index: field_index_i64,
                     field_name: field_name.to_owned(),
                     token_kind: "bare",
+                    value_bool,
+                    value_num,
                     value_plain: capped.clone(),
                     value_raw: capped,
                 });
@@ -355,6 +418,8 @@ fn extract_direct_entity_field_argument(
                     field_index: field_index_i64,
                     field_name: field_name.to_owned(),
                     token_kind: "quoted",
+                    value_bool: None,
+                    value_num: SqlValue::Null,
                     value_plain: truncate_utf8(&plain, MAX_INDEXED_VALUE_BYTES).to_owned(),
                     value_raw: truncate_utf8(text, MAX_INDEXED_VALUE_BYTES).to_owned(),
                 });
@@ -378,9 +443,11 @@ fn extract_flattened_block(
             links,
             plain_buffer: &mut plain_buffer,
         };
+        let mut field_index: usize = 0;
         for member in &item.block.children {
             if let BlockMember::Field(field) = member {
-                extract_block_field(item, field, &mut sink);
+                extract_block_field(item, field_index, field, &mut sink);
+                field_index = field_index.saturating_add(1);
             }
         }
     }
@@ -536,6 +603,36 @@ fn push_child_sub_blocks<'a>(
     }
 }
 
+/// Extracts the Top-Level `<block_id>` segment from a canonical `NOM-ADDR-001` address, if present.
+fn extract_top_block_id(address: &str) -> Option<String> {
+    let mut segments = address.split(':');
+    let _entity_id = segments.next()?;
+    segments
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_owned)
+}
+
+/// Extracts optional exact numeric (`INTEGER`/`REAL`) and boolean (`0`/`1`) representations
+/// for a `NOM Base 1.0.0` `BareWord` scalar without altering quoted strings.
+fn parse_bare_word_typed_values(raw: &str) -> (SqlValue, Option<i64>) {
+    if raw == "true" {
+        return (SqlValue::Null, Some(1));
+    }
+    if raw == "false" {
+        return (SqlValue::Null, Some(0));
+    }
+    if let Ok(integer) = raw.parse::<i64>() {
+        return (SqlValue::Integer(integer), None);
+    }
+    if let Ok(float_value) = raw.parse::<f64>() {
+        if float_value.is_finite() {
+            return (SqlValue::Real(float_value), None);
+        }
+    }
+    (SqlValue::Null, None)
+}
+
 /// Resolves the positional or variadic [`ArgSlotRule`] from a named [`FieldRule`] or fallback [`WildcardFieldRule`].
 fn resolve_slot<'a>(
     named: Option<&'a FieldRule>,
@@ -659,6 +756,7 @@ acme_board 4bOaRd0001 2026-12-06T12:00:00Z {
             &board_ast,
             &registry,
             FileStatSignature::default(),
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
         );
 
         assert_eq!(
@@ -721,6 +819,7 @@ acme_board 4bOaRd0001 2026-12-06T12:00:00Z {
             &parsed,
             &CompiledRegistry::empty(),
             FileStatSignature::default(),
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
         );
         assert_eq!(
             prepared.fts_body_lower.matches("tailmarkeronce").count(),

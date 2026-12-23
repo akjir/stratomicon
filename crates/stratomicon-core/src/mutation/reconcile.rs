@@ -163,7 +163,9 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             }
                         }
                     }
-                    if let Err(error) = index.upsert_entity(&relative_path, &file, rulesets, stat) {
+                    if let Err(error) =
+                        index.upsert_entity(&relative_path, &file, rulesets, stat, &revision)
+                    {
                         return Stage4Outcome::Failed(error);
                     }
                     let entity_delta = ReconciledEntityDelta {

@@ -190,6 +190,11 @@ pub enum CoreError {
     InvalidLogLevel,
     /// Diagnostic log subsystem token did not match a recognized core subsystem.
     InvalidLogSubsystem,
+    /// Structured vault query failed validation, schema type checking, or resource-limit bounds.
+    InvalidQuery {
+        /// Concise sanitized diagnostic explaining why the query was rejected.
+        detail: String,
+    },
     /// Raw text save attempted to bypass canonical `.nom` persistence.
     InvalidRawTextPath,
     /// Relative folder path failed safety or segment validation.
@@ -326,7 +331,7 @@ impl Display for CoreError {
                 error.line,
                 error.column
             ),
-            Self::SchemaValidationFailed { detail } => {
+            Self::InvalidQuery { detail } | Self::SchemaValidationFailed { detail } => {
                 write!(formatter, "{} ({detail})", self.public_message())
             }
             Self::RevisionConflict {
@@ -557,6 +562,10 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::InvalidLogSubsystem => ErrorPresentation::new(
             "invalid_log_subsystem",
             "Log subsystem must be a valid core subsystem identifier.",
+        ),
+        CoreError::InvalidQuery { .. } => ErrorPresentation::new(
+            "invalid_query",
+            "Vault query is invalid or exceeds allowed resource limits.",
         ),
         CoreError::InvalidRevision => {
             ErrorPresentation::new("invalid_revision", MSG_INVALID_REVISION)
@@ -811,6 +820,7 @@ mod tests {
             CoreError::InvalidIdentifier => "invalid_identifier",
             CoreError::InvalidLogLevel => "invalid_log_level",
             CoreError::InvalidLogSubsystem => "invalid_log_subsystem",
+            CoreError::InvalidQuery { .. } => "invalid_query",
             CoreError::InvalidRawTextPath => "invalid_raw_text_path",
             CoreError::InvalidRelativeFolderPath => "invalid_relative_folder_path",
             CoreError::InvalidRelativeNomPath => "invalid_relative_nom_path",
@@ -908,6 +918,9 @@ mod tests {
             CoreError::InvalidLogSubsystem => {
                 "Log subsystem must be a valid core subsystem identifier."
             }
+            CoreError::InvalidQuery { .. } => {
+                "Vault query is invalid or exceeds allowed resource limits."
+            }
             CoreError::InvalidRawTextPath => MSG_INVALID_RAW_TEXT_PATH,
             CoreError::InvalidRelativeFolderPath => {
                 "Folder path must be a safe relative vault path."
@@ -1002,6 +1015,9 @@ mod tests {
             CoreError::InvalidIdentifier,
             CoreError::InvalidLogLevel,
             CoreError::InvalidLogSubsystem,
+            CoreError::InvalidQuery {
+                detail: "Query limit exceeds maximum bound.".to_owned(),
+            },
             CoreError::InvalidRawTextPath,
             CoreError::InvalidRelativeFolderPath,
             CoreError::InvalidRelativeNomPath,

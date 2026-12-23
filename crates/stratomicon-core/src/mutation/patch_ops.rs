@@ -211,11 +211,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             },
             |_files, index, rulesets, persisted| {
+                let revision = Revision::from_bytes(persisted.output_source.as_bytes());
                 let write_result = index.upsert_entity(
                     &persisted.relative_path,
                     &persisted.reconciled,
                     rulesets,
                     persisted.stat,
+                    revision.as_str(),
                 );
                 let entity_directive = persisted.reconciled.entity.directive.clone();
                 let title = persisted.relative_path.title().to_owned();

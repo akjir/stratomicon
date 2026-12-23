@@ -314,7 +314,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         non_nom_source: None,
                         revision,
                     };
-                    match index.upsert_entity(&target_nom, &parsed, rulesets, stat) {
+                    match index.upsert_entity(
+                        &target_nom,
+                        &parsed,
+                        rulesets,
+                        stat,
+                        &output.revision,
+                    ) {
                         Ok(()) => Stage4Outcome::Synced(output),
                         Err(error) => Stage4Outcome::CommittedWithIndexError { error, output },
                     }

@@ -21,6 +21,8 @@ use crate::error::CoreError;
 use crate::fs_util::{read_regular_file_bounded_utf8, FileStatSignature};
 use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus, IndexRepairAction};
 use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
+use crate::query_engine::{QueryResult, VaultQuery};
+use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, INTERNAL_METADATA_DIRECTORY};
 
 use super::ledger::{
@@ -144,6 +146,30 @@ impl IndexService {
             index.find_relative_path(candidate).ok().flatten().is_some()
         })
         .ok_or(CoreError::DuplicateEntityId)
+    }
+
+    /// Executes a structured, schema-aware [`VaultQuery`] against the active index, rejecting both
+    /// [`IndexHealthStatus::Degraded`] and [`IndexHealthStatus::Rebuilding`] with
+    /// [`CoreError::IndexDegraded`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`], [`CoreError::InvalidQuery`], or
+    /// [`CoreError::IndexFailure`].
+    pub(crate) fn execute_vault_query(
+        &self,
+        query: &VaultQuery,
+        registry: &CompiledRegistry,
+    ) -> Result<QueryResult, CoreError> {
+        let health_status = self.health.status();
+        if matches!(
+            health_status,
+            IndexHealthStatus::Degraded | IndexHealthStatus::Rebuilding
+        ) {
+            return Err(CoreError::IndexDegraded);
+        }
+        self.require_index()?
+            .execute_vault_query(query, registry, health_status)
     }
 
     /// Looks up the stable entity ID associated with a normalized relative `.nom` path.
@@ -625,9 +651,10 @@ impl IndexService {
         file: &FileNode,
         registry: &CompiledRegistry,
         stat: FileStatSignature,
+        revision: &str,
     ) -> Result<(), CoreError> {
         self.require_index_mut()?
-            .upsert_entity(relative_path, file, registry, stat)
+            .upsert_entity(relative_path, file, registry, stat, revision)
     }
 
     /// Installs a deterministic fault-injection mode for unit tests in `stratomicon-core`.
@@ -975,7 +1002,8 @@ impl IndexService {
             }
         }
 
-        index.upsert_entity(&relative_path, &file, registry, stat)
+        let revision = Revision::from_bytes(raw_nom.as_bytes());
+        index.upsert_entity(&relative_path, &file, registry, stat, revision.as_str())
     }
 
     /// Reconciles one dirty folder subtree against disk without scanning unrelated vault folders.

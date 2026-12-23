@@ -22,6 +22,7 @@ use crate::nom::{
     build_nom_base_diagnostic, build_nom_diagnostic, find_entity_id_span, EntityDetail,
     EntitySummary, NomDiagnostic, RawNomValidation,
 };
+use crate::query_engine::{QueryResult, VaultQuery};
 use crate::revision::Revision;
 use crate::runtime::{RelativeFolderPath, RelativeNomPath, RelativeVaultPath};
 use crate::storage::files::{
@@ -146,6 +147,18 @@ impl CoreReadHandle {
     /// Returns [`CoreError`] when no vault is open, the path is unsafe/missing, or disk/index I/O fails.
     pub fn open_native_nom_file(&self, relative_path: &str) -> Result<OpenedVaultFile, CoreError> {
         self.begin_read().open_native_nom_file(relative_path)
+    }
+
+    /// Executes a structured, schema-aware [`VaultQuery`] over a WAL read-only connection,
+    /// rejecting [`IndexHealthStatus::Degraded`] and [`IndexHealthStatus::Rebuilding`] with
+    /// [`CoreError::IndexDegraded`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the index is degraded or rebuilding, the query
+    /// is invalid or exceeds limits, or the `SQLite` query fails.
+    pub fn query_vault(&self, query: &VaultQuery) -> Result<QueryResult, CoreError> {
+        self.begin_read().query_vault(query)
     }
 
     /// Resolves and verifies a self-contained handle to an existing regular vault file for off-lock I/O.
@@ -509,6 +522,31 @@ impl CoreReadSession {
         }
     }
 
+    /// Executes a structured, schema-aware [`VaultQuery`] over a WAL read-only connection,
+    /// rejecting [`IndexHealthStatus::Degraded`] and [`IndexHealthStatus::Rebuilding`] with
+    /// [`CoreError::IndexDegraded`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the index is degraded or rebuilding, the query
+    /// is invalid or exceeds limits, or the `SQLite` query fails.
+    pub fn query_vault(&self, query: &VaultQuery) -> Result<QueryResult, CoreError> {
+        let snapshot = self.active_vault_snapshot()?;
+        let rulesets = self.ruleset_registry();
+        let (connection, wait) = snapshot.read_pool.acquire()?;
+        self.record_wait(wait);
+        let health_status = connection.health_status();
+        if matches!(
+            health_status,
+            IndexHealthStatus::Degraded | IndexHealthStatus::Rebuilding
+        ) {
+            return Err(CoreError::IndexDegraded);
+        }
+        connection
+            .index()?
+            .execute_vault_query(query, &rulesets, health_status)
+    }
+
     /// Resolves and verifies a self-contained handle to an existing regular vault file for off-lock I/O.
     ///
     /// # Errors
@@ -763,6 +801,10 @@ mod tests {
         ));
         assert!(matches!(
             handle.list_entities(&EntityFilter::default()),
+            Err(CoreError::VaultNotOpen)
+        ));
+        assert!(matches!(
+            handle.query_vault(&VaultQuery::default()),
             Err(CoreError::VaultNotOpen)
         ));
         assert!(matches!(

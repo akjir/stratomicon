@@ -486,6 +486,7 @@ mod tests {
             | CoreError::InvalidIdentifier
             | CoreError::InvalidLogLevel
             | CoreError::InvalidLogSubsystem
+            | CoreError::InvalidQuery { .. }
             | CoreError::InvalidRawTextPath
             | CoreError::InvalidRelativeFolderPath
             | CoreError::InvalidRelativeNomPath

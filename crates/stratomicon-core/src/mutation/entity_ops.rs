@@ -278,11 +278,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }))
             },
             |_files, index, rulesets, persisted| {
+                let revision = Revision::from_bytes(persisted.output_source.as_bytes());
                 let write_result = index.upsert_entity(
                     &persisted.relative_path,
                     &persisted.reconciled,
                     rulesets,
                     persisted.stat,
+                    revision.as_str(),
                 );
                 finish_committed_entity_detail(
                     index,
@@ -781,11 +783,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             },
             |_files, index, rulesets, persisted| {
+                let revision = Revision::from_bytes(persisted.output_source.as_bytes());
                 let write_result = index.upsert_entity(
                     &persisted.relative_path,
                     &persisted.reconciled,
                     rulesets,
                     persisted.stat,
+                    revision.as_str(),
                 );
                 finish_committed_entity_detail(
                     index,
@@ -955,11 +959,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             },
             |_files, index, rulesets, persisted| {
+                let revision = Revision::from_bytes(persisted.output_source.as_bytes());
                 let write_result = index.upsert_entity(
                     &persisted.relative_path,
                     &persisted.final_file,
                     rulesets,
                     persisted.stat,
+                    revision.as_str(),
                 );
                 let validation = validate(&persisted.final_file, rulesets);
                 finish_committed_entity_detail(
@@ -1164,6 +1170,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     final_file,
                     output_source,
                 } => {
+                    let revision = Revision::from_bytes(output_source.as_bytes());
                     let write_result = (|| -> Result<(), CoreError> {
                         if let Some(previous_id) = persisted.previous_id_at_path {
                             if previous_id != final_file.entity.id {
@@ -1175,6 +1182,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             &final_file,
                             rulesets,
                             persisted.stat,
+                            revision.as_str(),
                         )
                     })();
                     let validation = validate(&final_file, rulesets);

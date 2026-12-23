@@ -9,7 +9,8 @@ use crate::commands;
 use crate::dto::{
     ActiveSchemaDto, CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto,
     EntityPageDto, EntitySummaryDto, IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto,
-    NomFileDto, RawNomSaveResultDto, RawNomValidationDto, RenamedFolderDto,
+    NomFileDto, QueryResultDto, RawNomSaveResultDto, RawNomValidationDto, RenamedFolderDto,
+    VaultQueryDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -270,6 +271,21 @@ pub(crate) async fn plugin_rename_folder(
                 .core()
                 .plugin_rename_folder(&plugin_id, &old_relative_path, &new_name)
         },
+    )
+    .await
+}
+
+/// Handles the `query_vault` IPC command executing a declarative, schema-aware vault query.
+#[tauri::command]
+pub(crate) async fn query_vault(
+    query: Option<VaultQueryDto>,
+    state: State<'_, AppState>,
+) -> Result<QueryResultDto, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "index",
+        "Handled query_vault IPC request.",
+        move |app_state| app_state.core().query_vault(query.unwrap_or_default()),
     )
     .await
 }

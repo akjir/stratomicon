@@ -17,6 +17,7 @@ use crate::nom::{
     InsertBlockAfterRequest, MoveBlockRequest, RawNomSaveResult, RawNomValidation,
     RemoveEntityFieldRequest, SetEntityFieldRequest, UpdateBlockRequest,
 };
+use crate::query_engine::{QueryResult, VaultQuery};
 use crate::revision::Revision;
 use crate::services::{DocumentService, EventLogSink, QueryService, RecordedChangeGroupStep};
 use crate::storage::files::{DeletedFolder, RenamedFolder};
@@ -385,6 +386,19 @@ impl CoreApi {
     pub fn prepare_index_rebuild(&self) -> Result<PreparedIndexRebuild, CoreError> {
         self.vault_session
             .prepare_index_rebuild(self.events.content_revision(), &self.plugins)
+    }
+
+    /// Executes a structured, schema-aware [`VaultQuery`] over the active vault's disposable
+    /// `SQLite` index without exposing raw SQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, [`CoreError::IndexDegraded`]
+    /// when the index is degraded or rebuilding, [`CoreError::InvalidQuery`] when query syntax or
+    /// resource bounds fail, or [`CoreError::IndexFailure`] on `SQLite` errors.
+    pub fn query_vault(&self, query: &VaultQuery) -> Result<QueryResult, CoreError> {
+        let open_vault = self.vault_session.open_vault_ref()?;
+        QueryService::new(open_vault).query_vault(query, self.plugins.ruleset_registry())
     }
 
     /// Rebuilds the disposable `SQLite` index atomically from canonical `.nom` files.

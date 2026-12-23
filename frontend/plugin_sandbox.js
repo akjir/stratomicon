@@ -34,6 +34,7 @@ const OPTIONAL_FILE_READ_METHODS = Object.freeze([
         (rawTransport, relativePath, mimeType = null) =>
             rawTransport.openVaultFile(relativePath, mimeType),
     ],
+    ["queryVault", (rawTransport, query = {}) => rawTransport.queryVault(query)],
     [
         "revealFileInExplorer",
         (rawTransport, relativePath) => rawTransport.revealFileInExplorer(relativePath),

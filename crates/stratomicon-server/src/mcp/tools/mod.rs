@@ -56,6 +56,7 @@ pub(crate) fn call_tool(
         "move_vault_file" => executors::execute_move_vault_file(&mcp_state, arguments),
         "open_vault" => executors::execute_open_vault(&mcp_state, arguments),
         "open_vault_file" => executors::execute_open_vault_file(&mcp_state, arguments),
+        "query_vault" => executors::execute_query_vault(&mcp_state, arguments),
         "rebuild_index" => executors::execute_rebuild_index(&mcp_state, &arguments),
         "remove_entity_field" => executors::execute_remove_entity_field(&mcp_state, arguments),
         "rename_folder" => executors::execute_rename_folder(&mcp_state, arguments),

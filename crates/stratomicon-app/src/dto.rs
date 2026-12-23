@@ -15,11 +15,11 @@ pub use stratomicon_protocol::{
     IndexStatsDto, InsertBlockAfterRequestDto, ListDocumentHistoryRequestDto,
     LockTelemetrySnapshotDto, LogRecordResponseDto, LogSnapshotDto, MemoryTrimReportDto,
     MoveBlockRequestDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto,
-    PurgeDocumentHistoryRequestDto, PurgeHistoryResultDto, RawNomSaveResultDto,
+    PurgeDocumentHistoryRequestDto, PurgeHistoryResultDto, QueryResultDto, RawNomSaveResultDto,
     RawNomValidationDto, RawTextFileDetailDto, RemoveEntityFieldRequestDto, RenamedFolderDto,
     RestoreDocumentVersionRequestDto, RestoreDocumentVersionResultDto, RuntimeStatusDto,
     ServerStatusDto, SetEntityFieldRequestDto, UpdateBlockRequestDto, VaultBinaryFileDto,
-    VaultFileEntryDto, VaultFileFilterDto, VaultFilePageDto, VaultMutationResultDto,
+    VaultFileEntryDto, VaultFileFilterDto, VaultFilePageDto, VaultMutationResultDto, VaultQueryDto,
     VaultRegistrySnapshotDto, VaultSnapshotDto, WorkspaceStateBatchUpdateDto,
     WorkspaceStateEntryDto, WorkspaceStateMutationDto, WorkspaceStateSnapshotDto,
 };

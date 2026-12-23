@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use stratomicon_protocol::{CreateEntityRequestDto, EntityFilterDto, NomFileDto};
+use stratomicon_protocol::{CreateEntityRequestDto, EntityFilterDto, NomFileDto, VaultQueryDto};
 
 use crate::error::ServerError;
 use crate::security;
@@ -105,6 +105,17 @@ struct RenameFolderBody {
     old_relative_path: String,
 }
 
+/// Request wrapper for `POST /api/query` accepting either `{ "query": VaultQueryDto }`
+/// (frontend transport convention) or a direct flattened [`VaultQueryDto`].
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueryVaultBody {
+    #[serde(default)]
+    query: Option<VaultQueryDto>,
+    #[serde(flatten)]
+    direct: VaultQueryDto,
+}
+
 /// Request wrapper for `POST /api/index/repair`.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -154,6 +165,7 @@ struct ValidateRawNomBody {
 pub(super) fn router() -> Router<ServerState> {
     Router::new()
         .route("/api/schema", get(handle_get_active_schema))
+        .route("/api/query", post(handle_query_vault))
         .route("/api/entities/list", post(handle_list_entities))
         .route("/api/entities/page", post(handle_list_entities_page))
         .route("/api/entities/create", post(handle_create_entity))
@@ -380,6 +392,17 @@ async fn handle_plugin_rename_folder(
     .await?;
     middleware::log_debug("transport", "Handled POST /api/plugins/folders/rename.");
     Ok(Json(renamed).into_response())
+}
+
+/// Handles `POST /api/query`, executing a declarative, schema-aware vault query over the read pool.
+async fn handle_query_vault(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(payload): BoundedOptionalJson<QueryVaultBody>,
+) -> Result<Response, ServerError> {
+    let query = payload.query.unwrap_or(payload.direct);
+    let result = run_blocking(move || Ok(state.core().query_vault(query)?)).await?;
+    middleware::log_debug("index", "Handled POST /api/query.");
+    Ok(Json(result).into_response())
 }
 
 /// Handles `POST /api/index/rebuild`.

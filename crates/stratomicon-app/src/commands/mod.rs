@@ -65,6 +65,7 @@ macro_rules! build_tauri_invoke_handler {
             entities::plugin_delete_folder,
             entities::plugin_move_folder,
             entities::plugin_rename_folder,
+            entities::query_vault,
             entities::rebuild_index,
             entities::rename_folder,
             entities::repair_index,

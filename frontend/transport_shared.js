@@ -43,6 +43,7 @@ import {
     normalizeWorkspaceStateMutation,
     normalizeWorkspaceStateSnapshot,
 } from "./transport_norm_platform.js";
+import { normalizeQueryResult } from "./transport_norm_query.js";
 import {
     normalizeDeletedFolder,
     normalizeFileHandlerList,
@@ -362,6 +363,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizePurgeHistoryResult,
     },
     purgeVaultHistory: { normalize: normalizePurgeHistoryResult },
+    queryVault: {
+        buildArgs: (query = {}) => ({ query }),
+        normalize: normalizeQueryResult,
+    },
     readVaultFileBase64: {
         buildArgs: (relativePath) => ({ relativePath }),
         normalize: normalizeVaultBinaryFile,
