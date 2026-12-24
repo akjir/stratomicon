@@ -237,6 +237,122 @@ interface ResolvedSyncRules {
     rules: SyncRuleSpec;
 }
 
+/** Classification of a persistent multi-device synchronization conflict. */
+type SyncConflictKind =
+    | "binary_conflict"
+    | "block_content_conflict"
+    | "corrupt_remote_file"
+    | "deletion_conflict"
+    | "duplicate_entity_id"
+    | "entity_mismatch"
+    | "expired_tombstone"
+    | "file_edit_delete_conflict"
+    | "path_conflict"
+    | "plugin_conflict"
+    | "sync_generation_rollback";
+
+/** Deterministic user-selected conflict resolution strategy. */
+type SyncConflictResolutionStrategy =
+    | "apply_manual_merge"
+    | "keep_both"
+    | "keep_local"
+    | "keep_remote";
+
+/** Per-block user selection when manually merging a `.nom` sync conflict. */
+type SyncBlockMergeChoice = "delete" | "local" | "remote";
+
+/** Per-block divergence classification inside a `.nom` sync conflict detail payload. */
+type SyncConflictBlockStatus =
+    | "added_both"
+    | "deleted_locally_edited_remotely"
+    | "edited_locally_deleted_remotely"
+    | "modified_both"
+    | "only_local"
+    | "only_remote";
+
+/** Persisted synchronization conflict summary report DTO. */
+interface SyncConflictReport {
+    baseExcerpt: string | null;
+    baseRevision: string | null;
+    blockIds: string[];
+    conflictCopyPath: string | null;
+    conflictId: string;
+    detectedAt: string;
+    detail: string;
+    entityId: string | null;
+    handlerId: string;
+    kind: SyncConflictKind;
+    localExcerpt: string | null;
+    localPath: string | null;
+    localRevision: string | null;
+    relativePath: string;
+    remoteEtag: string | null;
+    remoteExcerpt: string | null;
+    remotePath: string | null;
+    remoteRevision: string | null;
+}
+
+/** Inspectable side snapshot (`base`, `local`, or `remote`) inside `SyncConflictDetail`. */
+interface SyncConflictSideSnapshot {
+    byteSize: number | null;
+    exists: boolean;
+    isBinary: boolean;
+    path: string | null;
+    revision: string | null;
+    text: string | null;
+    truncated: boolean;
+}
+
+/** Per-block diff record inside a `.nom` `SyncConflictDetail`. */
+interface SyncConflictBlockDiff {
+    baseText: string | null;
+    blockId: string;
+    directive: string | null;
+    localDeletedAt: string | null;
+    localModified: string | null;
+    localText: string | null;
+    remoteDeletedAt: string | null;
+    remoteModified: string | null;
+    remoteText: string | null;
+    status: SyncConflictBlockStatus;
+}
+
+/** Detailed sync conflict inspection payload returned by `getSyncConflict`. */
+interface SyncConflictDetail {
+    allowedStrategies: SyncConflictResolutionStrategy[];
+    base: SyncConflictSideSnapshot;
+    blockDiffs: SyncConflictBlockDiff[];
+    currentLocalExists: boolean;
+    currentLocalRevision: string | null;
+    isBinary: boolean;
+    isNom: boolean;
+    local: SyncConflictSideSnapshot;
+    localChangedSinceDetection: boolean;
+    remote: SyncConflictSideSnapshot;
+    report: SyncConflictReport;
+}
+
+/** Request payload accepted by `resolveSyncConflict`. */
+interface ResolveSyncConflictRequest {
+    blockResolutions?: Record<string, SyncBlockMergeChoice> | null;
+    conflictId: string;
+    expectedRevision?: string | null;
+    mergedContent?: string | null;
+    strategy: SyncConflictResolutionStrategy;
+}
+
+/** Committed outcome returned by `resolveSyncConflict`. */
+interface ResolveSyncConflictResult {
+    conflictCopyPath: string | null;
+    conflictId: string;
+    entityId: string | null;
+    indexStatus?: IndexHealthStatus;
+    relativePath: string;
+    remainingConflictCount: number;
+    revision: string | null;
+    strategy: SyncConflictResolutionStrategy;
+}
+
 /** Declarative file handler entry declared by a plugin manifest. */
 interface FileHandlerSpec {
     extensions: string[];

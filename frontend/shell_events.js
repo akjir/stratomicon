@@ -28,6 +28,7 @@ const CORE_EVENT_TOPIC_MAP = new Map([
     ["logs_updated", "core:logs:updated"],
     ["plugins_changed", "core:plugins:changed"],
     ["resync_required", "core:resync"],
+    ["sync_conflicts_changed", "core:sync:conflicts_changed"],
     ["system_fs_changed", "core:fs:changed"],
     ["vault_closed", "core:vault:closed"],
     ["vault_closing", "core:vault:closing"],

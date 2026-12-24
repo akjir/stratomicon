@@ -211,6 +211,7 @@ impl SyncEngine {
         let mut cycle = SyncCycleRunner {
             baseline_state: &mut baseline_state,
             cleanly_synced_paths: BTreeSet::new(),
+            conflict_payloads: BTreeMap::new(),
             core,
             effective_generation,
             engine: self,
@@ -246,6 +247,7 @@ impl SyncEngine {
 
         let finished_rollback = cycle.rollback_detected;
         let cleanly_synced = cycle.cleanly_synced_paths;
+        let conflict_payloads = cycle.conflict_payloads;
         let summary = cycle.summary;
 
         let now_utc = core.now_utc();
@@ -257,7 +259,7 @@ impl SyncEngine {
         }
         core.sync_store()?.save_baseline_state(&baseline_state)?;
 
-        persist_cycle_conflicts(core, &cleanly_synced, &summary)?;
+        persist_cycle_conflicts(core, &cleanly_synced, &summary, &conflict_payloads)?;
         record_cycle_summary_log(core, &summary);
         Ok(summary)
     }
@@ -363,10 +365,18 @@ struct CachedRemoteObject {
     parsed_nom: Result<Option<FileNode>, String>,
 }
 
+/// Captured lossless side byte payloads recorded alongside a conflict for durable blob storage.
+struct CapturedConflictPayload {
+    base: Option<Vec<u8>>,
+    local: Option<Vec<u8>>,
+    remote: Option<Vec<u8>>,
+}
+
 /// Stateful per-cycle runner executing moves, pulls, pushes, merges, and CAS retries.
 struct SyncCycleRunner<'a> {
     baseline_state: &'a mut PersistentBaselineState,
     cleanly_synced_paths: BTreeSet<String>,
+    conflict_payloads: BTreeMap<String, CapturedConflictPayload>,
     core: &'a mut CoreApi,
     effective_generation: u64,
     engine: &'a SyncEngine,
@@ -381,6 +391,25 @@ struct SyncCycleRunner<'a> {
 }
 
 impl SyncCycleRunner<'_> {
+    /// Records an unresolved conflict report alongside its lossless base/local/remote byte payloads.
+    fn record_conflict(
+        &mut self,
+        report: SyncConflictReport,
+        base: Option<&[u8]>,
+        local: Option<&[u8]>,
+        remote: Option<&[u8]>,
+    ) {
+        self.conflict_payloads.insert(
+            report.conflict_id.clone(),
+            CapturedConflictPayload {
+                base: base.map(ToOwned::to_owned),
+                local: local.map(ToOwned::to_owned),
+                remote: remote.map(ToOwned::to_owned),
+            },
+        );
+        self.summary.conflicts.push(report);
+    }
+
     /// Returns `true` when `path` is excluded by an active plugin `sync_strategy ignore` rule.
     fn should_ignore_path(&self, path: &str) -> bool {
         if has_nom_extension(path) {
@@ -522,7 +551,12 @@ impl SyncCycleRunner<'_> {
                         remote_etag,
                         remote_path: Some(remote_dest.clone()),
                     });
-                    self.summary.conflicts.push(report);
+                    self.record_conflict(
+                        report,
+                        base_bytes.as_deref(),
+                        local_bytes.as_deref(),
+                        remote_bytes.as_deref(),
+                    );
                     self.handled_paths.insert(base_path);
                     self.handled_paths.insert(local_dest);
                     self.handled_paths.insert(remote_dest);
@@ -632,7 +666,7 @@ impl SyncCycleRunner<'_> {
                 &remote_etag,
                 now_utc,
             );
-            self.summary.conflicts.push(report);
+            self.record_conflict(report, None, Some(&local_bytes), Some(&remote_bytes));
             self.handled_paths.insert(base_path.to_owned());
             self.handled_paths.insert(local_dest.to_owned());
             return Ok(());
@@ -650,7 +684,12 @@ impl SyncCycleRunner<'_> {
         match outcome {
             ReconcileResult::Conflict(mut report) => {
                 report.remote_etag = Some(remote_etag.as_str().to_owned());
-                self.summary.conflicts.push(*report);
+                self.record_conflict(
+                    *report,
+                    base_bytes.as_deref(),
+                    Some(&local_bytes),
+                    Some(&remote_bytes),
+                );
             }
             ReconcileResult::Merged { bytes, .. } => {
                 if !verify_live_local_revision(self.core, local_dest, &local_revision)? {
@@ -729,7 +768,7 @@ impl SyncCycleRunner<'_> {
                 &remote_etag,
                 now_utc,
             );
-            self.summary.conflicts.push(report);
+            self.record_conflict(report, None, Some(&local_bytes), Some(&remote_bytes));
             self.handled_paths.insert(base_path.to_owned());
             self.handled_paths.insert(remote_dest.to_owned());
             return Ok(());
@@ -792,15 +831,21 @@ impl SyncCycleRunner<'_> {
                     break;
                 };
                 if let Err(parse_error) = &refreshed.parsed_nom {
+                    let corrupt_remote_bytes = refreshed.object.bytes.clone();
                     let report = build_corrupt_remote_report(
                         remote_dest,
                         parse_error,
                         Some(&local_bytes),
-                        &refreshed.object.bytes,
+                        &corrupt_remote_bytes,
                         &refreshed.object.meta.etag,
                         retry_now,
                     );
-                    self.summary.conflicts.push(report);
+                    self.record_conflict(
+                        report,
+                        None,
+                        Some(&local_bytes),
+                        Some(&corrupt_remote_bytes),
+                    );
                     break;
                 }
                 current_remote_bytes.clone_from(&refreshed.object.bytes);
@@ -818,7 +863,12 @@ impl SyncCycleRunner<'_> {
             match outcome {
                 ReconcileResult::Conflict(mut report) => {
                     report.remote_etag = Some(current_remote_etag.as_str().to_owned());
-                    self.summary.conflicts.push(*report);
+                    self.record_conflict(
+                        *report,
+                        base_bytes.as_deref(),
+                        Some(&local_bytes),
+                        Some(&current_remote_bytes),
+                    );
                     break;
                 }
                 ReconcileResult::Merged { bytes, .. } => {
@@ -932,7 +982,12 @@ impl SyncCycleRunner<'_> {
                         remote_etag: observed_etag.map(|etag| etag.as_str().to_owned()),
                         remote_path: None,
                     });
-                    self.summary.conflicts.push(report);
+                    self.record_conflict(
+                        report,
+                        base_bytes.as_deref(),
+                        local_bytes.as_deref(),
+                        remote_bytes.as_deref(),
+                    );
                     return Ok(());
                 }
             }
@@ -1010,7 +1065,7 @@ impl SyncCycleRunner<'_> {
         }
 
         let base_bytes = self.load_baseline_bytes(Some(base))?;
-        let local_bytes = self.local_files.get(path).map(|s| s.bytes.as_slice());
+        let local_bytes = self.local_files.get(path).map(|s| s.bytes.clone());
         let report = SyncConflictReport::build(SyncConflictBuilder {
             base_bytes: base_bytes.as_deref(),
             block_ids: Vec::new(),
@@ -1020,14 +1075,14 @@ impl SyncCycleRunner<'_> {
             entity_id: base.entity_id.clone(),
             handler_id: SYNC_ENGINE_HANDLER_ID,
             kind: ConflictKind::FileEditDeleteConflict,
-            local_bytes,
+            local_bytes: local_bytes.as_deref(),
             local_path: None,
             relative_path: path,
             remote_bytes: None,
             remote_etag: None,
             remote_path: None,
         });
-        self.summary.conflicts.push(report);
+        self.record_conflict(report, base_bytes.as_deref(), local_bytes.as_deref(), None);
         Ok(())
     }
 
@@ -1051,7 +1106,7 @@ impl SyncCycleRunner<'_> {
                     &remote_etag,
                     now_utc,
                 );
-                self.summary.conflicts.push(report);
+                self.record_conflict(report, None, None, Some(&remote_bytes));
                 return Ok(());
             }
         };
@@ -1062,7 +1117,7 @@ impl SyncCycleRunner<'_> {
                     let local_bytes = self
                         .local_files
                         .get(&existing_local_path)
-                        .map(|s| s.bytes.as_slice());
+                        .map(|s| s.bytes.clone());
                     let report = SyncConflictReport::build(SyncConflictBuilder {
                         base_bytes: None,
                         block_ids: Vec::new(),
@@ -1073,14 +1128,14 @@ impl SyncCycleRunner<'_> {
                         entity_id: Some(entity_id.clone()),
                         handler_id: SYNC_ENGINE_HANDLER_ID,
                         kind: ConflictKind::DuplicateEntityId,
-                        local_bytes,
+                        local_bytes: local_bytes.as_deref(),
                         local_path: Some(existing_local_path),
                         relative_path: path,
                         remote_bytes: Some(&remote_bytes),
                         remote_etag: Some(remote_etag.as_str().to_owned()),
                         remote_path: Some(path.to_owned()),
                     });
-                    self.summary.conflicts.push(report);
+                    self.record_conflict(report, None, local_bytes.as_deref(), Some(&remote_bytes));
                     return Ok(());
                 }
             }
@@ -1117,7 +1172,7 @@ impl SyncCycleRunner<'_> {
                     remote_etag: Some(remote_etag.as_str().to_owned()),
                     remote_path: Some(path.to_owned()),
                 });
-                self.summary.conflicts.push(report);
+                self.record_conflict(report, None, None, Some(&remote_bytes));
                 Ok(())
             }
             Err(error) => Err(SyncError::Core(error)),
@@ -1164,7 +1219,7 @@ impl SyncCycleRunner<'_> {
             remote_etag: Some(remote_meta.etag.as_str().to_owned()),
             remote_path: None,
         });
-        self.summary.conflicts.push(report);
+        self.record_conflict(report, base_bytes.as_deref(), None, remote_bytes.as_deref());
         Ok(())
     }
 
@@ -1260,7 +1315,7 @@ impl SyncCycleRunner<'_> {
                 &remote_etag,
                 self.core.now_utc(),
             );
-            self.summary.conflicts.push(report);
+            self.record_conflict(report, None, Some(&local_bytes), Some(&remote_bytes));
             return Ok(());
         }
 
@@ -1284,7 +1339,12 @@ impl SyncCycleRunner<'_> {
                 remote_etag: Some(remote_etag.as_str().to_owned()),
                 remote_path: None,
             });
-            self.summary.conflicts.push(report);
+            self.record_conflict(
+                report,
+                base_bytes.as_deref(),
+                Some(&local_bytes),
+                Some(&remote_bytes),
+            );
             return Ok(());
         }
 
@@ -1309,7 +1369,12 @@ impl SyncCycleRunner<'_> {
                         remote_etag: Some(remote_etag.as_str().to_owned()),
                         remote_path: None,
                     });
-                    self.summary.conflicts.push(report);
+                    self.record_conflict(
+                        report,
+                        base_bytes.as_deref(),
+                        Some(&local_bytes),
+                        Some(&remote_bytes),
+                    );
                     return Ok(());
                 }
             }
@@ -1381,7 +1446,7 @@ impl SyncCycleRunner<'_> {
                         remote_etag: None,
                         remote_path: None,
                     });
-                    self.summary.conflicts.push(report);
+                    self.record_conflict(report, base_bytes.as_deref(), Some(&local_bytes), None);
                     return Ok(());
                 }
                 match self
@@ -1435,7 +1500,12 @@ impl SyncCycleRunner<'_> {
                         remote_etag: Some(remote_etag.as_str().to_owned()),
                         remote_path: None,
                     });
-                    self.summary.conflicts.push(report);
+                    self.record_conflict(
+                        report,
+                        base_bytes.as_deref(),
+                        Some(&local_bytes),
+                        Some(&remote_bytes),
+                    );
                     return Ok(());
                 }
             }
@@ -1456,7 +1526,7 @@ impl SyncCycleRunner<'_> {
                     &remote_etag,
                     self.core.now_utc(),
                 );
-                self.summary.conflicts.push(report);
+                self.record_conflict(report, None, Some(&local_bytes), Some(&remote_bytes));
                 return Ok(());
             }
 
@@ -1474,7 +1544,12 @@ impl SyncCycleRunner<'_> {
                     if report.remote_etag.is_none() {
                         report.remote_etag = Some(remote_etag.as_str().to_owned());
                     }
-                    self.summary.conflicts.push(*report);
+                    self.record_conflict(
+                        *report,
+                        base_bytes.as_deref(),
+                        Some(&local_bytes),
+                        Some(&remote_bytes),
+                    );
                     return Ok(());
                 }
                 ReconcileResult::Merged {
@@ -1591,12 +1666,14 @@ impl SyncCycleRunner<'_> {
     }
 }
 
-/// Persists unresolved conflicts from `summary` while automatically pruning conflicts for paths
-/// cleanly synchronized in this cycle, emitting [`crate::CoreEvent::SyncConflictsChanged`] on change.
+/// Persists unresolved conflicts from `summary` alongside their lossless content-addressed side
+/// blobs while automatically pruning conflicts for paths cleanly synchronized in this cycle,
+/// emitting [`crate::CoreEvent::SyncConflictsChanged`] on change.
 fn persist_cycle_conflicts(
     core: &mut CoreApi,
     cleanly_synced_paths: &BTreeSet<String>,
     summary: &SyncCycleSummary,
+    conflict_payloads: &BTreeMap<String, CapturedConflictPayload>,
 ) -> Result<(), SyncError> {
     let previous = core.sync_store()?.load_conflict_map()?;
     let mut next = previous.clone();
@@ -1614,6 +1691,13 @@ fn persist_cycle_conflicts(
     });
 
     for report in &summary.conflicts {
+        if let Some(payload) = conflict_payloads.get(&report.conflict_id) {
+            core.sync_store()?.write_conflict_blobs(
+                payload.base.as_deref(),
+                payload.local.as_deref(),
+                payload.remote.as_deref(),
+            )?;
+        }
         next.insert(report.conflict_id.clone(), report.clone());
     }
 

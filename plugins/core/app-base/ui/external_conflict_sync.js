@@ -52,10 +52,12 @@ export function hideExternalChangeBanner(runtime, controllers, paneId) {
         for (const pane of [runtime.panes.left, runtime.panes.right]) {
             clearPaneExternalConflictBanner(runtime, controllers, pane);
         }
+        controllers?.conflict?.syncIndicators();
         return;
     }
     const pane = runtime.getPane(paneId);
     clearPaneExternalConflictBanner(runtime, controllers, pane);
+    controllers?.conflict?.syncIndicators();
 }
 
 /**

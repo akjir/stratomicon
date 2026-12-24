@@ -307,8 +307,12 @@ impl McpRpcError {
 const fn is_internal_mcp_server_error(error: &ServerError) -> bool {
     matches!(
         error,
-        ServerError::Core(CoreError::IndexDegraded | CoreError::IndexFailure(_) | CoreError::Io(_))
-            | ServerError::Io(_)
+        ServerError::Core(
+            CoreError::IndexDegraded
+                | CoreError::IndexFailure(_)
+                | CoreError::Io(_)
+                | CoreError::SyncStoreCorrupt
+        ) | ServerError::Io(_)
             | ServerError::StateUnavailable
     )
 }
@@ -324,6 +328,7 @@ const fn core_error_access_or_resource_status(error: &CoreError) -> Option<Statu
         | CoreError::FileNotFound
         | CoreError::FolderNotFound
         | CoreError::HistoryEntryNotFound
+        | CoreError::SyncConflictNotFound
         | CoreError::VaultNotFound => Some(StatusCode::NOT_FOUND),
         CoreError::ChangeGroupAlreadyFinished
         | CoreError::ChangeGroupCancelled
@@ -332,6 +337,7 @@ const fn core_error_access_or_resource_status(error: &CoreError) -> Option<Statu
         | CoreError::FolderNotEmpty
         | CoreError::RevisionConflict { .. }
         | CoreError::StaleVaultEpoch
+        | CoreError::SyncConflictPayloadUnavailable
         | CoreError::TargetPathExists
         | CoreError::TargetPathIsFile => Some(StatusCode::CONFLICT),
         _ => None,
@@ -352,9 +358,10 @@ const fn core_error_limit_or_runtime_status(error: &CoreError) -> Option<StatusC
         CoreError::ChangeGroupLimitExceeded { .. }
         | CoreError::EventSubscriberLimitExceeded { .. }
         | CoreError::IndexDegraded => Some(StatusCode::SERVICE_UNAVAILABLE),
-        CoreError::HistorySnapshotCorrupt | CoreError::IndexFailure(_) | CoreError::Io(_) => {
-            Some(StatusCode::INTERNAL_SERVER_ERROR)
-        }
+        CoreError::HistorySnapshotCorrupt
+        | CoreError::IndexFailure(_)
+        | CoreError::Io(_)
+        | CoreError::SyncStoreCorrupt => Some(StatusCode::INTERNAL_SERVER_ERROR),
         CoreError::Plugin(plugin_error) => Some(status_code_for_plugin_error(plugin_error)),
         _ => None,
     }
@@ -439,6 +446,7 @@ mod tests {
             | CoreError::FileNotFound
             | CoreError::FolderNotFound
             | CoreError::HistoryEntryNotFound
+            | CoreError::SyncConflictNotFound
             | CoreError::VaultNotFound => StatusCode::NOT_FOUND,
             CoreError::ChangeGroupAlreadyFinished
             | CoreError::ChangeGroupCancelled
@@ -447,6 +455,7 @@ mod tests {
             | CoreError::FolderNotEmpty
             | CoreError::RevisionConflict { .. }
             | CoreError::StaleVaultEpoch
+            | CoreError::SyncConflictPayloadUnavailable
             | CoreError::TargetPathExists
             | CoreError::TargetPathIsFile => StatusCode::CONFLICT,
             CoreError::ConfigFileTooLarge { .. }
@@ -460,9 +469,10 @@ mod tests {
             CoreError::ChangeGroupLimitExceeded { .. }
             | CoreError::EventSubscriberLimitExceeded { .. }
             | CoreError::IndexDegraded => StatusCode::SERVICE_UNAVAILABLE,
-            CoreError::HistorySnapshotCorrupt | CoreError::IndexFailure(_) | CoreError::Io(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            CoreError::HistorySnapshotCorrupt
+            | CoreError::IndexFailure(_)
+            | CoreError::Io(_)
+            | CoreError::SyncStoreCorrupt => StatusCode::INTERNAL_SERVER_ERROR,
             CoreError::Plugin(plugin_error) => {
                 assert_plugin_error_variants_classified(plugin_error)
             }
@@ -500,6 +510,7 @@ mod tests {
             | CoreError::NullByteInVaultPath
             | CoreError::RawTextInvalidContent
             | CoreError::SchemaValidationFailed { .. }
+            | CoreError::SyncConflictInvalidInput
             | CoreError::UnsupportedFileHandlerExtension
             | CoreError::VaultMoveIntoSelf
             | CoreError::VaultNotOpen

@@ -223,8 +223,10 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(tool_names.len(), 39);
+        assert_eq!(tool_names.len(), 41);
         assert!(tool_names.contains(&"query_vault"));
+        assert!(tool_names.contains(&"list_sync_conflicts"));
+        assert!(tool_names.contains(&"get_sync_conflict"));
         let mut sorted_names = tool_names.clone();
         sorted_names.sort_unstable();
         assert_eq!(
@@ -239,8 +241,9 @@ mod tests {
                 && !tool_names.contains(&"plugin_move_vault_file")
                 && !tool_names.contains(&"plugin_rename_folder")
                 && !tool_names.contains(&"purge_document_history")
-                && !tool_names.contains(&"purge_vault_history"),
-            "privileged trust toggles, desktop explorer commands, and destructive history purges must not be exposed to MCP agents"
+                && !tool_names.contains(&"purge_vault_history")
+                && !tool_names.contains(&"resolve_sync_conflict"),
+            "privileged trust toggles, desktop explorer commands, destructive history purges, and interactive conflict resolution must not be exposed to MCP agents"
         );
     }
 

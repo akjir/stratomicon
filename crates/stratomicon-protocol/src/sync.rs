@@ -5,9 +5,14 @@
 //! ([`SyncCycleSummaryDto`]), deletion resolutions ([`DeletionResolutionDto`]), and unresolved
 //! conflict reports ([`SyncConflictReportDto`]).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
-    ConflictKind, DeletionResolution, SyncConflictReport, SyncCycleSummary, SyncStatusSnapshot,
+    ConflictKind, DeletionResolution, ResolveSyncConflictRequest, SyncBlockMergeChoice,
+    SyncConflictBlockDiff, SyncConflictBlockStatus, SyncConflictDetail, SyncConflictReport,
+    SyncConflictResolutionResult, SyncConflictResolutionStrategy, SyncConflictSideSnapshot,
+    SyncCycleSummary, SyncStatusSnapshot,
 };
 
 /// Wire classification of an unresolved synchronization conflict (`snake_case`).
@@ -237,6 +242,313 @@ impl From<SyncStatusSnapshot> for SyncStatusDto {
             last_sync_generation: status.last_sync_generation,
             last_synced_at: status.last_synced_at.map(|ts| ts.to_string()),
             unresolved_conflict_count: status.unresolved_conflict_count,
+        }
+    }
+}
+
+/// Wire classification of a user-selected conflict resolution strategy (`snake_case`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncConflictResolutionStrategyDto {
+    /// Persist validated manual merge text or per-block merge selections.
+    ApplyManualMerge,
+    /// Preserve local state and write a deterministic conflict copy for remote.
+    KeepBoth,
+    /// Confirm local state as authoritative.
+    KeepLocal,
+    /// Adopt remote state locally (or confirm remote deletion).
+    KeepRemote,
+}
+
+impl From<SyncConflictResolutionStrategy> for SyncConflictResolutionStrategyDto {
+    fn from(strategy: SyncConflictResolutionStrategy) -> Self {
+        match strategy {
+            SyncConflictResolutionStrategy::ApplyManualMerge => Self::ApplyManualMerge,
+            SyncConflictResolutionStrategy::KeepBoth => Self::KeepBoth,
+            SyncConflictResolutionStrategy::KeepLocal => Self::KeepLocal,
+            SyncConflictResolutionStrategy::KeepRemote => Self::KeepRemote,
+        }
+    }
+}
+
+impl From<SyncConflictResolutionStrategyDto> for SyncConflictResolutionStrategy {
+    fn from(strategy: SyncConflictResolutionStrategyDto) -> Self {
+        match strategy {
+            SyncConflictResolutionStrategyDto::ApplyManualMerge => Self::ApplyManualMerge,
+            SyncConflictResolutionStrategyDto::KeepBoth => Self::KeepBoth,
+            SyncConflictResolutionStrategyDto::KeepLocal => Self::KeepLocal,
+            SyncConflictResolutionStrategyDto::KeepRemote => Self::KeepRemote,
+        }
+    }
+}
+
+/// Wire per-block merge selection for `.nom` manual conflict resolution (`snake_case`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncBlockMergeChoiceDto {
+    /// Delete the block and record a monotonic tombstone.
+    Delete,
+    /// Retain the local block version.
+    Local,
+    /// Adopt the remote block version.
+    Remote,
+}
+
+impl From<SyncBlockMergeChoice> for SyncBlockMergeChoiceDto {
+    fn from(choice: SyncBlockMergeChoice) -> Self {
+        match choice {
+            SyncBlockMergeChoice::Delete => Self::Delete,
+            SyncBlockMergeChoice::Local => Self::Local,
+            SyncBlockMergeChoice::Remote => Self::Remote,
+        }
+    }
+}
+
+impl From<SyncBlockMergeChoiceDto> for SyncBlockMergeChoice {
+    fn from(choice: SyncBlockMergeChoiceDto) -> Self {
+        match choice {
+            SyncBlockMergeChoiceDto::Delete => Self::Delete,
+            SyncBlockMergeChoiceDto::Local => Self::Local,
+            SyncBlockMergeChoiceDto::Remote => Self::Remote,
+        }
+    }
+}
+
+/// Wire status classification for one differing `.nom` Top-Level Block (`snake_case`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncConflictBlockStatusDto {
+    /// Both devices created a block with the same ID and divergent content.
+    AddedBoth,
+    /// Block was deleted locally while edited or preserved remotely.
+    DeletedLocallyEditedRemotely,
+    /// Block was edited or preserved locally while deleted remotely.
+    EditedLocallyDeletedRemotely,
+    /// Both devices modified the same surviving block concurrently.
+    ModifiedBoth,
+    /// Block exists only on the local side.
+    OnlyLocal,
+    /// Block exists only on the remote side.
+    OnlyRemote,
+}
+
+impl From<SyncConflictBlockStatus> for SyncConflictBlockStatusDto {
+    fn from(status: SyncConflictBlockStatus) -> Self {
+        match status {
+            SyncConflictBlockStatus::AddedBoth => Self::AddedBoth,
+            SyncConflictBlockStatus::DeletedLocallyEditedRemotely => {
+                Self::DeletedLocallyEditedRemotely
+            }
+            SyncConflictBlockStatus::EditedLocallyDeletedRemotely => {
+                Self::EditedLocallyDeletedRemotely
+            }
+            SyncConflictBlockStatus::ModifiedBoth => Self::ModifiedBoth,
+            SyncConflictBlockStatus::OnlyLocal => Self::OnlyLocal,
+            SyncConflictBlockStatus::OnlyRemote => Self::OnlyRemote,
+        }
+    }
+}
+
+/// Serializable camelCase inspectable snapshot for one conflict side (`base`, `local`, or `remote`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictSideSnapshotDto {
+    /// Exact byte length of the full payload when known.
+    pub byte_size: Option<u64>,
+    /// True when this side has a file/version present.
+    pub exists: bool,
+    /// True when payload bytes are non-UTF-8 binary data.
+    pub is_binary: bool,
+    /// Effective vault-relative path for this side.
+    pub path: Option<String>,
+    /// Canonical `sha256:<64-lowercase-hex>` revision digest when known.
+    pub revision: Option<String>,
+    /// Bounded UTF-8 preview or full text content.
+    pub text: Option<String>,
+    /// True when `text` is truncated relative to full payload bytes.
+    pub truncated: bool,
+}
+
+impl From<SyncConflictSideSnapshot> for SyncConflictSideSnapshotDto {
+    fn from(side: SyncConflictSideSnapshot) -> Self {
+        Self {
+            byte_size: side.byte_size,
+            exists: side.exists,
+            is_binary: side.is_binary,
+            path: side.path,
+            revision: side.revision,
+            text: side.text,
+            truncated: side.truncated,
+        }
+    }
+}
+
+/// Serializable camelCase per-block diff record for `.nom` sync conflicts.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictBlockDiffDto {
+    /// Canonical serialized block in baseline `B`, when present.
+    pub base_text: Option<String>,
+    /// Stable Top-Level `<block_id>`.
+    pub block_id: String,
+    /// Block directive name when available.
+    pub directive: Option<String>,
+    /// Local deletion tombstone UTC timestamp when deleted locally.
+    pub local_deleted_at: Option<String>,
+    /// Local block `modified` UTC timestamp when present locally.
+    pub local_modified: Option<String>,
+    /// Canonical serialized block in local version `L`.
+    pub local_text: Option<String>,
+    /// Remote deletion tombstone UTC timestamp when deleted remotely.
+    pub remote_deleted_at: Option<String>,
+    /// Remote block `modified` UTC timestamp when present remotely.
+    pub remote_modified: Option<String>,
+    /// Canonical serialized block in remote version `R`.
+    pub remote_text: Option<String>,
+    /// Classification of this block's divergence.
+    pub status: SyncConflictBlockStatusDto,
+}
+
+impl From<SyncConflictBlockDiff> for SyncConflictBlockDiffDto {
+    fn from(diff: SyncConflictBlockDiff) -> Self {
+        Self {
+            base_text: diff.base_text,
+            block_id: diff.block_id,
+            directive: diff.directive,
+            local_deleted_at: diff.local_deleted_at,
+            local_modified: diff.local_modified,
+            local_text: diff.local_text,
+            remote_deleted_at: diff.remote_deleted_at,
+            remote_modified: diff.remote_modified,
+            remote_text: diff.remote_text,
+            status: SyncConflictBlockStatusDto::from(diff.status),
+        }
+    }
+}
+
+/// Serializable camelCase detailed conflict inspection payload returned by `get_sync_conflict`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictDetailDto {
+    /// Resolution strategies permitted for this conflict.
+    pub allowed_strategies: Vec<SyncConflictResolutionStrategyDto>,
+    /// Common ancestor baseline `B` snapshot.
+    pub base: SyncConflictSideSnapshotDto,
+    /// Per-block diff records for `.nom` conflicts.
+    pub block_diffs: Vec<SyncConflictBlockDiffDto>,
+    /// True when the local path currently exists on disk.
+    pub current_local_exists: bool,
+    /// Live on-disk canonical `sha256` revision to pass as `expectedRevision`.
+    pub current_local_revision: Option<String>,
+    /// True when the conflicted file is binary (non-UTF-8).
+    pub is_binary: bool,
+    /// True when the conflicted file is a `.nom` document.
+    pub is_nom: bool,
+    /// Local version `L` snapshot.
+    pub local: SyncConflictSideSnapshotDto,
+    /// True when the local file changed on disk since conflict detection.
+    pub local_changed_since_detection: bool,
+    /// Remote version `R` snapshot.
+    pub remote: SyncConflictSideSnapshotDto,
+    /// Underlying persisted [`SyncConflictReportDto`].
+    pub report: SyncConflictReportDto,
+}
+
+impl From<SyncConflictDetail> for SyncConflictDetailDto {
+    fn from(detail: SyncConflictDetail) -> Self {
+        Self {
+            allowed_strategies: detail
+                .allowed_strategies
+                .into_iter()
+                .map(SyncConflictResolutionStrategyDto::from)
+                .collect(),
+            base: SyncConflictSideSnapshotDto::from(detail.base),
+            block_diffs: detail
+                .block_diffs
+                .into_iter()
+                .map(SyncConflictBlockDiffDto::from)
+                .collect(),
+            current_local_exists: detail.current_local_exists,
+            current_local_revision: detail.current_local_revision,
+            is_binary: detail.is_binary,
+            is_nom: detail.is_nom,
+            local: SyncConflictSideSnapshotDto::from(detail.local),
+            local_changed_since_detection: detail.local_changed_since_detection,
+            remote: SyncConflictSideSnapshotDto::from(detail.remote),
+            report: SyncConflictReportDto::from(detail.report),
+        }
+    }
+}
+
+/// Serializable camelCase request payload for `resolve_sync_conflict`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveSyncConflictRequestDto {
+    /// Optional per-block merge selections for `.nom` `apply_manual_merge`.
+    #[serde(default)]
+    pub block_resolutions: Option<BTreeMap<String, SyncBlockMergeChoiceDto>>,
+    /// Exact persisted conflict identifier (`sc-<16-lowercase-hex>`).
+    pub conflict_id: String,
+    /// Live local revision guard checked via OCC (`Some` when file exists on disk, `None` when absent).
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+    /// Optional full UTF-8 manual merge payload for `apply_manual_merge`.
+    #[serde(default)]
+    pub merged_content: Option<String>,
+    /// Selected deterministic resolution strategy.
+    pub strategy: SyncConflictResolutionStrategyDto,
+}
+
+impl From<ResolveSyncConflictRequestDto> for ResolveSyncConflictRequest {
+    fn from(dto: ResolveSyncConflictRequestDto) -> Self {
+        Self {
+            block_resolutions: dto.block_resolutions.map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|(block_id, choice)| (block_id, SyncBlockMergeChoice::from(choice)))
+                    .collect()
+            }),
+            conflict_id: dto.conflict_id,
+            expected_revision: dto.expected_revision,
+            merged_content: dto.merged_content,
+            strategy: SyncConflictResolutionStrategy::from(dto.strategy),
+        }
+    }
+}
+
+/// Serializable camelCase committed outcome returned by `resolve_sync_conflict`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveSyncConflictResultDto {
+    /// Relative path of any conflict copy created by `keep_both`.
+    pub conflict_copy_path: Option<String>,
+    /// Resolved conflict identifier removed from `.stratomicon/sync/conflicts.json`.
+    pub conflict_id: String,
+    /// Stable 10-character Base62 `<entity_id>` when a `.nom` entity was updated or preserved.
+    pub entity_id: Option<String>,
+    /// Post-commit `SQLite` index health status (`current`, `dirty`, `rebuilding`, `degraded`).
+    pub index_status: &'static str,
+    /// Effective normalized local vault-relative path after resolution.
+    pub relative_path: String,
+    /// Number of unresolved conflicts remaining in `.stratomicon/sync/conflicts.json`.
+    pub remaining_conflict_count: usize,
+    /// Resulting canonical `sha256` revision on disk (`None` if local deletion was confirmed).
+    pub revision: Option<String>,
+    /// Strategy executed to resolve the conflict.
+    pub strategy: SyncConflictResolutionStrategyDto,
+}
+
+impl From<SyncConflictResolutionResult> for ResolveSyncConflictResultDto {
+    fn from(result: SyncConflictResolutionResult) -> Self {
+        Self {
+            conflict_copy_path: result.conflict_copy_path,
+            conflict_id: result.conflict_id,
+            entity_id: result.entity_id,
+            index_status: result.index_status.as_str(),
+            relative_path: result.relative_path,
+            remaining_conflict_count: result.remaining_conflict_count,
+            revision: result.revision,
+            strategy: SyncConflictResolutionStrategyDto::from(result.strategy),
         }
     }
 }

@@ -13,7 +13,7 @@ import { buildRawEditorDom } from "./raw_editor.js";
  * Builds the external-change conflict banner displayed above the scrollable viewport canvas.
  * @param {Document} documentObject DOM document factory.
  * @param {(baseId: string) => string} elementId Pane-scoped element ID builder.
- * @returns {{ externalChangeBanner: HTMLDivElement, externalChangeKeepButton: HTMLButtonElement, externalChangeMessage: HTMLSpanElement, externalChangeReloadButton: HTMLButtonElement }}
+ * @returns {{ externalChangeBanner: HTMLDivElement, externalChangeKeepButton: HTMLButtonElement, externalChangeMessage: HTMLSpanElement, externalChangeReloadButton: HTMLButtonElement, externalChangeReviewButton: HTMLButtonElement }}
  */
 export function buildExternalChangeBanner(documentObject, elementId) {
     const externalChangeBanner = documentObject.createElement("div");
@@ -30,10 +30,17 @@ export function buildExternalChangeBanner(documentObject, elementId) {
 
     const externalChangeActions = documentObject.createElement("div");
     externalChangeActions.className = "inline-group";
+    const externalChangeReviewButton = buildTextButton(
+        documentObject,
+        "Review & resolve",
+        "btn btn-primary btn-xs",
+        "button",
+        elementId("external-change-review-button")
+    );
     const externalChangeReloadButton = buildTextButton(
         documentObject,
         "Reload from disk",
-        "btn btn-primary btn-xs",
+        "btn btn-subtle btn-xs",
         "button",
         elementId("external-change-reload-button")
     );
@@ -44,6 +51,7 @@ export function buildExternalChangeBanner(documentObject, elementId) {
         "button",
         elementId("external-change-keep-button")
     );
+    externalChangeActions.appendChild(externalChangeReviewButton);
     externalChangeActions.appendChild(externalChangeReloadButton);
     externalChangeActions.appendChild(externalChangeKeepButton);
 
@@ -54,6 +62,7 @@ export function buildExternalChangeBanner(documentObject, elementId) {
         externalChangeKeepButton,
         externalChangeMessage,
         externalChangeReloadButton,
+        externalChangeReviewButton,
     };
 }
 

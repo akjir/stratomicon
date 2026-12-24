@@ -7,6 +7,7 @@
  */
 
 import { createBlockDragController } from "./block_drag.js";
+import { buildStatusConflictIndicator } from "./conflict_view.js";
 import { resolveContextMenuItems } from "./context_menu_items.js";
 import { createEditorSettingsController } from "./editor_settings_view.js";
 import { createFileTreeDragController } from "./file_tree_drag.js";
@@ -293,6 +294,7 @@ export function registerLeftPanelViews(runtime, controllers, disposers) {
                     treeContainer: elements.files.documentList,
                 });
                 bindFilesPaneListeners(runtime, controllers, disposers);
+                controllers.conflict?.syncIndicators();
                 return () => {
                     runtime.ownedContainers.delete(container);
                     runtime.fileDragController?.dispose();
@@ -424,6 +426,22 @@ export function registerRightPanelViews(runtime, controllers, disposers) {
 export function registerStatusItems(runtime, controllers, disposers) {
     const { documentObject, elements, shell } = runtime;
     disposers.push(
+        shell.registerStatusItem({
+            align: "right",
+            id: "sync-conflicts",
+            mount(container) {
+                const button = buildStatusConflictIndicator(documentObject, () => {
+                    void controllers.conflict?.openConflictOverview();
+                });
+                container.replaceChildren(button);
+                elements.syncConflictsStatusButton = button;
+                controllers.conflict?.syncIndicators();
+                return () => {
+                    elements.syncConflictsStatusButton = null;
+                };
+            },
+            order: 5,
+        }),
         shell.registerStatusItem({
             align: "right",
             id: "vault-stats",

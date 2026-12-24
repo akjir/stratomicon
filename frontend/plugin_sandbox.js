@@ -223,7 +223,8 @@ export function isReservedShellEventTopic(eventName) {
  * @param {ReturnType<typeof createPluginPermissionGuards>} guards Permission guard closures.
  */
 function attachOptionalScopedMethods(scoped, rawTransport, guards) {
-    const { permissions, pluginId, requireOrigin, requirePermission } = guards;
+    const { permissions, pluginId, requireCorePermission, requireOrigin, requirePermission } =
+        guards;
     const rawRecord = /** @type {Record<string, any>} */ (rawTransport);
     const hasCall = typeof rawTransport?.call === "function";
 
@@ -291,6 +292,27 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
     ) {
         scoped.getSyncRulesFor = async (relativePath) =>
             scoped.pluginGetSyncRulesFor(pluginId, relativePath);
+    }
+
+    if (typeof rawTransport?.listSyncConflicts === "function") {
+        scoped.listSyncConflicts = async () => {
+            requireCorePermission("file:read");
+            return rawTransport.listSyncConflicts();
+        };
+    }
+
+    if (typeof rawTransport?.getSyncConflict === "function") {
+        scoped.getSyncConflict = async (conflictId) => {
+            requireCorePermission("file:read");
+            return rawTransport.getSyncConflict(conflictId);
+        };
+    }
+
+    if (typeof rawTransport?.resolveSyncConflict === "function") {
+        scoped.resolveSyncConflict = async (request) => {
+            requireCorePermission("file:write");
+            return rawTransport.resolveSyncConflict(request);
+        };
     }
 }
 

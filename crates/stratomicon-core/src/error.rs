@@ -249,6 +249,14 @@ pub enum CoreError {
     },
     /// Active vault lifecycle epoch changed while an off-lock operation was executing.
     StaleVaultEpoch,
+    /// Sync conflict resolution parameters were invalid or unsupported for the target conflict.
+    SyncConflictInvalidInput,
+    /// Requested persistent synchronization conflict identifier was not found.
+    SyncConflictNotFound,
+    /// Full lossless conflict payload was unavailable for the requested resolution strategy.
+    SyncConflictPayloadUnavailable,
+    /// Vault-local synchronization metadata store failed integrity or limit checks.
+    SyncStoreCorrupt,
     /// Target relative path already exists on disk.
     TargetPathExists,
     /// Target folder name collides with an existing regular file in the same parent directory.
@@ -595,6 +603,22 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
             "stale_vault_epoch",
             "Vault state changed before the operation could complete.",
         ),
+        CoreError::SyncConflictInvalidInput => ErrorPresentation::new(
+            "sync_conflict_invalid_input",
+            "Sync conflict resolution parameters are invalid or unsupported for this conflict.",
+        ),
+        CoreError::SyncConflictNotFound => ErrorPresentation::new(
+            "sync_conflict_not_found",
+            "Requested synchronization conflict was not found.",
+        ),
+        CoreError::SyncConflictPayloadUnavailable => ErrorPresentation::new(
+            "sync_conflict_payload_unavailable",
+            "Full remote or conflict payload is unavailable for the selected resolution strategy.",
+        ),
+        CoreError::SyncStoreCorrupt => ErrorPresentation::new(
+            "sync_store_corrupt",
+            "Local synchronization metadata store is corrupt or exceeds bounds.",
+        ),
         CoreError::UnsupportedFileHandlerExtension => ErrorPresentation::new(
             "unsupported_file_handler_extension",
             MSG_UNSUPPORTED_FILE_HANDLER_EXT,
@@ -838,6 +862,10 @@ mod tests {
             CoreError::RevisionConflict { .. } => "revision_conflict",
             CoreError::SchemaValidationFailed { .. } => "schema_validation_failed",
             CoreError::StaleVaultEpoch => "stale_vault_epoch",
+            CoreError::SyncConflictInvalidInput => "sync_conflict_invalid_input",
+            CoreError::SyncConflictNotFound => "sync_conflict_not_found",
+            CoreError::SyncConflictPayloadUnavailable => "sync_conflict_payload_unavailable",
+            CoreError::SyncStoreCorrupt => "sync_store_corrupt",
             CoreError::TargetPathExists => "target_path_exists",
             CoreError::TargetPathIsFile => "target_path_is_file",
             CoreError::UnsupportedFileHandlerExtension => "unsupported_file_handler_extension",
@@ -943,6 +971,16 @@ mod tests {
             CoreError::SchemaValidationFailed { .. } => "Entity failed active ruleset validation.",
             CoreError::StaleVaultEpoch => {
                 "Vault state changed before the operation could complete."
+            }
+            CoreError::SyncConflictInvalidInput => {
+                "Sync conflict resolution parameters are invalid or unsupported for this conflict."
+            }
+            CoreError::SyncConflictNotFound => "Requested synchronization conflict was not found.",
+            CoreError::SyncConflictPayloadUnavailable => {
+                "Full remote or conflict payload is unavailable for the selected resolution strategy."
+            }
+            CoreError::SyncStoreCorrupt => {
+                "Local synchronization metadata store is corrupt or exceeds bounds."
             }
             CoreError::TargetPathExists => "Target file path already exists in the vault.",
             CoreError::TargetPathIsFile => "A file with that name already exists in this location.",
@@ -1056,6 +1094,10 @@ mod tests {
                 detail: "MissingRequiredField at line 3".to_owned(),
             },
             CoreError::StaleVaultEpoch,
+            CoreError::SyncConflictInvalidInput,
+            CoreError::SyncConflictNotFound,
+            CoreError::SyncConflictPayloadUnavailable,
+            CoreError::SyncStoreCorrupt,
             CoreError::TargetPathExists,
             CoreError::TargetPathIsFile,
             CoreError::UnsupportedFileHandlerExtension,

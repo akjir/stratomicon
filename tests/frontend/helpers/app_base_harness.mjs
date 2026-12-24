@@ -1047,6 +1047,9 @@ export function createFakeTransport(transportOptions = {}) {
                 vaultPath: rawPath ?? "/tmp/demo-vault",
             };
         },
+        async listSyncConflicts() {
+            return [];
+        },
         async openVaultFile(relativePath) {
             const invalidEntry = invalidNomFiles.get(relativePath);
             if (invalidEntry) {

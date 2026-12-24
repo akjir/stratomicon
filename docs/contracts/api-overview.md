@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0-draft` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `136` |
-| Tauri IPC commands (`tauri.enabled`) | `136` |
-| HTTP RPC commands (`http.enabled`) | `101` |
-| MCP tools (`mcp.enabled`, strict opt-in) | `39` |
+| Total public RPC commands | `139` |
+| Tauri IPC commands (`tauri.enabled`) | `139` |
+| HTTP RPC commands (`http.enabled`) | `104` |
+| MCP tools (`mcp.enabled`, strict opt-in) | `41` |
 | Auxiliary HTTP/streaming endpoints | `5` |
-| OCC preconditions (`required` / `optional`) | `12` / `7` |
-| Registered wire error codes | `175` |
+| OCC preconditions (`required` / `optional`) | `12` / `8` |
+| Registered wire error codes | `179` |
 
 ## 2. Auxiliary Endpoints
 
@@ -60,6 +60,7 @@
 | `get_platform_capabilities` | `platform` | `read` | `none` | `get_platform_capabilities` | off | off | `getPlatformCapabilities` | `PlatformCapabilitiesDto` | `native_platform_ui` |
 | `get_runtime_status` | `vault` | `read` | `none` | `get_runtime_status` | `GET /api/runtime/status` | `get_runtime_status` | `getRuntimeStatus` | `RuntimeStatusDto` | `core_read` |
 | `get_server_status` | `vault` | `read` | `none` | `get_server_status` | `GET /api/server/status` | off | `getServerStatus` | `ServerStatusDto` | `core_read` |
+| `get_sync_conflict` | `sync` | `read` | `none` | `get_sync_conflict` | `POST /api/sync/conflicts/get` | `get_sync_conflict` | `getSyncConflict` | `SyncConflictDetailDto` | `core_read` |
 | `get_sync_rules_for` | `files` | `read` | `none` | `get_sync_rules_for` | `POST /api/plugins/sync-rules` | `get_sync_rules_for` | `getSyncRulesFor` | `ResolvedSyncRules` | `core_read` |
 | `get_workspace_state` | `workspace` | `read` | `none` | `get_workspace_state` | `GET /api/workspace-state` | off | `getWorkspaceState` | `WorkspaceStateSnapshotDto` | `workspace_session_only` |
 | `insert_block_after` | `entities` | `write` | `required` | `insert_block_after` | `POST /api/entities/blocks/insert-after` | `insert_block_after` | `insertBlockAfter` | `EntityMutationResultDto` | `core_write` |
@@ -70,6 +71,7 @@
 | `list_file_handlers` | `files` | `read` | `none` | `list_file_handlers` | `GET /api/file-handlers` | off | `listFileHandlers` | `Vec<FileHandlerPreferenceDto>` | `core_read` |
 | `list_folders` | `folders` | `read` | `none` | `list_folders` | `GET /api/folders` | `list_folders` | `listFolders` | `Vec<String>` | `core_read` |
 | `list_plugins` | `plugins` | `read` | `none` | `list_plugins` | `GET /api/plugins` | `list_plugins` | `listPlugins` | `Vec<PluginDescriptorDto>` | `core_read` |
+| `list_sync_conflicts` | `sync` | `read` | `none` | `list_sync_conflicts` | `GET /api/sync/conflicts` | `list_sync_conflicts` | `listSyncConflicts` | `Vec<SyncConflictReportDto>` | `core_read` |
 | `list_vault_files` | `files` | `read` | `none` | `list_vault_files` | `GET /api/files` | `list_vault_files` | `listVaultFiles` | `Vec<VaultFileEntryDto>` | `core_read` |
 | `list_vault_files_page` | `files` | `read` | `none` | `list_vault_files_page` | `POST /api/files/page` | off | `listVaultFilesPage` | `VaultFilePageDto` | `core_read` |
 | `list_vaults` | `vault` | `read` | `none` | `list_vaults` | `GET /api/vaults` | off | `listVaults` | `VaultRegistrySnapshotDto` | `vault_lifecycle` |
@@ -139,6 +141,7 @@
 | `rename_vault` | `vault` | `write` | `none` | `rename_vault` | `POST /api/vaults/rename` | off | `renameVault` | `VaultMutationResultDto` | `vault_lifecycle` |
 | `repair_index` | `index` | `write` | `none` | `repair_index` | `POST /api/index/repair` | `repair_index` | `repairIndex` | `IndexRepairReportDto` | `core_write` |
 | `reset_lock_telemetry` | `diagnostics` | `write` | `none` | `reset_lock_telemetry` | `POST /api/diagnostics/lock-telemetry/reset` | off | `resetLockTelemetry` | `LockTelemetrySnapshotDto` | `diagnostics_only` |
+| `resolve_sync_conflict` | `sync` | `write` | `optional` | `resolve_sync_conflict` | `POST /api/sync/conflicts/resolve` | off | `resolveSyncConflict` | `ResolveSyncConflictResultDto` | `core_write` |
 | `restore_document_version` | `history` | `write` | `optional` | `restore_document_version` | `POST /api/history/restore` | `restore_document_version` | `restoreDocumentVersion` | `RestoreDocumentVersionResultDto` | `core_write` |
 | `reveal_file_in_explorer` | `platform` | `read` | `none` | `reveal_file_in_explorer` | `POST /api/files/reveal` | off | `revealFileInExplorer` | `null` | `native_platform_ui` |
 | `reveal_vault_in_explorer` | `platform` | `read` | `none` | `reveal_vault_in_explorer` | `POST /api/vaults/reveal` | off | `revealVaultInExplorer` | `null` | `native_platform_ui` |

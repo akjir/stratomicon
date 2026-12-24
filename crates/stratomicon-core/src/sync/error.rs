@@ -67,6 +67,35 @@ pub enum SyncError {
     },
 }
 
+impl SyncError {
+    /// Converts this [`SyncError`] into a sanitized [`CoreError`] suitable for protocol and transport boundaries.
+    #[must_use]
+    pub fn into_core_error(self) -> CoreError {
+        match self {
+            Self::Core(error) => error,
+            Self::InvalidParameter { .. } | Self::InvalidRetentionDays { .. } => {
+                CoreError::SyncConflictInvalidInput
+            }
+            Self::InvalidStoreData { .. }
+            | Self::PublishRetriesExhausted { .. }
+            | Self::Remote(_)
+            | Self::StoreLimitExceeded { .. } => CoreError::SyncStoreCorrupt,
+            Self::Io(error) => CoreError::Io(error),
+            Self::LocalRevisionConflict {
+                current_revision,
+                expected_revision,
+                relative_path,
+            } => CoreError::RevisionConflict {
+                current_revision,
+                expected_revision,
+                target: relative_path,
+            },
+            Self::NomBase(error) => CoreError::NomBase(error),
+            Self::Plugin(error) => CoreError::Plugin(error),
+        }
+    }
+}
+
 impl Display for SyncError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         match self {

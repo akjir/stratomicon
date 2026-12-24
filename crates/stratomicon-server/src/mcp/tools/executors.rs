@@ -51,6 +51,13 @@ struct EntityIdArguments {
     entity_id: String,
 }
 
+/// Arguments for `get_sync_conflict`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncConflictIdArguments {
+    conflict_id: String,
+}
+
 /// Arguments for `get_history_snapshot`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -317,6 +324,15 @@ pub(super) fn execute_get_runtime_status(
     to_json_value(state.get_runtime_status()?)
 }
 
+/// Executes `get_sync_conflict` (read-only inspection).
+pub(super) fn execute_get_sync_conflict(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: SyncConflictIdArguments = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().get_sync_conflict(&parsed.conflict_id)?)
+}
+
 /// Executes `get_sync_rules_for`.
 pub(super) fn execute_get_sync_rules_for(
     state: &ServerState,
@@ -401,6 +417,18 @@ pub(super) fn execute_list_folders(
     ensure_empty_arguments(arguments)?;
     let folders = state.core().list_folders()?;
     Ok(json!({ "folders": folders }))
+}
+
+/// Executes `list_sync_conflicts` (read-only listing).
+pub(super) fn execute_list_sync_conflicts(
+    state: &ServerState,
+    arguments: &JsonValue,
+) -> Result<JsonValue, ServerError> {
+    ensure_empty_arguments(arguments)?;
+    let conflicts = state.core().list_sync_conflicts()?;
+    let mut payload = JsonMap::with_capacity(1);
+    payload.insert("conflicts".to_owned(), to_json_value(conflicts)?);
+    Ok(JsonValue::Object(payload))
 }
 
 /// Executes `list_plugins`.

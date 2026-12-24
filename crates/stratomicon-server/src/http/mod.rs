@@ -13,6 +13,7 @@ mod history;
 mod mcp_http;
 mod middleware;
 mod plugins;
+mod sync;
 mod vaults;
 mod workspace_state;
 
@@ -128,6 +129,7 @@ pub fn build_router(state: ServerState) -> Router {
         .merge(files::router())
         .merge(history::router())
         .merge(plugins::router())
+        .merge(sync::router())
         .merge(workspace_state::router())
         .route(
             "/mcp",

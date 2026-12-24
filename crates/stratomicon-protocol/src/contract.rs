@@ -44,6 +44,8 @@ pub enum ApiCategory {
     Platform,
     /// Plugin discovery, policy, trust approval, and WASM execution commands.
     Plugins,
+    /// Persistent multi-device synchronization conflict inspection and resolution commands.
+    Sync,
     /// Desktop-only `context.systemFs` OS filesystem and process launch commands.
     SystemFs,
     /// Vault lifecycle, registry, runtime status, memory trimming, and server control commands.

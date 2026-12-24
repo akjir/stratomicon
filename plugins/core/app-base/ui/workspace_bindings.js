@@ -138,6 +138,12 @@ export function bindFilesPaneListeners(runtime, controllers, disposers) {
         (event) => void controllers.explorer.handleCreateEntitySubmit(event),
         disposers
     );
+    addListener(
+        filesElements.syncConflictsBanner,
+        "click",
+        () => void controllers.conflict?.openConflictOverview(),
+        disposers
+    );
 }
 
 /**
@@ -572,6 +578,12 @@ function bindViewportHeaderListeners(controllers, pane) {
                 pane.viewport.moveFileForm.hidden = true;
             }
         },
+        pane.disposers
+    );
+    addListener(
+        viewport.externalChangeReviewButton,
+        "click",
+        () => void controllers.conflict?.openOccConflictDialog(paneId),
         pane.disposers
     );
     addListener(

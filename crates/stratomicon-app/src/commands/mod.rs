@@ -11,6 +11,7 @@ pub(crate) mod files;
 pub(crate) mod history;
 pub(crate) mod platform_window;
 pub(crate) mod plugins;
+pub(crate) mod sync;
 pub(crate) mod system_fs;
 pub(crate) mod vault;
 pub(crate) mod workspace_state;
@@ -123,6 +124,9 @@ macro_rules! build_tauri_invoke_handler {
             plugins::set_plugin_enabled,
             plugins::set_plugin_host_permissions,
             plugins::set_plugin_wasm_approval,
+            sync::get_sync_conflict,
+            sync::list_sync_conflicts,
+            sync::resolve_sync_conflict,
             system_fs::plugin_system_fs_cancel_job,
             system_fs::plugin_system_fs_compress_entries,
             system_fs::plugin_system_fs_copy_entries,

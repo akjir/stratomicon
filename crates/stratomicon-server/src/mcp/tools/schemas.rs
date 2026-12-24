@@ -16,9 +16,9 @@ pub(crate) fn list_tool_definitions() -> &'static [JsonValue] {
     TOOL_DEFINITIONS.get_or_init(build_tool_definitions)
 }
 
-/// Builds the complete static list of 39 MCP tool schema definitions sorted ascending by `name`.
+/// Builds the complete static list of 41 MCP tool schema definitions sorted ascending by `name`.
 fn build_tool_definitions() -> Vec<JsonValue> {
-    let mut definitions = Vec::with_capacity(39);
+    let mut definitions = Vec::with_capacity(41);
     definitions.extend(change_group_tool_definitions());
     definitions.extend(entity_patch_tool_definitions());
     definitions.extend(entity_read_tool_definitions());
@@ -690,6 +690,22 @@ fn plugin_and_sync_tool_definitions() -> Vec<JsonValue> {
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
         }),
         json!({
+            "name": "get_sync_conflict",
+            "title": "Get sync conflict",
+            "description": "Inspect one unresolved persistent synchronization conflict including base/local/remote previews, .nom per-block diffs, live local revision, and allowed resolution strategies. Resolving conflicts remains an explicit user action in the UI or HTTP/IPC API and is not exposed on MCP.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["conflictId"],
+                "properties": {
+                    "conflictId": {
+                        "type": "string",
+                        "description": "Deterministic sync conflict identifier returned by list_sync_conflicts (for example 'sc-0123456789abcdef')."
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
             "name": "get_sync_rules_for",
             "title": "Get sync rules",
             "description": "Resolve effective declarative sync rules for a vault-relative file path.",
@@ -700,6 +716,13 @@ fn plugin_and_sync_tool_definitions() -> Vec<JsonValue> {
                     "relativePath": { "type": "string" }
                 }
             },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "list_sync_conflicts",
+            "title": "List sync conflicts",
+            "description": "List all unresolved multi-device synchronization conflicts persisted in .stratomicon/sync/conflicts.json (read-only). Resolving sync conflicts requires explicit user approval outside MCP.",
+            "inputSchema": { "type": "object", "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }),
     ]
@@ -849,9 +872,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_is_sorted_has_39_entries_and_declares_strict_zero_param_schemas() {
+    fn tool_catalog_is_sorted_has_41_entries_and_declares_strict_zero_param_schemas() {
         let definitions = list_tool_definitions();
-        assert_eq!(definitions.len(), 39);
+        assert_eq!(definitions.len(), 41);
         let names: Vec<&str> = definitions
             .iter()
             .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
@@ -867,6 +890,7 @@ mod tests {
             "get_runtime_status",
             "list_folders",
             "list_plugins",
+            "list_sync_conflicts",
             "rebuild_index",
         ];
         for tool in definitions {

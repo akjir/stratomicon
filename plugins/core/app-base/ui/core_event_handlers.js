@@ -102,7 +102,8 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
             observeCoreEventSequence(runtime, controllers, envelope);
         }),
         shell.on("core:vault:closing", () => {
-            controllers.save.clearAutoSaveTimer("all");
+            controllers.conflict?.closeActiveDialog();
+    controllers.save.clearAutoSaveTimer("all");
             controllers.save.clearRawValidationTimer("all");
             clearReactiveRefreshTimer(runtime);
         }),
@@ -142,6 +143,9 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
         shell.on("core:index:rebuilt", (envelope) => {
             handleCoreIndexRebuilt(runtime, controllers, envelope);
         }),
+        shell.on("core:sync:conflicts_changed", () => {
+            void controllers.conflict?.refreshSyncConflicts();
+        }),
         shell.on("core:resync", (envelope) => {
             handleCoreResyncEvent(runtime, controllers, envelope);
         })
@@ -155,6 +159,7 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
  */
 export function resetWorkspaceForVaultClose(runtime, controllers) {
     const { autocomplete, shell, state } = runtime;
+    controllers.conflict?.closeActiveDialog();
     controllers.save.clearAutoSaveTimer("all");
     controllers.save.clearRawValidationTimer("all");
     controllers.inline.clearPendingInlineBlur("all");
@@ -180,6 +185,8 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     state.vaultFiles = [];
     state.vaultFolders = [];
     state.stats = null;
+    state.syncConflicts = [];
+    controllers.conflict?.syncIndicators();
     state.collapsedFolders.clear();
     state.entityPathLookup?.clear();
     state.entityRevisions.clear();
@@ -815,6 +822,7 @@ function handleCoreResyncEvent(runtime, controllers, envelope) {
     }
     void controllers.save.refreshEditorConfig();
     void controllers.save.refreshActiveSchema();
+    void controllers.conflict?.refreshSyncConflicts();
     if (envelope?.catalogAlreadyHydrated) {
         return;
     }

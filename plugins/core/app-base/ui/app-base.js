@@ -20,6 +20,7 @@ import {
 } from "./app_base_registrations.js";
 import { createWorkspaceRuntime, disposeWorkspaceRuntime } from "./app_base_runtime.js";
 import { registerCoreNomComponents } from "./block_components.js";
+import { createConflictController } from "./conflict_controller.js";
 import { createExplorerController } from "./explorer_controller.js";
 import { createInlineController } from "./inline_controller.js";
 import { createNavigationController } from "./navigation_controller.js";
@@ -53,6 +54,7 @@ export function activate(context) {
 
     /** @type {AppBaseControllers} */
     const controllers = {
+        conflict: null,
         explorer: null,
         inline: null,
         navigation: null,
@@ -66,6 +68,7 @@ export function activate(context) {
     controllers.navigation = createNavigationController(runtime, controllers);
     controllers.explorer = createExplorerController(runtime, controllers);
     controllers.reactive = createReactiveSyncController(runtime, controllers);
+    controllers.conflict = createConflictController(runtime, controllers);
 
     const contextMenuActions = buildContextMenuActions(runtime, controllers);
     runtime.contextMenuActions = contextMenuActions;

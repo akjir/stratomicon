@@ -12,8 +12,9 @@ mod engine;
 pub(crate) mod error;
 mod handler;
 mod handlers_builtin;
-mod nom_reconcile;
-mod remote;
+pub(crate) mod nom_reconcile;
+pub(crate) mod remote;
+pub(crate) mod resolution;
 mod simulated_remote;
 mod simulator;
 pub(crate) mod store;
@@ -43,6 +44,14 @@ pub use self::nom_reconcile::{
 pub use self::remote::{
     validate_remote_path, PutCondition, RemoteError, RemoteEtag, RemoteObject, RemoteObjectMeta,
     SyncRemote, MAX_REMOTE_OBJECTS, MAX_REMOTE_OBJECT_BYTES, MAX_REMOTE_PATH_BYTES,
+};
+pub use self::resolution::{
+    allowed_strategies_for_conflict, apply_nom_block_resolutions, build_side_snapshot,
+    build_unique_conflict_copy_path, compute_nom_block_diffs, is_valid_conflict_id,
+    revision_matches_bytes, stamp_nom_monotonically, ResolveSyncConflictRequest,
+    SyncBlockMergeChoice, SyncConflictBlockDiff, SyncConflictBlockStatus, SyncConflictDetail,
+    SyncConflictResolutionResult, SyncConflictResolutionStrategy, SyncConflictSideSnapshot,
+    MAX_CONFLICT_BLOCK_RESOLUTIONS, MAX_CONFLICT_DETAIL_TEXT_BYTES, MAX_CONFLICT_ID_BYTES,
 };
 pub use self::simulated_remote::{
     ReadFailureMode, RemoteOperationKind, RemoteOperationRecord, RemoteSnapshot,

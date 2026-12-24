@@ -208,13 +208,23 @@ function handleDocumentUpdateForPane(runtime, controllers, pane, doc, result, ev
     }
     projectDocumentToPane(pane, doc);
     syncPaneConflictBannerDom(pane);
+    if (
+        result.fromState === DOCUMENT_STATES.CONFLICT ||
+        result.toState === DOCUMENT_STATES.CONFLICT ||
+        event.type === DOCUMENT_EVENTS.CONFLICT_RESOLVED
+    ) {
+        controllers.conflict?.syncIndicators();
+    }
 
     if (result.toState === DOCUMENT_STATES.CLOSED) {
         return;
     }
 
     const isOriginView = event.sourceViewId === pane.viewId;
-    if (event.type === DOCUMENT_EVENTS.LOCAL_EDIT) {
+    if (
+        event.type === DOCUMENT_EVENTS.LOCAL_EDIT ||
+        event.type === DOCUMENT_EVENTS.CONFLICT_RESOLVED
+    ) {
         if (!isOriginView) {
             syncSiblingViewOnLocalEdit(controllers, pane, doc);
         }

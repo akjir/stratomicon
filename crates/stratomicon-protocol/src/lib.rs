@@ -85,7 +85,10 @@ pub use crate::ruleset_validation::{
     CompileErrorDto, EntityValidationStatusDto, ValidationDiagnosticDto, ValidationReportDto,
 };
 pub use crate::sync::{
-    ConflictKindDto, DeletionResolutionDto, SyncConflictReportDto, SyncCycleSummaryDto,
+    ConflictKindDto, DeletionResolutionDto, ResolveSyncConflictRequestDto,
+    ResolveSyncConflictResultDto, SyncBlockMergeChoiceDto, SyncConflictBlockDiffDto,
+    SyncConflictBlockStatusDto, SyncConflictDetailDto, SyncConflictReportDto,
+    SyncConflictResolutionStrategyDto, SyncConflictSideSnapshotDto, SyncCycleSummaryDto,
     SyncStatusDto,
 };
 pub use crate::telemetry::{

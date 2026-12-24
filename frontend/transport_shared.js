@@ -45,6 +45,11 @@ import {
 } from "./transport_norm_platform.js";
 import { normalizeQueryResult } from "./transport_norm_query.js";
 import {
+    normalizeResolveSyncConflictResult,
+    normalizeSyncConflictDetail,
+    normalizeSyncConflictList,
+} from "./transport_norm_sync.js";
+import {
     normalizeDeletedFolder,
     normalizeFileHandlerList,
     normalizeFolderList,
@@ -154,6 +159,10 @@ const SHARED_RPC_SPECS = Object.freeze({
     getLogs: { normalize: normalizeLogSnapshot },
     getRuntimeStatus: { normalize: normalizeRuntimeStatus },
     getServerStatus: { normalize: normalizeServerStatus },
+    getSyncConflict: {
+        buildArgs: (conflictId) => ({ conflictId }),
+        normalize: normalizeSyncConflictDetail,
+    },
     getSyncRulesFor: {
         buildArgs: (relativePath) => ({ relativePath }),
         normalize: normalizeSyncRules,
@@ -181,6 +190,7 @@ const SHARED_RPC_SPECS = Object.freeze({
     listFileHandlers: { normalize: normalizeFileHandlerList },
     listFolders: { normalize: normalizeFolderList },
     listPlugins: { normalize: normalizePluginList },
+    listSyncConflicts: { normalize: normalizeSyncConflictList },
     listVaultFiles: { normalize: normalizeVaultFileList },
     listVaultFilesPage: {
         buildArgs: (filter = {}) => ({ filter }),
@@ -397,6 +407,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeIndexRepairReport,
     },
     resetLockTelemetry: { normalize: normalizeLockTelemetrySnapshot },
+    resolveSyncConflict: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizeResolveSyncConflictResult,
+    },
     restoreDocumentVersion: {
         buildArgs: (request) => ({ request }),
         normalize: normalizeRestoreDocumentVersionResult,

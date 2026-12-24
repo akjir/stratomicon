@@ -16,6 +16,12 @@ import { formatDirectiveLabel } from "./nom_ast_helpers.js";
  */
 export function buildFilesPaneDom(documentObject, container, createIcon) {
     const toolbarBundle = buildExplorerToolbar(documentObject, createIcon);
+    const syncConflictsBanner = documentObject.createElement("button");
+    syncConflictsBanner.type = "button";
+    syncConflictsBanner.id = "sidebar-sync-conflicts-banner";
+    syncConflictsBanner.className = "sidebar-conflict-indicator";
+    syncConflictsBanner.hidden = true;
+    syncConflictsBanner.setAttribute("aria-label", "Review unresolved conflicts");
     const folderBundle = buildCreateFolderDrawer(documentObject);
     const docBundle = buildCreateDocDrawer(documentObject);
 
@@ -30,6 +36,7 @@ export function buildFilesPaneDom(documentObject, container, createIcon) {
 
     container.replaceChildren(
         toolbarBundle.toolbar,
+        syncConflictsBanner,
         folderBundle.createFolderDrawer,
         docBundle.createDocDrawer,
         treeScroll
@@ -50,6 +57,7 @@ export function buildFilesPaneDom(documentObject, container, createIcon) {
         explorerNewEmptyFileButton: toolbarBundle.explorerNewEmptyFileButton,
         explorerNewFolderButton: toolbarBundle.explorerNewFolderButton,
         explorerNewTemplateButton: toolbarBundle.explorerNewTemplateButton,
+        syncConflictsBanner,
         toggleCollapseFoldersButton: toolbarBundle.toggleCollapseFoldersButton,
         toggleCreateDrawerButton: toolbarBundle.toggleCreateDrawerButton,
         treeScroll,

@@ -266,6 +266,7 @@
  *   searchTotalCount: number,
  *   splitRatio: number,
  *   stats: IndexStats | null,
+ *   syncConflicts: Array<SyncConflictReport>,
  *   vaultFiles: Array<VaultFileEntry>,
  *   vaultFolders: Array<string>,
  *   vaultGeneration: number,
@@ -321,6 +322,7 @@
  *   state: AppBaseState,
  *   stateApi: Readonly<PluginStateApi> | null,
  *   transport: Readonly<ScopedPluginTransport>,
+ *   ui: StratomiconUiApi | null,
  * }} AppBaseRuntime
  */
 
@@ -470,6 +472,19 @@
 
 /**
  * @typedef {{
+ *   closeActiveDialog: () => void,
+ *   dispose: () => void,
+ *   openConflictOverview: () => Promise<void>,
+ *   openOccConflictDialog: (paneId?: ViewportPaneId, options?: { fromOverview?: boolean }) => Promise<void>,
+ *   openSyncConflictDialog: (conflictId: string, options?: { fromOverview?: boolean }) => Promise<void>,
+ *   refreshSyncConflicts: () => Promise<Array<SyncConflictReport>>,
+ *   syncIndicators: () => void,
+ * }} AppBaseConflictController
+ */
+
+/**
+ * @typedef {{
+ *   conflict: AppBaseConflictController | null,
  *   explorer: AppBaseExplorerController | null,
  *   inline: AppBaseInlineController | null,
  *   navigation: AppBaseNavigationController | null,

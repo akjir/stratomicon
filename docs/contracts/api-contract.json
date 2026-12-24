@@ -1133,6 +1133,51 @@
       }
     },
     {
+      "category": "sync",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_sync_conflict"
+      },
+      "errorCodes": [
+        "invalid_tool_arguments",
+        "io_error",
+        "state_unavailable",
+        "sync_conflict_invalid_input",
+        "sync_conflict_not_found",
+        "sync_store_corrupt",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "getSyncConflict",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_sync_conflict",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ conflictId: string }",
+      "responseType": "SyncConflictDetailDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/sync/conflicts/get"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "conflictId"
+          ],
+          "toolName": "get_sync_conflict"
+        },
+        "tauri": {
+          "command": "get_sync_conflict",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "files",
       "coreBridge": {
         "exposed": true,
@@ -1553,6 +1598,47 @@
         },
         "tauri": {
           "command": "list_plugins",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "sync",
+      "coreBridge": {
+        "exposed": true,
+        "method": "list_sync_conflicts"
+      },
+      "errorCodes": [
+        "invalid_tool_arguments",
+        "io_error",
+        "state_unavailable",
+        "sync_store_corrupt",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "listSyncConflicts",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "list_sync_conflicts",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "Vec<SyncConflictReportDto>",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/sync/conflicts"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "list_sync_conflicts",
+          "zeroParams": true
+        },
+        "tauri": {
+          "command": "list_sync_conflicts",
           "enabled": true
         }
       }
@@ -4529,6 +4615,70 @@
       }
     },
     {
+      "category": "sync",
+      "coreBridge": {
+        "exposed": true,
+        "method": "resolve_sync_conflict"
+      },
+      "errorCodes": [
+        "duplicate_entity_id",
+        "invalid_relative_nom_path",
+        "invalid_relative_vault_path",
+        "invalid_revision",
+        "io_error",
+        "nom_duplicate_identifier",
+        "nom_file_too_large",
+        "nom_invalid_block_header",
+        "nom_invalid_directive_name",
+        "nom_invalid_escape",
+        "nom_invalid_identifier",
+        "nom_invalid_structure",
+        "nom_invalid_timestamp",
+        "nom_limit_exceeded",
+        "nom_missing_directive_argument",
+        "nom_missing_version_header",
+        "nom_unclosed_block",
+        "nom_unexpected_token",
+        "nom_unsupported_version",
+        "nom_unterminated_string",
+        "revision_conflict",
+        "schema_validation_failed",
+        "state_unavailable",
+        "sync_conflict_invalid_input",
+        "sync_conflict_not_found",
+        "sync_conflict_payload_unavailable",
+        "sync_store_corrupt",
+        "target_path_exists",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "resolveSyncConflict",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "resolve_sync_conflict",
+      "mutating": true,
+      "occPolicy": "optional",
+      "requestType": "ResolveSyncConflictRequestDto",
+      "responseType": "ResolveSyncConflictResultDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/sync/conflicts/resolve"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "resolve_sync_conflict",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "history",
       "coreBridge": {
         "exposed": true,
@@ -6654,6 +6804,30 @@
       "description": "Shared CoreApi mutex or runtime state is unavailable.",
       "httpStatus": 500,
       "source": "protocol"
+    },
+    {
+      "code": "sync_conflict_invalid_input",
+      "description": "Sync conflict resolution parameters are invalid or unsupported for this conflict.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "sync_conflict_not_found",
+      "description": "Requested synchronization conflict was not found.",
+      "httpStatus": 404,
+      "source": "core"
+    },
+    {
+      "code": "sync_conflict_payload_unavailable",
+      "description": "Full remote or conflict payload is unavailable for the selected resolution strategy.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "sync_store_corrupt",
+      "description": "Local synchronization metadata store is corrupt or exceeds bounds.",
+      "httpStatus": 500,
+      "source": "core"
     },
     {
       "code": "system_fs_conflict",

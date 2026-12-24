@@ -272,6 +272,7 @@ interface StratomiconTransport {
     getPlatformCapabilities: () => Promise<PlatformCapabilities>;
     getRuntimeStatus: () => Promise<RuntimeStatus>;
     getServerStatus: () => Promise<ServerStatus>;
+    getSyncConflict?: (conflictId: string) => Promise<SyncConflictDetail>;
     getSyncRulesFor: (relativePath: string) => Promise<ResolvedSyncRules>;
     getWindowState: () => Promise<WindowState>;
     getWorkspaceState?: () => Promise<WorkspaceStateSnapshot>;
@@ -288,6 +289,7 @@ interface StratomiconTransport {
     listFileHandlers: () => Promise<FileHandlerPreference[]>;
     listFolders: () => Promise<string[]>;
     listPlugins: () => Promise<PluginDescriptor[]>;
+    listSyncConflicts?: () => Promise<SyncConflictReport[]>;
     listVaultFiles: () => Promise<VaultFileEntry[]>;
     listVaultFilesPage?: (filter?: VaultFileFilter) => Promise<VaultFilePage>;
     listVaults: () => Promise<VaultRegistrySnapshot>;
@@ -484,6 +486,9 @@ interface StratomiconTransport {
     renameVault: (vaultId: string, newName: string) => Promise<VaultMutationResult>;
     repairIndex?: (forceRebuild?: boolean) => Promise<IndexRepairReport>;
     resetLockTelemetry?: () => Promise<LockTelemetrySnapshot>;
+    resolveSyncConflict?: (
+        request: ResolveSyncConflictRequest
+    ) => Promise<ResolveSyncConflictResult>;
     restoreDocumentVersion?: (
         request: RestoreDocumentVersionRequest
     ) => Promise<RestoreDocumentVersionResult>;
@@ -569,6 +574,7 @@ interface ScopedPluginTransport {
     deleteEntity?: (entityId: string, expectedRevision?: string | null) => Promise<IndexStats>;
     getActiveSchema?: () => Promise<ActiveSchema>;
     getEntity?: (entityId: string) => Promise<EntityDetail>;
+    getSyncConflict?: (conflictId: string) => Promise<SyncConflictDetail>;
     getSyncRulesFor?: (relativePath: string) => Promise<ResolvedSyncRules>;
     hasEventStream?: boolean;
     invokePluginCommand: (
@@ -581,6 +587,7 @@ interface ScopedPluginTransport {
     listEntitiesPage?: (filter?: EntityFilter) => Promise<EntityPage>;
     listFolders?: () => Promise<string[]>;
     listPlugins?: () => Promise<PluginDescriptor[]>;
+    listSyncConflicts?: () => Promise<SyncConflictReport[]>;
     listVaultFiles?: () => Promise<VaultFileEntry[]>;
     listVaultFilesPage?: (filter?: VaultFileFilter) => Promise<VaultFilePage>;
     moveEntity?: (
@@ -669,6 +676,9 @@ interface ScopedPluginTransport {
     queryVault?: (query?: VaultQuery) => Promise<QueryResult>;
     readVaultFileBase64?: (relativePath: string) => Promise<VaultBinaryFile>;
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
+    resolveSyncConflict?: (
+        request: ResolveSyncConflictRequest
+    ) => Promise<ResolveSyncConflictResult>;
     resolveVaultFileUrl?: (relativePath: string) => string | null;
     revealFileInExplorer?: (relativePath: string) => Promise<null>;
     saveEntity?: (file: NomFile, expectedRevision: string) => Promise<EntityDetail>;

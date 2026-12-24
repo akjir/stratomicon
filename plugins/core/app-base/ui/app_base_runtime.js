@@ -76,6 +76,7 @@ export function createWorkspaceRuntime(context) {
         searchTotalCount: 0,
         splitRatio: 0.5,
         stats: null,
+        syncConflicts: [],
         vaultFiles: [],
         vaultFolders: [],
         vaultGeneration: 0,
@@ -118,6 +119,7 @@ export function createWorkspaceRuntime(context) {
         quickSwitcher: buildQuickSwitcherDom(documentObject),
         search: null,
         statsNode: null,
+        syncConflictsStatusButton: null,
     };
 
     /**
@@ -220,6 +222,7 @@ export function createWorkspaceRuntime(context) {
         state,
         stateApi: context.state ?? null,
         transport: context.transport,
+        ui: context.ui ?? null,
     };
 }
 
@@ -232,6 +235,7 @@ export function createWorkspaceRuntime(context) {
  */
 export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
     runtime.disposed = true;
+    controllers.conflict?.dispose();
     controllers.save?.clearAutoSaveTimer("all");
     controllers.save?.clearRawValidationTimer("all");
     controllers.inline?.clearPendingInlineBlur("all");

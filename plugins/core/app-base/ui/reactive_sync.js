@@ -50,8 +50,10 @@ export function createReactiveSyncController(runtime, controllers) {
             reloadActiveVaultFileFromDisk(runtime, controllers, reloadOptions),
         restoreSavedWorkspaceState: (saved) =>
             restoreSavedWorkspaceState(runtime, controllers, saved),
-        showExternalChangeBanner: (paneId, message, conflictInfo) =>
-            showExternalChangeBanner(runtime, paneId, message, conflictInfo),
+        showExternalChangeBanner: (paneId, message, conflictInfo) => {
+            showExternalChangeBanner(runtime, paneId, message, conflictInfo);
+            controllers.conflict?.syncIndicators();
+        },
     };
 }
 
@@ -85,6 +87,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     }
     const { shell, state } = runtime;
     clearReactiveRefreshTimer(runtime);
+    controllers.conflict?.closeActiveDialog();
     controllers.save.clearAutoSaveTimer("all");
     controllers.save.clearRawValidationTimer("all");
     controllers.inline.clearPendingInlineBlur("all");
@@ -107,6 +110,8 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.vaultFiles = Array.isArray(snapshot.files) ? snapshot.files : [];
     state.vaultFolders = Array.isArray(snapshot.folders) ? snapshot.folders : [];
     state.stats = snapshot.stats ?? null;
+    state.syncConflicts = [];
+    controllers.conflict?.syncIndicators();
     state.collapsedFolders.clear();
     state.entityRevisions.clear();
     state.filterDirective = "all";
@@ -132,6 +137,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     controllers.explorer.rebuildLookupAndSelectors();
     controllers.save.refreshStatsBar();
     void controllers.save.refreshEditorConfig();
+    void controllers.conflict?.refreshSyncConflicts();
 
     if (typeof runtime.stateApi?.runRestore === "function") {
         await runtime.stateApi.runRestore();

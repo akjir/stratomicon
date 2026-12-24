@@ -196,6 +196,19 @@ impl SyncLocalStore {
         Ok((removed, remaining_ids))
     }
 
+    /// Loads one persisted [`SyncConflictReport`] by exact `conflict_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when `conflicts.json` is symlinked, oversized, or malformed.
+    pub(crate) fn get_conflict(
+        &self,
+        conflict_id: &str,
+    ) -> Result<Option<SyncConflictReport>, SyncError> {
+        let mut map = self.load_conflict_map()?;
+        Ok(map.remove(conflict_id))
+    }
+
     /// Lists all persisted unresolved [`SyncConflictReport`] records sorted by `(relative_path, conflict_id)`.
     ///
     /// # Errors
@@ -270,21 +283,22 @@ impl SyncLocalStore {
         conflicts_map_from_json(&parsed)
     }
 
-    /// Reads and SHA-256-verifies the baseline content blob `B` referenced by `entry`.
+    /// Reads and SHA-256-verifies any content-addressed blob under `.stratomicon/sync/blobs/`
+    /// identified by canonical `revision` (`sha256:<64-lowercase-hex>`).
     ///
-    /// Returns `Ok(None)` if the blob file is missing (for example after external cleanup);
-    /// returns [`SyncError::InvalidStoreData`] if on-disk bytes fail digest verification.
+    /// Returns `Ok(None)` when the blob file is absent; returns [`SyncError::InvalidStoreData`]
+    /// if the revision token is malformed or on-disk bytes fail digest verification.
     ///
     /// # Errors
     ///
     /// Returns [`SyncError`] on symlink rejection, I/O error, or corrupt blob digest.
-    pub(crate) fn read_baseline_bytes(
+    pub(crate) fn read_blob_by_revision(
         &self,
-        entry: &PersistentBaselineEntry,
+        revision: &str,
     ) -> Result<Option<Vec<u8>>, SyncError> {
-        let Some(hex) = extract_revision_hex(entry.source_digest.as_str()) else {
+        let Some(hex) = extract_revision_hex(revision) else {
             return Err(SyncError::InvalidStoreData {
-                detail: "Baseline source_digest is not a valid sha256 revision.".to_owned(),
+                detail: "Blob revision token is not a valid sha256 digest.".to_owned(),
             });
         };
         ensure_dir_not_symlinked(&self.metadata_dir)?;
@@ -298,22 +312,44 @@ impl SyncLocalStore {
             read_regular_file_bounded_bytes(&blob_path, MAX_SYNC_BASELINE_BLOB_BYTES, |_, max| {
                 CoreError::Io(IoError::new(
                     ErrorKind::InvalidData,
-                    format!("baseline blob exceeds limit of {max} bytes"),
+                    format!("sync blob exceeds limit of {max} bytes"),
                 ))
             })?;
         let actual_revision = Revision::from_bytes(&bytes);
-        if actual_revision != entry.source_digest {
+        if actual_revision.as_str() != revision {
             return Err(SyncError::InvalidStoreData {
-                detail: format!(
-                    "Baseline blob digest mismatch for '{}'.",
-                    entry.relative_path
-                ),
+                detail: "Stored sync blob failed SHA-256 digest verification.".to_owned(),
             });
         }
         Ok(Some(bytes))
     }
 
-    /// Atomically persists `baseline.json` and garbage-collects unreferenced `.blob` files.
+    /// Reads and SHA-256-verifies the baseline content blob `B` referenced by `entry`.
+    ///
+    /// Returns `Ok(None)` if the blob file is missing (for example after external cleanup);
+    /// returns [`SyncError::InvalidStoreData`] if on-disk bytes fail digest verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] on symlink rejection, I/O error, or corrupt blob digest.
+    pub(crate) fn read_baseline_bytes(
+        &self,
+        entry: &PersistentBaselineEntry,
+    ) -> Result<Option<Vec<u8>>, SyncError> {
+        self.read_blob_by_revision(entry.source_digest.as_str())
+            .map_err(|error| match error {
+                SyncError::InvalidStoreData { .. } => SyncError::InvalidStoreData {
+                    detail: format!(
+                        "Baseline blob digest mismatch for '{}'.",
+                        entry.relative_path
+                    ),
+                },
+                other => other,
+            })
+    }
+
+    /// Atomically persists `baseline.json` and garbage-collects unreferenced `.blob` files
+    /// while preserving blobs still referenced by active conflicts in `conflicts.json`.
     ///
     /// # Errors
     ///
@@ -349,11 +385,13 @@ impl SyncLocalStore {
             false,
             CoreError::InvalidRelativeVaultPath,
         )?;
-        self.gc_unreferenced_blobs(state)?;
+        let active_conflicts = self.load_conflict_map().unwrap_or_default();
+        self.gc_unreferenced_blobs(state, &active_conflicts)?;
         Ok(())
     }
 
-    /// Atomically persists `conflicts.json`.
+    /// Atomically persists `conflicts.json` and garbage-collects unreferenced `.blob` files
+    /// while preserving blobs referenced by `baseline.json` or remaining active conflicts.
     ///
     /// # Errors
     ///
@@ -389,6 +427,30 @@ impl SyncLocalStore {
             false,
             CoreError::InvalidRelativeVaultPath,
         )?;
+        let baseline_state = self.load_baseline_state().unwrap_or_default();
+        self.gc_unreferenced_blobs(&baseline_state, conflicts)?;
+        Ok(())
+    }
+
+    /// Persists optional lossless conflict side byte snapshots (`base`, `local`, `remote`) into
+    /// content-addressed `.stratomicon/sync/blobs/` so inspection and `KeepRemote`/`KeepBoth`
+    /// resolution can operate without truncation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when any payload exceeds [`MAX_SYNC_BASELINE_BLOB_BYTES`] or writing fails.
+    pub(crate) fn write_conflict_blobs(
+        &self,
+        base_bytes: Option<&[u8]>,
+        local_bytes: Option<&[u8]>,
+        remote_bytes: Option<&[u8]>,
+    ) -> Result<(), SyncError> {
+        for payload in [base_bytes, local_bytes, remote_bytes]
+            .into_iter()
+            .flatten()
+        {
+            let _ = self.write_baseline_blob(payload)?;
+        }
         Ok(())
     }
 
@@ -463,16 +525,34 @@ impl SyncLocalStore {
         Ok(())
     }
 
-    /// Removes `.blob` files in `.stratomicon/sync/blobs/` no longer referenced by `state`.
-    fn gc_unreferenced_blobs(&self, state: &PersistentBaselineState) -> Result<(), SyncError> {
+    /// Removes `.blob` files in `.stratomicon/sync/blobs/` referenced by neither `state` nor `conflicts`.
+    fn gc_unreferenced_blobs(
+        &self,
+        state: &PersistentBaselineState,
+        conflicts: &BTreeMap<String, SyncConflictReport>,
+    ) -> Result<(), SyncError> {
         if !path_exists_via_lstat(&self.blobs_dir)? {
             return Ok(());
         }
-        let referenced: BTreeSet<&str> = state
+        let mut referenced: BTreeSet<&str> = state
             .entries
             .values()
             .filter_map(|entry| extract_revision_hex(entry.source_digest.as_str()))
             .collect();
+        for report in conflicts.values() {
+            for revision in [
+                report.base_revision.as_deref(),
+                report.local_revision.as_deref(),
+                report.remote_revision.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(hex) = extract_revision_hex(revision) {
+                    referenced.insert(hex);
+                }
+            }
+        }
         for dir_entry in fs::read_dir(&self.blobs_dir)? {
             let dir_entry = dir_entry?;
             let path = dir_entry.path();

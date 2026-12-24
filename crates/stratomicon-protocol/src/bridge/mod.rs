@@ -10,6 +10,7 @@ mod entities;
 mod files;
 mod history;
 mod plugins;
+mod sync;
 mod vault;
 mod workspace_state;
 
