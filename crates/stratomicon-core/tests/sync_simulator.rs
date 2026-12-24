@@ -2343,7 +2343,7 @@ deleted {
 NOM 1.0.0
 
 plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id tdf-sync
     name \"TDF sync\"
     version 1.0.0

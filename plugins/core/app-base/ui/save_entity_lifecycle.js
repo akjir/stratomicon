@@ -62,7 +62,7 @@ export async function refreshActiveSchema(runtime, controllers) {
  * @returns {Promise<void>}
  */
 export async function refreshCatalogAndStats(runtime, controllers) {
-    const { shell, state, transport } = runtime;
+    const { state, transport } = runtime;
     const capturedGeneration = state.vaultGeneration;
 
     const entities = await transport.listEntities({});
@@ -90,7 +90,7 @@ export async function refreshCatalogAndStats(runtime, controllers) {
     state.vaultFolders = folders;
     state.vaultFiles = vaultFiles;
     controllers.explorer.rebuildLookupAndSelectors();
-    if (shell.getActivePanelViewId("left") === "search") {
+    if (runtime.getVisiblePanes().some((pane) => pane.drawers.search !== null)) {
         await controllers.explorer.applySearchAndFilter();
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return;
@@ -160,158 +160,160 @@ export async function refreshEditorConfig(runtime, controllers) {
 }
 
 /**
- * Updates the sibling split pane when both panes show the same `.nom` entity saved in `sourcePane`.
- * Clean sibling panes refresh immediately; dirty sibling panes surface an external-change banner.
+ * Updates sibling open windows when multiple windows show the same `.nom` entity saved in `sourcePane`.
+ * Clean sibling windows refresh immediately; dirty sibling windows surface an external-change banner.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} sourcePane Pane that persisted the save.
+ * @param {AppBasePaneRuntime} sourcePane Window that persisted the save.
  * @param {EntityDetail} savedDetail Saved canonical entity detail.
  */
 export function syncSiblingPaneAfterEntitySave(runtime, controllers, sourcePane, savedDetail) {
-    if (!runtime.state.workspace.split) {
-        return;
+    for (const siblingPane of runtime.getVisiblePanes()) {
+        if (siblingPane === sourcePane) {
+            continue;
+        }
+        if (sourcePane.document !== null && siblingPane.document === sourcePane.document) {
+            continue;
+        }
+        const sameEntity =
+            siblingPane.activeDetail?.file.entity.id === savedDetail.file.entity.id ||
+            siblingPane.activeDetail?.relativePath === savedDetail.relativePath ||
+            siblingPane.activeInvalidNom?.relativePath === savedDetail.relativePath;
+        if (!sameEntity) {
+            continue;
+        }
+        const siblingPaneId = siblingPane.paneId;
+        if (isPaneNomDirty(runtime, siblingPane)) {
+            controllers.reactive.showExternalChangeBanner(
+                siblingPaneId,
+                "This file was updated in another window. Unsaved local edits are preserved.",
+                {
+                    deleted: false,
+                    entityId: savedDetail.file.entity.id,
+                    relativePath: savedDetail.relativePath,
+                }
+            );
+            continue;
+        }
+        siblingPane.activeDetail = savedDetail;
+        siblingPane.activeInvalidNom = null;
+        siblingPane.activeNomDiagnostic = null;
+        siblingPane.activeLayer2Validation = savedDetail.validation ?? null;
+        siblingPane.activeRulesetErrors = savedDetail.rulesetErrors ?? [];
+        siblingPane.draftFile = cloneNomFile(savedDetail.file);
+        siblingPane.draftTitle = null;
+        siblingPane.lastSavedRawSource = savedDetail.rawNom;
+        siblingPane.inlineTarget = null;
+        siblingPane.inlineOriginFile = null;
+        siblingPane.inlineAutoSaved = false;
+        const siblingTab = getActiveTab(runtime.state.workspace, siblingPaneId);
+        if (siblingTab !== null && siblingTab.vaultFilePath === savedDetail.relativePath) {
+            siblingTab.entityId = savedDetail.file.entity.id;
+            siblingTab.vaultFilePath = null;
+        }
+        controllers.reactive.hideExternalChangeBanner(siblingPaneId);
+        controllers.renderer.renderActiveWorkspace(siblingPaneId, { syncRawText: true });
     }
-    const siblingPaneId = sourcePane.paneId === "left" ? "right" : "left";
-    const siblingPane = runtime.getPane(siblingPaneId);
-    // When both panes subscribe to the same shared DocumentInstance, DocumentStore already synchronized them.
-    if (sourcePane.document !== null && siblingPane.document === sourcePane.document) {
-        return;
-    }
-    const sameEntity =
-        siblingPane.activeDetail?.file.entity.id === savedDetail.file.entity.id ||
-        siblingPane.activeDetail?.relativePath === savedDetail.relativePath ||
-        siblingPane.activeInvalidNom?.relativePath === savedDetail.relativePath;
-    if (!sameEntity) {
-        return;
-    }
-    if (isPaneNomDirty(runtime, siblingPane)) {
-        controllers.reactive.showExternalChangeBanner(
-            siblingPaneId,
-            "This file was updated in the other pane. Unsaved local edits are preserved.",
-            {
-                deleted: false,
-                entityId: savedDetail.file.entity.id,
-                relativePath: savedDetail.relativePath,
-            }
-        );
-        return;
-    }
-    siblingPane.activeDetail = savedDetail;
-    siblingPane.activeInvalidNom = null;
-    siblingPane.activeNomDiagnostic = null;
-    siblingPane.activeLayer2Validation = savedDetail.validation ?? null;
-    siblingPane.activeRulesetErrors = savedDetail.rulesetErrors ?? [];
-    siblingPane.draftFile = cloneNomFile(savedDetail.file);
-    siblingPane.draftTitle = null;
-    siblingPane.lastSavedRawSource = savedDetail.rawNom;
-    siblingPane.inlineTarget = null;
-    siblingPane.inlineOriginFile = null;
-    siblingPane.inlineAutoSaved = false;
-    const siblingTab = getActiveTab(runtime.state.workspace, siblingPaneId);
-    if (siblingTab !== null && siblingTab.vaultFilePath === savedDetail.relativePath) {
-        siblingTab.entityId = savedDetail.file.entity.id;
-        siblingTab.vaultFilePath = null;
-    }
-    controllers.reactive.hideExternalChangeBanner(siblingPaneId);
-    controllers.renderer.renderActiveWorkspace(siblingPaneId, { syncRawText: true });
 }
 
 /**
- * Updates the sibling split pane when `sourcePane` saved an invalid `.nom` file also open in the sibling.
+ * Updates sibling open windows when `sourcePane` saved an invalid `.nom` file also open elsewhere.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} sourcePane Pane that persisted the invalid `.nom` save.
+ * @param {AppBasePaneRuntime} sourcePane Window that persisted the invalid `.nom` save.
  * @param {OpenedInvalidNomFile} invalidPayload Saved invalid `.nom` descriptor.
  */
 export function syncSiblingPaneAfterInvalidNomSave(runtime, controllers, sourcePane, invalidPayload) {
-    if (!runtime.state.workspace.split) {
-        return;
+    for (const siblingPane of runtime.getVisiblePanes()) {
+        if (siblingPane === sourcePane) {
+            continue;
+        }
+        if (sourcePane.document !== null && siblingPane.document === sourcePane.document) {
+            continue;
+        }
+        const sameFile =
+            siblingPane.activeDetail?.relativePath === invalidPayload.relativePath ||
+            siblingPane.activeInvalidNom?.relativePath === invalidPayload.relativePath;
+        if (!sameFile) {
+            continue;
+        }
+        const siblingPaneId = siblingPane.paneId;
+        if (isPaneNomDirty(runtime, siblingPane)) {
+            controllers.reactive.showExternalChangeBanner(
+                siblingPaneId,
+                "This file was updated in another window. Unsaved local edits are preserved.",
+                {
+                    deleted: false,
+                    entityId: null,
+                    relativePath: invalidPayload.relativePath,
+                }
+            );
+            continue;
+        }
+        controllers.renderer.disposeActiveDisplayView(siblingPaneId);
+        siblingPane.activeDetail = null;
+        siblingPane.activeLayer2Validation = null;
+        siblingPane.activeRulesetErrors = [];
+        siblingPane.draftFile = null;
+        siblingPane.draftTitle = null;
+        siblingPane.inlineTarget = null;
+        siblingPane.inlineOriginFile = null;
+        siblingPane.inlineAutoSaved = false;
+        siblingPane.activeInvalidNom = invalidPayload;
+        siblingPane.activeNomDiagnostic = invalidPayload.diagnostic;
+        siblingPane.rawMode = true;
+        const siblingTab = getActiveTab(runtime.state.workspace, siblingPaneId);
+        if (siblingTab !== null) {
+            siblingTab.entityId = null;
+            siblingTab.vaultFilePath = invalidPayload.relativePath;
+            siblingTab.highlightedBlockId = null;
+        }
+        controllers.reactive.hideExternalChangeBanner(siblingPaneId);
+        controllers.renderer.renderActiveWorkspace(siblingPaneId, { syncRawText: true });
     }
-    const siblingPaneId = sourcePane.paneId === "left" ? "right" : "left";
-    const siblingPane = runtime.getPane(siblingPaneId);
-    if (sourcePane.document !== null && siblingPane.document === sourcePane.document) {
-        return;
-    }
-    const sameFile =
-        siblingPane.activeDetail?.relativePath === invalidPayload.relativePath ||
-        siblingPane.activeInvalidNom?.relativePath === invalidPayload.relativePath;
-    if (!sameFile) {
-        return;
-    }
-    if (isPaneNomDirty(runtime, siblingPane)) {
-        controllers.reactive.showExternalChangeBanner(
-            siblingPaneId,
-            "This file was updated in the other pane. Unsaved local edits are preserved.",
-            {
-                deleted: false,
-                entityId: null,
-                relativePath: invalidPayload.relativePath,
-            }
-        );
-        return;
-    }
-    controllers.renderer.disposeActiveDisplayView(siblingPaneId);
-    siblingPane.activeDetail = null;
-    siblingPane.activeLayer2Validation = null;
-    siblingPane.activeRulesetErrors = [];
-    siblingPane.draftFile = null;
-    siblingPane.draftTitle = null;
-    siblingPane.inlineTarget = null;
-    siblingPane.inlineOriginFile = null;
-    siblingPane.inlineAutoSaved = false;
-    siblingPane.activeInvalidNom = invalidPayload;
-    siblingPane.activeNomDiagnostic = invalidPayload.diagnostic;
-    siblingPane.rawMode = true;
-    const siblingTab = getActiveTab(runtime.state.workspace, siblingPaneId);
-    if (siblingTab !== null) {
-        siblingTab.entityId = null;
-        siblingTab.vaultFilePath = invalidPayload.relativePath;
-        siblingTab.highlightedBlockId = null;
-    }
-    controllers.reactive.hideExternalChangeBanner(siblingPaneId);
-    controllers.renderer.renderActiveWorkspace(siblingPaneId, { syncRawText: true });
 }
 
 /**
- * Updates the sibling split pane when both panes show the same raw text vault file saved in `sourcePane`.
+ * Updates sibling open windows when multiple windows show the same raw text vault file saved in `sourcePane`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} sourcePane Pane that persisted the save.
+ * @param {AppBasePaneRuntime} sourcePane Window that persisted the save.
  * @param {{ content: string, relativePath: string, revision: string, sizeBytes: number }} saved Saved raw text file DTO.
  */
 export function syncSiblingPaneAfterRawTextSave(runtime, controllers, sourcePane, saved) {
-    if (!runtime.state.workspace.split) {
-        return;
+    for (const siblingPane of runtime.getVisiblePanes()) {
+        if (siblingPane === sourcePane) {
+            continue;
+        }
+        if (sourcePane.document !== null && siblingPane.document === sourcePane.document) {
+            continue;
+        }
+        if (
+            siblingPane.activeVaultFile?.kind !== "raw_text" ||
+            siblingPane.activeVaultFile.relativePath !== saved.relativePath
+        ) {
+            continue;
+        }
+        const siblingPaneId = siblingPane.paneId;
+        if (siblingPane.rawTextEditor?.isDirty()) {
+            controllers.reactive.showExternalChangeBanner(
+                siblingPaneId,
+                "This file was updated in another window. Unsaved local edits are preserved.",
+                {
+                    deleted: false,
+                    entityId: null,
+                    relativePath: saved.relativePath,
+                }
+            );
+            continue;
+        }
+        siblingPane.activeVaultFile = {
+            ...siblingPane.activeVaultFile,
+            content: saved.content,
+            revision: saved.revision,
+            sizeBytes: saved.sizeBytes,
+        };
+        controllers.reactive.hideExternalChangeBanner(siblingPaneId);
+        controllers.renderer.renderActiveVaultFilePane(siblingPaneId);
     }
-    const siblingPaneId = sourcePane.paneId === "left" ? "right" : "left";
-    const siblingPane = runtime.getPane(siblingPaneId);
-    if (sourcePane.document !== null && siblingPane.document === sourcePane.document) {
-        return;
-    }
-    if (
-        siblingPane.activeVaultFile?.kind !== "raw_text" ||
-        siblingPane.activeVaultFile.relativePath !== saved.relativePath
-    ) {
-        return;
-    }
-    if (siblingPane.rawTextEditor?.isDirty()) {
-        controllers.reactive.showExternalChangeBanner(
-            siblingPaneId,
-            "This file was updated in the other pane. Unsaved local edits are preserved.",
-            {
-                deleted: false,
-                entityId: null,
-                relativePath: saved.relativePath,
-            }
-        );
-        return;
-    }
-    siblingPane.activeVaultFile = {
-        ...siblingPane.activeVaultFile,
-        content: saved.content,
-        revision: saved.revision,
-        sizeBytes: saved.sizeBytes,
-    };
-    controllers.reactive.hideExternalChangeBanner(siblingPaneId);
-    controllers.renderer.renderActiveVaultFilePane(siblingPaneId);
 }

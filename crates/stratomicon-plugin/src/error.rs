@@ -422,7 +422,7 @@ impl PluginError {
                 "Declared plugin vault seed file must be valid UTF-8."
             }
             Self::UnsupportedPluginSpec { .. } => {
-                "Plugin manifest must declare supported plugin_spec 0.3.0."
+                "Plugin manifest must declare supported plugin_spec 0.4.0."
             }
             Self::UnsupportedViewSpec { .. } => {
                 "Declarative view must declare supported view_spec 0.1.0."

@@ -14,7 +14,7 @@
     background: var(--bg);
 }
 
-.app-shell.window-custom-frame ~ .vault-modal-overlay.vault-modal-required {
+html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     top: var(--header-height);
 }
 

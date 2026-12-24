@@ -3,16 +3,21 @@
 
 //! Decoders for `ui` and `ui_slot` Top-Level Blocks inside `plugin.nom`.
 
-use stratomicon_library::{BlockNode, FieldNode};
+use std::collections::HashSet;
+
+use stratomicon_library::{ArgumentToken, BlockNode, FieldNode};
 
 use crate::error::PluginError;
 use crate::manifest::blocks::args::{
-    self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_2, SEEN_BIT_3, SEEN_BIT_4, SEEN_BIT_5, SEEN_BIT_6,
-    SEEN_BIT_7, SEEN_BIT_8,
+    self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_10, SEEN_BIT_11, SEEN_BIT_2, SEEN_BIT_3, SEEN_BIT_4,
+    SEEN_BIT_5, SEEN_BIT_6, SEEN_BIT_7, SEEN_BIT_8, SEEN_BIT_9,
 };
 use crate::manifest::paths;
 use crate::manifest::types::{
-    UiRegion, UiSlotAlignment, UiSlotSpec, UiSpec, DEFAULT_UI_SLOT_ORDER, MAX_MANIFEST_NAME_SCALARS,
+    SlotPlacement, UiRegion, UiSlotSpec, UiSpec, WindowCapability, WindowMode,
+    DEFAULT_UI_SLOT_ORDER, DEFAULT_WINDOW_MIN_HEIGHT, DEFAULT_WINDOW_MIN_WIDTH,
+    MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_SLOT_CAPABILITIES, MAX_WINDOW_MIN_HEIGHT,
+    MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH,
 };
 use crate::manifest::validate;
 
@@ -36,30 +41,38 @@ impl UiAccumulator {
 
 /// Internal accumulator populated while decoding a `ui_slot` Top-Level Block.
 struct UiSlotAccumulator {
-    align: Option<UiSlotAlignment>,
+    capabilities: Vec<WindowCapability>,
     default: bool,
+    has_capabilities: bool,
     icon: Option<String>,
     id: Option<String>,
+    min_height: Option<u32>,
+    min_width: Option<u32>,
     order: u32,
+    placement: Option<SlotPlacement>,
     region: Option<UiRegion>,
-    tabs: bool,
     tag_name: Option<String>,
     title: Option<String>,
+    window_mode: Option<WindowMode>,
 }
 
 impl UiSlotAccumulator {
     /// Creates an empty [`UiSlotAccumulator`] with canonical defaults.
     const fn new() -> Self {
         Self {
-            align: None,
+            capabilities: Vec::new(),
             default: false,
+            has_capabilities: false,
             icon: None,
             id: None,
+            min_height: None,
+            min_width: None,
             order: DEFAULT_UI_SLOT_ORDER,
+            placement: None,
             region: None,
-            tabs: false,
             tag_name: None,
             title: None,
+            window_mode: None,
         }
     }
 }
@@ -94,26 +107,48 @@ pub(crate) fn parse_ui_slot_block(block: &BlockNode) -> Result<UiSlotSpec, Plugi
         apply_ui_slot_field(&mut accumulator, &mut seen_mask, field)?;
     }
 
-    let id = accumulator
-        .id
-        .ok_or(PluginError::ManifestMissingField { field: "id" })?;
     let region = accumulator
         .region
         .ok_or(PluginError::ManifestMissingField { field: "region" })?;
+    let line = block.location().line;
+    validate_region_specific_fields(region, &accumulator, line)?;
+
+    let id = accumulator
+        .id
+        .ok_or(PluginError::ManifestMissingField { field: "id" })?;
     let title = accumulator
         .title
         .ok_or(PluginError::ManifestMissingField { field: "title" })?;
 
+    let (window_mode, min_width, min_height) = if region == UiRegion::Window {
+        (
+            Some(accumulator.window_mode.unwrap_or(WindowMode::Multi)),
+            Some(accumulator.min_width.unwrap_or(DEFAULT_WINDOW_MIN_WIDTH)),
+            Some(accumulator.min_height.unwrap_or(DEFAULT_WINDOW_MIN_HEIGHT)),
+        )
+    } else {
+        (None, None, None)
+    };
+    let placement = match region {
+        UiRegion::Window | UiRegion::RibbonAction => {
+            Some(accumulator.placement.unwrap_or(SlotPlacement::Top))
+        }
+        UiRegion::TopBar | UiRegion::Settings => None,
+    };
+
     Ok(UiSlotSpec {
-        align: accumulator.align,
+        capabilities: accumulator.capabilities,
         default: accumulator.default,
         icon: accumulator.icon,
         id,
+        min_height,
+        min_width,
         order: accumulator.order,
+        placement,
         region,
-        tabs: accumulator.tabs,
         tag_name: accumulator.tag_name,
         title,
+        window_mode,
     })
 }
 
@@ -184,7 +219,8 @@ fn apply_ui_slot_field(
             args::mark_unique_field(seen_mask, SEEN_BIT_4, "tag_name", line)?;
             accumulator.tag_name = Some(args::parse_custom_element_tag_argument(field)?);
         }
-        "tabs" | "default" | "order" | "align" => {
+        "window_mode" | "placement" | "capabilities" | "min_width" | "min_height" | "default"
+        | "order" => {
             apply_ui_slot_layout_field(accumulator, seen_mask, field)?;
         }
         other => {
@@ -197,7 +233,7 @@ fn apply_ui_slot_field(
     Ok(())
 }
 
-/// Applies layout and flag fields (`tabs`, `default`, `order`, `align`) inside a `ui_slot` block.
+/// Applies Tile Window and layout fields inside a `ui_slot` block.
 fn apply_ui_slot_layout_field(
     accumulator: &mut UiSlotAccumulator,
     seen_mask: &mut u16,
@@ -205,25 +241,49 @@ fn apply_ui_slot_layout_field(
 ) -> Result<(), PluginError> {
     let line = field.location().line;
     match field.name.as_str() {
-        "tabs" => {
-            args::mark_unique_field(seen_mask, SEEN_BIT_5, "tabs", line)?;
-            accumulator.tabs = args::parse_bool_argument(field)?;
+        "window_mode" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_5, "window_mode", line)?;
+            let raw = args::single_bare_argument(field)?;
+            accumulator.window_mode = Some(
+                WindowMode::from_str_name(raw).ok_or(PluginError::ManifestInvalidValue { line })?,
+            );
+        }
+        "placement" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_6, "placement", line)?;
+            let raw = args::single_bare_argument(field)?;
+            accumulator.placement = Some(
+                SlotPlacement::from_str_name(raw)
+                    .ok_or(PluginError::ManifestInvalidValue { line })?,
+            );
+        }
+        "capabilities" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_7, "capabilities", line)?;
+            accumulator.capabilities = parse_window_capabilities(field)?;
+            accumulator.has_capabilities = true;
+        }
+        "min_width" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_8, "min_width", line)?;
+            let width = args::parse_u32_argument(field)?;
+            if !(MIN_WINDOW_MIN_WIDTH..=MAX_WINDOW_MIN_WIDTH).contains(&width) {
+                return Err(PluginError::ManifestInvalidValue { line });
+            }
+            accumulator.min_width = Some(width);
+        }
+        "min_height" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_9, "min_height", line)?;
+            let height = args::parse_u32_argument(field)?;
+            if !(MIN_WINDOW_MIN_HEIGHT..=MAX_WINDOW_MIN_HEIGHT).contains(&height) {
+                return Err(PluginError::ManifestInvalidValue { line });
+            }
+            accumulator.min_height = Some(height);
         }
         "default" => {
-            args::mark_unique_field(seen_mask, SEEN_BIT_6, "default", line)?;
+            args::mark_unique_field(seen_mask, SEEN_BIT_10, "default", line)?;
             accumulator.default = args::parse_bool_argument(field)?;
         }
         "order" => {
-            args::mark_unique_field(seen_mask, SEEN_BIT_7, "order", line)?;
+            args::mark_unique_field(seen_mask, SEEN_BIT_11, "order", line)?;
             accumulator.order = args::parse_u32_argument(field)?;
-        }
-        "align" => {
-            args::mark_unique_field(seen_mask, SEEN_BIT_8, "align", line)?;
-            let raw = args::single_bare_argument(field)?;
-            accumulator.align = Some(
-                UiSlotAlignment::from_str_name(raw)
-                    .ok_or(PluginError::ManifestInvalidValue { line })?,
-            );
         }
         other => {
             return Err(PluginError::ManifestUnexpectedDirective {
@@ -231,6 +291,55 @@ fn apply_ui_slot_layout_field(
                 line,
             });
         }
+    }
+    Ok(())
+}
+
+/// Parses `1..=MAX_MANIFEST_SLOT_CAPABILITIES` unique `BareWord` [`WindowCapability`] tokens.
+fn parse_window_capabilities(field: &FieldNode) -> Result<Vec<WindowCapability>, PluginError> {
+    let line = field.location().line;
+    if field.arguments.is_empty() {
+        return Err(PluginError::ManifestInvalidValue { line });
+    }
+    if field.arguments.len() > MAX_MANIFEST_SLOT_CAPABILITIES {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_SLOT_CAPABILITIES,
+        });
+    }
+    let mut capabilities = Vec::with_capacity(field.arguments.len());
+    let mut seen = HashSet::with_capacity(field.arguments.len());
+    for argument in &field.arguments {
+        let ArgumentToken::BareWord(raw) = argument else {
+            return Err(PluginError::ManifestInvalidValue { line });
+        };
+        let capability = WindowCapability::from_str_name(raw)
+            .ok_or(PluginError::ManifestInvalidValue { line })?;
+        if !seen.insert(capability) {
+            return Err(PluginError::ManifestInvalidValue { line });
+        }
+        capabilities.push(capability);
+    }
+    Ok(capabilities)
+}
+
+/// Enforces cross-field restrictions tying window/placement attributes strictly to valid regions.
+fn validate_region_specific_fields(
+    region: UiRegion,
+    accumulator: &UiSlotAccumulator,
+    line: usize,
+) -> Result<(), PluginError> {
+    if region != UiRegion::Window
+        && (accumulator.window_mode.is_some()
+            || accumulator.has_capabilities
+            || accumulator.min_width.is_some()
+            || accumulator.min_height.is_some())
+    {
+        return Err(PluginError::ManifestInvalidValue { line });
+    }
+    if !matches!(region, UiRegion::Window | UiRegion::RibbonAction)
+        && accumulator.placement.is_some()
+    {
+        return Err(PluginError::ManifestInvalidValue { line });
     }
     Ok(())
 }

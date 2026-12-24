@@ -2,25 +2,28 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Stratomicon 7-region App Shell and Plugin GUI Framework Host.
+ * Stratomicon 3-Region Fractal Tile App Shell and Plugin GUI Framework Host.
  *
  * Regions:
- * 1. status_bar  - Full-width bottom strip for shell notices and plugin status widgets.
- * 2. left_panel  - Collapsible left side panel (icon header + body + optional footer bar).
- * 3. right_panel - Collapsible right side panel symmetric to region 2 (integrates desktop window controls).
- * 4. ribbon      - Far-left vertical icon bar (left toggle top, plugin app entries middle, Vault & Settings bottom).
- * 5. viewport    - Central content surface completely replaceable by plugins.
- * 6. titlebar    - Unified Obsidian-aligned top band (OS drag, window controls, panel toggles, opt-in tabs).
+ * A. Ribbon       - Compact 44px left icon launcher rail (bottom navigation bar below 640px).
+ * B. Top Bar      - Fixed-expandable Hyprland workspace strip (1..5 -> 9), Fast Switcher pill,
+ *                   layout mode & window header mode toggles, plugin status pills, theme/shortcuts,
+ *                   frameless OS drag surface, and pinned desktop OS window controls.
+ * C. Tiling Stage - Flat zero-reparent fractal BSP stage projecting per-window mini-shells
+ *                   ("Window as a Shell") with opt-in Left/Right/Bottom drawers.
  */
 
+import { findSplitNode, setSplitRatio } from "./bsp_tree.js";
 import { createContextMenu } from "./context_menu.js";
-import { createPanelResizeController } from "./panel_resize.js";
+import { createFastSwitcher } from "./fast_switcher.js";
+import { computeStageLayout } from "./layout_solver.js";
+import { resolvePresentationPolicy } from "./responsive_policy.js";
+import { createRibbonBar } from "./ribbon_bar.js";
 import { createShellSettingsController } from "./settings_view.js";
 import {
     bindShellChromeListeners,
     createExternalFileDropHandler,
     createWindowChromeController,
-    isCompactMobileViewport,
     logShellListenerError,
 } from "./shell_chrome_bindings.js";
 import { writeClipboardTextWithFallback } from "./shell_clipboard.js";
@@ -36,16 +39,23 @@ import { createShellEventController } from "./shell_events.js";
 import { createShellOverlayController } from "./shell_overlays.js";
 import { createShellPluginManager } from "./shell_plugins.js";
 import { createShellSessionStateController } from "./shell_session_state.js";
-import { createShellSurfaceController } from "./shell_surfaces.js";
-import { createShellTabsController } from "./shell_tabs.js";
+import { createShellToastController } from "./shell_toasts.js";
 import { createShellVaultLifecycle, resolveStartupVaultTarget } from "./shell_vault_lifecycle.js";
-import { createShellViewportController } from "./shell_viewport.js";
+import { createTileDragController } from "./tile_drag_controller.js";
+import { bindTileShortcuts, createShortcutsModal } from "./tile_shortcuts.js";
+import { createTilingStage } from "./tiling_stage.js";
+import { createTopBar } from "./top_bar.js";
 import { createVaultViewController } from "./vault_view.js";
+import { createWorkspaceStore } from "./workspace_store.js";
 
 const DEFAULT_IDLE_MEMORY_TRIM_DELAY_MS = 30_000;
+const FALLBACK_STAGE_HEIGHT_PX = 800;
+const FALLBACK_STAGE_WIDTH_PX = 1280;
+const RIBBON_DESKTOP_WIDTH_PX = 44;
+const TOPBAR_HEIGHT_PX = 36;
 
 /**
- * Creates the minimal App Shell skeleton and Plugin GUI Framework runtime.
+ * Creates the 3-Region Fractal Tile App Shell skeleton and Plugin GUI Framework runtime.
  * @param {{ autoSaveDebounceMs?: number, documentObject: Document, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number }} options Shell host options.
  * @returns {ShellHost}
  */
@@ -54,6 +64,7 @@ export function createShellHost(options) {
     const globalObject = options.globalObject ?? globalThis;
     const importPluginModule = options.importPluginModule ?? defaultDynamicImport;
     const elements = queryShellElements(documentObject);
+    /** @type {Array<() => void>} */
     const disposers = [];
 
     const addListener = (target, eventName, handler, useCapture = false) => {
@@ -66,8 +77,18 @@ export function createShellHost(options) {
 
     const contextMenu = createContextMenu({ documentObject, globalObject });
     const overlayController = createShellOverlayController({ documentObject, globalObject });
+    const toastController = createShellToastController({
+        container: elements.toastHost,
+        documentObject,
+    });
+    const shortcutsModal = createShortcutsModal(documentObject);
+    const workspaceStore = createWorkspaceStore();
     const state = createInitialShellState(documentObject);
     const { emit, emitAsync, on } = createShellEventBus(state);
+
+    const notify = (message, tone = "info", undoHandler = null) => {
+        toastController.show(message, tone, undoHandler);
+    };
 
     const copyText = (text) => {
         if (state.disposed) {
@@ -81,79 +102,627 @@ export function createShellHost(options) {
         });
     };
 
-    let sessionStateController = null;
-    let viewportController = null;
-    let settingsController = null;
-    let vaultController = null;
-    let pluginManager = null;
-    let eventController = null;
+    /** @type {Set<Promise<unknown>>} */
+    const pendingHeaderModeWrites = new Set();
+    let previousEffectiveMode = /** @type {string | null} */ (null);
+    let previousStageWidth = FALLBACK_STAGE_WIDTH_PX;
+    let previousStageHeight = FALLBACK_STAGE_HEIGHT_PX;
+    /** @type {TilePresentationPolicy | null} */
+    let latestPolicy = null;
+    let reconciling = false;
+    let pendingReconcile = false;
 
-    const surfaces = createShellSurfaceController({
+    /** @type {any} */
+    let sessionStateController = null;
+    /** @type {ShellSettingsController | null} */
+    let settingsController = null;
+    /** @type {ShellVaultController | null} */
+    let vaultController = null;
+    /** @type {ShellPluginManager | null} */
+    let pluginManager = null;
+    /** @type {any} */
+    let eventController = null;
+    /** @type {any} */
+    let topBar = null;
+    /** @type {any} */
+    let ribbonBar = null;
+    /** @type {any} */
+    let tilingStage = null;
+    /** @type {any} */
+    let dragController = null;
+    /** @type {any} */
+    let fastSwitcher = null;
+
+    const getStageRect = () => readStageRect(elements.stage, globalObject);
+
+    const isModalOpen = () =>
+        Boolean(
+            fastSwitcher?.isOpen() ||
+                shortcutsModal.isOpen() ||
+                overlayController.isModalOpen() ||
+                (elements.settingsModal && !elements.settingsModal.hidden) ||
+                (elements.vaultModal && !elements.vaultModal.hidden) ||
+                (elements.externalPluginsWarningModal &&
+                    !elements.externalPluginsWarningModal.hidden)
+        );
+
+    const setTheme = (nextTheme) => {
+        const normalized = nextTheme === "light" ? "light" : "dark";
+        state.theme = normalized;
+        if (documentObject.documentElement?.dataset) {
+            documentObject.documentElement.dataset.theme = normalized;
+        }
+        settingsController?.setTheme(normalized);
+        emit("theme:changed", { theme: normalized });
+        reconcileShellView();
+    };
+
+    const toggleTheme = () => {
+        const nextTheme = state.theme === "light" ? "dark" : "light";
+        setTheme(nextTheme);
+        if (typeof state.transport?.setConfigOption === "function") {
+            void state.transport
+                .setConfigOption({ kind: "module", name: "global" }, "theme", nextTheme)
+                .catch(() => {});
+        }
+    };
+
+    const setWindowHeaderMode = (mode, headerOptions = {}) => {
+        const normalized = mode === "pinned" ? "pinned" : "auto";
+        state.windowHeaderMode = normalized;
+        workspaceStore.setHeaderVisibility(normalized);
+        settingsController?.setWindowHeaderMode?.(normalized);
+        reconcileShellView();
+        if (headerOptions.persist !== false && typeof state.transport?.setConfigOption === "function") {
+            const writePromise = state.transport
+                .setConfigOption({ kind: "module", name: "app" }, "window_header_mode", normalized)
+                .catch((error) => {
+                    if (typeof state.transport?.logEvent === "function") {
+                        void state.transport
+                            .logEvent(
+                                "warn",
+                                "ui",
+                                "shell.header_mode_config_write_failed",
+                                { error: formatShellError(error), mode: normalized },
+                                null
+                            )
+                            .catch(() => {});
+                    }
+                })
+                .finally(() => {
+                    pendingHeaderModeWrites.delete(writePromise);
+                });
+            pendingHeaderModeWrites.add(writePromise);
+        }
+    };
+
+    const hasPendingHeaderModeWrite = () => pendingHeaderModeWrites.size > 0;
+    const flushPendingShellConfigWrites = async () => {
+        if (pendingHeaderModeWrites.size === 0) {
+            return;
+        }
+        await Promise.allSettled([...pendingHeaderModeWrites]);
+    };
+
+    const computeEffectivePolicy = (stageRect, activeTree) => {
+        const activeWorkspace = workspaceStore.getActiveWorkspace();
+        const viewportWidth =
+            Number.isFinite(globalObject.innerWidth) && globalObject.innerWidth > 0
+                ? globalObject.innerWidth
+                : stageRect.width + RIBBON_DESKTOP_WIDTH_PX;
+        const isCoarsePointer =
+            typeof globalObject.matchMedia === "function" &&
+            globalObject.matchMedia("(pointer: coarse)")?.matches === true;
+        const isAndroid = state.windowState?.platform === "android";
+        const isEditableFocused = isEditableTarget(documentObject.activeElement);
+
+        let layoutExceedsBounds = false;
+        if (activeTree) {
+            const probeLayout = computeStageLayout(activeTree, stageRect, {
+                gapPx: 6,
+                minSizeByWindowId: workspaceStore.getMinSizeMap(),
+                outerGapPx: 6,
+            });
+            layoutExceedsBounds = Boolean(probeLayout.exceedsStageBounds);
+        }
+
+        const policy = resolvePresentationPolicy({
+            headerVisibility: workspaceStore.getHeaderVisibility(),
+            isAndroid,
+            isCoarsePointer,
+            isEditableFocused,
+            layoutExceedsBounds,
+            previousEffectiveMode,
+            previousStageHeight,
+            previousStageWidth,
+            stageHeight: stageRect.height,
+            stageWidth: stageRect.width,
+            userLayoutMode: activeWorkspace?.layoutMode ?? "tiled",
+            viewportWidth,
+        });
+
+        previousEffectiveMode = policy.effectiveMode;
+        previousStageWidth = stageRect.width;
+        previousStageHeight = stageRect.height;
+        latestPolicy = policy;
+        return policy;
+    };
+
+    const runReconcilePass = (liveSplitOverride) => {
+        if (!tilingStage || !topBar || !ribbonBar) {
+            return;
+        }
+        const stageRect = getStageRect();
+        const activeTree = liveSplitOverride ?? workspaceStore.getActiveWorkspace()?.root ?? null;
+        const policy = computeEffectivePolicy(stageRect, activeTree);
+
+        if (elements.appShell?.dataset) {
+            elements.appShell.dataset.breakpoint = policy.breakpoint;
+            elements.appShell.dataset.effectiveMode = policy.effectiveMode;
+            elements.appShell.dataset.ribbonPlacement = policy.ribbonPlacement;
+        }
+
+        tilingStage.reconcile(stageRect, policy, liveSplitOverride);
+        topBar.render({
+            policy,
+            theme: state.theme,
+            topBarItems: state.topBarItems,
+            windowState: state.windowState,
+        });
+        ribbonBar.render({
+            ribbonActions: state.ribbonActions,
+            ribbonBottomActions: state.ribbonBottomActions,
+        });
+    };
+
+    const reconcileShellView = (liveSplitOverride = null) => {
+        if (state.disposed) {
+            return;
+        }
+        if (reconciling) {
+            pendingReconcile = true;
+            return;
+        }
+        reconciling = true;
+        try {
+            runReconcilePass(liveSplitOverride);
+            while (pendingReconcile && !state.disposed) {
+                pendingReconcile = false;
+                runReconcilePass(null);
+            }
+        } finally {
+            reconciling = false;
+        }
+    };
+
+    const renderTopBar = () => {
+        if (!topBar || state.disposed) {
+            return;
+        }
+        if (latestPolicy === null) {
+            reconcileShellView();
+            return;
+        }
+        topBar.render({
+            policy: latestPolicy,
+            theme: state.theme,
+            topBarItems: state.topBarItems,
+            windowState: state.windowState,
+        });
+    };
+
+    const renderRibbon = () => {
+        if (!ribbonBar || state.disposed) {
+            return;
+        }
+        ribbonBar.render({
+            ribbonActions: state.ribbonActions,
+            ribbonBottomActions: state.ribbonBottomActions,
+        });
+    };
+
+    const spawnWindowByType = (typeId, spawnOptions = {}) => {
+        const stageRect = getStageRect();
+        const splitWidthMultiplier = latestPolicy?.splitWidthMultiplier ?? 1.0;
+        const record = workspaceStore.spawnWindow(typeId, {
+            ...spawnOptions,
+            splitWidthMultiplier,
+            stageRect,
+        });
+        if (!record) {
+            notify("Workspace window capacity or split depth limit reached.", "warn");
+            return null;
+        }
+        return record;
+    };
+
+    const launchWindowFromRibbon = (typeId) => {
+        const stageRect = getStageRect();
+        const splitWidthMultiplier = latestPolicy?.splitWidthMultiplier ?? 1.0;
+        const record = workspaceStore.launchFromRibbon(typeId, {
+            splitWidthMultiplier,
+            stageRect,
+        });
+        if (!record) {
+            notify("Workspace window capacity or split depth limit reached.", "warn");
+            return null;
+        }
+        return record;
+    };
+
+    const ensureDefaultWindowOpen = () => {
+        if (state.disposed || workspaceStore.getAllWindows().length > 0) {
+            return;
+        }
+        const defaultType = workspaceStore.getDefaultWindowType();
+        if (defaultType !== null) {
+            spawnWindowByType(defaultType.typeId);
+        }
+    };
+
+    const closeWindowById = async (windowId) => {
+        const record = workspaceStore.getWindow(windowId);
+        if (!record) {
+            return false;
+        }
+        const shell = tilingStage?.getWindowShell(windowId) ?? null;
+        if (shell) {
+            const allowed = await shell.canClose();
+            if (!allowed || state.disposed) {
+                return false;
+            }
+        }
+        const closed = workspaceStore.closeWindow(windowId);
+        if (closed) {
+            notify(`Closed "${record.title}".`, "info", () => {
+                if (workspaceStore.undoLastLayoutAction()) {
+                    notify("Restored closed window.", "success");
+                }
+            });
+        }
+        return closed;
+    };
+
+    const focusWindowById = (windowId) => workspaceStore.focusWindow(windowId, { switchWorkspace: true });
+
+    const openEntity = (entityId, blockId = null, openOptions = {}) => {
+        const hostType = workspaceStore.findEntityHostWindowType();
+        if (!hostType) {
+            return false;
+        }
+        const openInNewWindow = Boolean(openOptions?.newWindow);
+        let targetRecord = null;
+        if (!openInNewWindow) {
+            const activeWorkspace = workspaceStore.getActiveWorkspace();
+            const focused = activeWorkspace?.focusedWindowId
+                ? workspaceStore.getWindow(activeWorkspace.focusedWindowId)
+                : null;
+            if (focused?.typeId === hostType.typeId) {
+                targetRecord = focused;
+            } else {
+                targetRecord =
+                    workspaceStore
+                        .getWorkspaceWindows(workspaceStore.getActiveWorkspaceId())
+                        .find((entry) => entry.typeId === hostType.typeId) ??
+                    workspaceStore.getAllWindows().find((entry) => entry.typeId === hostType.typeId) ??
+                    null;
+            }
+        }
+        if (targetRecord) {
+            workspaceStore.focusWindow(targetRecord.windowId, { switchWorkspace: true });
+        } else {
+            targetRecord = spawnWindowByType(hostType.typeId, {
+                placement: openOptions?.placement ?? "auto",
+            });
+        }
+        if (!targetRecord) {
+            return false;
+        }
+        reconcileShellView();
+        const payload = {
+            blockId: blockId ?? null,
+            entityId,
+            newWindow: openInNewWindow,
+            windowId: targetRecord.windowId,
+        };
+        if (typeof hostType.onOpenEntity === "function") {
+            hostType.onOpenEntity(payload);
+        }
+        emit("shell:open-entity", payload);
+        return true;
+    };
+
+    const splitFocusedWindow = (placement) => {
+        const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        if (!focusedId) {
+            return false;
+        }
+        const record = workspaceStore.getWindow(focusedId);
+        const typeSpec = record ? workspaceStore.getWindowType(record.typeId) : null;
+        if (!record || !typeSpec) {
+            return false;
+        }
+        if (typeSpec.singleton) {
+            notify(`${typeSpec.title} supports a single window only.`, "info");
+            return false;
+        }
+        return spawnWindowByType(record.typeId, { placement, targetWindowId: record.windowId }) !== null;
+    };
+
+    const handleWindowAction = (action, windowId, payload) => {
+        if (action === "close") {
+            void closeWindowById(windowId);
+            return;
+        }
+        if (action === "toggle-maximize") {
+            workspaceStore.focusWindow(windowId);
+            workspaceStore.toggleMaximizeMode();
+            return;
+        }
+        if (action === "split-right" || action === "split-bottom") {
+            const record = workspaceStore.getWindow(windowId);
+            const typeSpec = record ? workspaceStore.getWindowType(record.typeId) : null;
+            if (!record || !typeSpec) {
+                return;
+            }
+            if (typeSpec.singleton) {
+                notify(`${typeSpec.title} supports a single window only.`, "info");
+                return;
+            }
+            spawnWindowByType(record.typeId, {
+                placement: action === "split-right" ? "right" : "bottom",
+                targetWindowId: windowId,
+            });
+            return;
+        }
+        if (action === "toggle-axis") {
+            if (!workspaceStore.toggleSplitAxis(windowId)) {
+                notify("Window needs a sibling split to flip direction.", "info");
+            }
+            return;
+        }
+        if (action === "move-workspace" && Number.isSafeInteger(payload)) {
+            const moved = workspaceStore.moveWindowToWorkspace(windowId, /** @type {number} */ (payload), {
+                follow: false,
+                stageRect: getStageRect(),
+            });
+            if (moved) {
+                notify(`Moved window to workspace ${payload}.`, "info");
+            }
+        }
+    };
+
+    const handleRenameWorkspace = (workspaceId, currentLabel) => {
+        void overlayController
+            .showPrompt({
+                confirmLabel: "Save",
+                defaultValue: currentLabel ?? "",
+                label: "Workspace label",
+                placeholder: "Leave empty to clear",
+                title: `Rename workspace ${workspaceId}`,
+            })
+            .then((nextLabel) => {
+                if (nextLabel !== null && !state.disposed) {
+                    workspaceStore.renameWorkspace(workspaceId, nextLabel);
+                }
+            });
+    };
+
+    topBar = createTopBar({
+        container: elements.topBar,
         documentObject,
-        elements,
-        emit,
-        getPanelResizeController: () => panelResizeController,
-        getSessionStateController: () => sessionStateController,
-        getSettingsController: () => settingsController,
-        getViewportController: () => viewportController,
-        globalObject,
-        overlayController,
-        state,
+        onExpandWorkspaces: () => workspaceStore.expandWorkspaces(),
+        onOpenFastSwitcher: () => fastSwitcher?.open({ initialScope: "workspace" }),
+        onOpenShortcuts: () => shortcutsModal.open(),
+        onRenameWorkspace: handleRenameWorkspace,
+        onSwitchWorkspace: (workspaceId) => workspaceStore.switchWorkspace(workspaceId),
+        onToggleHeaderVisibility: () => {
+            const nextMode = workspaceStore.getHeaderVisibility() === "pinned" ? "auto" : "pinned";
+            setWindowHeaderMode(nextMode, { persist: true });
+        },
+        onToggleMaximizeMode: () => workspaceStore.toggleMaximizeMode(),
+        onToggleTheme: toggleTheme,
+        store: workspaceStore,
     });
 
-    const panelResizeController = createPanelResizeController({
+    ribbonBar = createRibbonBar({
+        container: elements.ribbon,
         documentObject,
-        elements,
-        globalObject,
-        isPanelOpen: (side) => surfaces.isPanelVisible(side),
-        onWidthCommit: () => {
-            if (!isCompactMobileViewport(globalObject, state.windowState)) {
-                sessionStateController?.markShellDirty();
+        onBalanceSplits: () => {
+            if (workspaceStore.balanceWorkspace()) {
+                notify("Balanced all split ratios to 50/50.", "info");
             }
         },
+        onLaunchPlugin: launchWindowFromRibbon,
+        onOpenFastSwitcher: () => fastSwitcher?.open({ initialScope: "workspace" }),
+        store: workspaceStore,
     });
+
+    tilingStage = createTilingStage({
+        container: elements.stage,
+        documentObject,
+        globalObject,
+        onFocusWindow: (windowId) => workspaceStore.focusWindow(windowId, { switchWorkspace: false }),
+        onKeyboardResizeSplit: (splitId, delta) => {
+            const activeWorkspace = workspaceStore.getActiveWorkspace();
+            const splitNode = findSplitNode(activeWorkspace?.root ?? null, splitId);
+            if (splitNode) {
+                workspaceStore.setSplitRatio(
+                    workspaceStore.getActiveWorkspaceId(),
+                    splitId,
+                    splitNode.ratio + delta
+                );
+            }
+        },
+        onResetSplitRatio: (splitId) =>
+            workspaceStore.setSplitRatio(workspaceStore.getActiveWorkspaceId(), splitId, 0.5),
+        onSpawnType: (typeId) => launchWindowFromRibbon(typeId),
+        onStartDrawerResize: (event, windowId, side) =>
+            dragController?.startDrawerResize(event, windowId, side),
+        onStartGutterResize: (event, gutter) => dragController?.startGutterResize(event, gutter),
+        onStartWindowDrag: (event, windowId) => dragController?.startWindowDrag(event, windowId),
+        onWindowAction: handleWindowAction,
+        store: workspaceStore,
+    });
+
+    dragController = createTileDragController({
+        documentObject,
+        getActiveLayout: () => tilingStage.getLatestLayout(),
+        getSplitNodeById: (splitId) =>
+            findSplitNode(workspaceStore.getActiveWorkspace()?.root ?? null, splitId),
+        getStageElement: () => elements.stage,
+        getWindowShell: (windowId) => tilingStage.getWindowShell(windowId),
+        globalObject,
+        onCommitDrawerWidth: (windowId, side, widthPx) => {
+            workspaceStore.updateWindowDrawerState(
+                windowId,
+                side === "left" ? { leftWidthPx: widthPx } : { rightWidthPx: widthPx }
+            );
+        },
+        onCommitSplitRatio: (splitId, ratio) => {
+            workspaceStore.setSplitRatio(workspaceStore.getActiveWorkspaceId(), splitId, ratio);
+        },
+        onDropWindow: (sourceWindowId, target) => {
+            const changed = workspaceStore.moveOrSwapWindow(sourceWindowId, target, {
+                follow: false,
+                stageRect: getStageRect(),
+            });
+            if (changed && target.kind === "workspace") {
+                notify(`Moved window to workspace ${target.workspaceId}.`, "info");
+            }
+        },
+        onLiveSplitRatio: (splitId, ratio) => {
+            const root = workspaceStore.getActiveWorkspace()?.root ?? null;
+            if (root) {
+                reconcileShellView(setSplitRatio(root, splitId, ratio));
+            }
+        },
+        onUpdateDropPreview: (target) => tilingStage.setDropPreview(target),
+        store: workspaceStore,
+    });
+
+    fastSwitcher = createFastSwitcher({
+        documentObject,
+        onCloseWindow: (windowId) => {
+            void closeWindowById(windowId);
+        },
+        onFocusWindow: focusWindowById,
+        onMoveWindowToNextWorkspace: (windowId) => {
+            const record = workspaceStore.getWindow(windowId);
+            if (!record) {
+                return;
+            }
+            const nextWorkspace = (record.workspaceId % workspaceStore.getVisibleWorkspaceCount()) + 1;
+            workspaceStore.moveWindowToWorkspace(windowId, nextWorkspace, {
+                follow: false,
+                stageRect: getStageRect(),
+            });
+        },
+        onSpawnType: launchWindowFromRibbon,
+        store: workspaceStore,
+    });
+
+    const shortcutsBinding = bindTileShortcuts({
+        actions: {
+            balanceSplits: () => {
+                if (workspaceStore.balanceWorkspace()) {
+                    notify("Balanced all split ratios to 50/50.", "info");
+                }
+            },
+            closeFocused: () => {
+                const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+                if (focusedId) {
+                    void closeWindowById(focusedId);
+                }
+            },
+            focusNeighbor: (direction) =>
+                workspaceStore.focusSpatialNeighbor(direction, getStageRect()),
+            handleEscape: () => {
+                if (fastSwitcher.isOpen()) {
+                    fastSwitcher.close();
+                    return true;
+                }
+                if (shortcutsModal.isOpen()) {
+                    shortcutsModal.close();
+                    return true;
+                }
+                const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+                if (focusedId && tilingStage.getWindowShell(focusedId)?.closeOverlayDrawers()) {
+                    return true;
+                }
+                return false;
+            },
+            moveFocusedToWorkspace: (workspaceId) => {
+                const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+                if (!focusedId) {
+                    return;
+                }
+                if (
+                    workspaceStore.moveWindowToWorkspace(focusedId, workspaceId, {
+                        follow: false,
+                        stageRect: getStageRect(),
+                    })
+                ) {
+                    notify(`Moved window to workspace ${workspaceId}.`, "info");
+                }
+            },
+            openFastSwitcher: (preselectSecond) =>
+                fastSwitcher.open({ initialScope: "workspace", preselectSecond }),
+            openShortcuts: () => shortcutsModal.open(),
+            splitFocused: splitFocusedWindow,
+            swapNeighbor: (direction) =>
+                workspaceStore.swapSpatialNeighbor(direction, getStageRect()),
+            switchWorkspace: (workspaceId) => workspaceStore.switchWorkspace(workspaceId),
+            toggleFocusedDrawer: (side) => {
+                const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+                if (focusedId) {
+                    tilingStage.getWindowShell(focusedId)?.toggleDrawer(side);
+                }
+            },
+            toggleHeaderVisibility: () => {
+                const nextMode =
+                    workspaceStore.getHeaderVisibility() === "pinned" ? "auto" : "pinned";
+                setWindowHeaderMode(nextMode, { persist: true });
+            },
+            toggleMaximizeMode: () => workspaceStore.toggleMaximizeMode(),
+            toggleSplitAxis: () => {
+                const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+                if (focusedId && !workspaceStore.toggleSplitAxis(focusedId)) {
+                    notify("Window needs a sibling split to flip direction.", "info");
+                }
+            },
+            undoLayout: () => {
+                if (workspaceStore.undoLastLayoutAction()) {
+                    notify("Undid last tiling change.", "success");
+                }
+            },
+        },
+        documentObject,
+        isModalOpen,
+    });
+    disposers.push(() => shortcutsBinding.dispose());
 
     const windowChrome = createWindowChromeController({
         documentObject,
-        elements,
         getSettingsController: () => settingsController,
         getVaultController: () => vaultController,
-        setStatus: surfaces.setStatus,
+        notify,
+        onWindowStateSynced: () => {
+            topBar?.syncWindowControls(state.windowState);
+            reconcileShellView();
+        },
         state,
-    });
-
-    const tabsController = createShellTabsController({
-        addListener,
-        documentObject,
-        elements,
-        findViewport: surfaces.findViewport,
-        focusViewportPane: (paneId) => viewportController?.setFocusedViewportPane(paneId) ?? false,
-        globalObject,
-        state,
-    });
-
-    viewportController = createShellViewportController({
-        documentObject,
-        elements,
-        emit,
-        findViewport: surfaces.findViewport,
-        globalObject,
-        renderRibbonActions: surfaces.renderRibbonActions,
-        renderTabsBar: tabsController.renderTabsBar,
-        renderTitlebarSlot: surfaces.renderTitlebarSlot,
-        state,
-        syncActivePluginSurfaces: surfaces.syncActivePluginSurfaces,
     });
 
     const vaultLifecycle = createShellVaultLifecycle({
         emitAsync,
-        flushPendingPanelConfigWrites: surfaces.flushPendingPanelConfigWrites,
+        flushPendingShellConfigWrites,
         getEventController: () => eventController,
         getPluginManager: () => pluginManager,
         getSessionStateController: () => sessionStateController,
         getSettingsController: () => settingsController,
         getVaultController: () => vaultController,
-        setStatus: surfaces.setStatus,
+        notify,
         state,
     });
 
@@ -164,7 +733,7 @@ export function createShellHost(options) {
         isOverlayModalOpen: () => overlayController.isModalOpen(),
         onConfirmAction: (spec) => overlayController.showConfirm(spec),
         onFileHandlersChanged: (handlers) => emit("file-handlers:changed", { handlers }),
-        onNotify: (message, tone) => surfaces.setStatus(message, tone),
+        onNotify: notify,
         onPluginsChanged: async (updatedPlugins) => {
             const plugins = Array.isArray(updatedPlugins)
                 ? updatedPlugins
@@ -176,7 +745,7 @@ export function createShellHost(options) {
         onResetWorkspaceState: vaultLifecycle.handleResetWorkspaceState,
         onRestoreWorkspaceStateChange: vaultLifecycle.handleRestoreWorkspaceStateChange,
         onThemeChange: (nextTheme) => {
-            surfaces.setTheme(nextTheme);
+            setTheme(nextTheme);
             if (typeof state.transport?.setConfigOption === "function") {
                 void state.transport
                     .setConfigOption({ kind: "module", name: "global" }, "theme", nextTheme)
@@ -184,25 +753,44 @@ export function createShellHost(options) {
             }
         },
         onWindowFrameChange: windowChrome.handleWindowFrameChange,
+        onWindowHeaderModeChange: (nextMode) => setWindowHeaderMode(nextMode, { persist: true }),
     });
 
     sessionStateController = createShellSessionStateController({
-        activateDefaultViewport: viewportController.activateDefaultViewport,
-        activateViewport: viewportController.activateViewport,
         debounceMs: options.sessionStateDebounceMs,
         emit,
-        findViewport: surfaces.findViewport,
-        isCompactViewport: () => isCompactMobileViewport(globalObject, state.windowState),
-        panelResizeController,
+        ensureDefaultWindowOpen,
+        reconcileShellView,
         settingsController,
         state,
-        syncActivePluginSurfaces: surfaces.syncActivePluginSurfaces,
+        workspaceStore,
     });
 
+    const unsubscribeStore = workspaceStore.subscribe(({ reason }) => {
+        reconcileShellView();
+        if (
+            reason === "layout" ||
+            reason === "workspace" ||
+            reason === "window-opened" ||
+            reason === "window-closed" ||
+            reason === "mode" ||
+            reason === "undo" ||
+            reason === "window-meta"
+        ) {
+            sessionStateController?.markShellDirty();
+        }
+        if (reason === "focus" || reason === "workspace" || reason === "window-opened") {
+            const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+            emit("window:focused", {
+                windowId: focusedId,
+                workspaceId: workspaceStore.getActiveWorkspaceId(),
+            });
+        }
+    });
     disposers.push(
-        on("viewport:changed", () => {
-            sessionStateController.markShellDirty();
-        })
+        unsubscribeStore,
+        on("config:changed", () => renderRibbon()),
+        on("logging:changed", () => renderRibbon())
     );
 
     vaultController = createVaultViewController({
@@ -219,60 +807,86 @@ export function createShellHost(options) {
                     .setConfigOption({ kind: "module", name: "global" }, "language", languageCode)
                     .catch(() => {});
             }
-            surfaces.setStatus("Language selection saved (placeholder).", "info");
+            notify("Language selection saved (placeholder).", "info");
         },
-        onNotify: (message, tone) => surfaces.setStatus(message, tone),
+        onNotify: notify,
         onOpenVault: vaultLifecycle.openVaultPath,
         onVaultActivated: vaultLifecycle.activateVaultSnapshot,
     });
 
     const externalFileDrop = createExternalFileDropHandler({
-        elements,
         emit,
-        findViewport: surfaces.findViewport,
-        isModalOpen: surfaces.isModalOpen,
-        state,
+        getWindowShell: (windowId) => tilingStage.getWindowShell(windowId),
+        isModalOpen,
+        resolveWindowAtPoint: (clientX, clientY) =>
+            tilingStage.resolveWindowAtPoint(clientX, clientY),
     });
 
-    pluginManager = createShellPluginManager(
-        buildPluginManagerContext({
-            autoSaveDebounceMs: options.autoSaveDebounceMs,
-            contextMenu,
-            copyText,
-            documentObject,
-            elements,
-            emit,
-            fetchPluginAssetText: options.fetchPluginAssetText,
-            globalObject,
-            importPluginModule,
-            on,
-            onSandboxIframeMounted: options.onSandboxIframeMounted,
-            overlayController,
-            sessionStateController,
-            settingsController,
-            state,
-            surfaces,
-            tabsController,
-            vaultController,
-            vaultLifecycle,
-            viewportController,
-        })
-    );
+    pluginManager = createShellPluginManager({
+        autoSaveDebounceMs: options.autoSaveDebounceMs,
+        closeWindowById,
+        contextMenu,
+        copyText,
+        documentObject,
+        elements,
+        emit,
+        ensureDefaultWindowOpen,
+        fetchPluginAssetText: options.fetchPluginAssetText,
+        focusWindowById,
+        focusWindowFromSandbox: (windowId) => tilingStage.focusFromSandbox(windowId),
+        getFocusedPluginId: () => {
+            const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+            return focusedId ? (workspaceStore.getWindow(focusedId)?.pluginId ?? null) : null;
+        },
+        getWindowShell: (windowId) => tilingStage.getWindowShell(windowId),
+        globalObject,
+        importPluginModule,
+        isModalOpen,
+        isPluginSettingsTabActive: (pluginId) =>
+            settingsController?.getActiveSectionPluginId?.() === pluginId,
+        notify,
+        on,
+        onSandboxIframeMounted: options.onSandboxIframeMounted,
+        openEntity,
+        openVaultPath: vaultLifecycle.openVaultPath,
+        overlayController,
+        reconcileShellView,
+        registerWindowIframe: (windowId, iframeElement) =>
+            tilingStage.registerWindowIframe(windowId, iframeElement),
+        renderRibbon,
+        renderTopBar,
+        sessionStateController,
+        setTheme,
+        settingsController,
+        spawnWindowByType,
+        state,
+        toggleTheme,
+        triggerRebuildIndex: vaultLifecycle.triggerRebuildIndex,
+        vaultController,
+        workspaceStore,
+    });
 
     eventController = createShellEventController({
         emit,
         emitAsync,
-        hasPendingPanelConfigWrite: surfaces.hasPendingPanelConfigWrite,
-        isCompactViewport: () => isCompactMobileViewport(globalObject, state.windowState),
+        hasPendingHeaderModeWrite,
+        notify,
         pluginManager,
         refreshWindowState: windowChrome.refreshWindowState,
         sessionStateController,
-        setPanelOpen: surfaces.setPanelOpen,
-        setStatus: surfaces.setStatus,
-        setTheme: surfaces.setTheme,
+        setTheme,
+        setWindowHeaderMode,
         settingsController,
         state,
         vaultController,
+    });
+
+    bindViewportObservers({
+        addListener,
+        disposers,
+        globalObject,
+        onReconcile: () => reconcileShellView(),
+        stageElement: elements.stage,
     });
 
     bindLifecycleUnloadListeners({
@@ -289,39 +903,38 @@ export function createShellHost(options) {
     bindShellChromeListeners({
         addListener,
         elements,
-        globalObject,
-        isPanelAvailable: surfaces.isPanelAvailable,
         onRequestCloseWindow: vaultLifecycle.flushAndCloseWindow,
-        setFocusedViewportPane: viewportController.setFocusedViewportPane,
-        setPanelOpen: surfaces.setPanelOpen,
         state,
         syncWindowChrome: windowChrome.syncWindowChrome,
     });
 
     windowChrome.syncWindowChrome();
-    viewportController.mountEmptySkeletonViewport();
-    surfaces.syncActivePluginSurfaces();
+    reconcileShellView();
 
     const hostDeps = {
         contextMenu,
         disposers,
+        dragController,
         elements,
         eventController,
         externalFileDrop,
-        globalObject,
+        fastSwitcher,
+        notify,
         overlayController,
-        panelResizeController,
         pluginManager,
+        reconcileShellView,
+        ribbonBar,
         sessionStateController,
-        setPanelOpen: surfaces.setPanelOpen,
-        setStatus: surfaces.setStatus,
         settingsController,
+        shortcutsModal,
         state,
-        tabsController,
+        tilingStage,
+        toastController,
+        topBar,
         vaultController,
         vaultLifecycle,
-        viewportController,
         windowChrome,
+        workspaceStore,
     };
 
     return {
@@ -329,18 +942,13 @@ export function createShellHost(options) {
         dispose: () => disposeShellHost(hostDeps),
         elements,
         setBackendUnavailable(error) {
-            if (elements.transportBadge) {
-                elements.transportBadge.textContent = "Backend unavailable";
-            }
-            surfaces.setStatus(formatShellError(error), "error");
+            topBar.setTransportBadge("Backend unavailable", true);
+            notify(formatShellError(error), "error");
         },
+        workspaceStore,
     };
 }
 
-/**
- * Registers visibility-idle memory trimming and pagehide/beforeunload session flush listeners.
- * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, disposers: Array<() => void>, documentObject: Document, globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, pluginManager: ShellPluginManager, sessionStateController: { flush: (options?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean> }, state: ShellHostState }} context Lifecycle listener context.
- */
 function bindLifecycleUnloadListeners(context) {
     const {
         addListener,
@@ -398,23 +1006,39 @@ function bindLifecycleUnloadListeners(context) {
     disposers.push(clearIdleMemoryTrimTimer);
 }
 
-/**
- * Connects the active transport, hydrates startup config/plugins/vault, and subscribes to live
- * core, drag-drop, and window-close event streams.
- * @param {Record<string, any>} hostDeps Shell host controller references.
- * @param {StratomiconTransport} transport Active backend transport adapter.
- * @returns {Promise<void>}
- */
+function bindViewportObservers(context) {
+    const { addListener, disposers, globalObject, onReconcile, stageElement } = context;
+    addListener(globalObject, "resize", onReconcile);
+
+    const ResizeObserverCtor = globalObject?.ResizeObserver;
+    if (typeof ResizeObserverCtor === "function" && stageElement) {
+        try {
+            const observer = new ResizeObserverCtor(() => onReconcile());
+            observer.observe(stageElement);
+            disposers.push(() => observer.disconnect());
+        } catch {
+            // Ignore ResizeObserver restrictions in minimal environments.
+        }
+    }
+
+    if (typeof globalObject?.matchMedia === "function") {
+        const mediaQuery = globalObject.matchMedia("(pointer: coarse)");
+        if (mediaQuery && typeof mediaQuery.addEventListener === "function") {
+            mediaQuery.addEventListener("change", onReconcile);
+            disposers.push(() => mediaQuery.removeEventListener("change", onReconcile));
+        }
+    }
+}
+
 async function bootstrapShellHost(hostDeps, transport) {
     const {
-        elements,
         eventController,
-        globalObject,
+        notify,
         pluginManager,
-        setPanelOpen,
-        setStatus,
+        reconcileShellView,
         settingsController,
         state,
+        topBar,
         vaultController,
         vaultLifecycle,
         windowChrome,
@@ -435,12 +1059,11 @@ async function bootstrapShellHost(hostDeps, transport) {
         runtime.externalPluginsPath ??
             (runtime.vaultState === "open" ? deriveExternalPluginsPath(runtime.vaultPath) : null)
     );
-    if (elements.transportBadge) {
-        elements.transportBadge.textContent =
-            transport.kind === "tauri"
-                ? `Tauri IPC · v${runtime.coreVersion}`
-                : `HTTP · v${runtime.coreVersion}`;
-    }
+    topBar.setTransportBadge(
+        transport.kind === "tauri"
+            ? `Tauri IPC · v${runtime.coreVersion}`
+            : `HTTP · v${runtime.coreVersion}`
+    );
 
     await windowChrome.refreshWindowState();
     await windowChrome.refreshPlatformCapabilities();
@@ -460,10 +1083,6 @@ async function bootstrapShellHost(hostDeps, transport) {
         }
     }
 
-    if (isCompactMobileViewport(globalObject, state.windowState)) {
-        setPanelOpen("left", false, { persist: false });
-        setPanelOpen("right", false, { persist: false });
-    }
     const plugins = await settingsController.refreshPluginsList();
     if (state.disposed) {
         return;
@@ -490,8 +1109,9 @@ async function bootstrapShellHost(hostDeps, transport) {
         vaultController.setVaultPath(null);
         settingsController.setRestoreWorkspaceState?.(state.restoreWorkspaceState, false);
         vaultController.openVaultManager();
+        reconcileShellView();
         if (startupTarget === null) {
-            setStatus("No vault selected. Create a new vault or open an existing folder.", "info");
+            notify("No vault selected. Create a new vault or open an existing folder.", "info");
         }
     }
     await settingsController.refreshServerStatus();
@@ -501,64 +1121,6 @@ async function bootstrapShellHost(hostDeps, transport) {
     subscribeTransportStreams(hostDeps, transport);
 }
 
-/**
- * Assembles the dependency context passed into `createShellPluginManager`.
- * @param {Record<string, any>} deps Wired shell host controllers.
- * @returns {ShellPluginManagerContext}
- */
-function buildPluginManagerContext(deps) {
-    const { surfaces, tabsController, vaultLifecycle, viewportController } = deps;
-    return {
-        activateDefaultViewport: viewportController.activateDefaultViewport,
-        activatePanelView: surfaces.activatePanelView,
-        activateViewport: viewportController.activateViewport,
-        autoSaveDebounceMs: deps.autoSaveDebounceMs,
-        contextMenu: deps.contextMenu,
-        copyText: deps.copyText,
-        disposeViewportPanes: viewportController.disposeViewportPanes,
-        documentObject: deps.documentObject,
-        elements: deps.elements,
-        emit: deps.emit,
-        ensureActiveViewport: viewportController.ensureActiveViewport,
-        fetchPluginAssetText: deps.fetchPluginAssetText,
-        getActivePluginId: surfaces.getActivePluginId,
-        getViewportSplitRatio: viewportController.getSplitRatio,
-        globalObject: deps.globalObject,
-        importPluginModule: deps.importPluginModule,
-        isModalOpen: surfaces.isModalOpen,
-        isPanelAvailable: surfaces.isPanelAvailable,
-        on: deps.on,
-        onSandboxIframeMounted: deps.onSandboxIframeMounted,
-        openVaultPath: vaultLifecycle.openVaultPath,
-        overlayController: deps.overlayController,
-        renderRibbonActions: surfaces.renderRibbonActions,
-        renderSidePanel: surfaces.renderSidePanel,
-        renderSidePanelFooter: surfaces.renderSidePanelFooter,
-        renderStatusItems: surfaces.renderStatusItems,
-        renderTabsBar: tabsController.renderTabsBar,
-        renderTitlebarSlot: surfaces.renderTitlebarSlot,
-        sessionStateController: deps.sessionStateController,
-        setFocusedViewportPane: viewportController.setFocusedViewportPane,
-        setPanelOpen: surfaces.setPanelOpen,
-        setStatus: surfaces.setStatus,
-        setTheme: surfaces.setTheme,
-        setViewportSplit: viewportController.setViewportSplit,
-        settingsController: deps.settingsController,
-        state: deps.state,
-        syncActivePluginSurfaces: surfaces.syncActivePluginSurfaces,
-        syncPanelLayout: surfaces.syncPanelLayout,
-        toggleTheme: surfaces.toggleTheme,
-        triggerRebuildIndex: vaultLifecycle.triggerRebuildIndex,
-        vaultController: deps.vaultController,
-    };
-}
-
-/**
- * Creates the isolated sync/async shell event bus where throwing or rejecting plugin listeners are
- * logged defensively and never block sibling listeners or wedge lifecycle awaits.
- * @param {ShellHostState} state Shared shell host state.
- * @returns {{ emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, on: (eventName: string, handler: Function) => () => void }}
- */
 function createShellEventBus(state) {
     const emit = (eventName, payload) => {
         const listeners = state.eventListeners.get(eventName);
@@ -606,24 +1168,24 @@ function createShellEventBus(state) {
     return { emit, emitAsync, on };
 }
 
-/**
- * Tears down all controllers, subscriptions, listeners, and plugin runtimes owned by the shell.
- * @param {Record<string, any>} hostDeps Shell host controller references.
- */
 function disposeShellHost(hostDeps) {
     const {
         contextMenu,
         disposers,
+        dragController,
         externalFileDrop,
+        fastSwitcher,
         overlayController,
-        panelResizeController,
         pluginManager,
+        ribbonBar,
         sessionStateController,
         settingsController,
+        shortcutsModal,
         state,
-        tabsController,
+        tilingStage,
+        toastController,
+        topBar,
         vaultController,
-        viewportController,
     } = hostDeps;
 
     if (state.disposed) {
@@ -652,13 +1214,17 @@ function disposeShellHost(hostDeps) {
     }
     externalFileDrop.clearHighlight();
     sessionStateController.dispose();
-    tabsController.dispose();
+    dragController.dispose();
+    fastSwitcher.dispose();
+    shortcutsModal.dispose();
+    toastController.dispose();
     vaultController.dispose();
-    /** @type {{ dispose?: () => void }} */ (settingsController).dispose?.();
+    settingsController.dispose();
     settingsController.setTransport(null);
-    panelResizeController.dispose();
-    viewportController.dispose();
     pluginManager.unloadAllPlugins();
+    tilingStage.dispose();
+    topBar.dispose();
+    ribbonBar.dispose();
     overlayController.dispose();
     contextMenu.dispose();
     state.transport = null;
@@ -669,11 +1235,41 @@ function disposeShellHost(hostDeps) {
     disposers.length = 0;
 }
 
-/**
- * Subscribes live backend event, external OS file drop, and desktop window-close streams.
- * @param {Record<string, any>} hostDeps Shell host controller references.
- * @param {StratomiconTransport} transport Active backend transport adapter.
- */
+function isEditableTarget(target) {
+    if (!target || typeof target !== "object") {
+        return false;
+    }
+    const element = /** @type {HTMLElement} */ (target);
+    const tag = element.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        return true;
+    }
+    return Boolean(element.isContentEditable);
+}
+
+function readStageRect(stageElement, globalObject) {
+    if (stageElement && typeof stageElement.getBoundingClientRect === "function") {
+        const rect = stageElement.getBoundingClientRect();
+        if (
+            Number.isFinite(rect?.width) &&
+            Number.isFinite(rect?.height) &&
+            rect.width > 0 &&
+            rect.height > 0
+        ) {
+            return { height: rect.height, width: rect.width, x: 0, y: 0 };
+        }
+    }
+    const width =
+        Number.isFinite(globalObject?.innerWidth) && globalObject.innerWidth > RIBBON_DESKTOP_WIDTH_PX
+            ? globalObject.innerWidth - RIBBON_DESKTOP_WIDTH_PX
+            : FALLBACK_STAGE_WIDTH_PX;
+    const height =
+        Number.isFinite(globalObject?.innerHeight) && globalObject.innerHeight > TOPBAR_HEIGHT_PX
+            ? globalObject.innerHeight - TOPBAR_HEIGHT_PX
+            : FALLBACK_STAGE_HEIGHT_PX;
+    return { height, width, x: 0, y: 0 };
+}
+
 function subscribeTransportStreams(hostDeps, transport) {
     const { eventController, externalFileDrop, state, vaultLifecycle, windowChrome } = hostDeps;
     if (typeof transport.subscribeEvents === "function") {

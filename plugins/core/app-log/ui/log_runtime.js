@@ -14,16 +14,15 @@ const POLL_INTERVAL_MS = 2000;
 
 /**
  * @typedef {{ enabled: boolean, includePlugins: boolean, level: string }} LoggingConfiguration
- * @typedef {{ ensureMounted: (shouldMount: boolean) => void, unmount: () => void }} RibbonController
  * @typedef {{ sync: () => void }} SettingsSyncHandle
  * @typedef {{ isMounted: () => boolean, registerPluginIds: (pluginIds: Iterable<string>) => void, render: () => void }} ViewerSyncHandle
  * @typedef {{ disposed: boolean, loggingConfiguration: LoggingConfiguration, loggingEnabled: boolean, pollTimerId: ReturnType<typeof setInterval> | null, refreshTimerId: ReturnType<typeof setTimeout> | null, snapshot: LogSnapshot | null, snapshotRequestGeneration: number }} AppLogRuntimeState
- * @typedef {{ abortCleanup: (() => void) | null, context: ShellPluginContext, disposers: Array<() => void>, globalObject: StratomiconGlobalObject, pluginId: string, ribbonController: RibbonController, settingsController: SettingsSyncHandle | null, shell: ShellPluginApi, signal: AbortSignal | null, state: AppLogRuntimeState, transport: Readonly<ScopedPluginTransport>, viewerController: ViewerSyncHandle | null, viewportId: string }} AppLogRuntimeInternal
+ * @typedef {{ abortCleanup: (() => void) | null, context: ShellPluginContext, disposers: Array<() => void>, globalObject: StratomiconGlobalObject, pluginId: string, settingsController: SettingsSyncHandle | null, shell: Readonly<ShellPluginApi>, signal: AbortSignal | null, state: AppLogRuntimeState, transport: Readonly<ScopedPluginTransport>, viewerController: ViewerSyncHandle | null, windowTypeId: string }} AppLogRuntimeInternal
  */
 
 /**
  * Creates the disposal-safe coordination runtime for `app-log`.
- * @param {{ context: ShellPluginContext, globalObject: StratomiconGlobalObject, ribbonController: RibbonController, viewportId: string }} options Runtime dependencies.
+ * @param {{ context: ShellPluginContext, globalObject: StratomiconGlobalObject, windowTypeId: string }} options Runtime dependencies.
  * @returns {{ addDisposer: (disposer: () => void) => void, applyLoggingConfigSection: (loggingSection: Record<string, unknown> | null | undefined) => void, attachControllers: (controllers: { settingsController: SettingsSyncHandle, viewerController: ViewerSyncHandle }) => void, bindAbortSignal: (signal: AbortSignal | null | undefined) => void, dispose: () => void, getLoggingConfiguration: () => LoggingConfiguration, getSnapshot: () => LogSnapshot | null, handleClearLogs: () => Promise<void>, handleUpdateLoggingOption: (key: string, value: boolean | string, successMessage: string) => Promise<void>, handleViewerMounted: () => void, handleViewerRefresh: () => void, handleViewerUnmounted: () => void, isDisposed: () => boolean, isLoggingEnabled: () => boolean, readLoggingConfigSection: () => Promise<Record<string, unknown> | null>, refreshSettingsStatus: () => Promise<void>, registerEventSubscriptions: () => void, syncKnownPlugins: () => Promise<boolean> }}
  */
 export function createAppLogRuntime(options) {
@@ -34,7 +33,6 @@ export function createAppLogRuntime(options) {
         disposers: [],
         globalObject: options.globalObject,
         pluginId: options.context.plugin?.id ?? "app-log",
-        ribbonController: options.ribbonController,
         settingsController: null,
         shell: options.context.shell,
         signal: options.context.signal ?? null,
@@ -49,7 +47,7 @@ export function createAppLogRuntime(options) {
         },
         transport: options.context.transport,
         viewerController: null,
-        viewportId: options.viewportId,
+        windowTypeId: options.windowTypeId,
     };
 
     return {
@@ -123,14 +121,21 @@ function applyLoggingEnabledState(runtime, nextEnabled) {
         return;
     }
     const normalized = Boolean(nextEnabled);
+    const changed = runtime.state.loggingEnabled !== normalized;
     runtime.state.loggingEnabled = normalized;
     runtime.state.loggingConfiguration.enabled = normalized;
-    runtime.ribbonController.ensureMounted(normalized);
     runtime.settingsController?.sync();
+    if (changed) {
+        runtime.shell.refreshRibbon?.();
+        runtime.shell.emit?.("logging:changed", { ...runtime.state.loggingConfiguration });
+    }
     if (!normalized) {
         stopPolling(runtime);
-        if (runtime.shell.getActiveViewportId() === runtime.viewportId) {
-            runtime.shell.activateDefaultViewport?.(runtime.viewportId);
+        const openWindows = runtime.shell.getOpenWindows?.() ?? [];
+        for (const openWindow of openWindows) {
+            if (openWindow.typeId === runtime.windowTypeId) {
+                void runtime.shell.closeWindow(openWindow.windowId);
+            }
         }
         return;
     }
@@ -188,7 +193,6 @@ function disposeRuntime(runtime) {
     runtime.abortCleanup = null;
     clearLogRefreshTimer(runtime);
     stopPolling(runtime);
-    runtime.ribbonController.unmount();
     for (const dispose of runtime.disposers) {
         if (typeof dispose === "function") {
             dispose();
@@ -217,10 +221,10 @@ async function handleClearLogs(runtime) {
         runtime.state.snapshot = clearedSnapshot;
         runtime.viewerController?.render();
         runtime.settingsController?.sync();
-        runtime.shell.setStatus("Cleared diagnostic log buffer and local log files.", "success");
+        runtime.shell.notify("Cleared diagnostic log buffer and local log files.", "success");
     } catch (error) {
         if (!isRuntimeDisposed(runtime)) {
-            runtime.shell.setStatus(formatLogError(error), "error");
+            runtime.shell.notify(formatLogError(error), "error");
         }
     }
 }
@@ -270,12 +274,12 @@ async function handleUpdateLoggingOption(runtime, key, value, successMessage) {
         }
         runtime.settingsController?.sync();
         runtime.shell.emit?.("logging:changed", { ...runtime.state.loggingConfiguration });
-        runtime.shell.setStatus(successMessage, "success");
+        runtime.shell.notify(successMessage, "success");
     } catch (error) {
         if (isRuntimeDisposed(runtime)) {
             return;
         }
-        runtime.shell.setStatus(formatLogError(error), "error");
+        runtime.shell.notify(formatLogError(error), "error");
         await refreshSettingsStatus(runtime);
     }
 }
@@ -397,7 +401,7 @@ async function refreshSnapshot(runtime, refreshOptions = {}) {
             requestGeneration === runtime.state.snapshotRequestGeneration &&
             !refreshOptions.silent
         ) {
-            runtime.shell.setStatus(formatLogError(error), "error");
+            runtime.shell.notify(formatLogError(error), "error");
         }
         return null;
     }

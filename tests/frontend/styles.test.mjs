@@ -435,84 +435,71 @@ test("raw editor fills remaining viewport height with matching bottom window gap
     );
 });
 
-test("Obsidian-aligned titlebar and right panel CSS align pinned window controls cleanly across open and collapsed states", () => {
+test("Tile Shell Top Bar CSS aligns workspace strip, active switcher pill, and desktop OS controls cleanly", () => {
     const shellStyles = readShellStylesheet();
     assert.ok(
-        shellStyles.includes(".app-shell.window-custom-frame:not(.right-panel-collapsed) .titlebar-right-header"),
-        "custom desktop frame must size right panel header to align with pinned window controls"
+        shellStyles.includes(".tile-topbar") && shellStyles.includes(".tile-workspace-strip"),
+        "tile_shell.css must define .tile-topbar and .tile-workspace-strip"
     );
     assert.ok(
-        shellStyles.includes("calc(var(--right-panel-width) - var(--window-controls-width))"),
-        "right panel header + desktop window controls must equal right panel width"
+        shellStyles.includes(".tile-os-window-controls") &&
+            shellStyles.includes(".tile-os-ctrl-btn"),
+        "tile_shell.css must style integrated desktop OS window controls"
     );
     assert.ok(
-        shellStyles.includes(".app-shell.right-panel-collapsed .right-panel") &&
-            shellStyles.includes(".app-shell.right-panel-collapsed .titlebar-right-header"),
-        "collapsing right panel must hide both body and top header so window controls meet titlebar toggle"
+        shellStyles.includes(".tile-ws-pill[aria-selected=\"true\"]"),
+        "tile_shell.css must style active workspace pills"
     );
 });
 
-test("skeleton CSS styles zero-layout-width side panel resize handles, active drag guards, and compact hiding", () => {
+test("Tile Shell CSS styles BSP split gutters, per-window drawer resize handles, and active iframe drag shields", () => {
     const shellStyles = readShellStylesheet();
 
-    const handleBody = extractRuleBody(
+    const gutterBody = extractRuleBody(
         shellStyles,
-        /(?:^|\n)\.panel-resize-handle\s*\{([^}]*)\}/,
-        ".panel-resize-handle"
+        /(?:^|\n)\.tile-split-gutter\s*\{([^}]*)\}/,
+        ".tile-split-gutter"
     );
     assert.ok(
-        handleBody.includes("cursor: col-resize;"),
-        ".panel-resize-handle must advertise horizontal column resize cursor"
-    );
-    assert.ok(
-        handleBody.includes("touch-action: none;"),
-        ".panel-resize-handle must disable touch scrolling during pointer drags"
-    );
-    assert.ok(
-        handleBody.includes("margin-left: -4px;") &&
-            handleBody.includes("margin-right: -4px;") &&
-            handleBody.includes("width: 8px;"),
-        ".panel-resize-handle must consume 0px net flex width so panel borders stay aligned with titlebar headers"
+        gutterBody.includes("touch-action: none;"),
+        ".tile-split-gutter must disable touch scrolling during pointer drags"
     );
 
-    assert.ok(
-        shellStyles.includes(".app-shell.left-panel-collapsed .panel-resize-handle-left") &&
-            shellStyles.includes(".app-shell.right-panel-collapsed .panel-resize-handle-right"),
-        "collapsing either side panel must also hide its corresponding resize handle"
+    const drawerHandleBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.tile-drawer-resize-handle\s*\{([^}]*)\}/,
+        ".tile-drawer-resize-handle"
     );
     assert.ok(
-        shellStyles.includes("body.is-resizing-panel") &&
+        drawerHandleBody.includes("cursor: col-resize;") &&
+            drawerHandleBody.includes("touch-action: none;"),
+        ".tile-drawer-resize-handle must advertise column resize cursor and touch-action: none"
+    );
+    assert.ok(
+        shellStyles.includes("body.tile-is-dragging iframe") &&
             shellStyles.includes("pointer-events: none;"),
-        "active panel drag must lock cursor/selection and guard embedded frames against stealing pointer events"
-    );
-
-    const compactMediaBody = extractRuleBody(
-        shellStyles,
-        MAX_WIDTH_900_MEDIA_PATTERN,
-        "@media (max-width: 900px) in styles.css"
-    );
-    assert.ok(
-        compactMediaBody.includes(".panel-resize-handle"),
-        "compact mobile overlay drawer layout must hide desktop split-pane resize handles"
+        "active tiling drag must guard embedded frames against stealing pointer events"
     );
 });
 
-test("ribbon highlights active plugin app buttons with accent state and left indicator bar", () => {
+test("Tile Ribbon highlights active plugin window launchers with accent state and left/bottom indicator bar", () => {
     const shellStyles = readShellStylesheet();
     const activeRibbonBody = extractRuleBody(
         shellStyles,
-        /(?:^|\n)\.ribbon-actions\s+\.icon-btn\[aria-pressed="true"\],\s*\n\.ribbon-bottom-actions\s+\.icon-btn\[aria-pressed="true"\]\s*\{([^}]*)\}/,
-        '.ribbon-actions and .ribbon-bottom-actions active .icon-btn[aria-pressed="true"]'
+        /(?:^|\n)\.tile-ribbon-btn\[aria-pressed="true"\]\s*\{([^}]*)\}/,
+        '.tile-ribbon-btn[aria-pressed="true"]'
     );
     assert.ok(
         activeRibbonBody.includes("color: var(--accent);") &&
             activeRibbonBody.includes("background: var(--accent-soft);"),
-        "active ribbon app button must use accent highlight styling"
+        "active ribbon window launcher must use accent highlight styling"
     );
     assert.ok(
-        shellStyles.includes('.ribbon-actions .icon-btn[aria-pressed="true"]::before') &&
-            shellStyles.includes('.ribbon-bottom-actions .icon-btn[aria-pressed="true"]::before'),
-        "active top and bottom ribbon app buttons must render a left accent indicator bar"
+        shellStyles.includes('.tile-ribbon-btn[aria-pressed="true"]::before') &&
+            shellStyles.includes(
+                '.tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-btn[aria-pressed="true"]::before'
+            ),
+        "active ribbon launchers must render an accent indicator on both desktop left and mobile bottom placements"
     );
 });
 
@@ -538,7 +525,7 @@ test("Obsidian-style vault switcher popover, enlarged hero logo, and unified Plu
         ".vault-switcher-popover",
         ".vault-modal-overlay",
         ".vault-modal-overlay.vault-modal-required",
-        ".app-shell.window-custom-frame ~ .vault-modal-overlay.vault-modal-required",
+        'html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required',
         ".vault-modal-dialog",
         ".vault-manager-sidebar",
         ".vault-manager-logo",
@@ -1031,33 +1018,35 @@ test("App Shell and Core plugin stylesheets enforce clean CSS ownership boundari
     );
 });
 
-test("App Shell and app-base stylesheets define vertical viewport split, focus, and tab-drag selectors", () => {
+test("Tile Shell and app-base stylesheets define fractal stage, window shell, drop-preview, and internal tabbar selectors", () => {
     const shellStyles = readShellStylesheet();
     const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
 
     for (const requiredShellSelector of [
-        "--viewport-split-ratio",
-        ".app-shell.viewport-split",
-        ".titlebar-pane-left",
-        ".titlebar-pane-right",
-        ".viewport-pane-left",
-        ".viewport-pane-right",
-        ".viewport-split-resize-handle",
-        ".viewport-pane-focused",
-        ".titlebar-pane-focused",
-        ".tab-drag-ghost",
-        ".workspace-tab-drop-before",
-        ".workspace-tab-drop-after",
-        ".viewport-split-drop-overlay",
-        "body.is-dragging-tab",
+        ".tile-app-shell",
+        ".tile-stage",
+        ".tile-window",
+        ".tile-window-header",
+        ".tile-window-hover-sensor",
+        ".tile-drawer-left",
+        ".tile-drawer-right",
+        ".tile-drawer-bottom",
+        ".tile-split-gutter",
+        ".tile-drop-preview",
+        ".tile-drag-ghost",
+        ".tile-toast-host",
+        "body.tile-is-dragging",
     ]) {
         assert.ok(
             shellStyles.includes(requiredShellSelector),
-            `frontend/styles.css must define ${requiredShellSelector}`
+            `shell stylesheets must define ${requiredShellSelector}`
         );
     }
 
     for (const requiredAppBaseSelector of [
+        ".app-base-tabbar",
+        ".app-base-tab",
+        ".app-base-tab-add",
         ".view-header-end",
         ".view-header-pane-actions",
         ".workspace-scroll-fill .raw-pane",
@@ -1258,11 +1247,8 @@ test("shell styles split into ordered frontend/styles/*.css files, fix dialog ho
     );
 
     for (const requiredHoverSelector of [
-        ".window-control-btn:hover:not(:disabled)",
-        ".window-control-close:hover:not(:disabled)",
-        ".workspace-tab-close:hover:not(:disabled)",
-        ".tab-add-button:hover:not(:disabled)",
-        ".tab-list-item:hover:not(:disabled)",
+        ".tile-os-ctrl-btn:hover:not(:disabled)",
+        ".tile-os-ctrl-close:hover:not(:disabled)",
         ".btn-icon:hover:not(:disabled)",
         ".settings-nav-item:hover:not(:disabled)",
         ".plugin-options-btn:hover:not(:disabled)",

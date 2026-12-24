@@ -180,7 +180,8 @@ test("Search panel paginates results incrementally and guards against stale vaul
     const runtime = {
         disposed: false,
         elements: { search: searchElements },
-        getFocusedPane: () => ({ activeDetail: null }),
+        getFocusedPane: () => ({ activeDetail: null, drawers: { search: searchElements } }),
+        getVisiblePanes: () => [{ activeDetail: null, drawers: { search: searchElements } }],
         state: {
             filterDirective: "all",
             searchHasMore: false,

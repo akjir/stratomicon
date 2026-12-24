@@ -2,53 +2,75 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure serialization, schema validation, and disk-catalog reconciliation for `app-base` workspace
- * session state (`version: 1`).
+ * Pure serialization, schema validation, and disk-catalog reconciliation for `app-base`
+ * multi-window workspace session state (`version: 2`).
  */
 
 import { collectAncestorFolders, normalizeVaultRelativePath } from "./workspace_helpers.js";
-import { MAX_OPEN_TABS, createTabWorkspace } from "./workspace_model.js";
+import { MAX_OPEN_TABS } from "./workspace_model.js";
 
-export const APP_BASE_STATE_VERSION = 1;
+export const APP_BASE_STATE_VERSION = 2;
 
-const DEFAULT_SPLIT_RATIO = 0.5;
 const MAX_COLLAPSED_FOLDERS = 512;
 const MAX_FILTER_LENGTH = 512;
-const MAX_SPLIT_RATIO = 0.8;
 const MAX_TAB_HISTORY = 32;
-const MIN_SPLIT_RATIO = 0.2;
+const MAX_WINDOWS = 32;
 
 /**
- * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
- * @typedef {import("./workspace_model.js").WorkspaceTab} WorkspaceTab
- * @typedef {import("./workspace_model.js").WorkspaceTabState} WorkspaceTabState
+ * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
+ * @typedef {import("./workspace_types.js").WorkspaceTab} WorkspaceTab
  */
 
 /**
- * Captures the live `app-base` workspace state into a JSON-serializable `version: 1` snapshot.
+ * @typedef {{
+ *   activeTabId: string,
+ *   rightPanelFilters: { backlinks: string, outgoing: string, outline: string },
+ *   tabs: Array<WorkspaceTab>,
+ * }} ReconciledWindowTabs
+ */
+
+/**
+ * @typedef {{
+ *   collapsedFolders: Array<string>,
+ *   explorer: { filterDirective: string, searchQuery: string },
+ *   nextTabNumber: number,
+ *   windows: Record<string, ReconciledWindowTabs>,
+ * }} ReconciledAppBaseState
+ */
+
+/**
+ * Captures the live multi-window `app-base` workspace state into a JSON-serializable `version: 2` snapshot.
  * Unsaved raw buffers and inline edit drafts are never captured.
  * @param {AppBaseRuntime} runtime Shared `app-base` runtime.
  * @returns {Record<string, unknown>}
  */
 export function captureAppBaseWorkspaceState(runtime) {
-    const { elements, shell, state } = runtime;
+    const { state } = runtime;
     syncLivePaneScrollTop(runtime);
 
-    const layout = typeof shell.getViewportLayout === "function" ? shell.getViewportLayout() : null;
-    const rawRatio = Number.isFinite(layout?.splitRatio) ? layout.splitRatio : state.splitRatio;
-    const splitRatio = clampSplitRatioValue(rawRatio);
-    const isSplit = Boolean(state.workspace.split);
-    const focusedPaneId = isSplit && state.workspace.focusedPaneId === "right" ? "right" : "left";
-
-    const leftPane = serializePaneState(state.workspace.panes.left, state.entityLookup);
-    const rightPane = isSplit
-        ? serializePaneState(state.workspace.panes.right, state.entityLookup)
-        : { activeTabIndex: 0, tabs: [] };
-
-    const searchValue =
-        typeof elements.search?.searchInput?.value === "string"
-            ? elements.search.searchInput.value
-            : (state.searchQuery ?? "");
+    /** @type {Record<string, unknown>} */
+    const windowsPayload = Object.create(null);
+    let capturedCount = 0;
+    for (const pane of runtime.getVisiblePanes()) {
+        if (capturedCount >= MAX_WINDOWS) {
+            break;
+        }
+        const paneModel = state.workspace.panes[pane.paneId];
+        if (!paneModel) {
+            continue;
+        }
+        const serializedTabs = serializePaneState(paneModel, state.entityLookup);
+        windowsPayload[pane.paneId] = {
+            activeTabIndex: serializedTabs.activeTabIndex,
+            rightPanelFilters: {
+                backlinks: truncateString(pane.backlinksFilter ?? "", MAX_FILTER_LENGTH),
+                outgoing: truncateString(pane.outgoingFilter ?? "", MAX_FILTER_LENGTH),
+                outline: truncateString(pane.outlineFilter ?? "", MAX_FILTER_LENGTH),
+            },
+            tabs: serializedTabs.tabs,
+        };
+        capturedCount += 1;
+    }
 
     return {
         collapsedFolders: [...state.collapsedFolders]
@@ -60,25 +82,14 @@ export function captureAppBaseWorkspaceState(runtime) {
                 typeof state.filterDirective === "string" && state.filterDirective.length > 0
                     ? state.filterDirective
                     : "all",
-            searchQuery: truncateString(searchValue, MAX_FILTER_LENGTH),
+            searchQuery: truncateString(state.searchQuery ?? "", MAX_FILTER_LENGTH),
         },
-        focusedPaneId,
-        panes: {
-            left: leftPane,
-            right: rightPane,
-        },
-        rightPanelFilters: {
-            backlinks: truncateString(state.backlinksFilter ?? "", MAX_FILTER_LENGTH),
-            outgoing: truncateString(state.outgoingFilter ?? "", MAX_FILTER_LENGTH),
-            outline: truncateString(state.outlineFilter ?? "", MAX_FILTER_LENGTH),
-        },
-        split: isSplit,
-        splitRatio,
+        windows: windowsPayload,
     };
 }
 
 /**
- * Validates and reconciles persisted `app-base` state against the current vault disk catalog.
+ * Validates and reconciles persisted `app-base` `version: 2` state against the current vault disk catalog.
  * Returns `null` when the payload is structurally invalid or zero open tabs survive reconciliation.
  * @param {unknown} rawData Persisted `app-base` state data object.
  * @param {{
@@ -87,85 +98,65 @@ export function captureAppBaseWorkspaceState(runtime) {
  *   vaultFiles: Array<VaultFileEntry>,
  *   vaultFolders: Array<string>,
  * }} catalog Current vault disk catalog.
- * @returns {{
- *   collapsedFolders: Array<string>,
- *   explorer: { filterDirective: string, searchQuery: string },
- *   rightPanelFilters: { backlinks: string, outgoing: string, outline: string },
- *   splitRatio: number,
- *   workspace: WorkspaceTabState,
- * } | null}
+ * @returns {ReconciledAppBaseState | null}
  */
 export function reconcileAppBaseWorkspaceState(rawData, catalog) {
-    if (!isPlainRecord(rawData) || !isPlainRecord(rawData.panes)) {
-        return null;
-    }
-    const rawPanes = /** @type {Record<string, unknown>} */ (rawData.panes);
-    if (!isPlainRecord(rawPanes.left) || !Array.isArray(rawPanes.left.tabs)) {
+    if (!isPlainRecord(rawData) || !isPlainRecord(rawData.windows)) {
         return null;
     }
 
+    const rawWindows = /** @type {Record<string, unknown>} */ (rawData.windows);
     const vaultFileMap = buildVaultFileLookup(catalog.vaultFiles);
     const existingFolders = buildExistingFolderSet(catalog);
-    const workspace = createTabWorkspace();
-    workspace.panes.left.tabs = [];
-    workspace.panes.left.activeTabId = "";
-    workspace.nextTabNumber = 1;
+    const tabAllocator = { nextTabNumber: 1 };
 
-    const leftReconciled = reconcilePaneTabs(
-        rawPanes.left,
-        workspace,
-        catalog.entityLookup,
-        vaultFileMap,
-        MAX_OPEN_TABS
-    );
-    const remainingCapacity = Math.max(0, MAX_OPEN_TABS - leftReconciled.tabs.length);
-    const rawRightPane = isPlainRecord(rawPanes.right) ? rawPanes.right : null;
-    const wantSplit = Boolean(rawData.split) && rawRightPane !== null && remainingCapacity > 0;
-    const rightReconciled = wantSplit
-        ? reconcilePaneTabs(
-              rawRightPane,
-              workspace,
-              catalog.entityLookup,
-              vaultFileMap,
-              remainingCapacity
-          )
-        : { activeTabId: "", tabs: [] };
+    /** @type {Record<string, ReconciledWindowTabs>} */
+    const reconciledWindows = Object.create(null);
+    let remainingTabBudget = MAX_OPEN_TABS;
+    let totalSurvivingTabs = 0;
+    let processedWindows = 0;
 
-    const leftCount = leftReconciled.tabs.length;
-    const rightCount = rightReconciled.tabs.length;
-    if (leftCount === 0 && rightCount === 0) {
-        return null;
+    for (const [windowId, rawWindow] of Object.entries(rawWindows)) {
+        if (processedWindows >= MAX_WINDOWS || remainingTabBudget <= 0) {
+            break;
+        }
+        if (
+            typeof windowId !== "string" ||
+            windowId.trim().length === 0 ||
+            !isPlainRecord(rawWindow) ||
+            !Array.isArray(rawWindow.tabs)
+        ) {
+            continue;
+        }
+        processedWindows += 1;
+        const paneResult = reconcilePaneTabs(
+            rawWindow,
+            tabAllocator,
+            catalog.entityLookup,
+            vaultFileMap,
+            remainingTabBudget
+        );
+        if (paneResult.tabs.length === 0) {
+            continue;
+        }
+        remainingTabBudget -= paneResult.tabs.length;
+        totalSurvivingTabs += paneResult.tabs.length;
+        reconciledWindows[windowId] = {
+            activeTabId: paneResult.activeTabId,
+            rightPanelFilters: reconcileRightPanelFilters(rawWindow.rightPanelFilters),
+            tabs: paneResult.tabs,
+        };
     }
 
-    if (leftCount === 0) {
-        workspace.panes.left.tabs = rightReconciled.tabs;
-        workspace.panes.left.activeTabId = rightReconciled.activeTabId;
-        workspace.panes.right.tabs = [];
-        workspace.panes.right.activeTabId = "";
-        workspace.split = false;
-        workspace.focusedPaneId = "left";
-    } else if (rightCount === 0) {
-        workspace.panes.left.tabs = leftReconciled.tabs;
-        workspace.panes.left.activeTabId = leftReconciled.activeTabId;
-        workspace.panes.right.tabs = [];
-        workspace.panes.right.activeTabId = "";
-        workspace.split = false;
-        workspace.focusedPaneId = "left";
-    } else {
-        workspace.panes.left.tabs = leftReconciled.tabs;
-        workspace.panes.left.activeTabId = leftReconciled.activeTabId;
-        workspace.panes.right.tabs = rightReconciled.tabs;
-        workspace.panes.right.activeTabId = rightReconciled.activeTabId;
-        workspace.split = true;
-        workspace.focusedPaneId = rawData.focusedPaneId === "right" ? "right" : "left";
+    if (totalSurvivingTabs === 0) {
+        return null;
     }
 
     return {
         collapsedFolders: reconcileCollapsedFolders(rawData.collapsedFolders, existingFolders),
         explorer: reconcileExplorerState(rawData.explorer, catalog.validDirectives ?? null),
-        rightPanelFilters: reconcileRightPanelFilters(rawData.rightPanelFilters),
-        splitRatio: clampSplitRatioValue(rawData.splitRatio),
-        workspace,
+        nextTabNumber: tabAllocator.nextTabNumber,
+        windows: reconciledWindows,
     };
 }
 
@@ -222,19 +213,6 @@ function buildVaultFileLookup(vaultFiles) {
         }
     }
     return lookup;
-}
-
-/**
- * Clamps a candidate split ratio strictly into `[0.2, 0.8]`, defaulting to `0.5`.
- * @param {unknown} rawRatio Candidate split ratio value.
- * @returns {number}
- */
-function clampSplitRatioValue(rawRatio) {
-    if (typeof rawRatio !== "number" || !Number.isFinite(rawRatio)) {
-        return DEFAULT_SPLIT_RATIO;
-    }
-    const clamped = Math.max(MIN_SPLIT_RATIO, Math.min(MAX_SPLIT_RATIO, rawRatio));
-    return Math.round(clamped * 10000) / 10000;
 }
 
 /**
@@ -422,15 +400,15 @@ function reconcileExplorerState(rawExplorer, validDirectives) {
 }
 
 /**
- * Reconciles one pane's ordered tabs list and active tab index, pruning missing targets.
- * @param {Record<string, any>} rawPane Persisted pane descriptor.
- * @param {WorkspaceTabState} workspace Target workspace allocator.
+ * Reconciles one window's ordered tabs list and active tab index, pruning missing targets.
+ * @param {Record<string, any>} rawPane Persisted window descriptor.
+ * @param {{ nextTabNumber: number }} allocator Monotonic tab ID allocator.
  * @param {Map<string, EntitySummary>} entityLookup Current indexed entities.
  * @param {Map<string, VaultFileEntry>} vaultFileMap Current vault file lookup.
  * @param {number} maxTabs Remaining tab budget.
  * @returns {{ activeTabId: string, tabs: Array<WorkspaceTab> }}
  */
-function reconcilePaneTabs(rawPane, workspace, entityLookup, vaultFileMap, maxTabs) {
+function reconcilePaneTabs(rawPane, allocator, entityLookup, vaultFileMap, maxTabs) {
     const rawTabs = Array.isArray(rawPane.tabs) ? rawPane.tabs : [];
     const requestedActiveIndex = Number.isInteger(rawPane.activeTabIndex)
         ? Number(rawPane.activeTabIndex)
@@ -444,12 +422,12 @@ function reconcilePaneTabs(rawPane, workspace, entityLookup, vaultFileMap, maxTa
         if (!isPlainRecord(rawTab)) {
             continue;
         }
-        const tabId = `tab-${workspace.nextTabNumber}`;
+        const tabId = `tab-${allocator.nextTabNumber}`;
         const reconciled = reconcileSingleTab(rawTab, tabId, entityLookup, vaultFileMap);
         if (reconciled === null) {
             continue;
         }
-        workspace.nextTabNumber += 1;
+        allocator.nextTabNumber += 1;
         if (index === requestedActiveIndex) {
             resolvedActiveIndex = tabs.length;
         } else if (resolvedActiveIndex === -1 && index > requestedActiveIndex) {
@@ -471,8 +449,8 @@ function reconcilePaneTabs(rawPane, workspace, entityLookup, vaultFileMap, maxTa
 }
 
 /**
- * Reconciles right-panel filter strings cleanly.
- * @param {unknown} rawFilters Persisted right-panel filters record.
+ * Reconciles per-window right-drawer filter strings cleanly.
+ * @param {unknown} rawFilters Persisted right-drawer filters record.
  * @returns {{ backlinks: string, outgoing: string, outline: string }}
  */
 function reconcileRightPanelFilters(rawFilters) {
@@ -567,8 +545,8 @@ function reconcileVaultFileTab(rawTab, tabId, entityLookup, vaultFileMap) {
 }
 
 /**
- * Serializes one pane's tab list and active index into bounded JSON data.
- * @param {{ activeTabId: string, tabs: Array<WorkspaceTab> }} pane Pane tab model.
+ * Serializes one window's tab list and active index into bounded JSON data.
+ * @param {{ activeTabId: string, tabs: Array<WorkspaceTab> }} pane Window tab model.
  * @param {Map<string, EntitySummary>} entityLookup Current indexed entities.
  * @returns {{ activeTabIndex: number, tabs: Array<Record<string, unknown>> }}
  */
@@ -582,7 +560,7 @@ function serializePaneState(pane, entityLookup) {
 }
 
 /**
- * Serializes one workspace tab into a minimal schema-v1 JSON object.
+ * Serializes one workspace tab into a minimal schema-v2 JSON object.
  * @param {WorkspaceTab} tab Workspace tab record.
  * @param {Map<string, EntitySummary>} entityLookup Current indexed entities.
  * @returns {Record<string, unknown>}
@@ -644,7 +622,7 @@ function sliceBoundedHistory(rawHistory, rawIndex) {
 }
 
 /**
- * Captures current live scrollTop values from mounted visible panes onto their active tab records.
+ * Captures current live scrollTop values from mounted windows onto their active tab records.
  * @param {AppBaseRuntime} runtime Shared `app-base` runtime.
  */
 function syncLivePaneScrollTop(runtime) {
@@ -654,6 +632,9 @@ function syncLivePaneScrollTop(runtime) {
             continue;
         }
         const paneModel = runtime.state.workspace.panes[pane.paneId];
+        if (!paneModel) {
+            continue;
+        }
         const activeTab = paneModel.tabs.find((tab) => tab.id === paneModel.activeTabId) ?? null;
         if (activeTab !== null) {
             activeTab.scrollTop = normalizeScrollTop(scrollElement.scrollTop);

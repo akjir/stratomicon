@@ -9,10 +9,12 @@
 
 import { TransportError } from "./transport_errors.js";
 
-const ALLOWED_ASSET_PROTOCOLS = new Set(["http:", "https:", "stratomicon-plugin:"]);
+const ALLOWED_ASSET_PROTOCOLS = new Set(["http:", "https:", "stratomicon-plugin:", "tauri:"]);
 const DEFAULT_ASSET_FETCH_TIMEOUT_MS = 10_000;
 export const MAX_PLUGIN_SANDBOX_ASSET_BYTES = 4_194_304;
 const UTF8_ENCODER = new TextEncoder();
+/** @type {string | null} */
+let cachedUiKitStylesText = null;
 
 /**
  * Fetches a verified plugin asset URL as UTF-8 text on the host side, enforcing URL allowlists,
@@ -99,6 +101,36 @@ export async function fetchPluginAssetText(rawAssetUrl, options = {}) {
         if (externalSignal && typeof externalSignal.removeEventListener === "function") {
             externalSignal.removeEventListener("abort", handleExternalAbort);
         }
+    }
+}
+
+/**
+ * Fetches and caches `stratomicon-ui/stratomicon-ui.css` on the host side so sandboxed external
+ * plugin `<iframe>` realms receive Stratomicon UI Kit styling without needing outbound network access.
+ * Returns `null` cleanly when running in headless unit tests without an HTTP/Tauri asset host.
+ * @param {{ baseHref?: string | null, fetchImpl?: typeof fetch | null, signal?: AbortSignal | null }} [options] Optional fetch overrides.
+ * @returns {Promise<string | null>}
+ */
+export async function fetchUiKitStylesText(options = {}) {
+    if (cachedUiKitStylesText !== null) {
+        return cachedUiKitStylesText;
+    }
+    const baseHref = options.baseHref ?? null;
+    if (!baseHref || typeof baseHref !== "string") {
+        return null;
+    }
+    try {
+        const text = await fetchPluginAssetText("stratomicon-ui/stratomicon-ui.css", {
+            baseHref,
+            fetchImpl: options.fetchImpl,
+            maxBytes: 524_288,
+            signal: options.signal,
+            timeoutMs: 4_000,
+        });
+        cachedUiKitStylesText = text;
+        return text;
+    } catch {
+        return null;
     }
 }
 

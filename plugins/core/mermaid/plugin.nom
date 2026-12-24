@@ -1,7 +1,7 @@
 NOM 1.0.0
 
 plugin 7mErM41dP1 2026-12-09T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id mermaid
     name "Mermaid diagrams"
     version 0.1.0

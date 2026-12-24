@@ -38,6 +38,7 @@ import {
 } from "./workspace_helpers.js";
 import {
     createTabWorkspace,
+    ensureWindowPane,
     parentFolderPath,
     remapCollapsedFoldersForRename,
     removeEntityFromWorkspace,
@@ -49,7 +50,6 @@ import {
     isPaneRuntimeEmpty,
     resetPaneRuntimeState,
     rewritePanePathsForFolderRename,
-    syncPaneHeaderSplitButtons,
 } from "./workspace_pane_state.js";
 
 /**
@@ -71,21 +71,15 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
             handleIndexRebuiltEvent(runtime, controllers, payload)
         ),
         shell.on("plugins:changed", () => handlePluginsChangedEvent(runtime, controllers)),
-        shell.on("shell:open-entity", (payload) => {
-            if (typeof payload?.entityId === "string" && payload.entityId.length > 0) {
-                void controllers.navigation.openEntityById(
-                    payload.entityId,
-                    typeof payload.blockId === "string" ? payload.blockId : null
-                );
-            }
-        }),
-        shell.on("theme:changed", (payload) => handleThemeChangedEvent(runtime, controllers, payload)),
-        shell.on("viewport:split-ratio-changed", (payload) => {
-            if (payload?.viewportId === "nom-workspace" && Number.isFinite(payload?.ratio)) {
-                runtime.state.splitRatio = payload.ratio;
+        shell.on("window:focused", (payload) => {
+            const focusedWindowId = payload?.windowId;
+            if (typeof focusedWindowId === "string" && runtime.windows.has(focusedWindowId)) {
+                runtime.state.workspace.focusedPaneId = focusedWindowId;
+                runtime.autocomplete.close();
                 runtime.markSessionStateDirty();
             }
         }),
+        shell.on("theme:changed", (payload) => handleThemeChangedEvent(runtime, controllers, payload)),
         shell.on("config:changed", (payload) => {
             const editorSection = payload?.modules?.editor;
             if (editorSection && typeof editorSection === "object") {
@@ -164,25 +158,24 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
  * @param {AppBaseControllers} controllers Cross-controller registry.
  */
 export function resetWorkspaceForVaultClose(runtime, controllers) {
-    const { autocomplete, shell, state } = runtime;
+    const { autocomplete, state } = runtime;
     controllers.conflict?.closeActiveDialog();
     controllers.save.clearAutoSaveTimer("all");
     controllers.save.clearRawValidationTimer("all");
     controllers.inline.clearPendingInlineBlur("all");
     clearReactiveRefreshTimer(runtime);
-    runtime.fileDragController?.cancel();
+    for (const pane of runtime.getVisiblePanes()) {
+        pane.fileDragController?.cancel();
+        resetPaneRuntimeState(pane);
+    }
     autocomplete.close();
     controllers.explorer.closeQuickSwitcher();
-    resetPaneRuntimeState(runtime.panes.right);
-    resetPaneRuntimeState(runtime.panes.left);
-    if (shell.isViewportSplit?.()) {
-        shell.setViewportSplit(false);
-    }
     state.vaultGeneration += 1;
     runtime.documentStore?.resetForVaultGeneration(state.vaultGeneration);
     state.catalogResyncQueued = false;
     state.lastIndexHealthStatus = null;
     state.lastObservedEventSeq = 0;
+    state.pendingDefaultOpen = false;
     state.renamingFilePath = null;
     state.renamingFolderPath = null;
     state.isCommittingRename = false;
@@ -197,30 +190,24 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     state.entityPathLookup?.clear();
     state.entityRevisions.clear();
     state.workspace = createTabWorkspace();
-    syncPaneHeaderSplitButtons(runtime);
+    for (const windowId of runtime.windows.keys()) {
+        ensureWindowPane(state.workspace, windowId);
+    }
     controllers.explorer.rebuildLookupAndSelectors();
     controllers.save.refreshStatsBar();
     controllers.save.applyEditorConfig(null);
-    controllers.renderer.renderActiveWorkspace("left", { syncRawText: true });
+    for (const pane of runtime.getVisiblePanes()) {
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
+    }
 }
 
 /**
- * Applies tab-removal split collapse or pane reload without touching unrelated populated panes.
+ * Reloads any mounted windows whose tabs were affected by a deletion without disturbing unrelated windows.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {{ collapsedSplit: boolean, promotedRightToLeft: boolean, touchedPanes: Array<ViewportPaneId> }} removed Workspace removal outcome.
+ * @param {{ touchedPanes: Array<string> }} removed Workspace removal outcome.
  */
 function applyRemovedTabsToPanes(runtime, controllers, removed) {
-    if (removed.collapsedSplit) {
-        controllers.navigation.collapseSplitInShell(removed.promotedRightToLeft);
-        if (
-            !removed.promotedRightToLeft &&
-            (removed.touchedPanes.includes("left") || isPaneRuntimeEmpty(runtime.panes.left))
-        ) {
-            void controllers.navigation.loadActiveTabFromBackend("left", false);
-        }
-        return;
-    }
     let reloadedAny = false;
     for (const pane of runtime.getVisiblePanes()) {
         if (removed.touchedPanes.includes(pane.paneId) || isPaneRuntimeEmpty(pane)) {

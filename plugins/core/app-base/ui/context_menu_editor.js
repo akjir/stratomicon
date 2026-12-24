@@ -33,7 +33,7 @@ const NON_TEXT_INPUT_TYPES = new Set([
 /**
  * Builds context menu items for one building block card in Edit mode.
  * @param {string} blockId Target block ID.
- * @param {{ actions: AppBaseContextMenuActions, pane: AppBasePaneRuntime, paneId: ViewportPaneId, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildBlockMenuItems(blockId, context) {
@@ -108,7 +108,7 @@ export function buildBlockMenuItems(blockId, context) {
  * Builds inline formatting and selection context menu items for text inputs and textareas.
  * Read-only fields omit formatting controls and expose only copy and select-all actions.
  * @param {HTMLInputElement | HTMLTextAreaElement} inputElement Target text field.
- * @param {{ actions: AppBaseContextMenuActions, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: ViewportPaneId, selectedText?: string, state?: AppBaseState }} context Action callbacks and selection text.
+ * @param {{ actions: AppBaseContextMenuActions, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state?: AppBaseState }} context Action callbacks and selection text.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildInputMenuItems(inputElement, context) {
@@ -196,7 +196,7 @@ export function buildInputMenuItems(inputElement, context) {
  * Builds read-only copy and navigation context menu items for a building block in Display mode.
  * @param {string} blockId Target block ID.
  * @param {HTMLElement | null} linkElement Clicked `.nom-link` ancestor, if any.
- * @param {{ actions: AppBaseContextMenuActions, pane: AppBasePaneRuntime, paneId: ViewportPaneId, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
@@ -268,7 +268,7 @@ export function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
 
 /**
  * Builds general workspace context menu items for clicks outside specific items.
- * @param {{ actions: AppBaseContextMenuActions, pane: AppBasePaneRuntime, paneId: ViewportPaneId, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildWorkspaceMenuItems(context) {
@@ -287,8 +287,8 @@ export function buildWorkspaceMenuItems(context) {
         );
     }
     items.push(
-        { label: "New empty file", onSelect: () => actions.createEmptyFile("") },
-        { label: "New folder", onSelect: () => actions.openFolderDrawer("") },
+        { label: "New empty file", onSelect: () => actions.createEmptyFile("", paneId) },
+        { label: "New folder", onSelect: () => actions.openFolderDrawer("", paneId) },
         { label: "New tab", onSelect: () => actions.newTab(paneId), shortcut: "Ctrl+T" },
         { label: "Go to file", onSelect: () => actions.openQuickSwitcher(), shortcut: "Ctrl+O" }
     );
@@ -359,7 +359,7 @@ export function isTextInputElement(node) {
  * @param {HTMLInputElement | HTMLTextAreaElement} inputElement Raw `.nom` textarea element.
  * @param {ContextMenuItem} selectAllItem Reusable select-all menu item.
  * @param {string} selectedText Currently selected text inside the editor.
- * @param {{ actions: AppBaseContextMenuActions, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: ViewportPaneId }} context Workspace context.
+ * @param {{ actions: AppBaseContextMenuActions, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: string }} context Workspace context.
  * @returns {Array<ContextMenuItem>}
  */
 function buildRawEditorMenuItems(inputElement, selectAllItem, selectedText, context) {

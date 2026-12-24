@@ -738,17 +738,17 @@ test("App Shell mounts DeclarativeOnly plugin views without importing JS and cle
     assert.equal(importCalls, 0);
 
     const ribbonButton = documentObject.querySelector(
-        '[data-ribbon-action-id="declarative-view:acme-tasks:tasks-table"]'
+        '[data-type-id="declarative-view:acme-tasks:tasks-table"]'
     );
-    assert.ok(ribbonButton, "expected host-managed ribbon action for declarative view");
+    assert.ok(ribbonButton, "expected host-managed ribbon window launcher for declarative view");
 
     ribbonButton.dispatchEvent({ type: "click" });
     await flushMicrotasks();
 
-    assert.match(host.elements.viewportPaneLeftHost.textContent, /Task table/);
-    assert.match(host.elements.viewportPaneLeftHost.textContent, /Shell task/);
+    assert.match(host.elements.stage.textContent, /Task table/);
+    assert.match(host.elements.stage.textContent, /Shell task/);
 
-    // Disabling the plugin removes its ribbon action and unmounts the declarative viewport cleanly.
+    // Disabling the plugin removes its ribbon launcher and unmounts the declarative window cleanly.
     pluginEnabled = false;
     for (const subscriber of eventSubscribers) {
         subscriber({
@@ -762,7 +762,7 @@ test("App Shell mounts DeclarativeOnly plugin views without importing JS and cle
     await flushMicrotasks();
     assert.equal(
         documentObject.querySelector(
-            '[data-ribbon-action-id="declarative-view:acme-tasks:tasks-table"]'
+            '[data-type-id="declarative-view:acme-tasks:tasks-table"]'
         ),
         null
     );

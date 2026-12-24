@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 
 const ATTRIBUTE_TOKEN_PATTERN = /([a-z0-9-]+)(?:="([^"]*)")?/gi;
 const BODY_PATTERN = /<body>([\s\S]*?)<\/body>/i;
+const CAMEL_UPPER_PATTERN = /[A-Z]/g;
+const COMPOUND_TOKEN_PATTERN = /\[[^\]]+\]|#[a-z0-9_-]+|\.[a-z0-9_-]+|[a-z0-9_-]+/gi;
 const DATA_DASH_PATTERN = /-([a-z])/g;
 const DEFAULT_ELEMENT_RECT = Object.freeze({
     bottom: 0,
@@ -273,7 +275,7 @@ export class MockElement extends MockNode {
         this.checked = false;
         this.clientHeight = 200;
         this.clientWidth = 200;
-        this.dataset = {};
+        this.dataset = createMockDataset(this);
         this.disabled = false;
         this.hidden = false;
         this.listeners = new Map();
@@ -572,11 +574,6 @@ export class MockElement extends MockNode {
             this.type = stringValue;
         } else if (name === "title") {
             this.title = stringValue;
-        } else if (name.startsWith("data-")) {
-            const camelCaseKey = name
-                .slice(5)
-                .replace(DATA_DASH_PATTERN, (_, character) => character.toUpperCase());
-            this.dataset[camelCaseKey] = stringValue;
         }
     }
 
@@ -740,7 +737,12 @@ export function createMockGlobalObject(overrides = {}) {
 export function createMockStyleDeclaration() {
     const customProperties = new Map();
     return {
+        display: "",
         height: "",
+        left: "",
+        top: "",
+        transform: "",
+        width: "",
         getPropertyValue(name) {
             return customProperties.get(name) ?? "";
         },
@@ -764,37 +766,212 @@ export async function flushMicrotasks() {
 }
 
 /**
- * Evaluates a simple CSS selector (#id, .class, tag, [attr], tag[attr="val"]) against an element.
+ * Evaluates a CSS selector (including compound, comma, child, and descendant combinators) against an element.
  * @param {MockElement} element Candidate element.
- * @param {string} selector Simple CSS selector.
+ * @param {string} selector CSS selector string.
  * @returns {boolean}
  */
 export function matchesSimpleSelector(element, selector) {
-    if (selector.startsWith("#")) {
-        return element.id === selector.slice(1);
+    const trimmed = String(selector ?? "").trim();
+    if (!trimmed) {
+        return false;
     }
-    if (selector.startsWith(".")) {
-        return element.classList.contains(selector.slice(1));
-    }
-    const bracketIndex = selector.indexOf("[");
-    if (bracketIndex !== -1 && selector.endsWith("]")) {
-        const tagPart = selector.slice(0, bracketIndex);
-        if (tagPart.length > 0 && element.tagName !== tagPart.toUpperCase()) {
-            return false;
+    const groups = splitSelectorList(trimmed);
+    for (const group of groups) {
+        if (matchesComplexSelector(element, group)) {
+            return true;
         }
-        const inner = selector.slice(bracketIndex + 1, -1);
+    }
+    return false;
+}
+
+function camelToDataAttribute(camelKey) {
+    return `data-${camelKey.replace(CAMEL_UPPER_PATTERN, (char) => `-${char.toLowerCase()}`)}`;
+}
+
+function createMockDataset(element) {
+    return new Proxy(Object.create(null), {
+        deleteProperty(_target, prop) {
+            if (typeof prop === "string") {
+                element.attributes.delete(camelToDataAttribute(prop));
+            }
+            return true;
+        },
+        get(_target, prop) {
+            if (typeof prop !== "string") {
+                return undefined;
+            }
+            const attrName = camelToDataAttribute(prop);
+            return element.attributes.has(attrName) ? element.attributes.get(attrName) : undefined;
+        },
+        getOwnPropertyDescriptor(_target, prop) {
+            if (typeof prop !== "string") {
+                return undefined;
+            }
+            const attrName = camelToDataAttribute(prop);
+            if (!element.attributes.has(attrName)) {
+                return undefined;
+            }
+            return {
+                configurable: true,
+                enumerable: true,
+                value: element.attributes.get(attrName),
+                writable: true,
+            };
+        },
+        has(_target, prop) {
+            return typeof prop === "string" && element.attributes.has(camelToDataAttribute(prop));
+        },
+        ownKeys() {
+            const keys = [];
+            for (const attrName of element.attributes.keys()) {
+                if (attrName.startsWith("data-")) {
+                    keys.push(
+                        attrName
+                            .slice(5)
+                            .replace(DATA_DASH_PATTERN, (_, ch) => ch.toUpperCase())
+                    );
+                }
+            }
+            return keys;
+        },
+        set(_target, prop, value) {
+            if (typeof prop === "string") {
+                element.attributes.set(camelToDataAttribute(prop), String(value));
+            }
+            return true;
+        },
+    });
+}
+
+function matchesSelectorToken(element, token) {
+    if (token.startsWith("#")) {
+        return element.id === token.slice(1);
+    }
+    if (token.startsWith(".")) {
+        return element.classList.contains(token.slice(1));
+    }
+    if (token.startsWith("[") && token.endsWith("]")) {
+        const inner = token.slice(1, -1).trim();
         const equalsIndex = inner.indexOf("=");
         if (equalsIndex === -1) {
             return element.attributes.has(inner);
         }
-        const attributeName = inner.slice(0, equalsIndex);
-        const expectedValue = inner.slice(equalsIndex + 1).replace(QUOTE_TRIM_PATTERN, "");
+        const attributeName = inner.slice(0, equalsIndex).trim();
+        const expectedValue = inner.slice(equalsIndex + 1).trim().replace(QUOTE_TRIM_PATTERN, "");
         if (attributeName === "type") {
             return (element.getAttribute("type") ?? element.type) === expectedValue;
         }
         return element.getAttribute(attributeName) === expectedValue;
     }
-    return element.tagName === selector.toUpperCase();
+    return element.tagName === token.toUpperCase();
+}
+
+function matchesCompoundSelector(element, compound) {
+    if (!element || element.nodeType !== 1) {
+        return false;
+    }
+    const tokens = compound.match(COMPOUND_TOKEN_PATTERN);
+    if (!tokens || tokens.length === 0) {
+        return false;
+    }
+    if (tokens.join("") !== compound) {
+        return false;
+    }
+    for (const token of tokens) {
+        if (!matchesSelectorToken(element, token)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function splitSelectorList(selector) {
+    const groups = [];
+    let current = "";
+    let bracketDepth = 0;
+    for (let i = 0; i < selector.length; i += 1) {
+        const ch = selector[i];
+        if (ch === "[") {
+            bracketDepth += 1;
+        } else if (ch === "]" && bracketDepth > 0) {
+            bracketDepth -= 1;
+        } else if (ch === "," && bracketDepth === 0) {
+            if (current.trim()) {
+                groups.push(current.trim());
+            }
+            current = "";
+            continue;
+        }
+        current += ch;
+    }
+    if (current.trim()) {
+        groups.push(current.trim());
+    }
+    return groups;
+}
+
+function tokenizeComplexSelector(selector) {
+    const parts = [];
+    let current = "";
+    let bracketDepth = 0;
+    for (let i = 0; i < selector.length; i += 1) {
+        const ch = selector[i];
+        if (ch === "[") {
+            bracketDepth += 1;
+            current += ch;
+        } else if (ch === "]") {
+            if (bracketDepth > 0) {
+                bracketDepth -= 1;
+            }
+            current += ch;
+        } else if (bracketDepth === 0 && ch === ">") {
+            if (current.trim()) {
+                parts.push(current.trim());
+                current = "";
+            }
+            parts.push(">");
+        } else if (bracketDepth === 0 && (ch === " " || ch === "\t" || ch === "\n")) {
+            if (current.trim()) {
+                parts.push(current.trim());
+                current = "";
+            }
+        } else {
+            current += ch;
+        }
+    }
+    if (current.trim()) {
+        parts.push(current.trim());
+    }
+    return parts;
+}
+
+function matchesComplexSelector(element, selector) {
+    const tokens = tokenizeComplexSelector(selector);
+    if (tokens.length === 0) {
+        return false;
+    }
+    const matchFrom = (node, index) => {
+        if (!matchesCompoundSelector(node, tokens[index])) {
+            return false;
+        }
+        if (index === 0) {
+            return true;
+        }
+        if (tokens[index - 1] === ">") {
+            const parent = node.parentNode;
+            return parent !== null && parent.nodeType === 1 && matchFrom(parent, index - 2);
+        }
+        let cursor = node.parentNode;
+        while (cursor !== null && cursor !== undefined) {
+            if (cursor.nodeType === 1 && matchFrom(cursor, index - 1)) {
+                return true;
+            }
+            cursor = cursor.parentNode ?? null;
+        }
+        return false;
+    };
+    return matchFrom(element, tokens.length - 1);
 }
 
 /**

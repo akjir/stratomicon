@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-labelledby="title desc">
+  <title id="title">Logical BSP Tree to Flat Zero-Reparent DOM Projection</title>
+  <desc id="desc">Visual explanation of how Stratomicon's Fractal Tile Shell separates the logical Binary Space Partitioning tree in JavaScript memory from the flat DOM window layer so dragging, splitting, maximizing, or switching workspaces never reparents DOM nodes and never reloads sandboxed external plugin iframes.</desc>
+  <defs>
+    <style>
+      .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
+      .col-box { fill: #161b22; stroke: #2a3442; stroke-width: 1.2; }
+      .node-split { fill: #1c2432; stroke: #5e9ff8; stroke-width: 1.5; }
+      .node-leaf { fill: rgba(70, 190, 138, 0.13); stroke: #46be8a; stroke-width: 1.4; }
+      .node-iframe { fill: rgba(181, 137, 255, 0.15); stroke: #b589ff; stroke-width: 1.5; }
+      .node-hidden { fill: #181d25; stroke: #556173; stroke-width: 1.3; stroke-dasharray: 5 3; }
+      .solver-box { fill: rgba(94, 159, 248, 0.11); stroke: #5e9ff8; stroke-width: 1.5; }
+      .edge-line { stroke: #64748b; stroke-width: 1.6; fill: none; }
+      .pipe-blue { stroke: #5e9ff8; stroke-width: 2.2; fill: none; }
+      .callout-box { fill: rgba(70, 190, 138, 0.10); stroke: #46be8a; stroke-width: 1.3; }
+      .title-lg { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 18px; font-weight: 700; fill: #e8edf4; }
+      .title-sm { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e8edf4; }
+      .label-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12px; font-weight: 600; fill: #e8edf4; }
+      .label-muted { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11px; fill: #93a1b5; }
+      .mono { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #cfe2ff; }
+      .mono-green { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #9be7c4; }
+      .mono-purple { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #decbff; }
+      .mono-muted { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #93a1b5; }
+    </style>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#5e9ff8" />
+    </marker>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="604" rx="12" class="bg-canvas" />
+  <text x="28" y="38" class="title-lg">Why Windows and Sandboxed Iframes Never Reload: BSP Tree to Flat DOM Projection</text>
+  <text x="28" y="57" class="label-muted">Moving an &lt;iframe&gt; between DOM parents forces browsers to destroy and reload it. Stratomicon solves this by keeping DOM completely flat.</text>
+
+  <!-- ================= STEP 1: LOGICAL BSP TREE (JS MEMORY) ================= -->
+  <rect x="28" y="78" width="356" height="404" rx="8" class="col-box" />
+  <text x="44" y="104" class="title-sm">1. Logical BSP Tree (Pure JS State)</text>
+  <text x="44" y="122" class="mono-muted">workspace_store.js + bsp_tree.js</text>
+
+  <!-- Tree Edges -->
+  <path d="M 206 184 L 116 232" class="edge-line" />
+  <path d="M 206 184 L 284 232" class="edge-line" />
+  <path d="M 284 282 L 216 334" class="edge-line" />
+  <path d="M 284 282 L 328 334" class="edge-line" />
+
+  <!-- Root Split Node -->
+  <rect x="116" y="138" width="180" height="46" rx="6" class="node-split" />
+  <text x="206" y="158" text-anchor="middle" class="label-md">Split: row (ratio 0.56)</text>
+  <text x="206" y="174" text-anchor="middle" class="mono">WS 1 rootNodeId</text>
+
+  <!-- Left Leaf W1 -->
+  <rect x="44" y="232" width="144" height="50" rx="6" class="node-leaf" />
+  <text x="116" y="253" text-anchor="middle" class="label-md">Leaf: win-1</text>
+  <text x="116" y="270" text-anchor="middle" class="mono-green">app-base Workspace</text>
+
+  <!-- Right Nested Split -->
+  <rect x="204" y="232" width="164" height="50" rx="6" class="node-split" />
+  <text x="286" y="253" text-anchor="middle" class="label-md">Split: column (0.58)</text>
+  <text x="286" y="270" text-anchor="middle" class="mono">Nested fractal split</text>
+
+  <!-- Child Leaf W2 -->
+  <rect x="148" y="334" width="116" height="50" rx="6" class="node-leaf" />
+  <text x="206" y="355" text-anchor="middle" class="label-md">Leaf: win-2</text>
+  <text x="206" y="372" text-anchor="middle" class="mono-green">Task board</text>
+
+  <!-- Child Leaf W3 (iframe) -->
+  <rect x="272" y="334" width="102" height="50" rx="6" class="node-iframe" />
+  <text x="323" y="355" text-anchor="middle" class="label-md">Leaf: win-3</text>
+  <text x="323" y="372" text-anchor="middle" class="mono-purple">&lt;iframe&gt;</text>
+
+  <!-- Workspace 2 Background Node -->
+  <rect x="44" y="406" width="324" height="60" rx="6" class="node-hidden" />
+  <text x="58" y="427" class="label-md">Workspace 2 (Background): Leaf win-4</text>
+  <text x="58" y="445" class="mono-muted">Saved in flat nodes[] array -> workspace_state.json</text>
+  <text x="58" y="459" class="mono-muted">Constant JSON depth (flat array; max split depth 8)</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="384" y1="274" x2="424" y2="274" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- ================= STEP 2: PURE LAYOUT SOLVER ================= -->
+  <rect x="428" y="138" width="240" height="278" rx="8" class="solver-box" />
+  <text x="444" y="166" class="title-sm">2. Pure Layout Solver</text>
+  <text x="444" y="184" class="mono">layout_solver.js</text>
+  <line x1="444" y1="196" x2="652" y2="196" stroke="#2c4461" />
+
+  <text x="444" y="218" class="label-md">Inputs:</text>
+  <text x="444" y="236" class="label-muted">• Stage box (W × H px)</text>
+  <text x="444" y="253" class="label-muted">• Active workspace BSP tree</text>
+  <text x="444" y="270" class="label-muted">• Tiled vs Maximized mode</text>
+  <text x="444" y="287" class="label-muted">• Tile gap (6px / 8px)</text>
+
+  <text x="444" y="316" class="label-md">Deterministic Outputs:</text>
+  <text x="444" y="335" class="mono">win-1 -> (6, 6, 610, 590)</text>
+  <text x="444" y="352" class="mono">win-2 -> (622, 6, 480, 338)</text>
+  <text x="444" y="369" class="mono-purple">win-3 -> (622, 350, 480, 246)</text>
+  <text x="444" y="386" class="mono-muted">win-4 -> hidden + inert</text>
+  <text x="444" y="403" class="mono">+ split gutter rects[]</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="668" y1="274" x2="708" y2="274" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- ================= STEP 3: FLAT DOM CONTAINER ================= -->
+  <rect x="712" y="78" width="460" height="404" rx="8" class="col-box" />
+  <text x="728" y="104" class="title-sm">3. Flat DOM Container (.tile-stage-windows)</text>
+  <text x="728" y="122" class="mono-muted">ALL live windows stay direct flat siblings (NEVER reparented)</text>
+
+  <!-- Flat Sibling 1 -->
+  <rect x="728" y="140" width="428" height="72" rx="6" class="node-leaf" />
+  <text x="742" y="162" class="mono-green">&lt;section class="tile-window" data-window-id="win-1"&gt;</text>
+  <text x="742" y="182" class="label-muted">style: left: 6px; top: 6px; width: 610px; height: 590px;</text>
+  <text x="742" y="199" class="mono">Visible · Active Workspace 1</text>
+
+  <!-- Flat Sibling 2 -->
+  <rect x="728" y="222" width="428" height="72" rx="6" class="node-leaf" />
+  <text x="742" y="244" class="mono-green">&lt;section class="tile-window" data-window-id="win-2"&gt;</text>
+  <text x="742" y="264" class="label-muted">style: left: 622px; top: 6px; width: 480px; height: 338px;</text>
+  <text x="742" y="281" class="mono">Visible · Active Workspace 1</text>
+
+  <!-- Flat Sibling 3 (iframe) -->
+  <rect x="728" y="304" width="428" height="76" rx="6" class="node-iframe" />
+  <text x="742" y="326" class="mono-purple">&lt;section class="tile-window" data-window-id="win-3"&gt;</text>
+  <text x="742" y="346" class="label-muted">style: left: 622px; top: 350px; width: 480px; height: 246px;</text>
+  <text x="742" y="366" class="mono-purple">Contains &lt;iframe sandbox="allow-scripts"&gt;: ZERO reload on drag!</text>
+
+  <!-- Flat Sibling 4 (hidden WS 2) -->
+  <rect x="728" y="390" width="428" height="76" rx="6" class="node-hidden" />
+  <text x="742" y="412" class="mono-muted">&lt;section class="tile-window is-hidden-tile" inert&gt; (win-4)</text>
+  <text x="742" y="432" class="label-muted">visibility: hidden; pointer-events: none; aria-hidden="true"</text>
+  <text x="742" y="451" class="mono-muted">Instant switch to Workspace 2 -> simply removes .is-hidden-tile</text>
+
+  <!-- ================= BOTTOM SUMMARY CALLOUT ================= -->
+  <rect x="28" y="502" width="1144" height="94" rx="8" class="callout-box" />
+  <text x="46" y="528" class="title-sm">What Happens When You Drag, Split, Swap, Maximize, or Switch Workspaces?</text>
+  <text x="46" y="551" class="label-muted">1. workspace_store updates the pure JS BSP tree (swap leaves, split a leaf, flip direction, move to WS 2, or toggle Maximum Mode).</text>
+  <text x="46" y="570" class="label-muted">2. layout_solver recomputes exact integer rectangles (left, top, width, height) in &lt; 0.1 ms.</text>
+  <text x="46" y="589" class="label-muted">3. tiling_stage updates ONLY CSS coordinates and .is-hidden-tile/inert; DOM parent NEVER changes -&gt; editors keep scroll/caret and iframes NEVER reload.</text>
+</svg>

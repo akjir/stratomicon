@@ -12,7 +12,7 @@ import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandb
 
 function createLoggingHarnessTransport(plugins) {
     const configModules = {
-        app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
+        app: { window_frame: "custom", window_header_mode: "auto" },
         global: { theme: "dark" },
         logging: { enabled: false, include_plugins: true, level: "info" },
     };
@@ -225,7 +225,7 @@ function createLoggingHarnessTransport(plugins) {
     };
 }
 
-test("app-log hides bottom ribbon icon by default, mounts above vault switcher when enabled, filters core and plugin logs, and exits viewport when disabled", async () => {
+test("app-log hides bottom ribbon icon by default, mounts above vault switcher when enabled, filters core and plugin logs, and closes single window when disabled", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const clipboardWrites = [];
     const plugins = [
@@ -237,7 +237,18 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
             riskLevel: "medium",
             status: "active",
             ui: { entry: "ui/default.js", styles: null, tagName: null },
-            uiSlots: [{ default: true, id: "workspace", region: "viewport", tabs: false, title: "Workspace" }],
+            uiSlots: [
+                {
+                    default: true,
+                    icon: "workspace",
+                    id: "workspace",
+                    order: 10,
+                    placement: "top",
+                    region: "window",
+                    title: "Workspace",
+                    windowMode: "multi",
+                },
+            ],
         },
         {
             id: "app-log",
@@ -249,8 +260,17 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
             status: "active",
             ui: { entry: "ui/app-log.js", styles: "ui/app-log.css", tagName: null },
             uiSlots: [
-                { icon: "logs", id: "log-ribbon", order: 10, region: "ribbon_bottom", title: "Diagnostic logs" },
-                { default: false, id: "log-viewer", order: 90, region: "viewport", tabs: false, title: "Diagnostic logs" },
+                {
+                    default: false,
+                    icon: "logs",
+                    id: "log-viewer",
+                    order: 90,
+                    placement: "bottom",
+                    region: "window",
+                    title: "Diagnostic logs",
+                    windowMode: "single",
+                },
+                { id: "diagnostics", order: 10, region: "settings", title: "Diagnostics" },
             ],
         },
         {
@@ -283,50 +303,50 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
             "mock-plugin://default-workspace/ui/default.js",
             {
                 activate(context) {
-                    const disposeLeft = context.shell.registerPanelView("left", {
+                    const disposeWindow = context.shell.registerWindowType({
                         default: true,
-                        icon: "folder",
-                        id: "workspace-files",
-                        mount(container) {
-                            const div = container.ownerDocument.createElement("div");
-                            div.textContent = "Workspace files sidebar";
-                            container.replaceChildren(div);
-                        },
-                        order: 10,
-                        title: "Files",
-                    });
-                    const disposeRight = context.shell.registerPanelView("right", {
-                        default: true,
-                        icon: "outline",
-                        id: "workspace-outline",
-                        mount(container) {
-                            const div = container.ownerDocument.createElement("div");
-                            div.textContent = "Workspace outline sidebar";
-                            container.replaceChildren(div);
-                        },
-                        order: 10,
-                        title: "Outline",
-                    });
-                    const disposeViewport = context.shell.registerViewport({
-                        default: true,
-                        id: "default-workspace",
-                        mount({ container }) {
+                        icon: "workspace",
+                        id: "default-workspace:workspace",
+                        mount({ container, windowShell }) {
                             const div = container.ownerDocument.createElement("div");
                             div.textContent = "Primary workspace stage";
                             container.replaceChildren(div);
+                            const disposeLeft = windowShell.registerDrawerView("left", {
+                                default: true,
+                                icon: "folder",
+                                id: "workspace-files",
+                                mount(drawerContainer) {
+                                    const node = drawerContainer.ownerDocument.createElement("div");
+                                    node.textContent = "Workspace files sidebar";
+                                    drawerContainer.replaceChildren(node);
+                                },
+                                order: 10,
+                                title: "Files",
+                            });
+                            const disposeRight = windowShell.registerDrawerView("right", {
+                                default: true,
+                                icon: "outline",
+                                id: "workspace-outline",
+                                mount(drawerContainer) {
+                                    const node = drawerContainer.ownerDocument.createElement("div");
+                                    node.textContent = "Workspace outline sidebar";
+                                    drawerContainer.replaceChildren(node);
+                                },
+                                order: 10,
+                                title: "Outline",
+                            });
+                            windowShell.setDrawerOpen("left", true);
+                            return () => {
+                                disposeLeft();
+                                disposeRight();
+                            };
                         },
                         order: 10,
-                        splittable: false,
-                        tabs: false,
+                        placement: "top",
                         title: "Workspace",
+                        windowMode: "multi",
                     });
-                    return {
-                        dispose() {
-                            disposeLeft();
-                            disposeRight();
-                            disposeViewport();
-                        },
-                    };
+                    return { dispose: disposeWindow };
                 },
             },
         ],
@@ -356,19 +376,19 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
         await app.ready;
         await flushMicrotasks();
 
-        // Logging defaults to disabled: bottom ribbon container is hidden and has no log button.
-        const ribbonBottom = doc.getElementById("ribbon-bottom");
-        const ribbonBottomActions = doc.getElementById("ribbon-bottom-actions");
-        assert.equal(ribbonBottomActions.hidden, true);
-        assert.equal(doc.getElementById("ribbon-log-button"), null);
+        // Logging defaults to disabled: bottom ribbon plugin container is hidden and has no log launcher.
+        const ribbonBottom = doc.getElementById("tile-ribbon-bottom");
+        const ribbonBottomPlugins = doc.getElementById("tile-ribbon-bottom-plugins");
+        assert.equal(ribbonBottomPlugins.hidden, true);
+        assert.equal(doc.querySelector('.tile-ribbon-btn[data-type-id="app-log:log-viewer"]'), null);
         assert.equal(
-            ribbonBottom.childNodes.indexOf(ribbonBottomActions) <
+            ribbonBottom.childNodes.indexOf(ribbonBottomPlugins) <
                 ribbonBottom.childNodes.indexOf(doc.getElementById("ribbon-vault-button")),
             true,
-            "ribbon-bottom-actions must sit directly above ribbon-vault-button"
+            "tile-ribbon-bottom-plugins must sit above ribbon-vault-button"
         );
 
-        // Open Settings -> Diagnostics sits alphabetically inside normal Settings, and Plugin options stays hidden with no non-Core settings plugins.
+        // Open Settings -> Diagnostics sits alphabetically inside normal Settings, and Plugin options stays hidden.
         doc.getElementById("ribbon-settings-button").dispatchEvent({ type: "click" });
         const coreSettingsList = doc.getElementById("settings-core-nav-list");
         assert.deepEqual(
@@ -388,31 +408,31 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
         enableCheckbox.dispatchEvent({ type: "change" });
         await flushMicrotasks();
 
-        // Bottom ribbon icon must appear immediately above the vault switcher.
-        assert.equal(ribbonBottomActions.hidden, false);
-        const logRibbonButton = doc.getElementById("ribbon-log-button");
+        // Bottom ribbon icon must appear inside tile-ribbon-bottom-plugins above vault switcher.
+        assert.equal(ribbonBottomPlugins.hidden, false);
+        const logRibbonButton = doc.querySelector('.tile-ribbon-btn[data-type-id="app-log:log-viewer"]');
         assert.ok(logRibbonButton, "log ribbon icon must appear when logging is enabled");
-        assert.equal(logRibbonButton.parentNode, ribbonBottomActions);
+        assert.equal(logRibbonButton.parentNode, ribbonBottomPlugins);
         assert.equal(doc.getElementById("settings-open-logs-button").hidden, false);
 
-        // Clicking the bottom ribbon icon opens the Diagnostic logs viewport and disables unused side panels.
-        const appShell = doc.getElementById("app-shell");
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), false);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), false);
-        assert.ok(doc.getElementById("left-panel-body").textContent.includes("Workspace files sidebar"));
-        assert.ok(doc.getElementById("right-panel-body").textContent.includes("Workspace outline sidebar"));
-
+        // Clicking the bottom ribbon launcher opens a single Diagnostic logs Tile Window alongside the workspace.
+        assert.ok(doc.getElementById("tile-stage").textContent.includes("Primary workspace stage"));
         logRibbonButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        assert.ok(doc.getElementById("app-log-viewer"), "app-log viewport must mount");
-        assert.equal(doc.getElementById("ribbon-log-button").getAttribute("aria-pressed"), "true");
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), true);
-        assert.equal(doc.getElementById("left-panel-toggle-button").disabled, true);
-        assert.equal(doc.getElementById("right-panel-toggle-button").disabled, true);
-        assert.equal(doc.getElementById("left-panel-body").textContent.includes("Workspace files sidebar"), false);
-        assert.equal(doc.getElementById("right-panel-body").textContent.includes("Workspace outline sidebar"), false);
+        const logWindows = doc.querySelectorAll('.tile-window[data-type-id="app-log:log-viewer"]');
+        assert.equal(logWindows.length, 1, "app-log must open as a single Tile Window");
+        assert.ok(doc.getElementById("app-log-viewer"), "app-log viewer surface must mount");
+
+        // Clicking the bottom ribbon launcher a second time must focus the existing window, not duplicate it.
+        logRibbonButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            doc.querySelectorAll('.tile-window[data-type-id="app-log:log-viewer"]').length,
+            1,
+            "single-window app-log must never spawn a duplicate window"
+        );
+
         const consoleNode = doc.getElementById("log-viewer-console");
         assert.ok(consoleNode.textContent.includes("[CORE] core.boot"));
         assert.ok(consoleNode.textContent.includes("[PLUGIN:ext-sync] sync.retry"));
@@ -420,9 +440,12 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
         assert.ok(
             doc.getElementById("log-viewer-stats").textContent.includes("Entries: 4 · Warnings: 1 · Errors: 1")
         );
+        const headerBadge = logWindows[0].querySelector(".tile-window-header-badge");
+        assert.equal(headerBadge.textContent, "1 error");
 
-        // Filter to minimum level warn -> hides debug/info and retains warn/error.
+        // Filter to minimum level warn (controls live inside app-log's Left Filter drawer).
         const levelSelect = doc.getElementById("log-viewer-level-select");
+        assert.ok(levelSelect, "Left Filter drawer must mount #log-viewer-level-select");
         levelSelect.value = "warn";
         levelSelect.dispatchEvent({ type: "change" });
         assert.equal(consoleNode.textContent.includes("core.boot"), false);
@@ -451,20 +474,15 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
             doc.getElementById("log-viewer-stats").textContent.includes("Entries: 0 · Warnings: 0 · Errors: 0")
         );
 
-        // Disabling logging in Settings removes the bottom ribbon icon and returns to default workspace with panels restored.
+        // Disabling logging in Settings removes the bottom ribbon launcher and closes the single app-log window cleanly.
         enableCheckbox.checked = false;
         enableCheckbox.dispatchEvent({ type: "change" });
         await flushMicrotasks();
-        assert.equal(doc.getElementById("ribbon-log-button"), null);
-        assert.equal(ribbonBottomActions.hidden, true);
+        assert.equal(doc.querySelector('.tile-ribbon-btn[data-type-id="app-log:log-viewer"]'), null);
+        assert.equal(ribbonBottomPlugins.hidden, true);
         assert.equal(doc.getElementById("app-log-viewer"), null);
-        assert.ok(doc.getElementById("viewport-host").textContent.includes("Primary workspace stage"));
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), false);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), false);
-        assert.equal(doc.getElementById("left-panel-toggle-button").disabled, false);
-        assert.equal(doc.getElementById("right-panel-toggle-button").disabled, false);
-        assert.ok(doc.getElementById("left-panel-body").textContent.includes("Workspace files sidebar"));
-        assert.ok(doc.getElementById("right-panel-body").textContent.includes("Workspace outline sidebar"));
+        assert.equal(doc.querySelectorAll('.tile-window[data-type-id="app-log:log-viewer"]').length, 0);
+        assert.ok(doc.getElementById("tile-stage").textContent.includes("Primary workspace stage"));
     } finally {
         app.dispose();
     }
@@ -498,7 +516,7 @@ test("without app-log plugin Settings shows no Diagnostics or logging options wh
     }
 });
 
-test("shell host restricts ribbon_bottom strictly to verified Core plugins declaring ribbon_bottom and exposes plugin-attributed context.log to all UI plugins", async () => {
+test("shell host restricts bottom placement strictly to verified Core plugins declaring placement bottom and exposes plugin-attributed context.log to all UI plugins", async () => {
     const doc = createMockDocumentFromIndexHtml();
     let externalRejection = null;
     let coreWithoutSlotRejection = null;
@@ -514,7 +532,8 @@ test("shell host restricts ribbon_bottom strictly to verified Core plugins decla
             status: "active",
             ui: { entry: "ui/rogue.js", styles: null, tagName: null },
             uiSlots: [
-                { icon: "plug", id: "fake-bottom", order: 10, region: "ribbon_bottom", title: "Fake bottom" },
+                { icon: "plug", id: "rogue-status", order: 10, region: "top_bar", title: "Rogue status" },
+                { icon: "plug", id: "fake-bottom", order: 10, placement: "bottom", region: "ribbon_action", title: "Fake bottom" },
             ],
         },
         {
@@ -526,7 +545,7 @@ test("shell host restricts ribbon_bottom strictly to verified Core plugins decla
             riskLevel: "medium",
             status: "active",
             ui: { entry: "ui/core.js", styles: null, tagName: null },
-            uiSlots: [{ icon: "workspace", id: "top-only", order: 10, region: "ribbon", title: "Top only" }],
+            uiSlots: [{ icon: "workspace", id: "top-only", order: 10, placement: "top", region: "ribbon_action", title: "Top only" }],
         },
     ];
 
@@ -602,8 +621,8 @@ test("shell host restricts ribbon_bottom strictly to verified Core plugins decla
             coreWithoutSlotRejection instanceof Error,
             "core plugin without declared ribbon_bottom slot must be rejected from bottom ribbon"
         );
-        assert.equal(doc.getElementById("ribbon-bottom-actions").childNodes.length, 0);
-        assert.equal(doc.getElementById("ribbon-bottom-actions").hidden, true);
+        assert.equal(doc.getElementById("tile-ribbon-bottom-plugins").childNodes.length, 0);
+        assert.equal(doc.getElementById("tile-ribbon-bottom-plugins").hidden, true);
 
         const recordedKeys = transport.recordedPluginEvents
             .map((entry) => `${entry.pluginId}:${entry.level}:${entry.event}`)
@@ -648,8 +667,17 @@ test("app-log virtualizes large log histories with bounded DOM rows, updates on 
             status: "active",
             ui: { entry: "ui/app-log.js", styles: "ui/app-log.css", tagName: null },
             uiSlots: [
-                { icon: "logs", id: "log-ribbon", order: 10, region: "ribbon_bottom", title: "Diagnostic logs" },
-                { default: false, id: "log-viewer", order: 90, region: "viewport", tabs: false, title: "Diagnostic logs" },
+                {
+                    default: false,
+                    icon: "logs",
+                    id: "log-viewer",
+                    order: 90,
+                    placement: "bottom",
+                    region: "window",
+                    title: "Diagnostic logs",
+                    windowMode: "single",
+                },
+                { id: "diagnostics", order: 10, region: "settings", title: "Diagnostics" },
             ],
         },
     ];
@@ -690,7 +718,7 @@ test("app-log virtualizes large log histories with bounded DOM rows, updates on 
         await app.ready;
         await flushMicrotasks();
 
-        const logRibbonButton = doc.getElementById("ribbon-log-button");
+        const logRibbonButton = doc.querySelector('.tile-ribbon-btn[data-type-id="app-log:log-viewer"]');
         assert.ok(logRibbonButton, "log ribbon icon must render when logging is enabled");
         logRibbonButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
@@ -789,6 +817,53 @@ function buildGeneratedLogLines(count) {
     return lines;
 }
 
+function createMockWindowShell(doc) {
+    const drawerContainers = {
+        bottom: doc.createElement("div"),
+        left: doc.createElement("div"),
+        right: doc.createElement("div"),
+    };
+    const drawers = { bottom: [], left: [], right: [] };
+    const cleanups = { bottom: null, left: null, right: null };
+    const openState = { bottom: false, left: false, right: false };
+    let headerBadge = null;
+
+    return {
+        drawerContainers,
+        getHeaderBadge: () => headerBadge,
+        windowShell: {
+            activateDrawerView() {},
+            close() {},
+            focus() {},
+            getMetrics: () => ({ drawerMode: "docked", height: 600, sizeClass: "wide", width: 900 }),
+            onBeforeClose: () => () => {},
+            onExternalFileDrop: () => () => {},
+            registerDrawerView(side, spec) {
+                drawers[side].push(spec);
+                if (openState[side] && !cleanups[side]) {
+                    cleanups[side] = spec.mount(drawerContainers[side]) ?? null;
+                }
+                return () => {
+                    cleanups[side]?.();
+                    cleanups[side] = null;
+                };
+            },
+            setDirty() {},
+            setDrawerOpen(side, open) {
+                openState[side] = Boolean(open);
+                if (openState[side] && drawers[side].length > 0 && !cleanups[side]) {
+                    cleanups[side] = drawers[side][0].mount(drawerContainers[side]) ?? null;
+                }
+            },
+            setHeaderActions() {},
+            setHeaderBadge(text, tone) {
+                headerBadge = text ? { text, tone } : null;
+            },
+            setTitle() {},
+        },
+    };
+}
+
 function createDirectPluginTestHarness(overrides = {}) {
     const doc = createMockDocumentFromIndexHtml();
     const listeners = new Map();
@@ -796,24 +871,25 @@ function createDirectPluginTestHarness(overrides = {}) {
     const emittedEvents = [];
     const activeIntervals = new Map();
     const activeTimeouts = new Map();
+    const openWindows = [];
     let nextTimerId = 1;
-    let ribbonRegisterCount = 0;
-    let ribbonActiveCount = 0;
+    let ribbonRefreshCount = 0;
+    let windowTypeRegisterCount = 0;
+    let windowTypeActiveCount = 0;
     let settingsSpec = null;
-    let viewportSpec = null;
+    let windowTypeSpec = null;
     let stateProvider = null;
-    let activeViewportId = "default-workspace";
 
     const shell = {
-        activateDefaultViewport() {
-            activeViewportId = "default-workspace";
-            return true;
-        },
-        activateViewport(id) {
-            activeViewportId = id;
-            return true;
-        },
         closeSettings() {},
+        closeWindow(windowId) {
+            const index = openWindows.findIndex((entry) => entry.windowId === windowId);
+            if (index !== -1) {
+                openWindows.splice(index, 1);
+                return Promise.resolve(true);
+            }
+            return Promise.resolve(false);
+        },
         createIcon: () => doc.createElement("span"),
         emit(eventName, payload) {
             emittedEvents.push({ eventName, payload });
@@ -824,7 +900,10 @@ function createDirectPluginTestHarness(overrides = {}) {
             }
             return results;
         },
-        getActiveViewportId: () => activeViewportId,
+        getOpenWindows: () => [...openWindows],
+        notify(message, tone) {
+            statusHistory.push({ message, tone });
+        },
         on(eventName, handler) {
             const list = listeners.get(eventName) ?? [];
             list.push(handler);
@@ -840,16 +919,8 @@ function createDirectPluginTestHarness(overrides = {}) {
                 }
             };
         },
-        registerRibbonAction() {
-            ribbonRegisterCount += 1;
-            ribbonActiveCount += 1;
-            let disposed = false;
-            return () => {
-                if (!disposed) {
-                    disposed = true;
-                    ribbonActiveCount -= 1;
-                }
-            };
+        refreshRibbon() {
+            ribbonRefreshCount += 1;
         },
         registerSettingsSection(spec) {
             settingsSpec = spec;
@@ -859,16 +930,25 @@ function createDirectPluginTestHarness(overrides = {}) {
                 }
             };
         },
-        registerViewport(spec) {
-            viewportSpec = spec;
+        registerWindowType(spec) {
+            windowTypeSpec = spec;
+            windowTypeRegisterCount += 1;
+            windowTypeActiveCount += 1;
+            let disposed = false;
             return () => {
-                if (viewportSpec === spec) {
-                    viewportSpec = null;
+                if (!disposed) {
+                    disposed = true;
+                    windowTypeActiveCount -= 1;
+                }
+                if (windowTypeSpec === spec) {
+                    windowTypeSpec = null;
                 }
             };
         },
-        setStatus(message, tone) {
-            statusHistory.push({ message, tone });
+        spawnWindow(typeId) {
+            const win = { typeId, windowId: `win-${openWindows.length + 1}` };
+            openWindows.push(win);
+            return win;
         },
     };
 
@@ -932,11 +1012,12 @@ function createDirectPluginTestHarness(overrides = {}) {
         context,
         doc,
         emittedEvents,
-        getRibbonActiveCount: () => ribbonActiveCount,
-        getRibbonRegisterCount: () => ribbonRegisterCount,
+        getRibbonRefreshCount: () => ribbonRefreshCount,
         getSettingsSpec: () => settingsSpec,
         getStateProvider: () => stateProvider,
-        getViewportSpec: () => viewportSpec,
+        getWindowTypeActiveCount: () => windowTypeActiveCount,
+        getWindowTypeRegisterCount: () => windowTypeRegisterCount,
+        getWindowTypeSpec: () => windowTypeSpec,
         listeners,
         shell,
         statusHistory,
@@ -947,6 +1028,7 @@ test("virtualized auto-follow renders tail slice and preserves autoFollow under 
     const doc = createMockDocumentFromIndexHtml();
     const container = doc.createElement("div");
     doc.body.appendChild(container);
+    const mockShell = createMockWindowShell(doc);
     let snapshot = {
         activeFileName: "stratomicon.log",
         activeFilePath: null,
@@ -969,10 +1051,16 @@ test("virtualized auto-follow renders tail slice and preserves autoFollow under 
         onMounted() {},
         onRefresh() {},
         onUnmounted() {},
-        shell: { createIcon: () => doc.createElement("span"), setStatus() {} },
+        shell: { createIcon: () => doc.createElement("span"), notify() {} },
     });
 
-    const unmount = viewer.mount(container);
+    const unmount = viewer.mount({
+        container,
+        signal: new AbortController().signal,
+        windowId: "win-log",
+        windowShell: mockShell.windowShell,
+        workspaceId: 1,
+    });
     try {
         const consoleNode = container.querySelector("#log-viewer-console");
         assert.ok(consoleNode, "console body must mount");
@@ -1068,10 +1156,10 @@ test("app-log subscribes to context.signal and guards every post-await resume ag
     const preHandle = await appLogPlugin.activate(preHarness.context);
     preHandle.dispose();
     assert.equal(preAbortedConfigCalls, 0, "pre-aborted signal must skip config reads");
-    assert.equal(preHarness.getRibbonRegisterCount(), 0);
-    assert.equal(preHarness.getViewportSpec(), null);
+    assert.equal(preHarness.getWindowTypeRegisterCount(), 0);
+    assert.equal(preHarness.getWindowTypeSpec(), null);
 
-    // 2. Abort while activate() is awaiting config.get -> must NEVER register orphaned ribbon or polling timer.
+    // 2. Abort while activate() is awaiting config.get -> must NEVER refresh ribbon or start polling timer.
     const deferredInitialConfig = createDeferredPromise();
     const activateHarness = createDirectPluginTestHarness({
         configGet: () => deferredInitialConfig.promise,
@@ -1085,12 +1173,12 @@ test("app-log subscribes to context.signal and guards every post-await resume ag
     await flushMicrotasks();
 
     assert.equal(
-        activateHarness.getRibbonRegisterCount(),
+        activateHarness.getRibbonRefreshCount(),
         0,
-        "disposed activate() must never register an orphaned ribbon action after config.get resolves"
+        "disposed activate() must never refresh ribbon after config.get resolves"
     );
     assert.equal(activateHarness.activeIntervals.size, 0, "disposed activate() must never start polling");
-    assert.equal(activateHarness.getViewportSpec(), null, "abort must dispose viewport registration");
+    assert.equal(activateHarness.getWindowTypeSpec(), null, "abort must dispose window type registration");
     assert.equal(activateHarness.getSettingsSpec(), null, "abort must dispose settings registration");
     assert.equal(activateHarness.getStateProvider(), null, "abort must dispose state provider");
 
@@ -1137,13 +1225,21 @@ test("app-log subscribes to context.signal and guards every post-await resume ag
 
     await appLogPlugin.activate(raceHarness.context);
     await flushMicrotasks();
-    assert.equal(raceHarness.getRibbonActiveCount(), 1);
+    assert.equal(raceHarness.getWindowTypeActiveCount(), 1);
+    assert.equal(raceHarness.getWindowTypeSpec().ribbonVisible(), true);
 
     const viewportContainer = raceHarness.doc.createElement("div");
     raceHarness.doc.body.appendChild(viewportContainer);
-    raceHarness.getViewportSpec().mount({ container: viewportContainer });
+    const raceMockShell = createMockWindowShell(raceHarness.doc);
+    raceHarness.getWindowTypeSpec().mount({
+        container: viewportContainer,
+        signal: raceHarness.abortController.signal,
+        windowId: "win-race",
+        windowShell: raceMockShell.windowShell,
+        workspaceId: 1,
+    });
     await flushMicrotasks();
-    assert.equal(raceHarness.activeIntervals.size, 1, "mounted viewport without event stream starts 2s poll");
+    assert.equal(raceHarness.activeIntervals.size, 1, "mounted window without event stream starts 2s poll");
 
     const settingsContainer = raceHarness.doc.createElement("div");
     raceHarness.doc.body.appendChild(settingsContainer);
@@ -1158,14 +1254,14 @@ test("app-log subscribes to context.signal and guards every post-await resume ag
     const vaultOpenedPromises = raceHarness.shell.emit("vault:opened", {});
     await flushMicrotasks();
 
-    const ribbonCountBeforeAbort = raceHarness.getRibbonRegisterCount();
+    const ribbonRefreshBeforeAbort = raceHarness.getRibbonRefreshCount();
     const statusCountBeforeAbort = raceHarness.statusHistory.length;
     const emittedCountBeforeAbort = raceHarness.emittedEvents.length;
 
-    // Abort plugin signal -> clears polling timer, ribbon, slots, and unmounts views.
+    // Abort plugin signal -> clears polling timer, window type, slots, and unmounts views.
     raceHarness.abortController.abort();
     assert.equal(raceHarness.activeIntervals.size, 0, "abort must stop active polling interval");
-    assert.equal(raceHarness.getRibbonActiveCount(), 0, "abort must unmount active ribbon action");
+    assert.equal(raceHarness.getWindowTypeActiveCount(), 0, "abort must unregister window type");
 
     // Resolve all in-flight promises after abort.
     deferredPoll.resolve({
@@ -1192,16 +1288,16 @@ test("app-log subscribes to context.signal and guards every post-await resume ag
     await flushMicrotasks();
 
     assert.equal(
-        raceHarness.getRibbonRegisterCount(),
-        ribbonCountBeforeAbort,
-        "post-abort awaits must never re-register ribbon action"
+        raceHarness.getRibbonRefreshCount(),
+        ribbonRefreshBeforeAbort,
+        "post-abort awaits must never refresh ribbon"
     );
-    assert.equal(raceHarness.getRibbonActiveCount(), 0);
+    assert.equal(raceHarness.getWindowTypeActiveCount(), 0);
     assert.equal(raceHarness.activeIntervals.size, 0, "post-abort awaits must never restart polling interval");
     assert.equal(
         raceHarness.statusHistory.length,
         statusCountBeforeAbort,
-        "post-abort awaits must never emit stale shell status notifications"
+        "post-abort awaits must never emit stale shell notifications"
     );
     assert.equal(
         raceHarness.emittedEvents.length,
@@ -1287,7 +1383,14 @@ test("monotonic snapshotRequestGeneration prevents stale in-flight pluginGetLogs
         await flushMicrotasks();
         const container = harness.doc.createElement("div");
         harness.doc.body.appendChild(container);
-        harness.getViewportSpec().mount({ container });
+        const mockShell = createMockWindowShell(harness.doc);
+        harness.getWindowTypeSpec().mount({
+            container,
+            signal: harness.abortController.signal,
+            windowId: "win-gen",
+            windowShell: mockShell.windowShell,
+            workspaceId: 1,
+        });
         await flushMicrotasks();
 
         const consoleNode = container.querySelector("#log-viewer-console");

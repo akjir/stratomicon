@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * DOM event listener wiring for the Files explorer, Search panel, and each mounted Workspace viewport pane.
+ * DOM event listener wiring for per-window Files explorer, Search drawer, and Workspace viewport panes.
  */
 
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
@@ -42,17 +42,21 @@ export function addListener(target, eventName, handler, bucket, useCapture = fal
 }
 
 /**
- * Wires event listeners inside the left-panel Files explorer pane.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * Wires event listeners inside `pane`'s Left drawer Files explorer view.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {Array<() => void>} disposers Disposer bucket.
+ * @param {AppBasePaneRuntime} pane Owning window runtime.
+ * @param {Array<() => void>} disposers Drawer disposer bucket.
  */
-export function bindFilesPaneListeners(runtime, controllers, disposers) {
-    const filesElements = runtime.elements.files;
+export function bindFilesPaneListeners(controllers, pane, disposers) {
+    const filesElements = pane.drawers.files;
+    if (!filesElements) {
+        return;
+    }
+    const paneId = pane.paneId;
     addListener(
         filesElements.explorerNewEmptyFileButton,
         "click",
-        () => void controllers.explorer.createEmptyFileInFolder(""),
+        () => void controllers.explorer.createEmptyFileInFolder("", paneId),
         disposers
     );
     addListener(
@@ -63,7 +67,7 @@ export function bindFilesPaneListeners(runtime, controllers, disposers) {
                 filesElements.createFolderDrawer.hidden = true;
                 filesElements.explorerNewFolderButton.setAttribute("aria-expanded", "false");
             } else {
-                controllers.explorer.openFolderDrawer("");
+                controllers.explorer.openFolderDrawer("", paneId);
             }
         },
         disposers
@@ -94,14 +98,17 @@ export function bindFilesPaneListeners(runtime, controllers, disposers) {
         "submit",
         (event) => {
             event.preventDefault();
-            void controllers.explorer.createFolderPath(filesElements.createFolderInput.value);
+            void controllers.explorer.createFolderPath(
+                filesElements.createFolderInput.value,
+                paneId
+            );
         },
         disposers
     );
     addListener(
         filesElements.explorerNewTemplateButton,
         "click",
-        () => controllers.explorer.openCreateDrawer("entity:template"),
+        () => controllers.explorer.openCreateDrawer("entity:template", "", paneId),
         disposers
     );
     addListener(
@@ -118,7 +125,7 @@ export function bindFilesPaneListeners(runtime, controllers, disposers) {
                 filesElements.createDocDrawer.hidden = true;
                 filesElements.toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
             } else {
-                controllers.explorer.openCreateDrawer("entity:document");
+                controllers.explorer.openCreateDrawer("entity:document", "", paneId);
             }
         },
         disposers
@@ -135,7 +142,7 @@ export function bindFilesPaneListeners(runtime, controllers, disposers) {
     addListener(
         filesElements.createDocForm,
         "submit",
-        (event) => void controllers.explorer.handleCreateEntitySubmit(event),
+        (event) => void controllers.explorer.handleCreateEntitySubmit(event, paneId),
         disposers
     );
     addListener(
@@ -147,18 +154,32 @@ export function bindFilesPaneListeners(runtime, controllers, disposers) {
 }
 
 /**
- * Wires debounced search input listeners in the Search panel (directive filters are synchronized dynamically).
+ * Wires debounced search input listeners inside `pane`'s Left drawer Search view.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {Array<() => void>} disposers Disposer bucket.
+ * @param {AppBasePaneRuntime} pane Owning window runtime.
+ * @param {Array<() => void>} disposers Drawer disposer bucket.
  */
-export function bindSearchPaneListeners(runtime, controllers, disposers) {
-    const searchElements = runtime.elements.search;
+export function bindSearchPaneListeners(runtime, controllers, pane, disposers) {
+    const searchElements = pane.drawers.search;
+    if (!searchElements) {
+        return;
+    }
     addListener(
         searchElements.searchInput,
         "input",
         () => {
-            runtime.state.searchQuery = searchElements.searchInput.value ?? "";
+            const nextQuery = searchElements.searchInput.value ?? "";
+            runtime.state.searchQuery = nextQuery;
+            for (const candidate of runtime.getVisiblePanes()) {
+                if (
+                    candidate !== pane &&
+                    candidate.drawers.search?.searchInput &&
+                    candidate.drawers.search.searchInput.value !== nextQuery
+                ) {
+                    candidate.drawers.search.searchInput.value = nextQuery;
+                }
+            }
             runtime.markSessionStateDirty();
             if (runtime.state.searchTimerId !== null) {
                 clearTimeout(runtime.state.searchTimerId);
@@ -173,10 +194,10 @@ export function bindSearchPaneListeners(runtime, controllers, disposers) {
 }
 
 /**
- * Wires viewport header controls, external-change banner actions, block adders, and raw editor events for `pane`.
+ * Wires viewport tab bar, header controls, external-change banner actions, block adders, and raw editor events for `pane`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Mounted window runtime.
  */
 export function bindViewportListeners(runtime, controllers, pane) {
     bindViewportHeaderListeners(controllers, pane);
@@ -185,9 +206,9 @@ export function bindViewportListeners(runtime, controllers, pane) {
 
 /**
  * Observes `pane.viewport.displayBlocks` width changes so open auto-sizing block textareas re-measure
- * cleanly when window resizing, split resizing, or side-panel adjustments alter line wrapping.
+ * cleanly when tile resizing or drawer adjustments alter line wrapping.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Mounted window runtime.
  */
 function bindAutoSizeResizeSync(runtime, pane) {
     const { globalObject } = runtime;
@@ -227,10 +248,10 @@ function bindAutoSizeResizeSync(runtime, pane) {
 }
 
 /**
- * Wires auto-size resize sync and Raw `.nom` editor listeners inside one viewport pane body.
+ * Wires auto-size resize sync, scroll tracking, and Raw `.nom` editor listeners inside one window body.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Mounted window runtime.
  */
 function bindViewportBodyListeners(runtime, controllers, pane) {
     bindAutoSizeResizeSync(runtime, pane);
@@ -241,7 +262,7 @@ function bindViewportBodyListeners(runtime, controllers, pane) {
 /**
  * Tracks passive viewport scroll changes onto the active tab and marks workspace state dirty.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Mounted window runtime.
  */
 function bindWorkspaceScrollTracking(runtime, pane) {
     const scrollContainer = pane.viewport?.workspaceScroll;
@@ -279,7 +300,7 @@ function bindWorkspaceScrollTracking(runtime, pane) {
  * Raw `.nom` Edit mode never auto-saves on debounce or blur; persistence runs only on Save.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Mounted window runtime.
  */
 function bindRawEditorListeners(runtime, controllers, pane) {
     const { shell } = runtime;
@@ -341,6 +362,7 @@ function bindRawEditorListeners(runtime, controllers, pane) {
             controllers.save.refreshRawMetrics(paneId);
             controllers.save.syncRawEditorVisuals({}, paneId);
             controllers.save.scheduleRawValidation(paneId);
+            controllers.navigation.pushTabsToShell(paneId);
         },
         pane.disposers
     );
@@ -363,8 +385,9 @@ function bindRawEditorListeners(runtime, controllers, pane) {
 
 /**
  * Applies a programmatic Raw `.nom` keyboard edit while preserving scroll stability and refreshing diagnostics.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Mounted window runtime.
  * @param {import("./raw_editor_editing.js").RawTextEditResult} edit Computed text and selection update.
  * @param {boolean} keepCaretVisible Whether to scroll the caret line into view when outside viewport bounds.
  */
@@ -423,10 +446,10 @@ function ensureRawCaretVisible(viewport, text, caretOffset) {
 }
 
 /**
- * Handles `Tab`, `Shift+Tab`, smart `Enter`, closing-brace outdent, and `Shift+Alt+F` inside a pane's Raw editor.
+ * Handles `Tab`, `Shift+Tab`, smart `Enter`, closing-brace outdent, and `Shift+Alt+F` inside a window's Raw editor.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Mounted window runtime.
  * @param {KeyboardEvent} event Keydown event fired on `.raw-nom-editor`.
  */
 function handleRawEditorKeydown(runtime, controllers, pane, event) {
@@ -504,24 +527,30 @@ function handleRawEditorKeydown(runtime, controllers, pane, event) {
 }
 
 /**
- * Wires empty-tab actions, navigation history, move/delete controls, mode buttons, split buttons, and conflict actions.
+ * Wires tab strip, empty-tab actions, navigation history, move/delete controls, mode buttons, split button, and conflict actions.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Mounted window runtime.
  */
 function bindViewportHeaderListeners(controllers, pane) {
     const viewport = pane.viewport;
     const paneId = pane.paneId;
 
     addListener(
+        viewport.tabAddButton,
+        "click",
+        () => void controllers.navigation.handleNewEmptyTab(paneId),
+        pane.disposers
+    );
+    addListener(
         viewport.newTabNoteButton,
         "click",
-        () => controllers.explorer.openCreateDrawer("entity:document"),
+        () => controllers.explorer.openCreateDrawer("entity:document", "", paneId),
         pane.disposers
     );
     addListener(
         viewport.newTabTemplateButton,
         "click",
-        () => controllers.explorer.openCreateDrawer("entity:template"),
+        () => controllers.explorer.openCreateDrawer("entity:template", "", paneId),
         pane.disposers
     );
     addListener(
@@ -625,13 +654,7 @@ function bindViewportHeaderListeners(controllers, pane) {
     addListener(
         viewport.splitViewportButton,
         "click",
-        () => void controllers.navigation.handleSplitPane(paneId),
-        pane.disposers
-    );
-    addListener(
-        viewport.closeSplitPaneButton,
-        "click",
-        () => void controllers.navigation.handleCloseSplitPane(paneId),
+        () => void controllers.navigation.handleSplitPane(paneId, null, "right"),
         pane.disposers
     );
     addListener(
@@ -674,7 +697,7 @@ function bindViewportHeaderListeners(controllers, pane) {
  * Synchronizes raw `.nom` editor buffer edits into the pane's shared `DocumentInstance`.
  * Transitions `Clean -> Dirty` on divergence and cleanly restores `Clean` when edited back to saved source.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
  * @param {string} currentValue Live raw `.nom` textarea text.
  */
 function syncRawInputToDocument(runtime, pane, currentValue) {

@@ -267,7 +267,7 @@ fn plugin_descriptor_dto_serializes_execution_isolation_auditability_and_trust_f
     fs::create_dir_all(&decl_dir).expect("create decl dir");
     fs::write(
         decl_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 8dEcLdTo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id decl-only\n    name \"Declarative\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 8dEcLdTo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id decl-only\n    name \"Declarative\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("write decl manifest");
 
@@ -275,7 +275,7 @@ fn plugin_descriptor_dto_serializes_execution_isolation_auditability_and_trust_f
     fs::create_dir_all(ui_dir.join("ui")).expect("create ui dir");
     fs::write(
         ui_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 8eXtUiDt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-ui\n    name \"External UI\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/entry.js\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 8eXtUiDt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-ui\n    name \"External UI\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/entry.js\"\n    }\n}\n",
     )
     .expect("write ui manifest");
     fs::write(
@@ -288,7 +288,7 @@ fn plugin_descriptor_dto_serializes_execution_isolation_auditability_and_trust_f
     fs::create_dir_all(&wasm_dir).expect("create wasm dir");
     fs::write(
         wasm_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 8eXtWaSm01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-wasm\n    name \"External WASM\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"mod.wasm\"\n        mode optional\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 8eXtWaSm01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-wasm\n    name \"External WASM\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"mod.wasm\"\n        mode optional\n    }\n}\n",
     )
     .expect("write wasm manifest");
     fs::write(wasm_dir.join("mod.wasm"), b"\0asm\x01\0\0\0").expect("write wasm bytes");
@@ -513,7 +513,7 @@ fn write_test_core_plugin(root_dir: &std::path::Path) -> std::io::Result<()> {
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7tEsTpLg01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.3.0\n",
+            "    plugin_spec 0.4.0\n",
             "    id test-core\n",
             "    name \"Test core\"\n",
             "    version 0.1.0\n",

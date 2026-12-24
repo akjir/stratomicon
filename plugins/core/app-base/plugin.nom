@@ -1,11 +1,11 @@
 NOM 1.0.0
 
-plugin 4bAsE1mN9p 2026-12-09T00:00:00Z {
-    plugin_spec 0.3.0
+plugin 4bAsE1mN9p 2026-12-24T00:00:00Z {
+    plugin_spec 0.4.0
     id app-base
     name "Workspace"
     version 0.1.0
-    description "Mandatory core visual workspace providing file explorer, search, tabbed .nom block and raw editing, and Obsidian-style backlinks, outgoing links, and blocks outline."
+    description "Mandatory core multi-window visual workspace providing per-window file explorer, search, internal document tabs, .nom block and raw editing, backlinks, outgoing links, and blocks outline."
     origin core
     required true
     permissions config:read config:write file:read file:write
@@ -15,72 +15,29 @@ plugin 4bAsE1mN9p 2026-12-09T00:00:00Z {
         styles "ui/app-base.css"
     }
 
-    ui_slot slot-workspace 2026-12-06T00:00:00Z {
+    ui_slot slot-workspace 2026-12-24T00:00:00Z {
         id nom-workspace
-        region viewport
-        title "Workspace"
-        tabs true
-        default true
-        order 10
-    }
-
-    ui_slot slot-files 2026-12-06T00:00:00Z {
-        id files
-        region left_panel
-        title "Files"
-        icon folder
-        default true
-        order 10
-    }
-
-    ui_slot slot-search 2026-12-06T00:00:00Z {
-        id search
-        region left_panel
-        title "Search"
-        icon search
-        order 20
-    }
-
-    ui_slot slot-backlinks 2026-12-06T00:00:00Z {
-        id backlinks
-        region right_panel
-        title "Backlinks"
-        icon links-in
-        default true
-        order 10
-    }
-
-    ui_slot slot-outgoing-links 2026-12-06T00:00:00Z {
-        id outgoing-links
-        region right_panel
-        title "Outgoing links"
-        icon links-out
-        order 20
-    }
-
-    ui_slot slot-blocks-outline 2026-12-06T00:00:00Z {
-        id blocks-outline
-        region right_panel
-        title "Blocks outline"
-        icon outline
-        order 30
-    }
-
-    ui_slot slot-ribbon-workspace 2026-12-06T00:00:00Z {
-        id workspace
-        region ribbon
+        region window
         title "Workspace"
         icon workspace
+        window_mode multi
+        capabilities nom_entity_host
         default true
         order 10
     }
 
-    ui_slot slot-vault-stats 2026-12-06T00:00:00Z {
-        id vault-stats
-        region status_bar
-        title "Vault stats"
-        align right
+    ui_slot slot-sync-conflicts 2026-12-24T00:00:00Z {
+        id sync-conflicts
+        region top_bar
+        title "Sync conflicts"
         order 10
+    }
+
+    ui_slot slot-vault-stats 2026-12-24T00:00:00Z {
+        id vault-stats
+        region top_bar
+        title "Vault stats"
+        order 20
     }
 
     ui_slot slot-editor-settings 2026-12-06T00:00:00Z {

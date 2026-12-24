@@ -1,254 +1,244 @@
-# Stratomicon Plugin Development and App Shell Guide
+# Stratomicon Plugin Development and Tile App Shell Guide
 
-This practical guide walks through integrating plugins with Stratomicon's seven-region App Shell, authoring Shell UI and `.nom` block-handler plugins, building and packaging `.nomp` archives, and verifying reference Core and External plugins. Normative contracts live in the authoritative specifications rather than being duplicated here:
+This practical guide walks through Stratomicon's **Fractal Tile App Shell** from a plugin's viewpoint: how plugins are isolated, how they interact with Shell abstractions and `context.ui`, how to build **single-window** and **multi-window** Tile Window plugins with opt-in drawers, how to author `.nom` block handlers and zero-code declarative views, and how to package `.nomp` archives.
 
-- [UI Framework `0.2.0-draft`](../specs/strat-ui-framework-spec-0.2.0-draft.md) (seven regions, active-Viewport scoping, `shell.*` guards, reserved event topics, 64 monochrome icons)
-- [UI Design Language `0.1.0-draft`](../specs/strat-ui-design-spec-0.1.0-draft.md) (`STRAT-UI-*` Tier 2 CSS tokens, states, Framed Block Card standard)
-- [UI Kit `0.1.0-draft`](../specs/strat-ui-kit-spec-0.1.0-draft.md) and [UI Kit Developer Guide](ui-kit.md) (`context.ui` v`1.0.0` safe-DOM builders, overlays, drag, shortcuts, split workspace)
-- [Plugin Runtime `0.4.0-draft`](../specs/strat-plugin-spec-0.4.0-draft.md) (`plugin.nom`, full permission enforcement matrix including desktop `system_fs:*`/`os:launch`, risk levels, WASM ABI v2, `.nom` handler precedence)
+For a non-expert visual tour of workspaces, BSP tiling, flat DOM projection, and mobile layouts, see the [Fractal Tile Shell Visual Architecture Guide](tile-shell-architecture.md). Normative contracts live in the authoritative specifications:
+
+- [UI Framework `0.2.0-draft`](../specs/strat-ui-framework-spec-0.2.0-draft.md) (3-region Tile Shell, flat BSP projection, `WindowShell`, `context.shell`, shortcuts, `version: 2` session state)
+- [Plugin Runtime `0.4.0-draft`](../specs/strat-plugin-spec-0.4.0-draft.md) (`plugin_spec 0.4.0`, 4 Tile Shell regions, `window_mode single | multi`, permissions, `<iframe sandbox="allow-scripts">` + `plugin-bridge/1` RPC, WASM ABI v2, `.nom` handlers)
+- [UI Design Language `0.1.0-draft`](../specs/strat-ui-design-spec-0.1.0-draft.md) (`STRAT-UI-*` Tier 2 CSS tokens, container queries, Framed Block Card standard)
+- [UI Kit `0.1.0-draft`](../specs/strat-ui-kit-spec-0.1.0-draft.md) and [UI Kit Developer Guide](ui-kit.md) (`context.ui` safe-DOM builders, tokens, overlays, drag, shortcuts)
 - [Document `0.2.0-draft`](../specs/strat-document-spec-0.2.0-draft.md), [Config `0.9.0-draft`](../specs/strat-config-spec-0.9.0-draft.md), [Core State & Events `0.2.0-draft`](../specs/strat-core-state-events-spec-0.2.0-draft.md), and [Diagnostic Logging `0.2.0-draft`](../specs/strat-logging-spec-0.2.0-draft.md)
 
-## 1. Visual Overview of the Seven-Region App Shell
+## 1. Visual Overview: Shell Regions and Plugin Isolation
 
-Stratomicon's App Shell (`frontend/`) provides a domain-neutral seven-region window frame plus a Settings modal. Plugins render workspace UI strictly inside shell-managed containers without modifying shell chrome directly.
+Stratomicon's App Shell (`frontend/`) provides a domain-neutral three-region window frame (**Region A: Ribbon**, **Region B: Top Bar**, **Region C: Tiling Stage**) plus Shell-owned overlays (Vault switcher, Settings, Fast Switcher, context menus, dialogs, and bottom-right Undo toasts).
 
-![Stratomicon seven-region App Shell and plugin slot map](../assets/app-shell-layout.svg)
+![Stratomicon Fractal Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
+
+Every plugin (including mandatory Core `app-base` and `app-log`) interacts with Stratomicon strictly through frozen abstractions and libraries, never touching Shell DOM, `fetch()`, or Tauri IPC directly:
+
+![Plugin isolation architecture and uniform abstraction layers](../assets/plugin-isolation-architecture.svg)
+
+### Comparing the Four Plugin Execution Models
+
+| Model | Example | Where Code Runs | Technical Isolation | Window Support |
+| :--- | :--- | :--- | :--- | :--- |
+| **Declarative-Only** | `task-tracker` | Host built-in renderer (0 JS, 0 WASM) | `DataModelOnly` (`Low` risk) | Multi-window (`table`, `list`, `board`) |
+| **External JS UI** | `mock-external` | Dedicated `<iframe sandbox="allow-scripts">` per window | `IframeSandbox` (`Medium (Sandboxed UI)`): opaque `"null"` origin, SHA-256 CSP, `connect-src 'none'`, `plugin-bridge/1` RPC | `window_mode single` or `multi` + in-frame `windowShell` drawers + `context.ui` |
+| **Sandboxed WASM** | `pdf` / external compute | Pure-Rust `wasmi` ABI v2 interpreter | `WasmSandbox` (`High (WASM)`): fuel + 16 MiB RAM cap + streaming file slices; hash-pinned user approval for External | Invoked by file/UI handlers or sync hooks |
+| **Verified Core** | `app-base`, `app-log`, `mermaid` | App Shell realm (compile-time SHA-256 whitelisted) | `CoreIntegrated` (first-party verified); uses the **exact same public plugin APIs** with zero Shell hardcodes | `app-base` (`multi`), `app-log` (`single`), `mermaid` (lazy `.nom` block handler) |
+
+### Lifecycle Flow: From `plugin.nom` to Live Tiled Windows
 
 ```mermaid
-flowchart LR
-    Manifest["plugin.nom"] --> Loader["stratomicon-plugin + CoreApi"]
-    Loader --> Kind{"Plugin UI type"}
-    Kind -->|"Shell UI module"| Activate["activate(context)"]
-    Kind -->|"file_handler / block_handler only"| Lazy["Lazy mount via shell.fileViews / shell.nomViews"]
+sequenceDiagram
+    participant Manifest as plugin.nom (plugin_spec 0.4.0)
+    participant Core as stratomicon-plugin + CoreApi
+    participant Shell as Tile App Shell
+    participant Win as WindowShell (Core DOM or Sandboxed iframe)
 
-    Activate --> Global["Global surfaces (always visible while active)"]
-    Activate --> Owned["Active-Viewport scoped surfaces"]
-
-    Global --> Ribbon["Region 4: ribbon (top) / Core ribbon_bottom"]
-    Global --> Status["Region 1: status_bar (left / right)"]
-    Global --> Settings["Settings modal: settings"]
-
-    Owned --> VP["Region 5: viewport (one active owner)"]
-    VP -->|"when plugin owns active viewport"| LP["Region 2: left_panel + left_panel_footer"]
-    VP -->|"when plugin owns active viewport"| RP["Region 3: right_panel + right_panel_footer"]
-    VP -->|"when plugin owns active viewport"| BP["Region 7: bottom_panel"]
-    VP -->|"when plugin owns active viewport"| TB["Region 6: titlebar (tabs / title / slot)"]
+    Manifest->>Core: Parse, verify SHA-256 & trust policy
+    Core->>Shell: PluginDescriptorDto (uiSlots, permissions, declarativeViews)
+    Shell->>Win: activate(context) [Core direct | External via plugin-bridge/1]
+    Win->>Shell: shell.registerWindowType({ id, windowMode: "multi" | "single", ... })
+    Shell->>Shell: Add launcher to Region A (Ribbon) + Fast Switcher
+    Note over Shell,Win: User clicks Ribbon icon (or restores workspace_state.json)
+    Shell->>Win: mount(windowContext { container, signal, windowId, windowShell, workspaceId })
+    Win->>Win: windowShell.setTitle("...") + registerDrawerView("left"|"right"|"bottom", ...)
+    Note over Shell,Win: Drag / split / swap / maximize / switch workspace -> ZERO DOM reparent, ZERO iframe reload
+    Shell->>Win: Close window or disable plugin -> windowContext.signal.abort() + dispose()
 ```
 
 ## 2. Essential Plugin Rules (Quick Checklist)
 
-See [UI Framework `0.2.0-draft`](../specs/strat-ui-framework-spec-0.2.0-draft.md) and [Plugin Runtime `0.4.0-draft` Section 4.3](../specs/strat-plugin-spec-0.4.0-draft.md#43-capability-permissions-and-defense-in-depth-enforcement-strat-plugin-013) for complete normative tables. Keep these practical invariants in mind:
+1. **Choose `window_mode` Intentionally:**
+   - Declare `window_mode multi` (default) when users benefit from opening multiple independent side-by-side instances (editors, boards, browsers, inspectors).
+   - Declare `window_mode single` when the plugin represents one global singleton tool (diagnostic log stream, media controller, global monitor). The Shell enforces at most 1 live instance across workspaces `1..9`.
+2. **Use Per-Window Drawers Instead of Global Sidebars:** Register side or bottom panels dynamically on each window instance with `windowContext.windowShell.registerDrawerView("left" | "right" | "bottom", spec)`. The Shell automatically renders toggle buttons only for sides you use and switches between inline docked panes (`>= 520px`) and window-scoped slide-over overlays (`< 520px`).
+3. **Zero Direct I/O & Strict Capability Proxies:** Never call `fetch()`, `EventSource`, or `window.__TAURI__`. Use the frozen injected namespaces: `context.shell`, `windowContext.windowShell`, `context.ui`, `context.transport`, `context.config`, `context.files`, `context.state`, `context.log` (rate-limited at `128/s`, stamped `PLUGIN:<id>`), `context.systemFs` (desktop Tauri IPC only, hash-pinned user approval), and `context.signal`.
+4. **Safe DOM & Tier 2 Design Tokens Only:** Never use `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or `new Function`. Build UI with `context.ui` or `createElement`/`textContent`/`replaceChildren`, style strictly with `STRAT-UI` Tier 2 CSS custom properties (no hardcoded UI colors), prefix plugin selectors with `<plugin_id>-*`, and request icons via `shell.createIcon(name, extraClass)` or `context.ui.dom.createSvgIcon`.
+5. **Entity-Blind Collaboration:** To open a `.nom` document from any plugin or declarative view, call `shell.openEntity(entityId, blockId)`. Never assume `"app-base"` or hardcode another plugin's ID.
+6. **Deterministic Per-Window & Plugin Teardown:** Pass `windowContext.signal` to per-window listeners and `context.signal` to plugin-wide listeners, guard post-`await` resumes against `signal.aborted`, and return cleanup disposers from both `mount()` and `activate()`.
 
-1. **Active-Viewport Ownership:** Only the active Viewport plugin populates `left_panel`, `left_panel_footer`, `right_panel`, `right_panel_footer`, `bottom_panel`, `viewport`, and `titlebar`. Unused side panels auto-hide without altering `app.left_panel_open`/`app.right_panel_open` in `config.nom`. Region 7 (`bottom_panel`) has no Shell toggle button; its owning plugin controls visibility and sizing per [UI Framework Section 3](../specs/strat-ui-framework-spec-0.2.0-draft.md#3-symmetric-side-panels-2-and-3-bottom-panel-7-active-plugin-scoping-and-ribbon-4) (currently unused by bundled Core plugins).
-2. **Capabilities and Zero Direct I/O:** Never call `fetch()`, `EventSource`, or `window.__TAURI__`. Use the frozen capability-scoped proxies injected into `activate(context)` and handler contexts: `context.config` (own `<plugin_id>_config` scope), `context.files` (`file:write`), `context.log` (`CoreApi::plugin_log_event`, rate-limited at `128/s`, stamped `PLUGIN:<id>`), `context.state` (disposable per-vault session state), `context.systemFs` (desktop Tauri IPC only, hash-pinned user approval), `context.transport`, and `context.ui` ([UI Kit Guide](ui-kit.md)). Verified Core plugins receive these proxies directly in the Shell realm, while all external JavaScript UI plugins execute inside a dedicated `<iframe sandbox="allow-scripts">` (opaque origin, strict CSP, no host DOM, session tokens, or direct Tauri IPC) communicating exclusively over host-enforced `plugin-bridge/1` `MessageChannel` RPC (`STRAT-PLUGIN-022`). Settings -> Plugins transparently displays each plugin's execution model, technical isolation level, code auditability, trust requirement, and remaining risks (granted permissions and in-panel UI spoofing).
-3. **Safe DOM & Design Tokens Only:** Never use `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or `new Function`. Build UI with `context.ui` or `createElement`/`textContent`/`replaceChildren`, style strictly with `STRAT-UI` Tier 2 CSS custom properties (no hardcoded UI colors), prefix plugin CSS classes with `<plugin_id>-*`, and request monochrome icons via `shell.createIcon(name, extraClass)` (64 icons in `frontend/shell_icons.js`).
-4. **Modal & Active-Owner Respect:** Check `shell.isModalOpen()` before acting on global `keydown` shortcuts or container `contextmenu` handlers. Non-Core plugins are restricted by active-owner / own-resource guards on `activateDefaultViewport`, `copyText`, `setStatus`, `setPanelOpen`, `activatePanelView`, `showContextMenu`, `showConfirm`, `showPrompt`, `showDialog`, `showPopover`, `activateViewport`, `setViewportSplit`, `setFocusedViewportPane`, `openSettings`, and `closeSettings`.
-5. **Deterministic Teardown:** Subscribe to host-owned `context.signal` (`AbortSignal`), guard every post-`await` resume against `context.signal.aborted`, clear all timers/listeners, and return `{ dispose() }` invoking every unregister callback.
+## 3. Step-by-Step: Building a Tile Window Plugin
 
-## 3. Step-by-Step: Building a Shell UI Plugin
+### Step 1: Declare `plugin.nom` (`plugin_spec 0.4.0`)
 
-### Step 1: Declare `plugin.nom`
+Choose the manifest shape matching your plugin:
 
-Choose the entry model matching your plugin:
+- **Tile Window plugin** (Windows, Top Bar status pills, Ribbon actions, Settings): export `activate(context)` from `ui.entry` and declare `ui_slot` blocks using the four Tile Shell regions (`window`, `top_bar`, `ribbon_action`, `settings`).
+- **Handler-only Web Component plugin** (lazy `file_handler` like `pdf`, or `.nom` `entity_handler`/`block_handler` like `mermaid`): omit `ui_slot` blocks so the Shell loads the module lazily with `?v=<sha12>` only when a matching file, entity, or block opens.
+- **Declarative-only plugin** (`task-tracker`): ship only `ruleset_file` and `view_file` blocks (zero JS, zero WASM). Every view automatically becomes a `window_mode multi` Tile Window!
 
-- **Shell UI plugin** (Viewports, side panels, Ribbon actions, Status items, Settings): export `activate(context)` from `ui.entry` and declare `ui_slot` blocks (omit `ui.tag_name`).
-- **Handler-only Web Component plugin** (lazy file handler like `pdf`, or `.nom` `entity_handler`/`block_handler` like `mermaid`): omit `ui_slot` blocks so the Shell loads the module lazily with `?v=<sha12>` only when a matching file, entity, or block opens. Ruleset-only plugins work immediately inside `app-base` via its `ActiveSchema`-driven generic view (`schema_form_view.js`).
-
-Example `NOM 1.0.0` (`STRAT-PLUGIN 0.4.0-draft`, `plugin_spec 0.3.0`) manifest declaring Ribbon, Viewport, Left/Right panels, Left footer, Status bar, Settings, a `STRAT-RULESET 0.5.0` schema file, and a `config_section` policy:
+Example `NOM 1.0.0` (`STRAT-PLUGIN 0.4.0-draft`, `plugin_spec 0.4.0`) manifest for a multi-window Board plugin with Top Bar status, Settings, a `STRAT-RULESET 0.5.0` schema, and device-local config:
 
 ```text
 NOM 1.0.0
 
-plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+plugin 9bRdVw3kLm 2026-12-24T00:00:00Z {
+    plugin_spec 0.4.0
     id board-view
     name "Board view"
     version 0.1.0
-    description "Displays vault tasks as a column board with filter and details side panels."
+    description "Displays vault tasks as tiled multi-window boards with per-window filter and inspector drawers."
     origin external
-    permissions config:read config:write
+    permissions config:read config:write file:read
 
-    ui ui-main 2026-12-06T00:00:00Z {
+    ui ui-main 2026-12-24T00:00:00Z {
         entry "ui/board-view.js"
         styles "ui/board-view.css"
     }
 
-    ui_slot slot-ribbon 2026-12-06T00:00:00Z {
-        id board-ribbon
-        region ribbon
-        title "Board view"
-        icon outline
-        order 40
-    }
-
-    ui_slot slot-viewport 2026-12-06T00:00:00Z {
+    ui_slot slot-window 2026-12-24T00:00:00Z {
         id board-main
-        region viewport
+        region window
         title "Board view"
-        tabs false
+        icon columns
+        window_mode multi
+        min_width 320
+        min_height 220
         order 40
     }
 
-    ui_slot slot-left 2026-12-06T00:00:00Z {
-        id board-filters
-        region left_panel
-        title "Filters"
-        icon search
-        default true
-        order 10
-    }
-
-    ui_slot slot-left-footer 2026-12-06T00:00:00Z {
-        id board-filter-footer
-        region left_panel_footer
-        title "Filter summary"
-        order 10
-    }
-
-    ui_slot slot-right 2026-12-06T00:00:00Z {
-        id board-inspector
-        region right_panel
-        title "Inspector"
-        icon file-text
-        default true
-        order 10
-    }
-
-    ui_slot slot-status 2026-12-06T00:00:00Z {
+    ui_slot slot-top-bar 2026-12-24T00:00:00Z {
         id board-status
-        region status_bar
+        region top_bar
         title "Board status"
-        align right
         order 50
     }
 
-    ui_slot slot-settings 2026-12-06T00:00:00Z {
+    ui_slot slot-settings 2026-12-24T00:00:00Z {
         id board-settings
         region settings
         title "Board view"
         order 50
     }
 
-    ruleset_file rs-board 2026-12-06T00:00:00Z {
+    ruleset_file rs-board 2026-12-24T00:00:00Z {
         path "rulesets/board.nom"
     }
 
-    config_section cfg-ui 2026-12-06T00:00:00Z {
+    config_section cfg-ui 2026-12-24T00:00:00Z {
         section ui
         tier_policy device_only
-        description "Device-local board view panel visibility toggles."
+        description "Device-local board view drawer defaults."
     }
 }
 ```
 
-### Step 2: Implement `activate(context)` and `dispose()`
+### Step 2: Implement `activate(context)`, `windowShell` Drawers, and Teardown
+
+Notice that the exact same code works both for verified Core plugins and for sandboxed external `<iframe sandbox="allow-scripts">` plugins:
 
 ```js
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Example Author
 
-const VIEWPORT_ID = "board-view:main";
+const WINDOW_TYPE_ID = "board-view:board-main";
 
 export async function activate(context) {
-    const { config, documentObject, log, shell, signal } = context;
+    const { config, documentObject, log, shell, signal, ui } = context;
     if (signal?.aborted) {
         return { dispose() {} };
     }
     const disposers = [];
+    const windowStates = new Map();
 
     disposers.push(
-        shell.registerRibbonAction({
-            icon: "outline",
-            id: "board-ribbon",
-            isActive: () => shell.getActiveViewportId() === VIEWPORT_ID,
-            onClick: () => shell.activateViewport(VIEWPORT_ID),
+        shell.registerWindowType({
+            icon: "columns",
+            id: WINDOW_TYPE_ID,
+            minHeight: 220,
+            minWidth: 320,
             order: 40,
             title: "Board view",
-            tooltip: "Open Board view",
-        }),
-        shell.registerPanelView("left", {
-            default: true,
-            icon: "search",
-            id: "board-filters",
-            mount(container) {
-                const label = documentObject.createElement("p");
-                label.className = "muted-note";
-                label.textContent = "Board filters";
-                container.replaceChildren(label);
-                return () => container.replaceChildren();
-            },
-            order: 10,
-            title: "Filters",
-        }),
-        shell.registerPanelFooter("left", {
-            id: "board-filter-footer",
-            mount(container) {
-                const count = documentObject.createElement("span");
-                count.textContent = "0 filters active";
-                container.replaceChildren(count);
-                return () => container.replaceChildren();
-            },
-            order: 10,
-        }),
-        shell.registerPanelView("right", {
-            default: true,
-            icon: "file-text",
-            id: "board-inspector",
-            mount(container) {
-                const note = documentObject.createElement("p");
-                note.className = "muted-note";
-                note.textContent = "Select a card to inspect details.";
-                container.replaceChildren(note);
-                return () => container.replaceChildren();
-            },
-            order: 10,
-            title: "Inspector",
-        }),
-        shell.registerTitlebarItem({
-            id: "board-refresh",
-            mount(container) {
-                const button = documentObject.createElement("button");
-                button.type = "button";
-                button.className = "btn btn-xs btn-ghost";
-                button.textContent = "Refresh";
-                container.replaceChildren(button);
-                return () => container.replaceChildren();
-            },
-            order: 10,
-        }),
-        shell.registerViewport({
-            default: false,
-            id: VIEWPORT_ID,
-            mount({ container, paneId }) {
-                const root = documentObject.createElement("section");
-                root.className = "board-view-surface";
-                root.dataset.paneId = paneId;
-                const heading = documentObject.createElement("h2");
-                heading.textContent = "Board view";
-                root.appendChild(heading);
+            windowMode: "multi",
+            mount(windowContext) {
+                const { container, signal: winSignal, windowId, windowShell } = windowContext;
+                const localState = windowStates.get(windowId) ?? { filterText: "", selectedId: null };
+                windowStates.set(windowId, localState);
+
+                windowShell.setTitle("Board view");
+
+                const disposeLeftDrawer = windowShell.registerDrawerView("left", {
+                    default: true,
+                    icon: "search",
+                    id: "board-filters",
+                    order: 10,
+                    title: "Filters",
+                    mount(container) {
+                        const input = ui.components.createInput(documentObject, {
+                            onInput: (event) => {
+                                localState.filterText = event.target.value;
+                                context.state.markDirty();
+                            },
+                            placeholder: "Filter cards...",
+                            signal: winSignal,
+                            type: "search",
+                            value: localState.filterText,
+                        });
+                        container.replaceChildren(input);
+                        return () => container.replaceChildren();
+                    },
+                });
+
+                const disposeRightDrawer = windowShell.registerDrawerView("right", {
+                    default: true,
+                    icon: "file-text",
+                    id: "board-inspector",
+                    order: 10,
+                    title: "Inspector",
+                    mount(container) {
+                        const note = ui.components.createEmptyState(documentObject, {
+                            description: "Select a card to inspect its fields.",
+                            title: "No card selected",
+                        });
+                        container.replaceChildren(note);
+                        return () => container.replaceChildren();
+                    },
+                });
+
+                const openSampleButton = ui.components.createButton(documentObject, {
+                    label: "Open linked note",
+                    onClick: () => {
+                        void shell.openEntity("4wElC0mE1a");
+                    },
+                    signal: winSignal,
+                    variant: "primary",
+                });
+                const root = ui.components.createSurface(documentObject, {
+                    children: [openSampleButton],
+                    className: "board-view-surface",
+                    plane: "workspace",
+                });
                 container.replaceChildren(root);
-                shell.setTitlebarTitle("Board view", paneId);
-                return () => container.replaceChildren();
+
+                return () => {
+                    disposeLeftDrawer();
+                    disposeRightDrawer();
+                    container.replaceChildren();
+                    windowStates.delete(windowId);
+                };
             },
-            order: 40,
-            splittable: false,
-            tabs: false,
-            title: "Board view",
         }),
-        shell.registerStatusItem({
-            align: "right",
+        shell.registerTopBarStatusItem({
             id: "board-status",
+            order: 50,
+            title: "Board status",
             mount(container) {
-                const badge = documentObject.createElement("span");
-                badge.className = "status-meta";
-                badge.textContent = "Board ready";
+                const badge = ui.components.createBadge(documentObject, {
+                    label: "Board ready",
+                    tone: "neutral",
+                });
                 container.replaceChildren(badge);
                 return () => container.replaceChildren();
             },
-            order: 50,
         }),
         shell.registerSettingsSection({
-            id: "board-view-settings",
+            id: "board-settings",
+            order: 50,
+            title: "Board view",
             mount(container) {
                 const info = documentObject.createElement("p");
                 info.className = "muted-note";
@@ -256,7 +246,6 @@ export async function activate(context) {
                 container.replaceChildren(info);
                 return () => container.replaceChildren();
             },
-            title: "Board view",
         }),
         shell.on("core:entity:updated", () => {
             if (!signal?.aborted) {
@@ -281,95 +270,75 @@ export async function activate(context) {
 }
 ```
 
-### Step 3: Persist Disposable Per-Vault Session State (`context.state`)
+### Step 3: Persist Per-Window Disposable Session State (`context.state`)
 
-Use `context.state.registerProvider(...)` for ephemeral per-vault UI state (active view, filters, open tabs, scroll offsets) rather than `config.nom`. Never store secrets, tokens, or unsaved document buffers in `context.state`:
+Because the Shell preserves each window's `windowId` across restarts inside `workspace_state.json` (`version: 2`), multi-window plugins simply key their per-window UI state by `windowId`:
 
 ```js
 disposers.push(
     context.state.registerProvider({
         version: 1,
         capture() {
-            return {
-                filterText: state.filterText,
-                selectedColumnId: state.selectedColumnId,
-            };
+            const serialized = {};
+            for (const [windowId, state] of windowStates.entries()) {
+                serialized[windowId] = {
+                    filterText: state.filterText,
+                    selectedId: state.selectedId,
+                };
+            }
+            return { windows: serialized };
         },
         restore(entry) {
-            if (!entry || entry.version !== 1 || !entry.data || typeof entry.data !== "object") {
+            if (!entry || entry.version !== 1 || !entry.data?.windows) {
                 return false;
             }
-            state.filterText = typeof entry.data.filterText === "string" ? entry.data.filterText : "";
-            state.selectedColumnId =
-                typeof entry.data.selectedColumnId === "string" ? entry.data.selectedColumnId : null;
-            renderBoard();
+            for (const [windowId, saved] of Object.entries(entry.data.windows)) {
+                windowStates.set(windowId, {
+                    filterText: typeof saved.filterText === "string" ? saved.filterText : "",
+                    selectedId: typeof saved.selectedId === "string" ? saved.selectedId : null,
+                });
+            }
             return true;
         },
         resetToDefault() {
-            state.filterText = "";
-            state.selectedColumnId = null;
-            renderBoard();
+            windowStates.clear();
         },
     })
 );
 ```
 
-Call `context.state.markDirty()` on restorable UI changes (debounced `450 ms` and flushed on vault switch, hide, and exit). For conditional viewports, pass `canRestore: () => isFeatureEnabled` to `shell.registerViewport(...)`.
+Call `context.state.markDirty()` on restorable UI changes (debounced `450 ms` and flushed on vault switch, hide, and exit). Never store secrets, tokens, or unsaved document buffers in `context.state`.
 
 ## 4. Blueprint: Authoring `.nom` Block-Handler Plugins
 
-Follow this blueprint (codified in [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md)) when adding custom `.nom` building blocks without extending `STRAT-DOC`:
+Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when adding custom `.nom` building blocks without extending `STRAT-DOC`:
 
-1. **Three-Tier Classification & Naming:** Only Tier 1 mandatory Core `app-base` owns unprefixed `STRAT-DOC` directives (`document`, `template`, `text`, `heading`, `properties`, `checklist`, `callout`, `code`). Every Tier 2 Optional Core (`mermaid`, `pdf`) and Tier 3 External plugin MUST use `<plugin_id>_<noun>` directive names in its own `rulesets/<domain>.nom` (`STRAT-RULESET 0.5.0`).
+1. **Three-Tier Naming:** Only mandatory Core `app-base` owns unprefixed `STRAT-DOC` directives (`document`, `template`, `text`, `heading`, `properties`, `checklist`, `callout`, `code`). Every Optional Core (`mermaid`, `pdf`) and External plugin MUST use `<plugin_id>_<noun>` directive names in its own `rulesets/<domain>.nom` (`STRAT-RULESET 0.5.0`).
 2. **Offline Vendored Assets (`vendor/`):** Place verbatim upstream ESM chunks under `<plugin-root>/vendor/` with upstream license files and `vendor/THIRD_PARTY_NOTICES.json` pinning lowercase SHA-256 digests and GPL-3.0-compatible SPDX licenses (`0BSD`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MIT`, `MPL-2.0`), checked automatically by `python3 scripts/check-rules.py`.
-3. **Zero-Footprint Heavy Runtime Isolation:** Keep libraries `> 100 KiB` out of the main App Shell ES Module Map by running them inside an on-demand hidden sandboxed `<iframe>` (`sandbox="allow-scripts allow-same-origin"`, strict zero-exfiltration CSP, `MessageChannel` nonce auth), exporting `disposePluginRuntime()` and `trimPluginMemory()`, sanitizing returned SVG/CSS to a bounded fixed point (`DOMParser` + allowlist + presentation-attribute URL check + per-mount ID scoping), and mounting output inside an open `ShadowRoot`.
-4. **Framed Block Card Parity (`STRAT-UI-014`):** Call `context.nom.onRegisterCardChrome("framed")` at rest and `"default"` while editing, propagate `theme:changed` in place via `updateNomContext` without destroying active inputs, and rely on `app-base`'s `schema_fallback_cards.js` for lossless disabled/uninstalled notices.
+3. **Zero-Footprint Heavy Runtime Isolation:** Keep libraries `> 100 KiB` out of the main App Shell ES Module Map by running them inside an on-demand hidden sandboxed `<iframe>`, exporting `disposePluginRuntime()` and `trimPluginMemory()`, sanitizing returned SVG/CSS to a bounded fixed point, and mounting output inside an open `ShadowRoot`.
+4. **Framed Block Card Parity (`STRAT-UI-014`):** Call `context.nom.onRegisterCardChrome("framed")` at rest and `"default"` while editing, propagate `theme:changed` in place via `updateNomContext`, and rely on `app-base`'s `schema_fallback_cards.js` for lossless disabled/uninstalled notices.
 
-### Reference Optional Core Block Plugin: `mermaid` (`plugins/core/mermaid/`)
+## 5. Bundled Reference Plugins
 
-Optional Core plugin (`origin core`, `required false`, zero permissions, zero WASM, zero `ui_slot`s):
+### Mandatory Core Multi-Window Workspace: `app-base` (`plugins/core/app-base/`)
 
-```text
-plugins/core/mermaid/
-├── plugin.nom                    # Manifest: rulesets/mermaid.nom + block_handler mermaid_diagram
-├── README.md                     # Schema and offline vendor reproduction instructions
-├── rulesets/mermaid.nom          # STRAT-RULESET 0.5.0: mermaid_diagram (body, optional caption)
-├── ui/
-│   ├── mermaid-block.js          # <stratomicon-mermaid-block> host + disposePluginRuntime/trimPluginMemory
-│   ├── mermaid_block_resting.js  # Framed resting card, Shadow DOM SVG mount, copy action
-│   ├── mermaid_block_editor.js   # Inline editor, NOM-LEX-001 validation, debounced live preview
-│   ├── mermaid-block.css         # Theme-token styles (.mermaid-block-*)
-│   ├── mermaid_engine.js         # Hidden iframe + MessageChannel + AbortSignal + generation guard + LRU cache
-│   ├── mermaid_svg_sanitize.js   # DOMParser allowlist + presentation-attribute URL check
-│   ├── mermaid_css_sanitize.js   # Bounded fixed-point CSS sanitizer
-│   ├── mermaid_svg_id_scope.js   # Per-mount SVG ID & CSS selector scoping
-│   ├── mermaid-sandbox.html      # Zero-exfiltration CSP render realm
-│   └── mermaid-sandbox.js        # Lazy vendor/mermaid.esm.min.mjs loader + DOMPurify restrictions
-└── vendor/                       # THIRD_PARTY_NOTICES.json, LICENSE-mermaid, mermaid@12.4.1 ESM chunks
-```
+- **100% pure plugin:** Declares `region window` (`id nom-workspace`, `window_mode multi`, `capabilities nom_entity_host`, `default true`), `region top_bar` (`sync-conflicts`, `vault-stats`), and `region settings` (`editor-settings`). Zero hardcoded references in `frontend/`.
+- **Shared vault services + independent window instances:** Maintains shared `CatalogStore`, `DocumentStore`, `SaveQueue`, `ConflictController`, and Top Bar pills once per activation. Each tiled `app-base` window owns its own internal document tabs, Left drawers (`Files`, `Search`), and Right drawers (`Backlinks`, `Outgoing links`, `Outline`). Editing the same `.nom` file in two tiled `app-base` windows stays synchronized live through `DocumentStore.retain(windowId)`.
 
-Package `mermaid` as a standalone `.nomp` archive with `./scripts/pack-plugin.sh plugins/core/mermaid`.
+### Mandatory Core Single-Window Diagnostics: `app-log` (`plugins/core/app-log/`)
 
-## 5. Reference Core Plugin: `pdf` (`plugins/core/pdf/`)
+- Declares `region window` (`id log-viewer`, `window_mode single`, `placement bottom`) and `region settings` (`diagnostics-settings`).
+- Mounts its virtualized diagnostic console in the central surface, a Left filter drawer (`Filter`), and a Bottom event detail drawer (`Event detail`). Clicking the bottom Ribbon button focuses the single live instance across all workspaces.
 
-Optional Core file-handler Web Component + optional `wasmi` ABI v2 plugin:
+### Optional Core `.nom` Block Handler: `mermaid` (`plugins/core/mermaid/`)
 
-```text
-plugins/core/pdf/
-├── plugin.nom              # .pdf handler (priority 100, mode view), sync rules, optional WASM
-├── pdf_inspector.wasm      # Compiled wasm32-unknown-unknown artifact (optional at runtime)
-├── ui/
-│   ├── pdf-viewer.js       # <stratomicon-pdf-viewer> + disposePluginRuntime/trimPluginMemory
-│   └── pdf-viewer.css
-└── wasm/
-    ├── Cargo.toml          # Zero-dependency standalone Rust WASM crate
-    └── src/{lib,abi,pdf,json}.rs
-```
+- Zero permissions, zero WASM, zero `ui_slot`s. Ships `rulesets/mermaid.nom`, `<stratomicon-mermaid-block>`, hidden zero-exfiltration render iframe, SVG/CSS sanitizers, and vendored `mermaid@12.4.1` chunks in `vendor/`.
+- Package with `./scripts/pack-plugin.sh plugins/core/mermaid`.
 
-- Declares `permissions config:read config:write file:read sync:rules wasm:execute` and declarative `sync` rules (`strategy binary_atomic`, `on_conflict keep_both`, `watch_external_changes reload`, `memory_authority disk_first`).
-- `<stratomicon-pdf-viewer>` renders via `stratomicon-plugin://` (or Blob fallback) and invokes `inspect_pdf` when WASM is enabled (`stratomicon_host::{file_size, read_file_slice}` streaming in `64 KiB` chunks), degrading gracefully when WASM is off or absent.
+### Optional Core File-Handler + WASM ABI v2: `pdf` (`plugins/core/pdf/`)
 
-Build, test, and package commands:
+- Declares `.pdf` `file_handler`, `sync` rules (`binary_atomic`), and optional `wasmi` ABI v2 binary (`pdf_inspector.wasm`) streaming files in `64 KiB` slices via `stratomicon_host::{file_size, read_file_slice}`.
+- Build, test, and package:
 
 ```bash
 cargo test --manifest-path plugins/core/pdf/wasm/Cargo.toml
@@ -378,112 +347,12 @@ rustup target add wasm32-unknown-unknown
 ./scripts/pack-plugin.sh plugins/core/pdf
 ```
 
-## 6. Reference External Example Plugin: `mock-external` (`plugins/examples/mock-external/`)
+### Reference External Sandboxed Tile Window Plugin: `mock-external` (`plugins/examples/mock-external/`)
 
-Minimal pure vanilla JS external plugin example (`STRAT-PLUGIN 0.4.0-draft`, `plugin_spec 0.3.0`, bundled `STRAT-RULESET 0.5.0` schema in `rulesets/config.nom`) excluded from the Core SHA-256 whitelist.
+- Pure vanilla JS external plugin (`plugin_spec 0.4.0`, `origin external`, `rulesets/config.nom`) declaring a `window_mode multi` Tile Window (`mock-panel`) with an opt-in Left drawer (`Controls`), `windowShell.setTitle`, `context.ui` components, and a `settings` section (`mock-external-settings`).
+- Install into `<vault>/.stratomicon/plugins/` (unpacked or via `./scripts/pack-plugin.sh plugins/examples/mock-external`) and enable **Allow external plugins** in Settings to test sandboxed `<iframe sandbox="allow-scripts">` execution, zero-reparent tiling across splits and workspaces, `config.nom` persistence, and `PLUGIN:mock-external` logging.
 
-Manual verification:
+### Reference Zero-Code Declarative Views: `task-tracker` (`plugins/examples/task-tracker/`)
 
-1. Copy unpacked directory or `.nomp` archive into `<vault>/.stratomicon/plugins/`:
-
-   ```bash
-   cp -r plugins/examples/mock-external "<vault>/.stratomicon/plugins/mock-external"
-   # Or packaged:
-   ./scripts/pack-plugin.sh plugins/examples/mock-external "<vault>/.stratomicon/plugins/mock-external-0.1.0.nomp"
-   ```
-
-2. Open the vault with **Allow external plugins** disabled and verify **Mock external plugin** appears locked (`External`, `External off`, `Sandboxed iframe`) with no **Plugin options** tab.
-3. Click **Allow external plugins**, verify the warning modal shows `<vault>/.stratomicon/plugins` and distinguishes declarative-only plugins, sandboxed external JS UI plugins (`plugin-bridge/1` RPC + remaining permission/phishing risks), and isolated WASM modules, test **Cancel** (stays off), then confirm **Allow external plugins**.
-4. Expand **Mock external plugin** and verify **Execution model** (`Isolated iframe context`), **Technical isolation** (`Medium (Sandboxed iframe + RPC)`), **Code auditability** (`Plain-text script`), **Trust requirement** (`Explicit user trust required`), and risk label (`Medium (Sandboxed UI)`) appear accurately, then verify **Plugin options -> Mock external** renders inside a sandboxed `<iframe>` and **Record test ping** persists to `mock-external_config` in `config.nom` and logs under `PLUGIN:mock-external`.
-5. Toggle **Allow external plugins** off and confirm immediate clean unmount back to `External off`.
-
-## 7. Zero-Code Declarative Views Example: `task-tracker` (`plugins/examples/task-tracker/`)
-
-Plugins that ship only `plugin.nom`, `STRAT-RULESET 0.5.0` schemas (`ruleset_file`), and `NOM Base 1.0.0` declarative views (`view_file`) require **zero JavaScript and zero WASM** and remain classified as `DeclarativeOnly` (`Low` risk, `DataModelOnly` isolation, `DeclarativeData` auditability):
-
-```text
-plugins/examples/task-tracker/
-├── plugin.nom              # Declares ruleset_file + three view_file entries (no ui, no wasm)
-├── README.md
-├── rulesets/tasks.nom      # STRAT-RULESET 0.5.0 schema for task-tracker_task
-└── views/
-    ├── task-board.nom      # Kanban board grouped by status (todo, in_progress, review, done)
-    ├── task-table.nom      # Sortable table using all 6 safe-DOM cell renderers
-    └── task-list.nom       # Compact open-task list ordered by modified timestamp
-```
-
-Minimal declarative board view (`views/task-board.nom`, strictly `NOM Base 1.0.0`):
-
-```text
-NOM 1.0.0
-
-view 7vIwTskBd1 2026-12-23T00:00:00Z {
-    view_spec 0.1.0
-    id tasks-board
-    title "Task board"
-    view_type board
-    icon columns
-    order 10
-    page_size 100
-    group_by status
-    group_order todo in_progress review done
-
-    source src001 2026-12-23T00:00:00Z {
-        target entities
-        entity_type task-tracker_task
-
-        filter flt001 {
-            field archived
-            op neq
-            value true
-        }
-
-        sort srt001 {
-            by field
-            field due_date
-            direction asc
-        }
-    }
-
-    column col001 2026-12-23T00:00:00Z {
-        field title
-        label "Task"
-        renderer text
-    }
-
-    column col002 2026-12-23T00:00:00Z {
-        field priority
-        label "Priority"
-        renderer badge
-    }
-
-    action act001 2026-12-23T00:00:00Z {
-        kind open_entity
-        label "Open task"
-    }
-
-    action act002 2026-12-23T00:00:00Z {
-        kind create_entity
-        label "New task"
-        entity_type task-tracker_task
-        target_folder "tasks"
-    }
-
-    action act003 2026-12-23T00:00:00Z {
-        kind set_entity_field
-        label "Mark done"
-        field status
-        value done
-    }
-}
-```
-
-Install into a vault to try it:
-
-```bash
-cp -r plugins/examples/task-tracker "<vault>/.stratomicon/plugins/task-tracker"
-# Or package as a .nomp archive:
-./scripts/pack-plugin.sh plugins/examples/task-tracker "<vault>/.stratomicon/plugins/task-tracker-0.1.0.nomp"
-```
-
-When external plugins are enabled, the App Shell automatically mounts **Task board**, **Task table**, and **Task list** in the ribbon using the built-in `stratomicon-ui` renderer and Step 14 Query Engine without executing external plugin code.
+- Ships only `plugin.nom`, `rulesets/tasks.nom`, and three `NOM Base 1.0.0` `view_file` definitions (`task-board.nom`, `task-table.nom`, `task-list.nom`) with zero JS and zero WASM (`DeclarativeOnly`, `Low` risk).
+- When external plugins are enabled, the Shell automatically registers **Task board**, **Task table**, and **Task list** as `window_mode multi` Tile Windows in Region A (Ribbon) so you can tile a Kanban board directly beside `.nom` documents. Clicking any task triggers `shell.openEntity(...)`, opening it inside any active `nom_entity_host` window cleanly.

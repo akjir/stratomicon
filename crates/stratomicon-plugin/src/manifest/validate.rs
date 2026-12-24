@@ -16,12 +16,13 @@ use crate::error::PluginError;
 use crate::manifest::paths;
 use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
-    PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
+    PluginOrigin, PluginPermission, RulesetDeclSpec, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec,
     ViewDeclSpec, WasmMode, WasmSpec, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_SECTIONS,
     MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
     MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS,
-    MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS,
-    PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
+    MAX_MANIFEST_RULESETS, MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_UI_SLOTS,
+    MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH,
+    MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
 };
 
 impl PluginManifest {
@@ -539,6 +540,41 @@ fn validate_single_ui_slot<'a>(
         .tag_name
         .as_deref()
         .is_some_and(|tag_name| !is_valid_custom_element_tag(tag_name))
+    {
+        return Err(PluginError::ManifestInvalidValue { line: 1 });
+    }
+    if slot.capabilities.len() > MAX_MANIFEST_SLOT_CAPABILITIES {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_SLOT_CAPABILITIES,
+        });
+    }
+    let mut seen_caps = HashSet::with_capacity(slot.capabilities.len());
+    for capability in &slot.capabilities {
+        if !seen_caps.insert(*capability) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
+    }
+    if slot.region != UiRegion::Window
+        && (slot.window_mode.is_some()
+            || !slot.capabilities.is_empty()
+            || slot.min_width.is_some()
+            || slot.min_height.is_some())
+    {
+        return Err(PluginError::ManifestInvalidValue { line: 1 });
+    }
+    if !matches!(slot.region, UiRegion::Window | UiRegion::RibbonAction) && slot.placement.is_some()
+    {
+        return Err(PluginError::ManifestInvalidValue { line: 1 });
+    }
+    if slot
+        .min_width
+        .is_some_and(|width| !(MIN_WINDOW_MIN_WIDTH..=MAX_WINDOW_MIN_WIDTH).contains(&width))
+    {
+        return Err(PluginError::ManifestInvalidValue { line: 1 });
+    }
+    if slot
+        .min_height
+        .is_some_and(|height| !(MIN_WINDOW_MIN_HEIGHT..=MAX_WINDOW_MIN_HEIGHT).contains(&height))
     {
         return Err(PluginError::ManifestInvalidValue { line: 1 });
     }

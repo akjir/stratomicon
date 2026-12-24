@@ -1,11 +1,11 @@
 NOM 1.0.0
 
-plugin 5lOgV2nK8q 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+plugin 5lOgV2nK8q 2026-12-24T00:00:00Z {
+    plugin_spec 0.4.0
     id app-log
     name "Diagnostic logs"
     version 0.1.0
-    description "Core diagnostic log viewer rendering core subsystem and plugin logs in the main viewport when diagnostic logging is enabled."
+    description "Core single-window diagnostic log viewer rendering core subsystem and plugin logs with filter and event detail drawers when diagnostic logging is enabled."
     origin core
     required true
     permissions config:read config:write log:read log:manage
@@ -22,19 +22,13 @@ plugin 5lOgV2nK8q 2026-12-06T00:00:00Z {
         order 10
     }
 
-    ui_slot slot-log-ribbon 2026-12-06T00:00:00Z {
-        id log-ribbon
-        region ribbon_bottom
+    ui_slot slot-log-viewer 2026-12-24T00:00:00Z {
+        id log-viewer
+        region window
         title "Diagnostic logs"
         icon logs
-        order 10
-    }
-
-    ui_slot slot-log-viewer 2026-12-06T00:00:00Z {
-        id log-viewer
-        region viewport
-        title "Diagnostic logs"
-        tabs false
+        window_mode single
+        placement bottom
         order 90
     }
 }

@@ -618,7 +618,7 @@ test("switching Edit -> Display saves dirty inline edits, guards validation erro
             "Validation error must keep Edit mode active"
         );
         assert.equal(modeToggleButton.dataset.mode, "edit");
-        assert.equal(documentObject.getElementById("status-bar").dataset.tone, "error");
+        assert.equal(documentObject.querySelectorAll(".tile-toast").at(-1)?.dataset.tone, "error");
         keyInput.dispatchEvent({ key: "Escape", type: "keydown" });
         await flushMicrotasks();
 
@@ -643,8 +643,8 @@ test("switching Edit -> Display saves dirty inline edits, guards validation erro
 
         // Switching back to Tab 1 restores Edit + Raw ON
         documentObject
-            .getElementById("tab-strip")
-            .querySelectorAll(".workspace-tab-button")[0]
+            .querySelector(".app-base-tabbar")
+            .querySelectorAll(".app-base-tab")[0]
             .dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(modeToggleButton.textContent, "Display");
@@ -847,12 +847,13 @@ test("initial startup with closed runtime vaultEpoch 0 and subsequent vault swit
         await flushMicrotasks();
 
         assert.equal(backendVaultEpoch, 3);
+        const switchedDisplayBlocks = documentObject.getElementById("display-blocks");
         assert.ok(
-            displayBlocks.querySelector("stratomicon-document-view"),
+            switchedDisplayBlocks?.querySelector("stratomicon-document-view"),
             "Switching vaults (+2 backend vaultEpoch jump) must still mount <stratomicon-document-view>"
         );
         assert.equal(
-            displayBlocks.querySelector(".schema-entity-fields-panel"),
+            switchedDisplayBlocks?.querySelector(".schema-entity-fields-panel"),
             null,
             "Switching vaults must not fall back to generic schema_form_view"
         );

@@ -45,7 +45,7 @@ fn seed_synthetic_logging_plugins(
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 5aPpLoGs01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.3.0\n",
+            "    plugin_spec 0.4.0\n",
             "    id app-log\n",
             "    name \"Diagnostic logs\"\n",
             "    version 0.1.0\n",
@@ -54,11 +54,13 @@ fn seed_synthetic_logging_plugins(
             "    ui ui-main 2026-12-06T00:00:00Z {\n",
             "        entry \"ui/app-log.js\"\n",
             "    }\n",
-            "    ui_slot slot-ribbon 2026-12-06T00:00:00Z {\n",
-            "        id log-ribbon\n",
-            "        region ribbon_bottom\n",
+            "    ui_slot slot-viewer 2026-12-24T00:00:00Z {\n",
+            "        id log-viewer\n",
+            "        region window\n",
             "        title \"Logs\"\n",
             "        icon logs\n",
+            "        window_mode single\n",
+            "        placement bottom\n",
             "    }\n",
             "}\n",
         ),
@@ -76,7 +78,7 @@ fn seed_synthetic_logging_plugins(
     fs::create_dir_all(&external_dir)?;
     fs::write(
         external_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 5eXtNoTe01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-notes\n    name \"External notes\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 5eXtNoTe01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-notes\n    name \"External notes\"\n    version 0.1.0\n    origin external\n}\n",
     )?;
     Ok(app_log_hash)
 }
@@ -129,7 +131,7 @@ fn core_api_persists_config_nom_and_enforces_plugin_config_permissions_and_scope
     fs::create_dir_all(&external_no_config).expect("external plugin dir must create");
     fs::write(
         external_no_config.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 2sIlEnTp01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id silent-plugin\n    name \"Silent\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 2sIlEnTp01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id silent-plugin\n    name \"Silent\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("manifest must write");
 
@@ -244,7 +246,7 @@ fn external_plugin_config_enforces_least_privilege_read_and_sha256_wasm_pinning(
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 3sAmPlEx01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.3.0\n",
+            "    plugin_spec 0.4.0\n",
             "    id sample-ext\n",
             "    name \"Sample external\"\n",
             "    version 0.1.0\n",

@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM viewport assembly and public DOM-builder facade for the core `app-base` plugin.
+ * Safe-DOM per-window viewport assembly (internal document tab strip, document header,
+ * Display/Raw/vault-file canvas) and public DOM-builder facade for the core `app-base` plugin.
  */
 
 import { buildIconButton, buildTextButton } from "./panel_dom.js";
@@ -26,22 +27,29 @@ export { syncAddBlockBar } from "./viewport_dom.js";
 
 /**
  * Builds the central `.nom` and vault-file Viewport DOM inside `container` for `paneId`.
- * Primary `"left"` pane keeps canonical IDs; `"right"` split pane prefixes all element IDs with `"right-"`.
+ * Primary window uses canonical unprefixed IDs; additional tiled windows prefix IDs with `${paneId}-`.
  * @param {Document} documentObject DOM document factory.
- * @param {HTMLElement} container Viewport host container.
+ * @param {HTMLElement} container Window surface host container.
  * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
- * @param {ViewportPaneId} [paneId] Viewport pane slot (`"left"` or `"right"`).
+ * @param {string} [paneId] Shell-assigned window ID.
+ * @param {string} [idPrefix] Optional element ID prefix (`""` for primary window).
  * @returns {Record<string, any>}
  */
-export function buildViewportDom(documentObject, container, createIcon, paneId = "left") {
-    const resolvedPaneId = paneId === "right" ? "right" : "left";
-    const idPrefix = resolvedPaneId === "right" ? "right-" : "";
+export function buildViewportDom(
+    documentObject,
+    container,
+    createIcon,
+    paneId = "win-1",
+    idPrefix = ""
+) {
+    const resolvedPaneId = typeof paneId === "string" && paneId.length > 0 ? paneId : "win-1";
     const elementId = (baseId) => `${idPrefix}${baseId}`;
 
     const root = documentObject.createElement("div");
     root.className = "app-base-viewport";
     root.dataset.paneId = resolvedPaneId;
 
+    const tabBarBundle = buildWindowTabBar(documentObject, createIcon, elementId);
     const headerBundle = buildViewportHeader(documentObject, createIcon, elementId);
     const moveBundle = buildMoveFileForm(documentObject, elementId);
     const externalBundle = buildExternalChangeBanner(documentObject, elementId);
@@ -68,6 +76,7 @@ export function buildViewportDom(documentObject, container, createIcon, paneId =
     workspaceScroll.appendChild(workspaceBody);
     workspaceScroll.appendChild(vaultFileBundle.vaultFilePane);
 
+    root.appendChild(tabBarBundle.tabBar);
     root.appendChild(headerBundle.viewHeader);
     root.appendChild(moveBundle.moveFileForm);
     root.appendChild(externalBundle.externalChangeBanner);
@@ -81,6 +90,7 @@ export function buildViewportDom(documentObject, container, createIcon, paneId =
         ...headerBundle,
         ...moveBundle,
         ...rawBundle,
+        ...tabBarBundle,
         ...vaultFileBundle,
         root,
         workspaceBody,
@@ -89,10 +99,40 @@ export function buildViewportDom(documentObject, container, createIcon, paneId =
 }
 
 /**
- * Builds the view sub-header band combining history navigation, entity metadata, mode toggles, and split controls.
+ * Builds the compact per-window internal document tab strip (`New tab` button + tab list).
  * @param {Document} documentObject DOM document factory.
  * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
- * @param {(baseId: string) => string} elementId Pane-scoped element ID builder.
+ * @param {(baseId: string) => string} elementId Window-scoped element ID builder.
+ * @returns {{ tabAddButton: HTMLButtonElement, tabBar: HTMLDivElement, tabList: HTMLDivElement }}
+ */
+function buildWindowTabBar(documentObject, createIcon, elementId) {
+    const tabBar = documentObject.createElement("div");
+    tabBar.className = "app-base-tabbar";
+    tabBar.id = elementId("app-base-tabbar");
+
+    const tabList = documentObject.createElement("div");
+    tabList.className = "app-base-tab-list";
+    tabList.id = elementId("app-base-tab-list");
+    tabList.setAttribute("role", "tablist");
+    tabList.setAttribute("aria-label", "Open documents");
+
+    const tabAddButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-xs app-base-tab-add",
+        icon: "plus",
+        id: elementId("app-base-tab-add"),
+        label: "New tab",
+        title: "New tab (Ctrl+T)",
+    });
+
+    tabBar.append(tabList, tabAddButton);
+    return { tabAddButton, tabBar, tabList };
+}
+
+/**
+ * Builds the view sub-header band combining history navigation, entity metadata, mode toggles, and tile-split trigger.
+ * @param {Document} documentObject DOM document factory.
+ * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
+ * @param {(baseId: string) => string} elementId Window-scoped element ID builder.
  * @returns {Record<string, HTMLElement>}
  */
 function buildViewportHeader(documentObject, createIcon, elementId) {
@@ -107,7 +147,6 @@ function buildViewportHeader(documentObject, createIcon, elementId) {
 
     return {
         cancelDeleteButton: endBundle.cancelDeleteButton,
-        closeSplitPaneButton: endBundle.closeSplitPaneButton,
         confirmDeleteButton: endBundle.confirmDeleteButton,
         deleteConfirmGroup: endBundle.deleteConfirmGroup,
         deleteDocButton: endBundle.deleteDocButton,
@@ -129,10 +168,10 @@ function buildViewportHeader(documentObject, createIcon, elementId) {
 }
 
 /**
- * Builds the right-hand Display/Edit toggle, Raw toggle, Delete confirmation, and split-pane controls.
+ * Builds the right-hand Display/Edit toggle, Raw toggle, Delete confirmation, and Split right tile action.
  * @param {Document} documentObject DOM document factory.
  * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
- * @param {(baseId: string) => string} elementId Pane-scoped element ID builder.
+ * @param {(baseId: string) => string} elementId Window-scoped element ID builder.
  * @returns {Record<string, HTMLElement>}
  */
 function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
@@ -214,24 +253,14 @@ function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
         icon: "split-vertical",
         id: elementId("split-viewport-button"),
         label: "Split right",
-        title: "Split right (Ctrl+\\)",
+        title: "Open in new tiled window to the right (Ctrl+\\)",
     });
-    const closeSplitPaneButton = buildIconButton(documentObject, createIcon, {
-        className: "icon-btn icon-btn-sm",
-        icon: "close",
-        id: elementId("close-split-pane-button"),
-        label: "Close pane",
-        title: "Close pane",
-    });
-    closeSplitPaneButton.hidden = true;
     viewHeaderPaneActions.appendChild(splitViewportButton);
-    viewHeaderPaneActions.appendChild(closeSplitPaneButton);
 
     headerEnd.appendChild(viewHeaderActions);
     headerEnd.appendChild(viewHeaderPaneActions);
     return {
         cancelDeleteButton,
-        closeSplitPaneButton,
         confirmDeleteButton,
         deleteConfirmGroup,
         deleteDocButton,
@@ -249,7 +278,7 @@ function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
  * Builds the left-hand history navigation buttons, empty title label, and entity identity badges.
  * @param {Document} documentObject DOM document factory.
  * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
- * @param {(baseId: string) => string} elementId Pane-scoped element ID builder.
+ * @param {(baseId: string) => string} elementId Window-scoped element ID builder.
  * @returns {Record<string, HTMLElement>}
  */
 function buildViewportHeaderLeft(documentObject, createIcon, elementId) {

@@ -215,14 +215,13 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
     ]);
 });
 
-test("App Shell enforces event topic protection, viewport/settings ownership, and host-tracked teardown on throwing dispose", async () => {
+test("App Shell enforces event topic protection, window/settings ownership, and host-tracked teardown on throwing dispose", async () => {
     const doc = createMockDocumentFromIndexHtml();
     let capturedCoreContext = null;
     let capturedExternalContext = null;
     let externalStatusCalled = false;
     let observedPluginsChangedPayloads = [];
     let pushCoreEvent = null;
-    let tabContextMenuTabId = null;
 
     const plugins = [
         {
@@ -236,7 +235,18 @@ test("App Shell enforces event topic protection, viewport/settings ownership, an
             riskLevel: "low",
             status: "active",
             ui: { entry: "ui/base.js", styles: null, tagName: null },
-            uiSlots: [{ default: true, id: "nom-workspace", order: 10, region: "viewport", tabs: true, title: "Workspace" }],
+            uiSlots: [
+                {
+                    capabilities: ["nom_entity_host"],
+                    default: true,
+                    id: "nom-workspace",
+                    order: 10,
+                    placement: "top",
+                    region: "window",
+                    title: "Workspace",
+                    windowMode: "multi",
+                },
+            ],
         },
         {
             active: true,
@@ -250,9 +260,17 @@ test("App Shell enforces event topic protection, viewport/settings ownership, an
             status: "active",
             ui: { entry: "ui/rogue.js", styles: "ui/rogue.css", tagName: null },
             uiSlots: [
-                { default: true, id: "rogue-vp", order: 1, region: "viewport", tabs: false, title: "Rogue" },
-                { id: "rogue-status", order: 10, region: "status_bar", title: "Rogue" },
-                { icon: "plug", id: "rogue-ribbon", order: 10, region: "ribbon", title: "Rogue action" },
+                {
+                    default: true,
+                    id: "rogue-vp",
+                    order: 1,
+                    placement: "top",
+                    region: "window",
+                    title: "Rogue",
+                    windowMode: "multi",
+                },
+                { id: "rogue-status", order: 10, region: "top_bar", title: "Rogue" },
+                { icon: "plug", id: "rogue-ribbon", order: 10, region: "ribbon_action", title: "Rogue action" },
                 { id: "rogue-settings", order: 50, region: "settings", title: "Rogue" },
             ],
         },
@@ -298,18 +316,18 @@ test("App Shell enforces event topic protection, viewport/settings ownership, an
                 return {
                     activate(ctx) {
                         capturedCoreContext = ctx;
-                        ctx.shell.registerViewport({
+                        ctx.shell.registerWindowType({
+                            capabilities: ["nom_entity_host"],
                             default: true,
-                            id: "nom-workspace",
+                            id: "app-base:nom-workspace",
                             mount({ container }) {
                                 const el = doc.createElement("div");
                                 el.textContent = "Core Workspace";
                                 container.appendChild(el);
                             },
                             order: 10,
-                            splittable: true,
-                            tabs: true,
                             title: "Workspace",
+                            windowMode: "multi",
                         });
                         ctx.shell.registerSettingsSection({
                             id: "editor",
@@ -318,17 +336,6 @@ test("App Shell enforces event topic protection, viewport/settings ownership, an
                         });
                         ctx.shell.on("plugins:changed", (payload) => {
                             observedPluginsChangedPayloads.push(payload);
-                        });
-                        ctx.shell.setTabsState({
-                            onContextMenu(_paneId, tabId) {
-                                tabContextMenuTabId = tabId;
-                            },
-                            panes: {
-                                left: {
-                                    activeTabId: "tab-1",
-                                    tabs: [{ id: "tab-1", title: "Alpha" }],
-                                },
-                            },
                         });
                         return { dispose() {} };
                     },
@@ -346,8 +353,11 @@ test("App Shell enforces event topic protection, viewport/settings ownership, an
 
         assert.ok(capturedCoreContext);
         assert.ok(capturedExternalContext);
-        // Core default viewport must remain active despite external default=true viewport.
-        assert.equal(capturedCoreContext.shell.getActiveViewportId(), "nom-workspace");
+        // Core default window must remain focused despite external default=true window slot.
+        const focusedWindowId = capturedCoreContext.shell.getFocusedWindowId();
+        const openWindows = capturedCoreContext.shell.getOpenWindows();
+        const focusedWindow = openWindows.find((item) => item.windowId === focusedWindowId);
+        assert.equal(focusedWindow?.typeId, "app-base:nom-workspace");
         assert.equal(doc.head.querySelector('[data-plugin-style="rogue-ext"]'), null);
 
         // External plugin cannot emit reserved core:* or shell lifecycle topics over plugin-bridge/1.
@@ -370,7 +380,7 @@ test("App Shell enforces event topic protection, viewport/settings ownership, an
             "shell.rebuildIndex",
             "shell.setTheme",
             "shell.toggleTheme",
-            "shell.registerViewport",
+            "shell.registerWindowType",
             "shell.registerSettingsSection",
         ]) {
             await assert.rejects(
@@ -381,21 +391,15 @@ test("App Shell enforces event topic protection, viewport/settings ownership, an
 
         // External ribbon action must NOT overwrite Shell DOM ID "ribbon-settings-button".
         const rogueRibbonButton = doc
-            .getElementById("ribbon-actions")
+            .getElementById("tile-ribbon-actions")
             .querySelector('[data-plugin-id="rogue-ext"]');
         assert.ok(rogueRibbonButton);
         assert.notEqual(rogueRibbonButton.id, "ribbon-settings-button");
 
-        // Inactive external plugin cannot hijack global status bar message.
-        const statusBefore = doc.getElementById("status-message").textContent;
-        await capturedExternalContext.shell.setStatus("Spoofed notice", "error");
-        assert.equal(doc.getElementById("status-message").textContent, statusBefore);
-
-        // Shell tabs strip routes contextmenu through ShellTabsState.onContextMenu.
-        const renderedTab = doc.getElementById("tab-strip").querySelector('[data-tab-id="tab-1"]');
-        assert.ok(renderedTab);
-        renderedTab.dispatchEvent({ clientX: 25, clientY: 12, type: "contextmenu" });
-        assert.equal(tabContextMenuTabId, "tab-1");
+        // Inactive external plugin cannot hijack global toast notifications while app-base owns focus.
+        const toastsBefore = doc.querySelectorAll(".tile-toast").length;
+        await capturedExternalContext.shell.notify("Spoofed notice", "error");
+        assert.equal(doc.querySelectorAll(".tile-toast").length, toastsBefore);
 
         // Shell exposes accurate isModalOpen() state for Settings modal.
         assert.equal(capturedCoreContext.shell.isModalOpen(), false);
@@ -415,11 +419,11 @@ test("App Shell enforces event topic protection, viewport/settings ownership, an
         assert.equal(observedPluginsChangedPayloads.length, 1);
         assert.ok(Array.isArray(observedPluginsChangedPayloads[0]?.plugins));
         assert.equal(
-            doc.getElementById("ribbon-actions").querySelector('[data-plugin-id="rogue-ext"]'),
+            doc.getElementById("tile-ribbon-actions").querySelector('[data-plugin-id="rogue-ext"]'),
             null
         );
         assert.equal(
-            doc.getElementById("status-bar-right-slot").querySelector('[data-plugin-id="rogue-ext"]'),
+            doc.getElementById("topbar-status-slot").querySelector('[data-plugin-id="rogue-ext"]'),
             null
         );
         assert.equal(

@@ -13,7 +13,12 @@ import {
 } from "../../frontend/file_views.js";
 import { renderPluginsOverview } from "../../frontend/plugins_view.js";
 import { createShellSettingsController } from "../../frontend/settings_view.js";
-import { buildVaultFileTree, createTabWorkspace, openVaultFileInWorkspace } from "../../plugins/core/app-base/ui/workspace_model.js";
+import {
+    buildVaultFileTree,
+    createTabWorkspace,
+    ensureWindowPane,
+    openVaultFileInWorkspace,
+} from "../../plugins/core/app-base/ui/workspace_model.js";
 import {
     StratomiconPdfViewer,
     disposePluginRuntime as disposePdfPluginRuntime,
@@ -674,6 +679,7 @@ test("plugins overview renders top policy switches, unified alphabetical expanda
     assert.equal(tree.folders[0].files[0].extension, "PDF");
 
     const workspace = createTabWorkspace();
+    ensureWindowPane(workspace, "win-1");
     const opened = openVaultFileInWorkspace(workspace, "docs/manual.pdf");
     assert.equal(opened.opened, true);
     assert.equal(opened.tab.vaultFilePath, "docs/manual.pdf");

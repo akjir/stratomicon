@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Search panel filtering, Quick Switcher overlay, clipboard copy notices, right-panel inspector
- * views (Backlinks, Outgoing links, Blocks outline), and block scrolling for `app-base`.
+ * Per-window Search drawer filtering, Quick Switcher overlay, clipboard copy notices,
+ * Right drawer inspector views (Backlinks, Outgoing links, Blocks outline), and block scrolling for `app-base`.
  */
 
 import { computeHeadingNumbers } from "./editor_model.js";
@@ -37,14 +37,17 @@ export const SEARCH_PAGE_SIZE = 50;
  */
 
 /**
- * Queries the first page of the backend entity list using the active Search panel input and directive filter.
+ * Queries the first page of the backend entity list using `state.searchQuery` and directive filter,
+ * rendering results into every window with a mounted Search drawer.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
  */
 export async function applySearchAndFilter(runtime, controllers) {
-    const searchElements = runtime.elements.search;
-    if (!searchElements) {
+    const mountedSearchPanes = runtime
+        .getVisiblePanes()
+        .filter((pane) => pane.drawers.search !== null);
+    if (mountedSearchPanes.length === 0) {
         return;
     }
     const { state } = runtime;
@@ -53,7 +56,7 @@ export async function applySearchAndFilter(runtime, controllers) {
     const capturedRequestSeq = state.searchRequestSeq;
     state.searchLoading = true;
     try {
-        const searchQuery = searchElements.searchInput.value.trim();
+        const searchQuery = String(state.searchQuery ?? "").trim();
         const baseFilter = {
             directive: state.filterDirective === "all" ? null : state.filterDirective,
             searchQuery: searchQuery.length > 0 ? searchQuery : null,
@@ -76,18 +79,24 @@ export async function applySearchAndFilter(runtime, controllers) {
         state.searchNextOffset = page.nextOffset;
         state.searchLoading = false;
 
-        const focusedPane = runtime.getFocusedPane();
-        renderEntityList(
-            searchElements.searchResultsList,
-            state.searchResults,
-            focusedPane.activeDetail?.file.entity.id ?? null,
-            (entityId, openInNewTab) => {
-                void controllers.navigation.openEntityById(entityId, null, {
-                    inNewTab: openInNewTab,
-                });
-            },
-            buildSearchPaginationConfig(runtime, controllers)
-        );
+        for (const pane of runtime.getVisiblePanes()) {
+            const searchElements = pane.drawers.search;
+            if (!searchElements) {
+                continue;
+            }
+            renderEntityList(
+                searchElements.searchResultsList,
+                state.searchResults,
+                pane.activeDetail?.file.entity.id ?? null,
+                (entityId, openInNewTab) => {
+                    void controllers.navigation.openEntityById(entityId, null, {
+                        inNewTab: openInNewTab,
+                        paneId: pane.paneId,
+                    });
+                },
+                buildSearchPaginationConfig(runtime, controllers)
+            );
+        }
     } catch (error) {
         if (
             !runtime.disposed &&
@@ -101,22 +110,24 @@ export async function applySearchAndFilter(runtime, controllers) {
 }
 
 /**
- * Loads the next page of Search panel results and appends only newly fetched rows to the list.
+ * Loads the next page of Search drawer results and appends only newly fetched rows across mounted Search drawers.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
  */
 export async function loadMoreSearchResults(runtime, controllers) {
-    const searchElements = runtime.elements.search;
+    const mountedSearchPanes = runtime
+        .getVisiblePanes()
+        .filter((pane) => pane.drawers.search !== null);
     const { state } = runtime;
-    if (!searchElements || !state.searchHasMore || state.searchLoading) {
+    if (mountedSearchPanes.length === 0 || !state.searchHasMore || state.searchLoading) {
         return;
     }
     const capturedGeneration = state.vaultGeneration;
     const capturedRequestSeq = state.searchRequestSeq ?? 0;
     state.searchLoading = true;
     try {
-        const searchQuery = searchElements.searchInput.value.trim();
+        const searchQuery = String(state.searchQuery ?? "").trim();
         const baseFilter = {
             directive: state.filterDirective === "all" ? null : state.filterDirective,
             searchQuery: searchQuery.length > 0 ? searchQuery : null,
@@ -144,18 +155,24 @@ export async function loadMoreSearchResults(runtime, controllers) {
         state.searchNextOffset = page.nextOffset;
         state.searchLoading = false;
 
-        const focusedPane = runtime.getFocusedPane();
-        appendEntityListPage(
-            searchElements.searchResultsList,
-            newlyLoaded,
-            focusedPane.activeDetail?.file.entity.id ?? null,
-            (entityId, openInNewTab) => {
-                void controllers.navigation.openEntityById(entityId, null, {
-                    inNewTab: openInNewTab,
-                });
-            },
-            buildSearchPaginationConfig(runtime, controllers)
-        );
+        for (const pane of runtime.getVisiblePanes()) {
+            const searchElements = pane.drawers.search;
+            if (!searchElements) {
+                continue;
+            }
+            appendEntityListPage(
+                searchElements.searchResultsList,
+                newlyLoaded,
+                pane.activeDetail?.file.entity.id ?? null,
+                (entityId, openInNewTab) => {
+                    void controllers.navigation.openEntityById(entityId, null, {
+                        inNewTab: openInNewTab,
+                        paneId: pane.paneId,
+                    });
+                },
+                buildSearchPaginationConfig(runtime, controllers)
+            );
+        }
     } catch (error) {
         if (
             !runtime.disposed &&
@@ -232,7 +249,7 @@ export function closeQuickSwitcher(runtime) {
 }
 
 /**
- * Copies a `[[...]]` interlink token to the system clipboard or falls back to displaying it in the status bar.
+ * Copies a `[[...]]` interlink token to the system clipboard or falls back to displaying a toast notice.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} token Interlink token text.
@@ -254,7 +271,7 @@ export async function copyInterlinkToken(runtime, controllers, token) {
 }
 
 /**
- * Copies plain text to the system clipboard and posts a concise status notice.
+ * Copies plain text to the system clipboard and posts a concise notice.
  * Returns `true` when the clipboard write succeeded.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
@@ -303,10 +320,10 @@ export function openQuickSwitcher(runtime, controllers) {
  * Smoothly scrolls a rendered building block card into view inside `paneId`'s display workspace.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {string} blockId Target block ID.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 export function scrollToBlock(runtime, blockId, paneId) {
-    const viewport = runtime.getPane(paneId).viewport;
+    const viewport = runtime.getPane(paneId)?.viewport;
     if (!blockId || !viewport) {
         return;
     }
@@ -318,27 +335,34 @@ export function scrollToBlock(runtime, blockId, paneId) {
 }
 
 /**
- * Synchronizes all mounted right-panel views (Backlinks, Outgoing links, Blocks outline) to the focused pane.
+ * Synchronizes mounted Right drawer views (Backlinks, Outgoing links, Blocks outline) for `paneId`
+ * (or every mounted window when `paneId` is omitted).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string | null} [paneId] Optional single window ID to update.
  */
-export function syncRightPanelViews(runtime, controllers) {
-    const focusedPane = runtime.getFocusedPane();
-    syncBacklinksView(runtime, controllers, focusedPane.activeDetail);
-    syncOutgoingLinksView(runtime, controllers, focusedPane.activeDetail);
-    syncOutlineView(runtime, controllers, focusedPane);
+export function syncRightPanelViews(runtime, controllers, paneId = null) {
+    const targetPanes =
+        typeof paneId === "string" && runtime.windows.has(paneId)
+            ? [runtime.windows.get(paneId)]
+            : runtime.getVisiblePanes();
+    for (const pane of targetPanes) {
+        if (!pane) {
+            continue;
+        }
+        syncBacklinksView(controllers, pane);
+        syncOutgoingLinksView(controllers, pane);
+        syncOutlineView(runtime, controllers, pane);
+    }
 }
 
 /**
- * Synchronizes the dynamic Search directive filter bar from `state.activeSchema`.
+ * Synchronizes the dynamic Search directive filter bar from `state.activeSchema` on `paneId` or all mounted Search drawers.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string | null} [paneId] Optional single window ID to update.
  */
-export function syncSearchFilters(runtime, controllers) {
-    const searchElements = runtime.elements.search;
-    if (!searchElements?.filterRow) {
-        return;
-    }
+export function syncSearchFilters(runtime, controllers, paneId = null) {
     const { documentObject, state } = runtime;
     const validDirectives = new Set(
         (state.activeSchema?.entityRules ?? []).map((rule) => rule.directive)
@@ -346,18 +370,28 @@ export function syncSearchFilters(runtime, controllers) {
     if (state.filterDirective !== "all" && !validDirectives.has(state.filterDirective)) {
         state.filterDirective = "all";
     }
-    syncSearchDirectiveFilters(
-        documentObject,
-        searchElements.filterRow,
-        state.activeSchema,
-        state.filterDirective,
-        (directive) => {
-            state.filterDirective = directive;
-            syncSearchFilters(runtime, controllers);
-            void applySearchAndFilter(runtime, controllers);
-            runtime.markSessionStateDirty();
+    const targetPanes =
+        typeof paneId === "string" && runtime.windows.has(paneId)
+            ? [runtime.windows.get(paneId)]
+            : runtime.getVisiblePanes();
+    for (const pane of targetPanes) {
+        const searchElements = pane?.drawers.search ?? null;
+        if (!searchElements?.filterRow) {
+            continue;
         }
-    );
+        syncSearchDirectiveFilters(
+            documentObject,
+            searchElements.filterRow,
+            state.activeSchema,
+            state.filterDirective,
+            (directive) => {
+                state.filterDirective = directive;
+                syncSearchFilters(runtime, controllers);
+                void applySearchAndFilter(runtime, controllers);
+                runtime.markSessionStateDirty();
+            }
+        );
+    }
 }
 
 /**
@@ -416,18 +450,18 @@ function normalizeClipboardNoticeLabel(rawLabel) {
 }
 
 /**
- * Updates the right-panel incoming Backlinks list and count badge from the focused pane's entity.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * Updates `pane`'s Right-drawer incoming Backlinks list and count badge from `pane.activeDetail`.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {EntityDetail | null} detail Focused pane entity detail record.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
  */
-function syncBacklinksView(runtime, controllers, detail) {
-    const backlinksElements = runtime.elements.backlinks;
+function syncBacklinksView(controllers, pane) {
+    const backlinksElements = pane.drawers.backlinks;
     if (!backlinksElements) {
         return;
     }
+    const detail = pane.activeDetail;
     const allBacklinks = detail?.backlinks ?? [];
-    const needle = runtime.state.backlinksFilter.trim().toLowerCase();
+    const needle = pane.backlinksFilter.trim().toLowerCase();
     const filtered =
         needle.length === 0
             ? allBacklinks
@@ -444,23 +478,23 @@ function syncBacklinksView(runtime, controllers, detail) {
         return;
     }
     renderBacklinks(backlinksElements.listNode, filtered, (targetId, blockId) => {
-        controllers.navigation.handleNavigateLink(targetId, blockId);
+        controllers.navigation.handleNavigateLink(targetId, blockId, pane.paneId);
     });
 }
 
 /**
- * Updates the right-panel Outgoing Interlinks list and count badge from the focused pane's entity.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * Updates `pane`'s Right-drawer Outgoing Interlinks list and count badge from `pane.activeDetail`.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {EntityDetail | null} detail Focused pane entity detail record.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
  */
-function syncOutgoingLinksView(runtime, controllers, detail) {
-    const outgoingElements = runtime.elements.outgoing;
+function syncOutgoingLinksView(controllers, pane) {
+    const outgoingElements = pane.drawers.outgoing;
     if (!outgoingElements) {
         return;
     }
+    const detail = pane.activeDetail;
     const allOutgoing = detail?.outgoingLinks ?? [];
-    const needle = runtime.state.outgoingFilter.trim().toLowerCase();
+    const needle = pane.outgoingFilter.trim().toLowerCase();
     const filtered =
         needle.length === 0
             ? allOutgoing
@@ -477,28 +511,26 @@ function syncOutgoingLinksView(runtime, controllers, detail) {
         return;
     }
     renderOutgoingLinks(outgoingElements.listNode, filtered, (targetId, blockId) => {
-        controllers.navigation.handleNavigateLink(targetId, blockId);
+        controllers.navigation.handleNavigateLink(targetId, blockId, pane.paneId);
     });
 }
 
 /**
- * Updates the right-panel Blocks Outline list and count badge from the focused pane's entity.
+ * Updates `pane`'s Right-drawer Blocks Outline list and count badge from `pane.activeDetail`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} focusedPane Currently focused viewport pane.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
  */
-function syncOutlineView(runtime, controllers, focusedPane) {
-    const outlineElements = runtime.elements.outline;
+function syncOutlineView(runtime, controllers, pane) {
+    const outlineElements = pane.drawers.outline;
     if (!outlineElements) {
         return;
     }
-    const detail = focusedPane.activeDetail;
+    const detail = pane.activeDetail;
     const allBlocks =
-        detail === null
-            ? []
-            : (focusedPane.draftFile?.entity.blocks ?? detail.file.entity.blocks);
+        detail === null ? [] : (pane.draftFile?.entity.blocks ?? detail.file.entity.blocks);
     const headingNumbers = computeHeadingNumbers(allBlocks);
-    const needle = runtime.state.outlineFilter.trim().toLowerCase();
+    const needle = pane.outlineFilter.trim().toLowerCase();
     const filtered =
         needle.length === 0
             ? allBlocks
@@ -524,31 +556,31 @@ function syncOutlineView(runtime, controllers, focusedPane) {
     renderBlockOutline(
         outlineElements.listNode,
         filtered,
-        focusedPane.highlightedBlockId,
+        pane.highlightedBlockId,
         (blockId) => {
-            toggleOutlineBlockHighlight(runtime, controllers, blockId);
+            toggleOutlineBlockHighlight(runtime, controllers, pane, blockId);
         },
         headingNumbers
     );
 }
 
 /**
- * Toggles the focused pane viewport and outline highlight for `blockId`, scrolling into view on select.
+ * Toggles `pane`'s viewport and outline highlight for `blockId`, scrolling into view on select.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
  * @param {string} blockId Target building block ID.
  */
-function toggleOutlineBlockHighlight(runtime, controllers, blockId) {
-    const focusedPane = runtime.getFocusedPane();
-    const nextBlockId = focusedPane.highlightedBlockId === blockId ? null : blockId;
-    focusedPane.highlightedBlockId = nextBlockId;
-    const activeTab = getActiveTab(runtime.state.workspace, focusedPane.paneId);
+function toggleOutlineBlockHighlight(runtime, controllers, pane, blockId) {
+    const nextBlockId = pane.highlightedBlockId === blockId ? null : blockId;
+    pane.highlightedBlockId = nextBlockId;
+    const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
     if (activeTab !== null) {
         activeTab.highlightedBlockId = nextBlockId;
     }
-    controllers.renderer.renderActiveWorkspace(focusedPane.paneId);
+    controllers.renderer.renderActiveWorkspace(pane.paneId);
     if (nextBlockId !== null) {
-        scrollToBlock(runtime, nextBlockId, focusedPane.paneId);
+        scrollToBlock(runtime, nextBlockId, pane.paneId);
     }
     runtime.markSessionStateDirty();
 }

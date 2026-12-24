@@ -28,10 +28,9 @@ export function createSkeletonTransport(overrides = {}) {
     const windowCalls = [];
     const configWrites = [];
     const appConfig = {
-        left_panel_open: true,
         restore_workspace_state: true,
-        right_panel_open: true,
         window_frame: "custom",
+        window_header_mode: "auto",
     };
     const workspaceStateByVault = new Map();
     const restoreEnabledByVault = new Map();

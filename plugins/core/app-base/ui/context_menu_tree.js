@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Context menu builders for workspace tabs, file explorer rows, folders, and empty sidebar space.
+ * Context menu builders for per-window workspace tabs, file explorer rows, folders, and empty drawer space.
  */
 
 import { collectFolderPaths, getPaneTabs, parentFolderPath } from "./workspace_model.js";
@@ -13,23 +13,23 @@ import { collectFolderPaths, getPaneTabs, parentFolderPath } from "./workspace_m
  */
 
 /**
- * Builds context menu items for a `.nom` entity entry in the left panel tree or search list.
+ * Builds context menu items for a `.nom` entity entry in the left drawer tree or search list.
  * @param {string} entityId Target entity ID.
- * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildFileMenuItems(entityId, context) {
-    const { actions, canRevealInExplorer, state } = context;
+    const { actions, canRevealInExplorer, paneId, state } = context;
     const summary = state.entityLookup.get(entityId) ?? null;
     const relativePath = summary?.relativePath ?? null;
     const folderPath = relativePath ? parentFolderPath(relativePath) : "";
     /** @type {Array<ContextMenuItem>} */
     const items = [
-        { label: "Open", onSelect: () => actions.openEntity(entityId, false) },
-        { label: "Open in new tab", onSelect: () => actions.openEntity(entityId, true) },
+        { label: "Open", onSelect: () => actions.openEntity(entityId, false, paneId) },
+        { label: "Open in new tab", onSelect: () => actions.openEntity(entityId, true, paneId) },
         {
             label: "Open to the right",
-            onSelect: () => actions.openEntity(entityId, true, "right"),
+            onSelect: () => actions.openEntityToSide(entityId, "right", paneId),
         },
         { type: "separator" },
         {
@@ -37,7 +37,7 @@ export function buildFileMenuItems(entityId, context) {
             label: "Rename",
             onSelect: () => {
                 if (relativePath !== null) {
-                    actions.startInlineFileRename(relativePath);
+                    actions.startInlineFileRename(relativePath, paneId);
                 }
             },
         },
@@ -51,8 +51,8 @@ export function buildFileMenuItems(entityId, context) {
     }
     items.push(
         { type: "separator" },
-        { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath) },
-        { label: "New folder", onSelect: () => actions.openFolderDrawer(folderPath) },
+        { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath, paneId) },
+        { label: "New folder", onSelect: () => actions.openFolderDrawer(folderPath, paneId) },
         { type: "separator" },
         { danger: true, label: "Delete", onSelect: () => actions.deleteEntity(entityId) }
     );
@@ -60,23 +60,23 @@ export function buildFileMenuItems(entityId, context) {
 }
 
 /**
- * Builds context menu items for a folder row in the left panel tree.
+ * Builds context menu items for a folder row in the left drawer tree.
  * @param {string} folderPath Normalized relative folder path.
- * @param {{ actions: AppBaseContextMenuActions, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildFolderMenuItems(folderPath, context) {
-    const { actions, state } = context;
+    const { actions, paneId, state } = context;
     const isCollapsed = state.collapsedFolders.has(folderPath);
     return [
-        { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath) },
+        { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath, paneId) },
         {
             label: "New entity or from template",
-            onSelect: () => actions.openCreateDrawer("entity:document", folderPath),
+            onSelect: () => actions.openCreateDrawer("entity:document", folderPath, paneId),
         },
-        { label: "New subfolder", onSelect: () => actions.openFolderDrawer(folderPath) },
+        { label: "New subfolder", onSelect: () => actions.openFolderDrawer(folderPath, paneId) },
         { type: "separator" },
-        { label: "Rename", onSelect: () => actions.startInlineFolderRename(folderPath) },
+        { label: "Rename", onSelect: () => actions.startInlineFolderRename(folderPath, paneId) },
         { type: "separator" },
         {
             label: isCollapsed ? "Expand folder" : "Collapse folder",
@@ -86,22 +86,22 @@ export function buildFolderMenuItems(folderPath, context) {
 }
 
 /**
- * Builds context menu items for empty space in the left panel file explorer.
- * @param {{ actions: AppBaseContextMenuActions, state: AppBaseState }} context Workspace state and callbacks.
+ * Builds context menu items for empty space in the left drawer file explorer.
+ * @param {{ actions: AppBaseContextMenuActions, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildSidebarEmptyMenuItems(context) {
-    const { actions, state } = context;
+    const { actions, paneId, state } = context;
     const allFolderPaths = collectFolderPaths(state.fileTree);
     const allCollapsed =
         allFolderPaths.length > 0 &&
         allFolderPaths.every((folderPath) => state.collapsedFolders.has(folderPath));
     return [
-        { label: "New empty file", onSelect: () => actions.createEmptyFile("") },
-        { label: "New folder", onSelect: () => actions.openFolderDrawer("") },
+        { label: "New empty file", onSelect: () => actions.createEmptyFile("", paneId) },
+        { label: "New folder", onSelect: () => actions.openFolderDrawer("", paneId) },
         {
             label: "New entity or from template",
-            onSelect: () => actions.openCreateDrawer("entity:document", ""),
+            onSelect: () => actions.openCreateDrawer("entity:document", "", paneId),
         },
         { type: "separator" },
         {
@@ -115,62 +115,77 @@ export function buildSidebarEmptyMenuItems(context) {
 
 /**
  * Builds context menu items for a workspace tab inside `paneId`.
- * @param {ViewportPaneId} paneId Pane owning the right-clicked tab.
+ * @param {string} paneId Window ID owning the right-clicked tab.
  * @param {string} tabId Target tab ID.
  * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildTabMenuItems(paneId, tabId, context) {
     const { actions, canRevealInExplorer, state } = context;
-    const resolvedPaneId = paneId === "right" ? "right" : "left";
-    const paneTabs = getPaneTabs(state.workspace, resolvedPaneId);
+    const paneTabs = getPaneTabs(state.workspace, paneId);
     const tab = paneTabs.find((entry) => entry.id === tabId) ?? null;
     /** @type {Array<ContextMenuItem>} */
     const items = [
         {
             label: "Close tab",
-            onSelect: () => actions.closeTab(resolvedPaneId, tabId),
+            onSelect: () => actions.closeTab(paneId, tabId),
             shortcut: "Ctrl+W",
         },
         {
             disabled: paneTabs.length <= 1,
             label: "Close other tabs",
-            onSelect: () => actions.closeOtherTabs(resolvedPaneId, tabId),
+            onSelect: () => actions.closeOtherTabs(paneId, tabId),
         },
         {
             label: "New tab",
-            onSelect: () => actions.newTab(resolvedPaneId),
+            onSelect: () => actions.newTab(paneId),
             shortcut: "Ctrl+T",
         },
         { type: "separator" },
+        {
+            label: "Split right",
+            onSelect: () => actions.splitPane(paneId, tabId, "right"),
+            shortcut: "Ctrl+\\",
+        },
+        {
+            label: "Split below",
+            onSelect: () => actions.splitPane(paneId, tabId, "bottom"),
+        },
+        {
+            label: "Close window",
+            onSelect: () => actions.closeWindow(paneId),
+            shortcut: "Ctrl+Shift+W",
+        },
     ];
 
-    appendTabSplitActions(items, state, resolvedPaneId, tabId, paneTabs.length, actions);
-    appendTabTargetActions(items, state, tab, canRevealInExplorer, actions);
+    appendTabTargetActions(items, state, tab, canRevealInExplorer, paneId, actions);
     return items;
 }
 
 /**
- * Builds context menu items for a non-`.nom` vault file entry in the left panel tree.
+ * Builds context menu items for a non-`.nom` vault file entry in the left drawer tree.
  * @param {string} relativePath Vault-relative file path.
- * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildVaultFileMenuItems(relativePath, context) {
-    const { actions, canRevealInExplorer } = context;
+    const { actions, canRevealInExplorer, paneId } = context;
     const folderPath = parentFolderPath(relativePath);
     /** @type {Array<ContextMenuItem>} */
     const items = [
-        { label: "Open", onSelect: () => actions.openVaultFile(relativePath, false) },
-        { label: "Open in new tab", onSelect: () => actions.openVaultFile(relativePath, true) },
+        { label: "Open", onSelect: () => actions.openVaultFile(relativePath, false, paneId) },
+        {
+            label: "Open in new tab",
+            onSelect: () => actions.openVaultFile(relativePath, true, paneId),
+        },
         {
             label: "Open to the right",
-            onSelect: () => actions.openVaultFile(relativePath, true, "right"),
+            onSelect: () => actions.openVaultFileToSide(relativePath, "right", paneId),
         },
         { type: "separator" },
         {
             label: "Rename",
-            onSelect: () => actions.startInlineFileRename(relativePath),
+            onSelect: () => actions.startInlineFileRename(relativePath, paneId),
         },
     ];
     if (canRevealInExplorer) {
@@ -181,51 +196,10 @@ export function buildVaultFileMenuItems(relativePath, context) {
     }
     items.push(
         { type: "separator" },
-        { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath) },
-        { label: "New folder", onSelect: () => actions.openFolderDrawer(folderPath) }
+        { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath, paneId) },
+        { label: "New folder", onSelect: () => actions.openFolderDrawer(folderPath, paneId) }
     );
     return items;
-}
-
-/**
- * Appends split-pane and move-to-pane actions onto a tab context menu list.
- * @param {Array<ContextMenuItem>} items Output menu item array.
- * @param {AppBaseState} state Workspace state.
- * @param {ViewportPaneId} resolvedPaneId Owning pane ID.
- * @param {string} tabId Target tab ID.
- * @param {number} tabCount Number of tabs in the owning pane.
- * @param {AppBaseContextMenuActions} actions Action callbacks.
- */
-function appendTabSplitActions(items, state, resolvedPaneId, tabId, tabCount, actions) {
-    if (!state.workspace.split) {
-        items.push({
-            label: "Split right",
-            onSelect: () => actions.splitPane("left", tabId),
-            shortcut: "Ctrl+\\",
-        });
-        if (tabCount > 1) {
-            items.push({
-                label: "Move to right pane",
-                onSelect: () => actions.moveTabToPane("left", tabId, "right"),
-            });
-        }
-        return;
-    }
-    items.push(
-        resolvedPaneId === "left"
-            ? {
-                  label: "Move to right pane",
-                  onSelect: () => actions.moveTabToPane("left", tabId, "right"),
-              }
-            : {
-                  label: "Move to left pane",
-                  onSelect: () => actions.moveTabToPane("right", tabId, "left"),
-              },
-        {
-            label: "Close pane",
-            onSelect: () => actions.closeSplitPane(resolvedPaneId),
-        }
-    );
 }
 
 /**
@@ -234,9 +208,10 @@ function appendTabSplitActions(items, state, resolvedPaneId, tabId, tabCount, ac
  * @param {AppBaseState} state Workspace state.
  * @param {{ entityId?: string | null, vaultFilePath?: string | null } | null} tab Target tab entry.
  * @param {boolean | undefined} canRevealInExplorer Whether desktop system explorer reveal is supported.
+ * @param {string} paneId Owning window ID.
  * @param {AppBaseContextMenuActions} actions Action callbacks.
  */
-function appendTabTargetActions(items, state, tab, canRevealInExplorer, actions) {
+function appendTabTargetActions(items, state, tab, canRevealInExplorer, paneId, actions) {
     if (tab?.entityId) {
         const entityId = tab.entityId;
         const summary = state.entityLookup.get(entityId) ?? null;
@@ -252,7 +227,7 @@ function appendTabTargetActions(items, state, tab, canRevealInExplorer, actions)
                 label: "Rename",
                 onSelect: () => {
                     if (relativePath !== null) {
-                        actions.startInlineFileRename(relativePath);
+                        actions.startInlineFileRename(relativePath, paneId);
                     }
                 },
             }
@@ -271,7 +246,7 @@ function appendTabTargetActions(items, state, tab, canRevealInExplorer, actions)
             { type: "separator" },
             {
                 label: "Rename",
-                onSelect: () => actions.startInlineFileRename(vaultFilePath),
+                onSelect: () => actions.startInlineFileRename(vaultFilePath, paneId),
             }
         );
         if (canRevealInExplorer) {

@@ -31,7 +31,7 @@ This specification defines Stratomicon's independent visual design language (`ST
   - [8.1 Shared App Shell UI Primitives (`STRAT-UI-013`)](#81-shared-app-shell-ui-primitives-strat-ui-013)
   - [8.2 Canonical `.nom` Block Card Archetypes and Framed Block Standard (`STRAT-UI-014`)](#82-canonical-nom-block-card-archetypes-and-framed-block-standard-strat-ui-014)
 - [9. Responsive Adaptation and Style Encapsulation](#9-responsive-adaptation-and-style-encapsulation)
-  - [9.1 Breakpoints, Pointer Accessibility, and Safe Areas (`STRAT-UI-015`)](#91-breakpoints-pointer-accessibility-and-safe-areas-strat-ui-015)
+  - [9.1 Breakpoints, Container Queries, Pointer Accessibility, and Safe Areas (`STRAT-UI-015`)](#91-breakpoints-container-queries-pointer-accessibility-and-safe-areas-strat-ui-015)
   - [9.2 Stylesheet Ownership, Shadow DOM, and Live Theme Sync (`STRAT-UI-016`)](#92-stylesheet-ownership-shadow-dom-and-live-theme-sync-strat-ui-016)
 - [Appendix A: Normative Rule ID Index (`STRAT-UI-TRACE-001`)](#appendix-a-normative-rule-id-index-strat-ui-trace-001)
 - [Appendix B: Conformance Verification Checklist *(Informative)*](#appendix-b-conformance-verification-checklist-informative)
@@ -58,7 +58,7 @@ Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOUL
 
 This specification depends normatively on:
 
-- **[UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md):** Seven-region shell skeleton, CSS ownership boundaries, `shell.createIcon`, `shell.nomViews`, `nom.onRegisterCardChrome`, `theme:changed` propagation, and Shadow DOM isolation.
+- **[UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md):** Three-region Fractal Tile App Shell skeleton, CSS ownership boundaries, `shell.createIcon`, `shell.nomViews`, `nom.onRegisterCardChrome`, `theme:changed` propagation, and Shadow DOM isolation.
 - **[UI Kit 0.1.0-draft](strat-ui-kit-spec-0.1.0-draft.md):** Built-in `stratomicon-ui` (`context.ui`) safe-DOM components, `.skit-*` shared stylesheet ownership, Tier 2 token readers, and plugin style scoping.
 - **[STRAT-DOC 0.2.0-draft](strat-document-spec-0.2.0-draft.md):** Core default blocks (`text`, `heading` H1 to H6 with H1 to H3 decimal numbering, `properties`, `checklist`, `callout` tones, verbatim `code`) and minimal inline markup.
 - **[STRAT-PLUGIN 0.4.0-draft](strat-plugin-spec-0.4.0-draft.md):** Plugin stylesheet scoping, `block_handler`/`entity_handler` lifecycle, and inactive-plugin fallback states.
@@ -108,8 +108,8 @@ Stratomicon organizes neutral interface backgrounds into four discrete tonal pla
 | **Plane 1 (Base)** | `--surface` | `#161b22` | `#ffffff` | Primary sheet plane: Light reading canvas, Dark peripheral chrome, modals, dialogs, popovers, context menus, active edit cards, text inputs, and framed block header/footer bars. |
 | **Plane 2 (Contained)** | `--surface-alt` | `#1c232d` | `#f7f9fc` | Inset content plane: resting contained cards, framed block bodies, secondary buttons, pills, tags, framed header chips, metadata strips, and source editor line-number gutters. |
 | **Plane 3 (Interactive Hover)** | `--surface-hover` | `#232c39` | `#eef2f8` | Transient hover fill for neutral ghost/icon controls, menu rows, inactive filter pills, and inline-editable targets. |
-| **Alias: Workspace Canvas** | `--workspace-bg` | `var(--bg)` (`#0f1318`) | `var(--surface)` (`#ffffff`) | Central viewport and primary document reading scroll canvas. |
-| **Alias: Frame Chrome** | `--chrome-bg` | `var(--surface)` (`#161b22`) | `var(--bg)` (`#f1f4f8`) | Peripheral shell bands (Titlebar, Ribbon, Left/Right/Bottom panels, Status bar) and inactive toggle-switch tracks. |
+| **Alias: Workspace Canvas** | `--workspace-bg` | `var(--bg)` (`#0f1318`) | `var(--surface)` (`#ffffff`) | Tiled window central surface and primary document reading scroll canvas. |
+| **Alias: Frame Chrome** | `--chrome-bg` | `var(--surface)` (`#161b22`) | `var(--bg)` (`#f1f4f8`) | Peripheral shell chrome (Top Bar, Ribbon, per-window headers and drawers) and inactive toggle-switch tracks. |
 | **Border: Structural** | `--border` | `#2a3442` | `#d5dde8` | Primary `1px` outer contour for region dividers, framed block cards, inputs, secondary buttons, tabs, dialogs, and popovers. |
 | **Border: Hairline** | `--border-subtle` | `rgba(152, 164, 181, 0.14)` | `rgba(24, 32, 44, 0.08)` | Secondary `1px` internal separator for framed block header/footer seams, document header rules, chip contours, and menu dividers. |
 
@@ -128,7 +128,7 @@ All foreground text, icons, and status communication resolve through two neutral
 | **Signal: Accent Ink** | `--accent` | `#5e9ff8` | `#2260c4` | Primary interactive emphasis: focus contours, active tabs/pills, inline interlinks, checked switches/boxes, drag markers, and informational callout rails. |
 | **Signal: Accent Tint** | `--accent-soft` | `rgba(94, 159, 248, 0.15)` | `rgba(34, 96, 196, 0.11)` | Tinted primary buttons, focus halos, active selection containers, drop-zone tints, and informational callout fills. |
 | **Signal: Positive Ink** | `--success` | `#46be8a` | `#1b8755` | Confirmed positive outcomes: copy confirmations, clean/saved status indicators, and positive status messages. |
-| **Signal: Positive Tint** | `--success-soft` | `rgba(70, 190, 138, 0.14)` | `rgba(27, 135, 85, 0.11)` | Tinted container for positive status bars and confirmation actions. |
+| **Signal: Positive Tint** | `--success-soft` | `rgba(70, 190, 138, 0.14)` | `rgba(27, 135, 85, 0.11)` | Tinted container for positive status banners and confirmation actions. |
 | **Signal: Caution Ink** | `--warn` | `#e3aa4f` | `#9f6713` | Non-fatal warnings: unsaved raw badges, Layer 2 validation warnings, caution callout rails, warning log rows, and unsupported/disabled-plugin notices. |
 | **Signal: Caution Tint** | `--warn-soft` | `rgba(227, 170, 79, 0.15)` | `rgba(159, 103, 19, 0.12)` | Tinted container for warning banners, caution callouts, and fallback notice panels. |
 | **Signal: Critical Ink** | `--danger` | `#e46868` | `#c63939` | Destructive operations and hard errors: delete confirmations, broken interlinks, syntax/render failures, invalid input borders, and error/crash rows. |
@@ -178,7 +178,7 @@ Stratomicon binds typography exclusively to native OS sans-serif and monospace s
 | **Control Label / Section H5** | `--font-sans` | `13px` | `400` to `600` | `1.40` (`1.32` H5) | `--text` for buttons, menu items, and bar titles (`600`); `--text-muted` for fifth-level headings (`600`). |
 | **Monospace Source** | `--font-mono` | `13px` | `400` | `1.55` | `--text`; verbatim code blocks, schema/diagram source editors, and raw `.nom` editors (fixed `21px` line height where synchronized with a line-number gutter). |
 | **Secondary Caption / Section H6** | `--font-sans` | `12px` to `12.5px` | `400` to `600` | `1.45` (`1.32` H6) | `--text-muted`; helper notes, compact labels, tag chips, framed block captions, `.btn-xs`, and sixth-level headings (`12px / 600`). |
-| **Micro Chip / Badge** | `--font-mono` or `--font-sans` | `11px` | `500` to `600` | `1.35` | `--text-muted`; pills, counters, status bar metadata, framed block identity chips, compact header actions, shortcut badges, and block ID chips. |
+| **Micro Chip / Badge** | `--font-mono` or `--font-sans` | `11px` | `500` to `600` | `1.35` | `--text-muted`; pills, counters, Top Bar status metadata, framed block identity chips, compact header actions, shortcut badges, and block ID chips. |
 | **Inline Emphasis** | `--font-mono` / `inherit` | `0.9em` / `0.92em` | `inherit` | `inherit` | Inline `code` (`0.9em` on `--surface-alt` with `1px solid var(--border-subtle)`) and inline interlinks (`0.92em`, `--accent` on `--accent-soft`). |
 
 **Typographic Invariants:**
@@ -213,11 +213,11 @@ Corner radii follow a restrained, functional six-step scale suited to dense work
 
 | Stacking Tier | Z-Index Band | Owner | Canonical Surfaces |
 | :--- | :---: | :--- | :--- |
-| **Tier 0 (Local)** | `0` to `4` | Local component internals | Source highlight backdrop (`0`), active input/textarea (`1`), active tab (`1`), inline bar overlay (`2`), tab drop marker (`4`). |
-| **Tier 1 (Workspace)** | `10` to `40` | Workspace & responsive layout | Focused split pane indicator (`10`), resize handles & actively dragged blocks (`20`), block drop indicator (`25`), compact slide-over drawers (`30`), viewport split drop overlay (`40`). |
+| **Tier 0 (Local)** | `0` to `4` | Local component internals | Source highlight backdrop (`0`), active input/textarea (`1`), active internal tab (`1`), inline bar overlay (`2`), internal tab drop marker (`4`). |
+| **Tier 1 (Tile & Window)** | `10` to `40` | Fractal Tile Stage & per-window mini-shell | Window-scoped drawer slide-over scrim (`9`) and drawer overlay (`10`), hover-reveal window header overlay (`12`), split resize gutters (`18`), tile drop-zone preview overlay (`25`), active tile drag ghost (`35`). |
 | **Tier 2 (Extension Overlay)** | `1000` to `1200` | Active workspace plugins & `stratomicon-ui` | Inline autocomplete popups (`1000`), quick-open modals, `.skit-*` local overlays, and pointer drag ghosts (`1200`). |
-| **Tier 3 (Host Modal)** | `1220` to `1260` | Built-in App Shell dialogs | Settings and Vault management modals (`1220`), internal host confirmation dialogs (`1240`), tab-list popover (`1250`), Vault switcher popover (`1260`). |
-| **Tier 4 (Priority Top)** | `1300` to `1350` | Top-priority App Shell overlays | Context menus & tab drag ghost (`1300`), cascading context submenus (`1310`), `shell.showPopover` (`1320`), `shell.showConfirm` / `showPrompt` / `showDialog` backdrop (`1350`). |
+| **Tier 3 (Host Modal & Switcher)** | `1220` to `1270` | Built-in App Shell modals and switcher | Settings and Vault management modals (`1220`), Fast Switcher modal/sheet (`1230`), internal host confirmation dialogs (`1240`), window action menu popover (`1250`), Vault switcher popover (`1260`), bottom-right floating Undo toasts (`1270`). |
+| **Tier 4 (Priority Top)** | `1300` to `1350` | Top-priority App Shell overlays | Context menus & drag ghosts (`1300`), cascading context submenus (`1310`), `shell.showPopover` (`1320`), `shell.showConfirm` / `showPrompt` / `showDialog` backdrop (`1350`). |
 
 ## 6. Spatial Grid, Region Geometry, and Zero-Shift Stability (`STRAT-UI-010`)
 
@@ -225,13 +225,12 @@ Layout spacing follows a **`4px` base spatial grid** (`4`, `8`, `12`, `16`, `20`
 
 | Region / Structural Surface | Token or Normative Metric | Layout Constraints |
 | :--- | :--- | :--- |
-| **Titlebar (Region 6)** | `--header-height: 38px` | Full width; desktop window control group `--window-controls-width: 114px` (`3 x 38px`). |
-| **Ribbon (Region 4)** | `--ribbon-width: 42px` | Fixed far-left vertical rail hosting `30px x 30px` `.icon-btn` targets. |
-| **Left / Right Side Panels (Regions 2, 3)** | `--left-panel-width: 260px` / `--right-panel-width: 264px` | Session-resizable `180px` to `640px`; central viewport MUST preserve `>= 280px` width. |
-| **Bottom Panel (Region 7)** | `--bottom-panel-height: 220px` *(reserved Region 7 token)* | User-resizable `120px` to `480px` or plugin-locked; central viewport MUST preserve `>= 180px` height. |
-| **Viewport Split Ratio (Region 5)** | `--viewport-split-ratio: 0.5` | Session-adjustable divider clamped to `[0.2, 0.8]` while preserving `>= 200px` per split pane. |
-| **Status Bar (Region 1)** | `height: 26px`, `padding: 0 12px` | Fixed bottom metadata strip at `11px`. |
-| **Document Scroll Canvas** | `padding: 20px 36px 44px` (`14px 32px 32px` at `<= 900px`) | Inner reading canvas centers at `max-width: 912px`. |
+| **Top Bar (Region B)** | `--header-height: 38px` (`44px` on mobile `< 640px`) | Full width; workspace strip `1..5 -> 9`, Active Window Fast Switcher pill, layout/header toggles, right status pills, and desktop OS window controls. |
+| **Ribbon (Region A)** | `--ribbon-width: 44px` (`54px` bottom bar at `< 640px`) | Fixed far-left vertical rail on `>= 640px` hosting `32px x 32px` launcher targets with open-window count badges; shifts to bottom horizontal navigation bar below `640px`. |
+| **Tiling Stage (Region C)** | `--tile-gap: 6px` (`8px` on wide `>= 1600px`), `--tile-padding: 6px` | Flat-projected BSP leaves (`min-width >= 280px`, `min-height >= 180px` default) separated by `6px` split resize gutters (ratio clamped `[0.15, 0.85]`). |
+| **Window Header (Per-Window)** | `height: 31px` (`40px` `touch-bar` on coarse-pointer/mobile) | Hover-reveal on desktop via `14px` top hover sensor (`auto` mode), always-visible (`pinned` mode), or always-visible `40px` bar on touch devices; compacts via `@container tile-window-frame` at `<= 459px` and `<= 319px`. |
+| **Per-Window Opt-In Drawers** | Default `228px` Left, `236px` Right (`160px..360px`), `160px` Bottom (`100px..340px`) | Docked inline when tile width allows (`>= 760px` dual, `>= 520px` single, preserving `>= 250px` central surface); automatically converts to window-scoped slide-over overlay on narrow tiles (`< 520px`). |
+| **Document Scroll Canvas** | `padding: 20px 36px 44px` (`14px 20px 32px` on narrow tiles) | Inner reading canvas centers at `max-width: 912px`. |
 | **Block Stack Rhythm** | Vertical stack `gap: 14px` | Outer drag gutter (`width: 30px`, `right: 100%`) sits outside the block left edge so resting content coordinates never shift. |
 | **Fixed-Height Diagnostic Strip** | `height: 34px` (`min-height: 34px; max-height: 34px`) | Inline source-editor diagnostic overlays mount `position: absolute; inset: 0;` within this reserved band for zero vertical reflow. |
 
@@ -330,19 +329,21 @@ Archetype 5 is the **mandatory visual standard** for all framed building blocks 
 
 ## 9. Responsive Adaptation and Style Encapsulation
 
-### 9.1 Breakpoints, Pointer Accessibility, and Safe Areas (`STRAT-UI-015`)
+### 9.1 Breakpoints, Container Queries, Pointer Accessibility, and Safe Areas (`STRAT-UI-015`)
 
 | Condition / Breakpoint | Normative Layout Adaptation |
 | :--- | :--- |
-| **Desktop (`> 900px`)** | Docked Left/Right panels (`--left-panel-width`, `--right-panel-width`) with interactive resize handles, optional vertical viewport split divider, and custom or native desktop Titlebar. |
-| **Compact / Mobile (`<= 900px` or Android)** | Left and Right panels convert to mutually exclusive slide-over drawers (`width: min(270px, calc(100vw - var(--ribbon-width)))`, `z-index: 30`, `box-shadow: var(--shadow-popover)`). Resize handles hide. Multi-column host modals collapse to stacked vertical layouts capped at `90dvh`. Workspace canvas padding tightens to `14px 32px 32px`. |
-| **Narrow Utility Views (`<= 820px`)** | Multi-column plugin control or filter grids collapse to a single column (`grid-template-columns: 1fr`), converting vertical separators to horizontal top borders. |
-| **Coarse / Non-Hover Pointer (`@media (hover: none)`)** | Hover-revealed affordances MUST remain directly visible and actionable without pointer hover (tab close controls and chip removal buttons visible at `opacity: 1`; block drag gutters set `pointer-events: auto` with reorder handles visible at `opacity: 0.65`). |
-| **Mobile Viewport & Safe Areas** | `.app-shell` MUST declare `height: 100dvh` (with `100vh` fallback) and pad all four edges with `env(safe-area-inset-*, 0px)`. |
+| **Wide Desktop (`>= 1600px`)** | Multi-column fractal BSP tiling (`8px` tile gap), left `44px` Ribbon, `38px` Top Bar, custom or native desktop OS chrome, hover-reveal or pinned `31px` window headers. |
+| **Desktop (`1024px..1599px`)** | Standard fractal BSP tiling (`6px` tile gap), left `44px` Ribbon, `38px` Top Bar. |
+| **Tablet (`720px..1023px`)** | Up to 2-column tiling (`auto-max` engages if active tile width falls below threshold), left `44px` Ribbon, `38px` Top Bar. |
+| **Narrow / Mobile (`< 720px` and `< 640px` / Android)** | Below `720px`, stage enters automatic **Maximum Mode** (`data-layout-mode="auto-max"`) showing the focused window full-stage while keeping Fast Switcher (`4A`) one tap away. Below `640px`, Left Ribbon moves to a `54px` **Bottom Navigation Bar** (`data-ribbon-placement="bottom"`) with compact labels and a Fast Switcher trigger, Top Bar grows to `44px`, and Fast Switcher opens as a bottom sheet. Soft-keyboard height shrinkage uses hysteresis (`< 720px` width or sustained resize) to avoid layout flicker while typing. |
+| **Per-Window Container Queries (`tile-window-frame` / `tile-window-body`)** | `>= 760px`: Left + Right drawers may dock simultaneously (`>= 250px` center). `520px..759px`: one side drawer docks at a time. `< 520px`: Left and Right drawers render as window-scoped slide-over overlays over a local `.tile-drawer-scrim`. Window header compacts progressively at `<= 459px` (hides drag grip, maximize button, and bottom drawer toggle) and `<= 319px` (hides Left and Right drawer toggles); all hidden actions remain accessible via the overflow `⋮` menu. |
+| **Coarse / Non-Hover Pointer (`@media (hover: none)` / `pointer: coarse`)** | Window headers switch automatically from `hover-reveal` to always-visible `40px` `touch-bar` mode. Hover-revealed affordances MUST remain directly visible and actionable without pointer hover (internal tab close buttons visible at `opacity: 1`; block drag gutters set `pointer-events: auto` with reorder handles visible at `opacity: 0.65`). |
+| **Mobile Viewport & Safe Areas** | `.tile-app-shell` MUST declare `height: 100dvh` (with `100vh` fallback) and pad all four edges with `env(safe-area-inset-*, 0px)`. |
 
 ### 9.2 Stylesheet Ownership, Shadow DOM, and Live Theme Sync (`STRAT-UI-016`)
 
-1. **Strict Ownership Boundaries:** The modular Theme Host stylesheets (`frontend/styles/tokens.css`, `chrome.css`, `primitives.css`, `overlays.css`, `modals.css`, `views.css`, linked in order by `frontend/index.html`) define Tier 1/2 tokens, App Shell chrome, host fallback surfaces, and host shell primitives; the built-in UI kit stylesheet (`frontend/stratomicon-ui/stratomicon-ui.css`, linked immediately after `frontend/styles/*.css`) owns shared `.skit-*` plugin UI kit component rules consuming Tier 2 tokens exclusively within `z-index <= 1200` ([UI Kit 0.1.0-draft](strat-ui-kit-spec-0.1.0-draft.md)). Every plugin MUST place all plugin-specific selectors inside its own declared `ui.styles` stylesheet and MUST NOT depend on internal selectors owned by another plugin. External and optional Core plugins MUST prefix all custom selectors with `<plugin_id>-*` (for example via `context.ui.theme.createStyleScope`); mandatory Core workspace and diagnostic surfaces (`app-base`, `app-log`, **Core Workspace Surface** role in `STRAT-UI-002`) own their canonical workspace and diagnostic selectors (`.block-card*`, `.log-*`) exclusively inside their own `ui.styles` files.
+1. **Strict Ownership Boundaries:** The modular Theme Host stylesheets (`frontend/styles/tokens.css`, `tile_shell.css`, `window_shell.css`, `primitives.css`, `overlays.css`, `modals.css`, `views.css`, linked in order by `frontend/index.html`) define Tier 1/2 tokens, three-region Tile App Shell chrome, per-window mini-shell chrome, host fallback surfaces, and host shell primitives; the built-in UI kit stylesheet (`frontend/stratomicon-ui/stratomicon-ui.css`, linked immediately after `frontend/styles/*.css` and injected into sandboxed external plugin iframes) owns shared `.skit-*` plugin UI kit component rules consuming Tier 2 tokens exclusively within `z-index <= 1200` ([UI Kit 0.1.0-draft](strat-ui-kit-spec-0.1.0-draft.md)). Every plugin MUST place all plugin-specific selectors inside its own declared `ui.styles` stylesheet and MUST NOT depend on internal selectors owned by another plugin. External and optional Core plugins MUST prefix all custom selectors with `<plugin_id>-*` (for example via `context.ui.theme.createStyleScope`); mandatory Core workspace and diagnostic surfaces (`app-base`, `app-log`, **Core Workspace Surface** role in `STRAT-UI-002`) own their canonical workspace and diagnostic selectors (`.block-card*`, `.log-*`) exclusively inside their own `ui.styles` files.
 2. **Shadow DOM Encapsulation for Generated Visuals:** Any plugin injecting third-party or generated SVG/HTML visual trees MUST mount that output inside a `ShadowRoot` so generated `<style>` rules, `@keyframes`, or element selectors cannot leak into the App Shell Light DOM.
 3. **Live Theme Synchronization (`theme:changed`):** Surfaces styled purely via Tier 2 CSS custom properties update automatically when `html[data-theme="light"]` toggles and SHOULD NOT destroy active DOM editors on polarity-only changes. Plugins whose embedded renderers require explicit theme parameters or computed colors (such as vector diagram engines or `<canvas>` renderers) MUST synchronize with active host polarity (`context.nom.theme` `"dark"` or `"light"` via matching polarity presets or live computed Tier 2 values from `document.documentElement`) on mount and re-render cleanly on `theme:changed` / `updateNomContext` while preserving active editor focus and caret state.
 
@@ -364,7 +365,7 @@ Archetype 5 is the **mandatory visual standard** for all framed building blocks 
 | `STRAT-UI-012` | [7.2](#72-utilitarian-motion-scale-and-monochrome-iconography-strat-ui-012) | `90ms` to `140ms` utilitarian motion scale and `24x24` monochrome stroke icon geometry. |
 | `STRAT-UI-013` | [8.1](#81-shared-app-shell-ui-primitives-strat-ui-013) | Shared App Shell buttons, icon controls, inputs, pills, switches, context menus, dialogs, and popovers. |
 | `STRAT-UI-014` | [8.2](#82-canonical-nom-block-card-archetypes-and-framed-block-standard-strat-ui-014) | Six entity-blind `.nom` block card archetypes and the mandatory Framed Block Card standard. |
-| `STRAT-UI-015` | [9.1](#91-breakpoints-pointer-accessibility-and-safe-areas-strat-ui-015) | Desktop, `<= 900px` compact drawer, `<= 820px` narrow grid, `hover: none`, and safe-area adaptation. |
+| `STRAT-UI-015` | [9.1](#91-breakpoints-container-queries-pointer-accessibility-and-safe-areas-strat-ui-015) | Desktop, tablet, `< 720px` auto-max, `< 640px` bottom Ribbon, per-window container queries, `hover: none`, and safe-area adaptation. |
 | `STRAT-UI-016` | [9.2](#92-stylesheet-ownership-shadow-dom-and-live-theme-sync-strat-ui-016) | Stylesheet ownership isolation, Shadow DOM encapsulation, and live `theme:changed` sync. |
 | `STRAT-UI-TRACE-001` | [Appendix A](#appendix-a-normative-rule-id-index-strat-ui-trace-001) | Normative Rule ID Index. |
 

@@ -2,23 +2,20 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Core `app-log` diagnostic log viewer plugin entry point for Stratomicon.
+ * Core `app-log` single-window diagnostic log viewer plugin entry point for Stratomicon.
  *
- * Renders a bottom ribbon button above the Vault switcher when `logging.enabled` is true
- * and opens the diagnostic console inside the central Viewport.
+ * Contributes a conditional bottom Ribbon window launcher (`window_mode single`) when
+ * `logging.enabled` is true, mounting the live virtualized console with Filter (left) and
+ * Event detail (bottom) Window Shell drawers.
  */
 
-import {
-    APP_LOG_VIEWPORT_ID,
-    createRibbonActionController,
-    registerAppLogSlots,
-} from "./log_registrations.js";
+import { APP_LOG_WINDOW_TYPE_ID, registerAppLogSlots } from "./log_registrations.js";
 import { createAppLogRuntime } from "./log_runtime.js";
 import { createDiagnosticsSettingsController } from "./log_settings_view.js";
 import { createLogViewerController } from "./log_viewer.js";
 
 /**
- * Activates the core `app-log` plugin inside the Stratomicon App Shell.
+ * Activates the core `app-log` plugin inside the Stratomicon Tile App Shell.
  * @param {ShellPluginContext} context Host-supplied plugin context.
  * @returns {Promise<{ dispose: () => void }>}
  */
@@ -30,12 +27,10 @@ export async function activate(context) {
     const documentObject = context.documentObject ?? globalThis.document;
     const globalObject = context.globalObject ?? globalThis;
     const shell = context.shell;
-    const ribbonController = createRibbonActionController(shell, APP_LOG_VIEWPORT_ID);
     const runtime = createAppLogRuntime({
         context,
         globalObject,
-        ribbonController,
-        viewportId: APP_LOG_VIEWPORT_ID,
+        windowTypeId: APP_LOG_WINDOW_TYPE_ID,
     });
 
     const settingsController = createDiagnosticsSettingsController({
@@ -44,8 +39,8 @@ export async function activate(context) {
         getSnapshot: () => runtime.getSnapshot(),
         onOpenLogs: () => {
             if (!runtime.isDisposed()) {
-                shell.closeSettings?.();
-                shell.activateViewport(APP_LOG_VIEWPORT_ID);
+                shell.closeSettings();
+                shell.spawnWindow(APP_LOG_WINDOW_TYPE_ID);
             }
         },
         onUpdateOption: (key, value, message) =>
@@ -78,7 +73,7 @@ export async function activate(context) {
             },
             settingsController,
             viewerController,
-            viewportId: APP_LOG_VIEWPORT_ID,
+            windowTypeId: APP_LOG_WINDOW_TYPE_ID,
         })
     );
     runtime.registerEventSubscriptions();

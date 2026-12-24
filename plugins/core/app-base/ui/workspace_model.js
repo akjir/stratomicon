@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure DOM-free workspace tab opening helpers plus explicit named re-exports of dual-pane
- * tab primitives, split/purge operations, and hierarchical vault file tree helpers.
+ * Pure DOM-free workspace tab opening helpers plus explicit named re-exports of multi-window
+ * tab primitives, purge operations, and hierarchical vault file tree helpers.
  */
 
 import {
@@ -24,10 +24,12 @@ import {
     createEmptyTab,
     createEntityTab,
     createTabWorkspace,
+    ensureWindowPane,
     findTabLocation,
     getActiveTab,
     getPaneTabs,
     navigateTabHistory,
+    removeWindowPane,
     resolveWritablePaneId,
     setActiveTabEditMode,
     setActiveTabRawMode,
@@ -35,12 +37,10 @@ import {
 } from "./workspace_tab_primitives.js";
 import {
     closeOtherTabs,
-    closeSplitPane,
     closeTab,
     moveTabBetweenPanes,
     removeEntityFromWorkspace,
     removeVaultFileFromWorkspace,
-    splitPaneWithTab,
     updateFolderPrefixInWorkspace,
     updateVaultFilePathInWorkspace,
 } from "./workspace_tab_splits.js";
@@ -60,7 +60,6 @@ import {
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  * @typedef {import("./workspace_types.js").AppBaseSaveController} AppBaseSaveController
  * @typedef {import("./workspace_types.js").AppBaseState} AppBaseState
- * @typedef {import("./workspace_types.js").AppBaseTransferredPaneState} AppBaseTransferredPaneState
  * @typedef {import("./workspace_types.js").VaultTreeFileEntry} VaultTreeFileEntry
  * @typedef {import("./workspace_types.js").VaultTreeFolder} VaultTreeFolder
  * @typedef {import("./workspace_types.js").VaultTreeRoot} VaultTreeRoot
@@ -78,12 +77,12 @@ export {
     canNavigateBack,
     canNavigateForward,
     closeOtherTabs,
-    closeSplitPane,
     closeTab,
     collectAncestorFolders,
     collectFolderPaths,
     countTotalOpenTabs,
     createTabWorkspace,
+    ensureWindowPane,
     findTabLocation,
     getActiveTab,
     getPaneTabs,
@@ -93,59 +92,50 @@ export {
     remapCollapsedFoldersForRename,
     removeEntityFromWorkspace,
     removeVaultFileFromWorkspace,
+    removeWindowPane,
     setActiveTabEditMode,
     setActiveTabRawMode,
     setFocusedPane,
-    splitPaneWithTab,
     updateFolderPrefixInWorkspace,
     updateVaultFilePathInWorkspace,
 };
 
 /**
- * Opens an entity in the target pane's active tab or in a newly appended tab, opening a split when targeting `"right"`.
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * Opens an entity in the target window's active tab or in a newly appended tab.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
  * @param {string} entityId Stable entity identifier.
- * @param {{ blockId?: string | null, inNewTab?: boolean, paneId?: ViewportPaneId | null }} [options] Open behavior options.
- * @returns {{ opened: boolean, paneId: ViewportPaneId, splitChanged: boolean, tab: WorkspaceTab | null }}
+ * @param {{ blockId?: string | null, inNewTab?: boolean, paneId?: string | null }} [options] Open behavior options.
+ * @returns {{ opened: boolean, paneId: string | null, tab: WorkspaceTab | null }}
  */
 export function openEntityInWorkspace(workspace, entityId, options = {}) {
     const blockId = options.blockId ?? null;
     const inNewTab = Boolean(options.inNewTab);
     const targetPaneId = resolveWritablePaneId(workspace, options.paneId ?? null);
-
-    if (targetPaneId === "right" && !workspace.split) {
-        if (countTotalOpenTabs(workspace) >= MAX_OPEN_TABS) {
-            return { opened: false, paneId: "right", splitChanged: false, tab: null };
-        }
-        const nextTab = createEntityTab(workspace, entityId, blockId);
-        workspace.split = true;
-        workspace.panes.right.tabs = [nextTab];
-        workspace.panes.right.activeTabId = nextTab.id;
-        workspace.focusedPaneId = "right";
-        return { opened: true, paneId: "right", splitChanged: true, tab: nextTab };
+    if (targetPaneId === null) {
+        return { opened: false, paneId: null, tab: null };
     }
 
-    const targetPane = workspace.panes[targetPaneId];
+    const targetPane = ensureWindowPane(workspace, targetPaneId);
     if (inNewTab) {
         if (countTotalOpenTabs(workspace) >= MAX_OPEN_TABS) {
-            return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
+            return { opened: false, paneId: targetPaneId, tab: null };
         }
         const nextTab = createEntityTab(workspace, entityId, blockId);
         targetPane.tabs.push(nextTab);
         targetPane.activeTabId = nextTab.id;
         workspace.focusedPaneId = targetPaneId;
-        return { opened: true, paneId: targetPaneId, splitChanged: false, tab: nextTab };
+        return { opened: true, paneId: targetPaneId, tab: nextTab };
     }
 
     const activeTab = getActiveTab(workspace, targetPaneId) ?? openNewEmptyTab(workspace, targetPaneId);
     if (activeTab === null) {
-        return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
+        return { opened: false, paneId: targetPaneId, tab: null };
     }
     workspace.focusedPaneId = targetPaneId;
 
     if (activeTab.entityId === entityId && activeTab.vaultFilePath === null) {
         activeTab.highlightedBlockId = blockId;
-        return { opened: true, paneId: targetPaneId, splitChanged: false, tab: activeTab };
+        return { opened: true, paneId: targetPaneId, tab: activeTab };
     }
 
     const truncatedHistory =
@@ -160,13 +150,13 @@ export function openEntityInWorkspace(workspace, entityId, options = {}) {
     activeTab.history = truncatedHistory;
     activeTab.historyIndex = truncatedHistory.length - 1;
     activeTab.scrollTop = 0;
-    return { opened: true, paneId: targetPaneId, splitChanged: false, tab: activeTab };
+    return { opened: true, paneId: targetPaneId, tab: activeTab };
 }
 
 /**
- * Appends and activates a new empty `New tab` in `paneId` (defaulting to focused pane) when below [`MAX_OPEN_TABS`].
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
- * @param {ViewportPaneId | null} [paneId] Optional target pane ID.
+ * Appends and activates a new empty `New tab` in `paneId` (defaulting to focused window) when below [`MAX_OPEN_TABS`].
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
+ * @param {string | null} [paneId] Optional target window ID.
  * @returns {WorkspaceTab | null}
  */
 export function openNewEmptyTab(workspace, paneId = null) {
@@ -174,10 +164,10 @@ export function openNewEmptyTab(workspace, paneId = null) {
         return null;
     }
     const targetPaneId = resolveWritablePaneId(workspace, paneId);
-    if (targetPaneId === "right" && !workspace.split) {
-        workspace.split = true;
+    if (targetPaneId === null) {
+        return null;
     }
-    const targetPane = workspace.panes[targetPaneId];
+    const targetPane = ensureWindowPane(workspace, targetPaneId);
     const nextTab = createEmptyTab(workspace);
     targetPane.tabs.push(nextTab);
     targetPane.activeTabId = nextTab.id;
@@ -186,48 +176,35 @@ export function openNewEmptyTab(workspace, paneId = null) {
 }
 
 /**
- * Opens a non-`.nom` vault file in the target pane's active tab or a new tab, opening a split when targeting `"right"`.
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * Opens a non-`.nom` vault file in the target window's active tab or a new tab.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
  * @param {string} relativePath Normalized relative vault file path.
- * @param {{ inNewTab?: boolean, paneId?: ViewportPaneId | null }} [options] Open behavior options.
- * @returns {{ opened: boolean, paneId: ViewportPaneId, splitChanged: boolean, tab: WorkspaceTab | null }}
+ * @param {{ inNewTab?: boolean, paneId?: string | null }} [options] Open behavior options.
+ * @returns {{ opened: boolean, paneId: string | null, tab: WorkspaceTab | null }}
  */
 export function openVaultFileInWorkspace(workspace, relativePath, options = {}) {
     const normalizedPath = normalizeVaultRelativePath(relativePath);
     const targetPaneId = resolveWritablePaneId(workspace, options.paneId ?? null);
-    if (normalizedPath.length === 0) {
-        return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
+    if (normalizedPath.length === 0 || targetPaneId === null) {
+        return { opened: false, paneId: targetPaneId, tab: null };
     }
 
-    if (targetPaneId === "right" && !workspace.split) {
-        if (countTotalOpenTabs(workspace) >= MAX_OPEN_TABS) {
-            return { opened: false, paneId: "right", splitChanged: false, tab: null };
-        }
-        const nextTab = createEmptyTab(workspace);
-        nextTab.vaultFilePath = normalizedPath;
-        workspace.split = true;
-        workspace.panes.right.tabs = [nextTab];
-        workspace.panes.right.activeTabId = nextTab.id;
-        workspace.focusedPaneId = "right";
-        return { opened: true, paneId: "right", splitChanged: true, tab: nextTab };
-    }
-
-    const targetPane = workspace.panes[targetPaneId];
+    const targetPane = ensureWindowPane(workspace, targetPaneId);
     if (Boolean(options.inNewTab)) {
         if (countTotalOpenTabs(workspace) >= MAX_OPEN_TABS) {
-            return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
+            return { opened: false, paneId: targetPaneId, tab: null };
         }
         const nextTab = createEmptyTab(workspace);
         nextTab.vaultFilePath = normalizedPath;
         targetPane.tabs.push(nextTab);
         targetPane.activeTabId = nextTab.id;
         workspace.focusedPaneId = targetPaneId;
-        return { opened: true, paneId: targetPaneId, splitChanged: false, tab: nextTab };
+        return { opened: true, paneId: targetPaneId, tab: nextTab };
     }
 
     const activeTab = getActiveTab(workspace, targetPaneId) ?? openNewEmptyTab(workspace, targetPaneId);
     if (activeTab === null) {
-        return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
+        return { opened: false, paneId: targetPaneId, tab: null };
     }
     workspace.focusedPaneId = targetPaneId;
     if (activeTab.vaultFilePath !== normalizedPath || activeTab.entityId !== null) {
@@ -236,5 +213,5 @@ export function openVaultFileInWorkspace(workspace, relativePath, options = {}) 
     activeTab.entityId = null;
     activeTab.highlightedBlockId = null;
     activeTab.vaultFilePath = normalizedPath;
-    return { opened: true, paneId: targetPaneId, splitChanged: false, tab: activeTab };
+    return { opened: true, paneId: targetPaneId, tab: activeTab };
 }

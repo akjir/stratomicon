@@ -245,7 +245,7 @@ fn workspace_state_enforces_stale_epoch_active_plugin_external_quota_and_corrupt
     fs::create_dir_all(&external_plugin_dir).expect("create external plugin dir");
     fs::write(
         external_plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7sMpLeExT1 2026-12-21T00:00:00Z {\n    plugin_spec 0.3.0\n    id sample-ext\n    name \"Sample external\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 7sMpLeExT1 2026-12-21T00:00:00Z {\n    plugin_spec 0.4.0\n    id sample-ext\n    name \"Sample external\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("write external manifest");
 
@@ -384,7 +384,7 @@ fn load_enforces_external_64kib_quota_and_disable_logs_clear_failure() {
     fs::create_dir_all(&external_plugin_dir).expect("create external plugin dir");
     fs::write(
         external_plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7sMpLeExT2 2026-12-21T00:00:00Z {\n    plugin_spec 0.3.0\n    id sample-ext\n    name \"Sample external\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 7sMpLeExT2 2026-12-21T00:00:00Z {\n    plugin_spec 0.4.0\n    id sample-ext\n    name \"Sample external\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("write external manifest");
 

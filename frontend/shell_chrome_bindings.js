@@ -2,66 +2,24 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Static App Shell window chrome bindings, compact viewport detection, external OS file drop
- * routing, and defensive shell listener/IPC error reporting.
+ * Static Fractal Tile App Shell desktop window chrome bindings, external OS file drop hit-testing,
+ * platform capability synchronization, and defensive shell listener/IPC error reporting.
  */
 
 import {
     createDefaultWindowState,
     formatShellError,
-    isInteractiveTitlebarTarget,
-    isTabCloseTarget,
-    syncWindowChromeElements,
+    isInteractiveTopBarTarget,
+    syncWindowChromeAttributes,
 } from "./shell_dom.js";
 
-export const COMPACT_MOBILE_BREAKPOINT_PX = 900;
-
 /**
- * Registers static App Shell panel toggle, viewport pane focus, undo notice, and desktop window
- * chrome listeners with defensive error handling on desktop window IPC calls.
- * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, elements: Record<string, any>, globalObject: StratomiconGlobalObject, isPanelAvailable: (side: "left" | "right") => boolean, onRequestCloseWindow?: () => Promise<void>, setFocusedViewportPane: (paneId: ViewportPaneId) => boolean, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, state: ShellHostState & { disposed?: boolean }, syncWindowChrome: () => void }} context Shell chrome binding context.
+ * Registers desktop window chrome controls (minimize, maximize/restore, close) and Top Bar
+ * frameless OS window dragging with defensive IPC error reporting.
+ * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, elements: Record<string, any>, onRequestCloseWindow?: () => Promise<void>, state: ShellHostState & { disposed?: boolean }, syncWindowChrome: () => void }} context Shell chrome binding context.
  */
 export function bindShellChromeListeners(context) {
-    const {
-        addListener,
-        elements,
-        globalObject,
-        isPanelAvailable,
-        onRequestCloseWindow,
-        setFocusedViewportPane,
-        setPanelOpen,
-        state,
-        syncWindowChrome,
-    } = context;
-
-    const bindPaneFocusListeners = (targetElement, paneId) => {
-        addListener(
-            targetElement,
-            "mousedown",
-            (event) => {
-                if (!state.viewportSplit || isTabCloseTarget(event.target)) {
-                    return;
-                }
-                setFocusedViewportPane(paneId);
-            },
-            true
-        );
-        addListener(
-            targetElement,
-            "focusin",
-            () => {
-                if (state.viewportSplit) {
-                    setFocusedViewportPane(paneId);
-                }
-            },
-            false
-        );
-    };
-
-    bindPaneFocusListeners(elements.viewportPaneLeft, "left");
-    bindPaneFocusListeners(elements.viewportPaneRight, "right");
-    bindPaneFocusListeners(elements.titlebarPaneLeft, "left");
-    bindPaneFocusListeners(elements.titlebarPaneRight, "right");
+    const { addListener, elements, onRequestCloseWindow, state, syncWindowChrome } = context;
 
     const toggleWindowMaximize = () => {
         if (typeof state.transport?.toggleMaximizeWindow !== "function") {
@@ -80,38 +38,6 @@ export function bindShellChromeListeners(context) {
             });
     };
 
-    addListener(elements.leftPanelToggleButton, "click", () => {
-        if (isPanelAvailable("left")) {
-            setPanelOpen("left", !state.leftPanelOpen);
-        }
-    });
-    addListener(elements.rightPanelToggleButton, "click", () => {
-        if (isPanelAvailable("right")) {
-            setPanelOpen("right", !state.rightPanelOpen);
-        }
-    });
-    addListener(elements.viewport, "mousedown", () => {
-        if (!isCompactMobileViewport(globalObject, state.windowState)) {
-            return;
-        }
-        if (state.leftPanelOpen) {
-            setPanelOpen("left", false, { persist: false });
-        }
-        if (state.rightPanelOpen) {
-            setPanelOpen("right", false, { persist: false });
-        }
-    });
-    addListener(elements.undoActionButton, "click", () => {
-        if (typeof state.undoHandler !== "function") {
-            return;
-        }
-        const handler = state.undoHandler;
-        state.undoHandler = null;
-        if (elements.undoActionButton) {
-            elements.undoActionButton.hidden = true;
-        }
-        handler();
-    });
     addListener(elements.windowMinimizeButton, "click", () => {
         if (typeof state.transport?.minimizeWindow === "function") {
             void state.transport.minimizeWindow().catch((error) => {
@@ -133,12 +59,12 @@ export function bindShellChromeListeners(context) {
             });
         }
     });
-    addListener(elements.titlebar, "mousedown", (event) => {
+    addListener(elements.topBar, "mousedown", (event) => {
         if (
             event.button !== 0 ||
             !state.windowState.available ||
             state.windowState.frameMode !== "custom" ||
-            isInteractiveTitlebarTarget(event.target)
+            isInteractiveTopBarTarget(event.target)
         ) {
             return;
         }
@@ -158,16 +84,20 @@ export function bindShellChromeListeners(context) {
 }
 
 /**
- * Creates the external OS drag-and-drop highlight and viewport routing controller.
- * @param {{ elements: Record<string, any>, emit: (eventName: string, payload?: unknown) => void, findViewport: (viewportId: string | null) => ShellViewportEntry | null, isModalOpen: () => boolean, state: ShellHostState }} context External drop routing context.
+ * Creates the external OS drag-and-drop highlight and per-window delivery controller.
+ * @param {{ emit: (eventName: string, payload?: unknown) => void, getWindowShell: (windowId: string) => MountedWindowShell | null, isModalOpen: () => boolean, resolveWindowAtPoint: (clientX: number, clientY: number) => string | null }} context External drop routing context.
  * @returns {{ clearHighlight: () => void, handleEvent: (eventPayload: any) => void }}
  */
 export function createExternalFileDropHandler(context) {
-    const { elements, emit, findViewport, isModalOpen, state } = context;
+    const { emit, getWindowShell, isModalOpen, resolveWindowAtPoint } = context;
+    /** @type {string | null} */
+    let highlightedWindowId = null;
 
     const clearHighlight = () => {
-        elements.viewportPaneLeft?.classList?.remove("is-external-drag-over");
-        elements.viewportPaneRight?.classList?.remove("is-external-drag-over");
+        if (highlightedWindowId !== null) {
+            getWindowShell(highlightedWindowId)?.root?.classList?.remove("is-external-drag-over");
+            highlightedWindowId = null;
+        }
     };
 
     const handleEvent = (eventPayload) => {
@@ -177,12 +107,15 @@ export function createExternalFileDropHandler(context) {
         }
         const clientX = Number.isFinite(eventPayload.clientX) ? eventPayload.clientX : 0;
         const clientY = Number.isFinite(eventPayload.clientY) ? eventPayload.clientY : 0;
-        const paneId = resolveDropPaneId(elements, state, clientX, clientY);
+        const windowId = resolveWindowAtPoint(clientX, clientY);
         if (eventPayload.type === "enter" || eventPayload.type === "over") {
-            clearHighlight();
-            const targetPane =
-                paneId === "right" ? elements.viewportPaneRight : elements.viewportPaneLeft;
-            targetPane?.classList?.add("is-external-drag-over");
+            if (highlightedWindowId !== windowId) {
+                clearHighlight();
+                if (windowId !== null) {
+                    getWindowShell(windowId)?.root?.classList?.add("is-external-drag-over");
+                    highlightedWindowId = windowId;
+                }
+            }
             return;
         }
         clearHighlight();
@@ -195,10 +128,10 @@ export function createExternalFileDropHandler(context) {
         if (paths.length === 0) {
             return;
         }
-        const payload = { clientX, clientY, paneId, paths };
-        const activeViewport = findViewport(state.activeViewportId);
-        if (activeViewport && typeof activeViewport.onExternalFileDrop === "function") {
-            activeViewport.onExternalFileDrop(payload);
+        /** @type {ExternalFileDropEvent} */
+        const payload = { clientX, clientY, paths, windowId };
+        if (windowId !== null) {
+            getWindowShell(windowId)?.deliverExternalFileDrop(payload);
         }
         emit("shell:external-file-drop", payload);
     };
@@ -208,16 +141,16 @@ export function createExternalFileDropHandler(context) {
 
 /**
  * Creates desktop window chrome and platform capability synchronization helpers.
- * @param {{ documentObject: Document, elements: Record<string, any>, getSettingsController: () => ShellSettingsController, getVaultController: () => ShellVaultController, setStatus: (message: string, tone?: string) => void, state: ShellHostState & { disposed?: boolean } }} context Window chrome context.
+ * @param {{ documentObject: Document, getSettingsController: () => ShellSettingsController, getVaultController: () => ShellVaultController, notify: (message: string, tone?: string) => void, onWindowStateSynced?: () => void, state: ShellHostState & { disposed?: boolean } }} context Window chrome context.
  * @returns {{ handleWindowFrameChange: (frameMode: string) => Promise<void>, refreshPlatformCapabilities: () => Promise<PlatformCapabilities | null>, refreshWindowState: () => Promise<WindowState>, syncWindowChrome: () => void }}
  */
 export function createWindowChromeController(context) {
     const {
         documentObject,
-        elements,
         getSettingsController,
         getVaultController,
-        setStatus,
+        notify,
+        onWindowStateSynced,
         state,
     } = context;
 
@@ -230,9 +163,10 @@ export function createWindowChromeController(context) {
     };
 
     const syncWindowChrome = () => {
-        syncWindowChromeElements(documentObject, elements, state.windowState);
+        syncWindowChromeAttributes(documentObject, state.windowState);
         getSettingsController().setWindowState(state.windowState);
         syncFolderPickerCapability();
+        onWindowStateSynced?.();
     };
 
     const refreshPlatformCapabilities = async () => {
@@ -289,14 +223,14 @@ export function createWindowChromeController(context) {
                 normalized
             );
             await refreshWindowState();
-            setStatus(
+            notify(
                 normalized === "native"
                     ? "Switched to native OS window frame in config.nom."
                     : "Switched to custom titlebar frame in config.nom.",
                 "success"
             );
         } catch (error) {
-            setStatus(formatShellError(error), "error");
+            notify(formatShellError(error), "error");
         }
     };
 
@@ -306,29 +240,6 @@ export function createWindowChromeController(context) {
         refreshWindowState,
         syncWindowChrome,
     };
-}
-
-/**
- * Returns true when running on Android or a compact viewport using slide-over side panel drawers.
- * @param {StratomiconGlobalObject} globalObject Window or global scope.
- * @param {{ platform?: string } | null | undefined} windowState Current window chrome state.
- * @returns {boolean}
- */
-export function isCompactMobileViewport(globalObject, windowState) {
-    if (windowState?.platform === "android") {
-        return true;
-    }
-    const innerWidth = globalObject?.innerWidth;
-    if (typeof innerWidth === "number" && Number.isFinite(innerWidth)) {
-        if (innerWidth <= 0) {
-            return false;
-        }
-        return innerWidth <= COMPACT_MOBILE_BREAKPOINT_PX;
-    }
-    return (
-        typeof globalObject?.matchMedia === "function" &&
-        globalObject.matchMedia(`(max-width: ${COMPACT_MOBILE_BREAKPOINT_PX}px)`)?.matches === true
-    );
 }
 
 /**
@@ -371,47 +282,4 @@ export function logWindowIpcError(state, action, error) {
             null
         )
         .catch(() => {});
-}
-
-/**
- * Resolves which viewport pane currently contains the external file drop coordinates.
- * @param {Record<string, any>} elements Cached shell DOM references.
- * @param {ShellHostState} state Shared shell host state.
- * @param {number} clientX Pointer X coordinate.
- * @param {number} clientY Pointer Y coordinate.
- * @returns {ViewportPaneId}
- */
-function resolveDropPaneId(elements, state, clientX, clientY) {
-    if (!state.viewportSplit) {
-        return "left";
-    }
-    const rightPane = elements.viewportPaneRight;
-    if (isPointInsideElement(rightPane, clientX, clientY)) {
-        return "right";
-    }
-    const leftPane = elements.viewportPaneLeft;
-    if (isPointInsideElement(leftPane, clientX, clientY)) {
-        return "left";
-    }
-    return state.focusedViewportPane;
-}
-
-/**
- * Returns true when `(clientX, clientY)` falls within `element`'s bounding client rectangle.
- * @param {HTMLElement | null | undefined} element Candidate viewport pane element.
- * @param {number} clientX Pointer X coordinate.
- * @param {number} clientY Pointer Y coordinate.
- * @returns {boolean}
- */
-function isPointInsideElement(element, clientX, clientY) {
-    if (!element || typeof element.getBoundingClientRect !== "function") {
-        return false;
-    }
-    const rect = element.getBoundingClientRect();
-    return (
-        clientX >= rect.left &&
-        clientX <= rect.right &&
-        clientY >= rect.top &&
-        clientY <= rect.bottom
-    );
 }

@@ -121,8 +121,13 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             status: "active",
             ui: { entry: "ui/app-log.js", styles: "ui/app-log.css" },
             uiSlots: [
-                { id: "log-ribbon", region: "ribbon_bottom", title: "Diagnostic logs" },
-                { id: "log-viewer", region: "viewport", tabs: false, title: "Diagnostic logs" },
+                {
+                    id: "log-viewer",
+                    placement: "bottom",
+                    region: "window",
+                    title: "Diagnostic logs",
+                    windowMode: "single",
+                },
             ],
             version: "0.1.0",
         },
@@ -137,7 +142,7 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             riskLevel: "medium",
             status: "active",
             ui: { entry: "ui/alpha.js", styles: "ui/alpha.css" },
-            uiSlots: [{ id: "alpha-status", region: "status_bar", title: "Alpha" }],
+            uiSlots: [{ id: "alpha-status", region: "top_bar", title: "Alpha" }],
             version: "1.0.0",
         },
     ];
@@ -616,8 +621,11 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             "external delete must remove entity from app-base file tree"
         );
 
-        // 4. External config_changed enables logging -> app-log mounts ribbon icon and updates on logs_updated.
-        assert.equal(doc.getElementById("ribbon-log-button"), null);
+        // 4. External config_changed enables logging -> app-log mounts bottom ribbon launcher and updates on logs_updated.
+        assert.equal(
+            doc.querySelector('.tile-ribbon-btn[data-type-id="app-log:log-viewer"]'),
+            null
+        );
         configState.modules.logging.enabled = true;
         logSnapshot.enabled = true;
         eventSeq += 1;
@@ -632,7 +640,9 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             vaultEpoch,
         });
         await flushMicrotasks();
-        const ribbonLogButton = doc.getElementById("ribbon-log-button");
+        const ribbonLogButton = doc.querySelector(
+            '.tile-ribbon-btn[data-type-id="app-log:log-viewer"]'
+        );
         assert.notEqual(
             ribbonLogButton,
             null,
@@ -707,7 +717,7 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         });
         await settleSandboxMessages(25);
         assert.ok(
-            doc.getElementById("status-bar-right-slot").querySelector('[data-plugin-id="ext-alpha"]') === null,
+            doc.getElementById("topbar-status-slot").querySelector('[data-plugin-id="ext-alpha"]') === null,
             "vault_closed must tear down outgoing vault external UI plugin sandbox iframe"
         );
 
@@ -727,7 +737,7 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
                 riskLevel: "medium",
                 status: "active",
                 ui: { entry: "ui/beta.js", styles: "ui/beta.css" },
-                uiSlots: [{ id: "beta-status", region: "status_bar", title: "Beta" }],
+                uiSlots: [{ id: "beta-status", region: "top_bar", title: "Beta" }],
                 version: "1.0.0",
             },
         ];
@@ -834,7 +844,16 @@ test("vault_closed mid-hydration cannot resurrect closed vault, throwing event l
                     riskLevel: "low",
                     status: "active",
                     ui: { entry: "ui/tester.js", styles: null, tagName: null },
-                    uiSlots: [{ default: true, id: "tester-vp", region: "viewport", title: "Tester" }],
+                    uiSlots: [
+                        {
+                            default: true,
+                            id: "tester-vp",
+                            placement: "top",
+                            region: "window",
+                            title: "Tester",
+                            windowMode: "multi",
+                        },
+                    ],
                     wasmMode: "none",
                 },
             ];
@@ -884,11 +903,12 @@ test("vault_closed mid-hydration cannot resurrect closed vault, throwing event l
         importPluginModule: async () => ({
             activate(context) {
                 coreShell = context.shell;
-                context.shell.registerViewport({
+                context.shell.registerWindowType({
                     default: true,
-                    id: "tester-vp",
+                    id: "listener-tester:tester-vp",
                     mount() {},
                     title: "Tester",
+                    windowMode: "multi",
                 });
                 context.shell.on("vault:opened", async () => {
                     throw new Error("Rogue async vault:opened listener");
@@ -970,7 +990,7 @@ test("vault_closed mid-hydration cannot resurrect closed vault, throwing event l
         doc.getElementById("window-minimize-button").dispatchEvent({ type: "click" });
         doc.getElementById("window-maximize-button").dispatchEvent({ type: "click" });
         doc.getElementById("window-close-button").dispatchEvent({ type: "click" });
-        doc.getElementById("titlebar").dispatchEvent({ button: 0, type: "mousedown" });
+        doc.getElementById("tile-topbar").dispatchEvent({ button: 0, type: "mousedown" });
         await flushMicrotasks();
         await new Promise((resolve) => setTimeout(resolve, 10));
         assert.deepEqual(unhandledRejections, [], "window IPC errors must be caught cleanly");

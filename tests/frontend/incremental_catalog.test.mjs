@@ -682,7 +682,7 @@ test("incremental Create, Rename, Move, Folder Rename/Delete, and Delete update 
             "renamed document must update explorer node label"
         );
         assert.equal(
-            harness.doc.getElementById("tab-strip")?.textContent.includes("Welcome Renamed"),
+            harness.doc.querySelector(".app-base-tabbar")?.textContent.includes("Welcome Renamed"),
             true,
             "open tab title must update on incremental rename"
         );

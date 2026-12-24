@@ -783,7 +783,7 @@ mod tests {
             r#"NOM 1.0.0
 
 plugin 1dEcLaR123 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id declarative
     name "Declarative"
     version 0.1.0
@@ -821,7 +821,7 @@ plugin 1dEcLaR123 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 2cOrEuI456 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id core-ui
     name "Core UI"
     version 0.1.0
@@ -857,7 +857,7 @@ plugin 2cOrEuI456 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 2sCrIpT456 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id script-ui
     name "Script UI"
     version 0.1.0
@@ -902,7 +902,7 @@ plugin 2sCrIpT456 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 3wAsMpL789 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id wasm-plugin
     name "WASM plugin"
     version 0.1.0
@@ -941,7 +941,7 @@ plugin 3wAsMpL789 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 3uIwAsM999 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id ui-and-wasm
     name "UI and WASM"
     version 0.1.0
@@ -1086,7 +1086,7 @@ plugin 3uIwAsM999 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 4fIlEsEx01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id stratomicon-files
     name "Stratomicon files"
     version 0.1.0
@@ -1137,7 +1137,7 @@ plugin 4fIlEsEx01 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 4cOmBiNe01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id combined-risk
     name "Combined risk"
     version 0.1.0

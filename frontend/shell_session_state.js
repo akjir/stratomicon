@@ -2,14 +2,13 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * App Shell workspace and plugin session state coordinator.
+ * App Shell workspace and plugin session state coordinator (`version: 2`).
  *
- * Manages debounced batch persistence, vault-epoch safety, fault-tolerant shell and plugin state
- * restoration, desktop side-panel width preservation, and sandboxed `context.state` capabilities.
+ * Manages debounced batch persistence, vault-epoch safety, flat BSP layout serialization,
+ * fault-tolerant plugin state restoration, and sandboxed `context.state` capabilities.
  */
 
 import {
-    buildActiveSideViewsSnapshot,
     captureSinglePluginPayload,
     cloneJsonValue,
     cloneNullPrototypePluginMap,
@@ -33,45 +32,25 @@ import {
 export { DEFAULT_SESSION_STATE_DEBOUNCE_MS, SHELL_WORKSPACE_STATE_VERSION };
 
 /**
- * Creates the Shell session state coordinator managing Shell and plugin state persistence.
+ * Creates the Shell session state coordinator managing Tile Shell and plugin state persistence.
  * @param {{
- *   activateDefaultViewport: (excludedViewportId?: string | null) => boolean,
- *   activateViewport: (viewportId: string) => boolean,
  *   debounceMs?: number,
  *   emit: (eventName: string, payload?: unknown) => void,
- *   findViewport: (viewportId: string | null) => ShellViewportEntry | null,
- *   isCompactViewport: () => boolean,
- *   panelResizeController: { clampToContainer: () => void, getPanelWidth: (side: "left" | "right") => number, resetPanelWidths: () => void, setPanelWidth: (side: "left" | "right", width: number) => number },
+ *   ensureDefaultWindowOpen: () => void,
+ *   reconcileShellView: () => void,
  *   settingsController: ShellSettingsController,
  *   state: ShellHostState,
- *   syncActivePluginSurfaces: () => void,
+ *   workspaceStore: TileWorkspaceStore,
  * }} options Coordinator dependencies.
- * @returns {{
- *   captureAndFlushAll: () => Promise<boolean>,
- *   clearVaultContext: () => void,
- *   createPluginStateApi: (plugin: PluginDescriptor, registrationDisposers: Set<() => void>, isAlive: () => boolean) => Readonly<PluginStateApi>,
- *   dispose: () => void,
- *   flush: (flushOptions?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean>,
- *   hasPendingChanges: () => boolean,
- *   isEnabled: () => boolean,
- *   markShellDirty: () => void,
- *   prepareForOpenVault: () => Promise<void>,
- *   resetSavedState: () => Promise<boolean>,
- *   restoreAllPendingPlugins: () => Promise<void>,
- *   setEnabled: (enabled: boolean) => void,
- * }}
  */
 export function createShellSessionStateController(options) {
     const {
-        activateDefaultViewport,
-        activateViewport,
         emit,
-        findViewport,
-        isCompactViewport,
-        panelResizeController,
+        ensureDefaultWindowOpen,
+        reconcileShellView,
         settingsController,
         state,
-        syncActivePluginSurfaces,
+        workspaceStore,
     } = options;
     const debounceMs =
         Number.isFinite(options.debounceMs) && options.debounceMs >= 0
@@ -90,8 +69,6 @@ export function createShellSessionStateController(options) {
         enabled: state.restoreWorkspaceState !== false,
         inFlightFlush: null,
         pendingManualPayloads: new Map(),
-        pendingShellViewportData: null,
-        preservedDesktopPanelWidths: null,
         providers: new Map(),
         queuedFlush: null,
         queuedFlushKeepalive: false,
@@ -125,17 +102,14 @@ export function createShellSessionStateController(options) {
     };
 
     const restoreDeps = {
-        activateDefaultViewport,
-        activateViewport,
         clearDebounceTimer,
-        findViewport,
-        isCompactViewport,
+        ensureDefaultWindowOpen,
         logPluginWarning,
         logUiWarning,
-        panelResizeController,
+        reconcileShellView,
         settingsController,
         state,
-        syncActivePluginSurfaces,
+        workspaceStore,
     };
 
     const scheduleFlush = () => {
@@ -255,7 +229,6 @@ export function createShellSessionStateController(options) {
             runtime.dirtyShell = false;
             runtime.dirtyPlugins.clear();
             runtime.pendingManualPayloads.clear();
-            runtime.pendingShellViewportData = null;
             runtime.cachedSnapshot = null;
             runtime.cachedVaultEpoch = -1;
         } else if (
@@ -276,10 +249,8 @@ export function createShellSessionStateController(options) {
         runtime.dirtyShell = false;
         runtime.dirtyPlugins.clear();
         runtime.pendingManualPayloads.clear();
-        runtime.pendingShellViewportData = null;
         runtime.cachedSnapshot = null;
         runtime.cachedVaultEpoch = -1;
-        runtime.preservedDesktopPanelWidths = null;
         runtime.activatingVault = false;
         for (const provider of runtime.providers.values()) {
             provider.restoredVaultEpoch = -1;
@@ -316,7 +287,6 @@ export function createShellSessionStateController(options) {
             runtime.dirtyShell = false;
             runtime.dirtyPlugins.clear();
             runtime.pendingManualPayloads.clear();
-            runtime.pendingShellViewportData = null;
             runtime.providers.clear();
             runtime.cachedSnapshot = null;
             runtime.cachedVaultEpoch = -1;
@@ -345,13 +315,6 @@ export function createShellSessionStateController(options) {
     };
 }
 
-/**
- * Builds the frozen per-plugin `context.state` capability API bound to `plugin.id`.
- * @param {import("./shell_session_restore.js").SessionRuntimeState} runtime Mutable session state.
- * @param {import("./shell_session_restore.js").SessionRestoreDeps} restoreDeps Restore dependencies.
- * @param {{ isAlive: () => boolean, isRestoring: () => boolean, markPluginDirty: (pluginId: string) => void, plugin: PluginDescriptor, registrationDisposers: Set<() => void> }} context Plugin API bindings.
- * @returns {Readonly<PluginStateApi>}
- */
 function buildPluginStateApi(runtime, restoreDeps, context) {
     const { isAlive, isRestoring, markPluginDirty, plugin, registrationDisposers } = context;
     const { logPluginWarning, state } = restoreDeps;
@@ -385,10 +348,18 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
         },
         isEnabled: () => runtime.enabled,
         async load() {
-            if (!isAlive() || runtime.disposed || !runtime.enabled || state.vaultSnapshot === null) {
+            if (
+                !isAlive() ||
+                runtime.disposed ||
+                !runtime.enabled ||
+                state.vaultSnapshot === null
+            ) {
                 return null;
             }
-            if (runtime.cachedSnapshot !== null && runtime.cachedVaultEpoch === state.activeVaultEpoch) {
+            if (
+                runtime.cachedSnapshot !== null &&
+                runtime.cachedVaultEpoch === state.activeVaultEpoch
+            ) {
                 const cachedEntry =
                     runtime.cachedSnapshot.plugins &&
                     Object.hasOwn(runtime.cachedSnapshot.plugins, pluginId)
@@ -482,7 +453,12 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
             return restoreSessionPlugin(runtime, restoreDeps, pluginId);
         },
         async save(data, saveOptions = {}) {
-            if (!isAlive() || runtime.disposed || !runtime.enabled || state.vaultSnapshot === null) {
+            if (
+                !isAlive() ||
+                runtime.disposed ||
+                !runtime.enabled ||
+                state.vaultSnapshot === null
+            ) {
                 return false;
             }
             const cloned = cloneJsonValue(data);
@@ -530,43 +506,8 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
     });
 }
 
-/**
- * Captures the current Shell layout payload including desktop panel widths.
- * @param {import("./shell_session_restore.js").SessionRuntimeState} runtime Mutable session state.
- * @param {import("./shell_session_restore.js").SessionRestoreDeps} deps Coordinator dependencies.
- * @returns {{ activeSideViews: Record<string, { left: string | null, right: string | null }>, activeViewportId: string | null, activeViewportPluginId: string | null, panelWidths: { left: number, right: number } | null }}
- */
-function captureShellData(runtime, deps) {
-    const { findViewport, isCompactViewport, panelResizeController, state } = deps;
-    const activeViewport = findViewport(state.activeViewportId);
-    const activeSideViews = buildActiveSideViewsSnapshot(state);
-    let panelWidths = null;
-    if (!isCompactViewport()) {
-        const currentWidths = {
-            left: panelResizeController.getPanelWidth("left"),
-            right: panelResizeController.getPanelWidth("right"),
-        };
-        runtime.preservedDesktopPanelWidths = currentWidths;
-        panelWidths = currentWidths;
-    } else if (runtime.preservedDesktopPanelWidths !== null) {
-        panelWidths = { ...runtime.preservedDesktopPanelWidths };
-    }
-    return {
-        activeSideViews,
-        activeViewportId: activeViewport?.id ?? null,
-        activeViewportPluginId: activeViewport?.pluginId ?? null,
-        panelWidths,
-    };
-}
-
-/**
- * Drains pending Shell and plugin dirty flags into a single atomic batch payload, or returns `null`.
- * @param {import("./shell_session_restore.js").SessionRuntimeState} runtime Mutable session state.
- * @param {import("./shell_session_restore.js").SessionRestoreDeps} deps Coordinator dependencies.
- * @returns {WorkspaceStateBatchUpdate | null}
- */
 function collectPendingBatch(runtime, deps) {
-    const { logPluginWarning, state } = deps;
+    const { logPluginWarning, state, workspaceStore } = deps;
     const shouldSendShell = runtime.dirtyShell;
     const pluginIds = [...runtime.dirtyPlugins];
     runtime.dirtyShell = false;
@@ -574,14 +515,17 @@ function collectPendingBatch(runtime, deps) {
 
     /** @type {WorkspaceStatePayload | null} */
     const shellPayload = shouldSendShell
-        ? { data: captureShellData(runtime, deps), version: SHELL_WORKSPACE_STATE_VERSION }
+        ? { data: workspaceStore.serializeState(), version: SHELL_WORKSPACE_STATE_VERSION }
         : null;
     /** @type {Record<string, WorkspaceStatePayload>} */
     const pluginPayloads = {};
     let pluginCount = 0;
 
     for (const pluginId of pluginIds) {
-        if (!runtime.pendingManualPayloads.has(pluginId) && !isPluginLoadedAndActive(state, pluginId)) {
+        if (
+            !runtime.pendingManualPayloads.has(pluginId) &&
+            !isPluginLoadedAndActive(state, pluginId)
+        ) {
             continue;
         }
         const captured = captureSinglePluginPayload(

@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Minimal App Shell bootstrapper mounting the 6-region GUI framework and loading active UI plugins.
+ * Minimal App Shell bootstrapper mounting the 3-Region Fractal Tile GUI framework and loading
+ * active UI plugins.
  */
 
 import { createShellHost } from "./shell_host.js";

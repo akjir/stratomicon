@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Monomorphic runtime state creation and full lifecycle teardown for `app-base`.
+ * Monomorphic multi-window runtime state creation and full lifecycle teardown for `app-base`.
  */
 
 import { createLinkAutocomplete } from "./autocomplete.js";
@@ -10,7 +10,6 @@ import { createDocumentStore } from "./document_store.js";
 import { DEFAULT_EDITOR_CONFIG } from "./raw_editor_editing.js";
 import { buildQuickSwitcherDom } from "./workspace_dom.js";
 import { createTabWorkspace } from "./workspace_model.js";
-import { createWorkspacePaneRuntime } from "./workspace_pane_state.js";
 
 const DEFAULT_AUTO_SAVE_DEBOUNCE_MS = 450;
 
@@ -38,7 +37,6 @@ export function createWorkspaceRuntime(context) {
     const state = {
         activeSchema: null,
         allEntities: [],
-        backlinksFilter: "",
         catalogResyncInFlight: null,
         catalogResyncQueued: false,
         collapsedFolders: new Set(),
@@ -52,11 +50,10 @@ export function createWorkspaceRuntime(context) {
         isCommittingRename: false,
         lastIndexHealthStatus: null,
         lastObservedEventSeq: 0,
-        outgoingFilter: "",
-        outlineFilter: "",
         pendingActiveEntityRefresh: false,
         pendingActiveFileRefresh: false,
         pendingActiveLinksRefresh: false,
+        pendingDefaultOpen: false,
         pendingFullCatalogResync: false,
         quickSwitcherCandidates: [],
         quickSwitcherIndex: 0,
@@ -74,7 +71,6 @@ export function createWorkspaceRuntime(context) {
         searchResults: [],
         searchTimerId: null,
         searchTotalCount: 0,
-        splitRatio: 0.5,
         stats: null,
         syncConflicts: [],
         vaultFiles: [],
@@ -83,10 +79,8 @@ export function createWorkspaceRuntime(context) {
         workspace: createTabWorkspace(),
     };
 
-    const panes = {
-        left: createWorkspacePaneRuntime("left"),
-        right: createWorkspacePaneRuntime("right"),
-    };
+    /** @type {Map<string, AppBasePaneRuntime>} */
+    const windows = new Map();
 
     const documentStore = createDocumentStore({
         getVaultGeneration: () => state.vaultGeneration,
@@ -112,63 +106,60 @@ export function createWorkspaceRuntime(context) {
     });
 
     const elements = {
-        backlinks: null,
-        files: null,
-        outgoing: null,
-        outline: null,
         quickSwitcher: buildQuickSwitcherDom(documentObject),
-        search: null,
         statsNode: null,
         syncConflictsStatusButton: null,
     };
 
-    /**
-     * Resolves a pane runtime by explicit ID or falls back to the currently focused pane.
-     * @param {ViewportPaneId | null} [paneId] Optional pane ID.
-     * @returns {AppBasePaneRuntime}
-     */
-    const getPane = (paneId = null) => {
-        if (paneId === "right") {
-            return panes.right;
+    const getFocusedPane = () => {
+        const shellFocused = context.shell.getFocusedWindowId?.() ?? null;
+        if (shellFocused !== null && windows.has(shellFocused)) {
+            return windows.get(shellFocused) ?? null;
         }
-        if (paneId === "left") {
-            return panes.left;
+        if (state.workspace.focusedPaneId !== null && windows.has(state.workspace.focusedPaneId)) {
+            return windows.get(state.workspace.focusedPaneId) ?? null;
         }
-        return state.workspace.split && state.workspace.focusedPaneId === "right"
-            ? panes.right
-            : panes.left;
+        for (const pane of windows.values()) {
+            return pane;
+        }
+        return null;
     };
 
-    const getFocusedPane = () => getPane(null);
-    const getVisiblePanes = () => (state.workspace.split ? [panes.left, panes.right] : [panes.left]);
+    /**
+     * Resolves a window runtime by explicit `windowId` or falls back to the currently focused `app-base` window.
+     * @param {string | null} [paneId] Optional window ID.
+     * @returns {AppBasePaneRuntime | null}
+     */
+    const getPane = (paneId = null) => {
+        if (typeof paneId === "string" && windows.has(paneId)) {
+            return windows.get(paneId) ?? null;
+        }
+        return getFocusedPane();
+    };
+
+    const getVisiblePanes = () => [...windows.values()];
     const getMountedPanes = () => {
         const mounted = [];
-        if (panes.left.viewport !== null) {
-            mounted.push(panes.left);
-        }
-        if (panes.right.viewport !== null) {
-            mounted.push(panes.right);
+        for (const pane of windows.values()) {
+            if (pane.viewport !== null) {
+                mounted.push(pane);
+            }
         }
         return mounted;
     };
+
     const resolvePaneForNode = (targetNode) => {
-        if (
-            targetNode &&
-            panes.right.container &&
-            (panes.right.container === targetNode ||
-                (typeof panes.right.container.contains === "function" &&
-                    panes.right.container.contains(/** @type {Node} */ (targetNode))))
-        ) {
-            return panes.right;
-        }
-        if (
-            targetNode &&
-            panes.left.container &&
-            (panes.left.container === targetNode ||
-                (typeof panes.left.container.contains === "function" &&
-                    panes.left.container.contains(/** @type {Node} */ (targetNode))))
-        ) {
-            return panes.left;
+        if (targetNode) {
+            for (const pane of windows.values()) {
+                if (isNodeWithinElement(pane.container, targetNode)) {
+                    return pane;
+                }
+                for (const drawerContainer of Object.values(pane.drawerContainers)) {
+                    if (isNodeWithinElement(drawerContainer, targetNode)) {
+                        return pane;
+                    }
+                }
+            }
         }
         return getFocusedPane();
     };
@@ -179,10 +170,10 @@ export function createWorkspaceRuntime(context) {
             const focusedPane = getFocusedPane();
             return {
                 activeBlocks:
-                    focusedPane.draftFile?.entity.blocks ??
-                    focusedPane.activeDetail?.file.entity.blocks ??
+                    focusedPane?.draftFile?.entity.blocks ??
+                    focusedPane?.activeDetail?.file.entity.blocks ??
                     [],
-                activeEntityId: focusedPane.activeDetail?.file.entity.id ?? null,
+                activeEntityId: focusedPane?.activeDetail?.file.entity.id ?? null,
                 entities: state.allEntities,
             };
         },
@@ -199,7 +190,6 @@ export function createWorkspaceRuntime(context) {
         documentStore,
         editorSettings: null,
         elements,
-        fileDragController: null,
         filesApi: context.files ?? null,
         getFocusedPane,
         getMountedPanes,
@@ -211,7 +201,7 @@ export function createWorkspaceRuntime(context) {
             context.state?.markDirty();
         },
         ownedContainers: new Set([elements.quickSwitcher.quickSwitcherOverlay]),
-        panes,
+        pendingWindowSeed: null,
         pluginId: context.plugin?.id ?? "app-base",
         pointerState: {
             pointerDown: false,
@@ -223,6 +213,7 @@ export function createWorkspaceRuntime(context) {
         stateApi: context.state ?? null,
         transport: context.transport,
         ui: context.ui ?? null,
+        windows,
     };
 }
 
@@ -242,7 +233,7 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
     controllers.reactive?.clearReactiveRefreshTimer();
     controllers.renderer?.disposeActiveDisplayView("all");
     controllers.renderer?.disposeActivePluginHost("all");
-    for (const pane of [runtime.panes.left, runtime.panes.right]) {
+    for (const pane of runtime.windows.values()) {
         if (pane.documentUnsubscribe !== null) {
             pane.documentUnsubscribe();
             pane.documentUnsubscribe = null;
@@ -251,6 +242,8 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
         pane.documentKey = null;
         pane.blockDragController?.dispose();
         pane.blockDragController = null;
+        pane.fileDragController?.dispose();
+        pane.fileDragController = null;
         for (const disposeListener of pane.disposers) {
             disposeListener();
         }
@@ -258,9 +251,8 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
         pane.viewport = null;
         pane.container = null;
     }
+    runtime.windows.clear();
     runtime.documentStore?.closeAll();
-    runtime.fileDragController?.dispose();
-    runtime.fileDragController = null;
     runtime.autocomplete.dispose();
     if (runtime.state.searchTimerId !== null) {
         clearTimeout(runtime.state.searchTimerId);
@@ -274,4 +266,21 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
         disposeItem();
     }
     disposers.length = 0;
+}
+
+/**
+ * Returns true when `targetNode` equals or descends from `container`.
+ * @param {HTMLElement | null | undefined} container Candidate ancestor element.
+ * @param {EventTarget | Node | null} targetNode Candidate descendant node.
+ * @returns {boolean}
+ */
+function isNodeWithinElement(container, targetNode) {
+    if (!container || !targetNode) {
+        return false;
+    }
+    return (
+        container === targetNode ||
+        (typeof container.contains === "function" &&
+            container.contains(/** @type {Node} */ (targetNode)))
+    );
 }

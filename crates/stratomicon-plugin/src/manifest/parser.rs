@@ -405,7 +405,8 @@ where
 mod tests {
     use crate::manifest::paths::{normalize_plugin_relative_path, validate_manifest_runtime_path};
     use crate::manifest::types::{
-        ConfigTierPolicy, FileHandlerMode, UiRegion, WasmDependencyMode, DEFAULT_HANDLER_PRIORITY,
+        ConfigTierPolicy, FileHandlerMode, SlotPlacement, UiRegion, WasmDependencyMode, WindowMode,
+        DEFAULT_HANDLER_PRIORITY,
     };
     use crate::sync_contract::{
         ConflictResolutionPolicy, ExternalChangePolicy, MemoryAuthority, SyncHookKind, SyncStrategy,
@@ -416,7 +417,7 @@ mod tests {
     const FULL_MANIFEST_WITH_WASM: &str = r#"NOM 1.0.0
 
 plugin 7pDfV1eW2x 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id pdf
     name "PDF viewer"
     version 0.1.0
@@ -456,7 +457,7 @@ plugin 7pDfV1eW2x 2026-12-06T00:00:00Z {
     const EXTERNAL_RULESET_AND_CONFIG_MANIFEST: &str = r#"NOM 1.0.0
 
 plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id board-view
     name "Board view"
     version 0.2.0
@@ -468,10 +469,14 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
         styles "ui/board-view.css"
     }
 
-    ui_slot slot-bottom 2026-12-06T00:00:00Z {
-        id quick-add
-        region bottom_panel
-        title "Quick add"
+    ui_slot slot-window 2026-12-06T00:00:00Z {
+        id board-main
+        region window
+        title "Board view"
+        icon columns
+        window_mode multi
+        min_width 320
+        min_height 220
         default true
         order 10
     }
@@ -483,17 +488,17 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
     config_section cfg-ui 2026-12-06T00:00:00Z {
         section ui
         tier_policy device_only
-        description "Device-local bottom panel state."
+        description "Device-local board drawer state."
     }
 }
 "#;
 
     #[test]
-    fn parser_reads_full_strat_plugin_0_3_0_manifest_with_wasm_and_sync() {
+    fn parser_reads_full_strat_plugin_0_4_0_manifest_with_wasm_and_sync() {
         let manifest =
             parse_plugin_manifest(FULL_MANIFEST_WITH_WASM).expect("valid manifest must parse");
         assert_eq!(manifest.entity_id, "7pDfV1eW2x");
-        assert_eq!(manifest.plugin_spec, "0.3.0");
+        assert_eq!(manifest.plugin_spec, "0.4.0");
         assert_eq!(manifest.id, "pdf");
         assert_eq!(manifest.name, "PDF viewer");
         assert_eq!(manifest.version, "0.1.0");
@@ -528,14 +533,18 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
     }
 
     #[test]
-    fn parser_reads_bottom_panel_ruleset_file_and_config_section_blocks() {
+    fn parser_reads_tile_window_ruleset_file_and_config_section_blocks() {
         let manifest = parse_plugin_manifest(EXTERNAL_RULESET_AND_CONFIG_MANIFEST)
             .expect("external ruleset/config manifest must parse");
         assert_eq!(manifest.id, "board-view");
         assert_eq!(manifest.origin, PluginOrigin::External);
         assert_eq!(manifest.ui_slots.len(), 1);
-        assert_eq!(manifest.ui_slots[0].id, "quick-add");
-        assert_eq!(manifest.ui_slots[0].region, UiRegion::BottomPanel);
+        assert_eq!(manifest.ui_slots[0].id, "board-main");
+        assert_eq!(manifest.ui_slots[0].region, UiRegion::Window);
+        assert_eq!(manifest.ui_slots[0].window_mode, Some(WindowMode::Multi));
+        assert_eq!(manifest.ui_slots[0].placement, Some(SlotPlacement::Top));
+        assert_eq!(manifest.ui_slots[0].min_width, Some(320));
+        assert_eq!(manifest.ui_slots[0].min_height, Some(220));
         assert_eq!(manifest.rulesets.len(), 1);
         assert_eq!(manifest.rulesets[0].path, "rulesets/board.nom");
         assert_eq!(manifest.config_sections.len(), 1);
@@ -544,6 +553,34 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
             manifest.config_sections[0].tier_policy,
             ConfigTierPolicy::DeviceOnly
         );
+    }
+
+    #[test]
+    fn parser_rejects_legacy_0_3_0_spec_and_invalid_tile_slot_combinations() {
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id legacy\n    name \"Legacy\"\n    version 0.1.0\n    origin external\n}\n"
+            ),
+            Err(PluginError::UnsupportedPluginSpec { .. })
+        ));
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id bad-slot\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    ui_slot s1 2026-12-06T00:00:00Z {\n        id opts\n        region settings\n        title \"Opts\"\n        window_mode single\n    }\n}\n"
+            ),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ));
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id bad-slot\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    ui_slot s1 2026-12-06T00:00:00Z {\n        id pill\n        region top_bar\n        title \"Pill\"\n        placement bottom\n    }\n}\n"
+            ),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ));
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id bad-slot\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    ui_slot s1 2026-12-06T00:00:00Z {\n        id win\n        region window\n        title \"Win\"\n        min_width 120\n    }\n}\n"
+            ),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ));
     }
 
     #[test]
@@ -557,7 +594,7 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
 
         assert!(matches!(
             parse_plugin_manifest(
-                "NOM 1.0.0\n\nconfig 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n}\n"
+                "NOM 1.0.0\n\nconfig 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n}\n"
             ),
             Err(PluginError::ManifestInvalidEntity { .. })
         ));
@@ -571,7 +608,7 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
 
         for bad_id in ["core", "my_plugin", "0leading", "Upper"] {
             let source = format!(
-                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {{\n    plugin_spec 0.3.0\n    id {bad_id}\n    name \"Bad\"\n    version 0.1.0\n    origin external\n}}\n"
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {{\n    plugin_spec 0.4.0\n    id {bad_id}\n    name \"Bad\"\n    version 0.1.0\n    origin external\n}}\n"
             );
             assert!(
                 matches!(
@@ -584,42 +621,42 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
 
         assert!(matches!(
             parse_plugin_manifest(
-                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id bad-path\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"./ui/view.js\"\n    }\n}\n"
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id bad-path\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"./ui/view.js\"\n    }\n}\n"
             ),
             Err(PluginError::InvalidRelativePath)
         ));
 
         assert!(matches!(
             parse_plugin_manifest(
-                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id dev-path\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"wasm/module.wasm\"\n        mode optional\n    }\n}\n"
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id dev-path\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"wasm/module.wasm\"\n        mode optional\n    }\n}\n"
             ),
             Err(PluginError::InvalidRelativePath)
         ));
 
         assert!(matches!(
             parse_plugin_manifest(
-                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id bad-nom-ext\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    file_handler fh-1 2026-12-06T00:00:00Z {\n        extensions \".nom\"\n    }\n}\n"
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id bad-nom-ext\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    file_handler fh-1 2026-12-06T00:00:00Z {\n        extensions \".nom\"\n    }\n}\n"
             ),
             Err(PluginError::ManifestInvalidValue { .. })
         ));
 
         assert!(matches!(
             parse_plugin_manifest(
-                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id deep\n    name \"Deep\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n        nested sub-1 {\n            key \"val\"\n        }\n    }\n}\n"
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id deep\n    name \"Deep\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n        nested sub-1 {\n            key \"val\"\n        }\n    }\n}\n"
             ),
             Err(PluginError::ManifestMaxDepthExceeded { max_depth: 2 })
         ));
 
         assert!(matches!(
             parse_plugin_manifest(
-                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id dup-ui\n    name \"Dup\"\n    version 0.1.0\n    origin external\n    ui ui-1 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    ui ui-2 2026-12-06T00:00:00Z {\n        entry \"ui/b.js\"\n    }\n}\n"
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id dup-ui\n    name \"Dup\"\n    version 0.1.0\n    origin external\n    ui ui-1 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    ui ui-2 2026-12-06T00:00:00Z {\n        entry \"ui/b.js\"\n    }\n}\n"
             ),
             Err(PluginError::ManifestDuplicateBlock { .. })
         ));
 
         assert!(matches!(
             parse_plugin_manifest(
-                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id bad-rs\n    name \"Bad RS\"\n    version 0.1.0\n    origin external\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"plugin.nom\"\n    }\n}\n"
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id bad-rs\n    name \"Bad RS\"\n    version 0.1.0\n    origin external\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"plugin.nom\"\n    }\n}\n"
             ),
             Err(PluginError::InvalidRelativePath)
         ));
@@ -630,7 +667,7 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
         let core_source = r#"NOM 1.0.0
 
 plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id app-base
     name "Workspace"
     version 0.1.0
@@ -677,7 +714,7 @@ plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
         let external_ok = r#"NOM 1.0.0
 
 plugin 9aCmEbRd01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id acme-board
     name "Acme board"
     version 0.1.0
@@ -710,7 +747,7 @@ plugin 9aCmEbRd01 2026-12-06T00:00:00Z {
                 r#"NOM 1.0.0
 
 plugin 9aCmEbRd02 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id acme-board
     name "Acme board"
     version 0.1.0
@@ -735,7 +772,7 @@ plugin 9aCmEbRd02 2026-12-06T00:00:00Z {
                 r#"NOM 1.0.0
 
 plugin 9aCmEbRd03 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id acme-board
     name "Acme board"
     version 0.1.0
@@ -756,7 +793,7 @@ plugin 9aCmEbRd03 2026-12-06T00:00:00Z {
                 r#"NOM 1.0.0
 
 plugin 9aCmEbRd04 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id acme-board
     name "Acme board"
     version 0.1.0
@@ -777,7 +814,7 @@ plugin 9aCmEbRd04 2026-12-06T00:00:00Z {
                 r#"NOM 1.0.0
 
 plugin 9aCmEbRd05 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id app-base
     name "Workspace"
     version 0.1.0
@@ -852,7 +889,7 @@ plugin 9aCmEbRd05 2026-12-06T00:00:00Z {
 
     #[test]
     fn parser_rejects_reserved_handler_directives_with_real_source_line_numbers() {
-        let entity_reserved = "NOM 1.0.0\n\nplugin 9rEsErVe01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id app-res\n    name \"Reserved\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    entity_handler eh-bad 2026-12-06T00:00:00Z {\n        directive deleted\n        tag_name app-res-view\n    }\n}\n";
+        let entity_reserved = "NOM 1.0.0\n\nplugin 9rEsErVe01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-res\n    name \"Reserved\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    entity_handler eh-bad 2026-12-06T00:00:00Z {\n        directive deleted\n        tag_name app-res-view\n    }\n}\n";
         assert!(
             matches!(
                 parse_plugin_manifest(entity_reserved),
@@ -861,7 +898,7 @@ plugin 9aCmEbRd05 2026-12-06T00:00:00Z {
             "reserved entity_handler.directive must report source line 13"
         );
 
-        let block_reserved = "NOM 1.0.0\n\nplugin 9rEsErVe02 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id app-res\n    name \"Reserved\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    block_handler bh-bad 2026-12-06T00:00:00Z {\n        directive ruleset\n        tag_name app-res-block\n    }\n}\n";
+        let block_reserved = "NOM 1.0.0\n\nplugin 9rEsErVe02 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-res\n    name \"Reserved\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    block_handler bh-bad 2026-12-06T00:00:00Z {\n        directive ruleset\n        tag_name app-res-block\n    }\n}\n";
         assert!(
             matches!(
                 parse_plugin_manifest(block_reserved),
@@ -870,7 +907,7 @@ plugin 9aCmEbRd05 2026-12-06T00:00:00Z {
             "reserved block_handler.directive must report source line 13"
         );
 
-        let applies_to_reserved = "NOM 1.0.0\n\nplugin 9rEsErVe03 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id app-res\n    name \"Reserved\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    block_handler bh-bad 2026-12-06T00:00:00Z {\n        directive custom\n        applies_to deleted\n        tag_name app-res-block\n    }\n}\n";
+        let applies_to_reserved = "NOM 1.0.0\n\nplugin 9rEsErVe03 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-res\n    name \"Reserved\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    block_handler bh-bad 2026-12-06T00:00:00Z {\n        directive custom\n        applies_to deleted\n        tag_name app-res-block\n    }\n}\n";
         assert!(
             matches!(
                 parse_plugin_manifest(applies_to_reserved),

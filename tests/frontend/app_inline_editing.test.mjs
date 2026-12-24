@@ -71,7 +71,7 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         titleInput.value = "Updated Welcome";
         titleInput.dispatchEvent({ type: "input" });
         assert.ok(
-            documentObject.getElementById("tab-strip").querySelector(".workspace-tab-dirty-dot") === null,
+            documentObject.querySelector(".tile-window-dirty-dot")?.hidden === true,
             "Auto-saving tabs must not render an unsaved dirty indicator"
         );
         titleInput.dispatchEvent({ key: "Enter", type: "keydown" });
@@ -162,7 +162,7 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         await flushMicrotasks();
 
         assert.equal(transport.calls.saveEntity.length, 2, "Invalid property key must block save");
-        assert.equal(documentObject.getElementById("status-bar").dataset.tone, "error");
+        assert.equal(documentObject.querySelectorAll(".tile-toast").at(-1)?.dataset.tone, "error");
         newKeyInput.value = "priority";
         newKeyInput.dispatchEvent({ type: "input" });
         newKeyInput.dispatchEvent({ key: "Enter", type: "keydown" });
@@ -185,8 +185,8 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 4);
         assert.equal(transport.calls.saveEntity[3].entity.blocks.length, 2);
-        const undoButton = documentObject.getElementById("undo-action-button");
-        assert.equal(undoButton.hidden, false, "Removing a block must offer Undo");
+        const undoButton = documentObject.querySelector(".tile-toast-undo");
+        assert.ok(undoButton, "Removing a block must offer Undo");
         undoButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 5);
@@ -531,7 +531,7 @@ test("Display inline editors auto-save on focus loss while preserving Cancel, Es
         propKeyInput.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 2, "Invalid edit on blur must not save");
-        assert.equal(documentObject.getElementById("status-bar").dataset.tone, "error");
+        assert.equal(documentObject.querySelectorAll(".tile-toast").at(-1)?.dataset.tone, "error");
         assert.ok(displayBlocks.querySelector(".block-card-editing"), "Invalid block must remain open");
         propKeyInput.dispatchEvent({ key: "Escape", type: "keydown" });
         await flushMicrotasks();
@@ -809,7 +809,10 @@ test("filename-as-title renames .nom files preserving parent folder and stable I
                 0,
                 `Invalid filename ${JSON.stringify(badName)} must not call moveEntity`
             );
-            assert.equal(documentObject.getElementById("status-bar").dataset.tone, "error");
+            assert.equal(
+                documentObject.querySelectorAll(".tile-toast").at(-1)?.dataset.tone,
+                "error"
+            );
         }
 
         // 4. Committing valid new title renames file inside projects/ preserving entity ID
@@ -833,7 +836,7 @@ test("filename-as-title renames .nom files preserving parent folder and stable I
             "File tree must display renamed filename stem"
         );
         assert.ok(
-            documentObject.getElementById("tab-strip").textContent.includes("System Architecture"),
+            documentObject.querySelector(".app-base-tabbar")?.textContent.includes("System Architecture"),
             "Active tab must display renamed filename stem"
         );
 
@@ -843,6 +846,9 @@ test("filename-as-title renames .nom files preserving parent folder and stable I
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
         const updatedLinkChip = displayBlocks.querySelector(".block-text-body").querySelector(".nom-link");
         assert.equal(updatedLinkChip.textContent, "System Architecture");
+        documentObject.querySelector(".tile-window-right-toggle")?.click();
+        documentObject.querySelector('.tile-drawer-tab[data-drawer-view-id="outgoing-links"]')?.click();
+        await flushMicrotasks();
         assert.ok(
             documentObject.getElementById("outgoing-list").textContent.includes("System Architecture"),
             "Outgoing links pane must display renamed target filename"
@@ -1000,7 +1006,11 @@ test("text and callout blocks fit full multiline content on open in Edit mode, g
     } finally {
         app.dispose();
     }
-    assert.equal(disconnectCount, 1, "disposing app must disconnect the #display-blocks ResizeObserver");
+    assert.equal(
+        disconnectCount,
+        observedTargets.length,
+        "disposing app must disconnect every ResizeObserver including #display-blocks"
+    );
 });
 
 test("autoSizeTextarea preserves workspace scroll position, resets internal scroll, follows growing bottom caret, and guards edge bounds", () => {
@@ -1219,7 +1229,7 @@ test("generic schema_form_view edits entity fields and variadic tags without mut
             "Clicking + Tags must open an editable row before attempting a backend save"
         );
         assert.notEqual(
-            documentObject.getElementById("status-bar").dataset.tone,
+            documentObject.querySelectorAll(".tile-toast").at(-1)?.dataset.tone,
             "error",
             "Clicking + Tags must not trigger a schema_validation_failed error"
         );
@@ -1331,8 +1341,7 @@ test("save serializer executes 3 overlapping saves strictly sequentially in FIFO
         getVisiblePanes: () => [leftPane],
         panes: { left: leftPane, right: rightPane },
         shell: {
-            getActivePanelViewId: () => "files",
-            setStatus() {},
+            notify() {},
         },
         state: {
             allEntities: [],
@@ -1437,8 +1446,8 @@ test("status-bar Undo refuses cross-vault saves and preserves another active ent
         await flushMicrotasks();
 
         assert.equal(baseTransport.calls.saveEntity.length, 1);
-        const undoButton = documentObject.getElementById("undo-action-button");
-        assert.equal(undoButton.hidden, false, "removing a block must expose Status-bar Undo");
+        const undoButton = documentObject.querySelectorAll(".tile-toast-undo").at(-1);
+        assert.ok(undoButton, "removing a block must expose Toast Undo");
 
         // Switch to Core architecture in the SAME vault, then click Undo.
         const coreItem = documentObject
@@ -1476,7 +1485,8 @@ test("status-bar Undo refuses cross-vault saves and preserves another active ent
         coreRemove.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(baseTransport.calls.saveEntity.length, 3);
-        assert.equal(undoButton.hidden, false);
+        const secondUndoButton = documentObject.querySelectorAll(".tile-toast-undo").at(-1);
+        assert.ok(secondUndoButton);
 
         // Simulate vault close + new vault generation before Undo is clicked.
         subscribedHandler({
@@ -1487,7 +1497,7 @@ test("status-bar Undo refuses cross-vault saves and preserves another active ent
         });
         await flushMicrotasks();
 
-        undoButton.dispatchEvent({ type: "click" });
+        secondUndoButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
         assert.equal(

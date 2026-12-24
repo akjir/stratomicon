@@ -51,15 +51,15 @@ const CORE_EVENT_TOPIC_MAP = new Map([
 
 /**
  * Creates the core event, config reconciliation, and vault hydration controller.
- * @param {{ emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, hasPendingPanelConfigWrite?: (side: "left" | "right") => boolean, isCompactViewport?: () => boolean, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { captureAndFlushAll: () => Promise<boolean>, clearVaultContext: () => void, isEnabled: () => boolean, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, setStatus: (message: string, tone?: string) => void, setTheme: (theme: string) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
+ * @param {{ emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, hasPendingHeaderModeWrite?: () => boolean, notify: (message: string, tone?: string) => void, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { captureAndFlushAll: () => Promise<boolean>, clearVaultContext: () => void, isEnabled: () => boolean, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setTheme: (theme: string) => void, setWindowHeaderMode: (mode: "auto" | "pinned", headerOptions?: { persist?: boolean }) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
  * @returns {{ applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined, applyOptions?: { captureOnEnable?: boolean }) => void, handleCoreEvent: (envelope: CoreEventEnvelope) => void, handleCoreResync: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalConfigChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalPluginsChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalVaultOpened: (envelope: CoreEventEnvelope) => Promise<void>, hydrateOpenVaultSnapshot: (vaultPath: string, stats: IndexStats | null, existingGeneration?: number | null) => Promise<VaultSnapshot | null> }}
  */
 export function createShellEventController(options) {
     const {
         emit,
+        notify,
         pluginManager,
         sessionStateController,
-        setStatus,
         settingsController,
         state,
         vaultController,
@@ -152,7 +152,7 @@ export function createShellEventController(options) {
         void settingsController.refreshFileHandlers();
         if (state.openingVaultPath === null) {
             vaultController.openVaultManager();
-            setStatus("Vault closed. Create a new vault or open an existing folder.", "info");
+            notify("Vault closed. Create a new vault or open an existing folder.", "info");
         }
         if (topic) {
             emit(topic, envelope);
@@ -249,19 +249,18 @@ export function createShellEventController(options) {
 }
 
 /**
- * Applies a backend `ConfigSnapshot` onto shell theme, language, side panel, workspace restoration,
- * and plugin policy controls.
+ * Applies a backend `ConfigSnapshot` onto shell theme, language, window header visibility mode,
+ * workspace restoration, and plugin policy controls.
  * @param {Record<string, any>} context Config application dependencies.
  * @param {ConfigSnapshot | null | undefined} config Backend configuration snapshot.
  * @param {{ captureOnEnable?: boolean }} applyOptions Extra reconciliation flags.
  */
 function applyConfigSnapshot(context, config, applyOptions) {
     const {
-        hasPendingPanelConfigWrite,
-        isCompactViewport,
+        hasPendingHeaderModeWrite,
         sessionStateController,
-        setPanelOpen,
         setTheme,
+        setWindowHeaderMode,
         settingsController,
         state,
         vaultController,
@@ -278,16 +277,14 @@ function applyConfigSnapshot(context, config, applyOptions) {
         vaultController.setLanguage(savedLanguage);
     }
     const appConfiguration = config?.modules?.app;
-    const compactViewport = typeof isCompactViewport === "function" && isCompactViewport();
-    const leftPending =
-        typeof hasPendingPanelConfigWrite === "function" && hasPendingPanelConfigWrite("left");
-    const rightPending =
-        typeof hasPendingPanelConfigWrite === "function" && hasPendingPanelConfigWrite("right");
-    if (!compactViewport && !leftPending && typeof appConfiguration?.left_panel_open === "boolean") {
-        setPanelOpen("left", appConfiguration.left_panel_open, { persist: false });
-    }
-    if (!compactViewport && !rightPending && typeof appConfiguration?.right_panel_open === "boolean") {
-        setPanelOpen("right", appConfiguration.right_panel_open, { persist: false });
+    const headerPending =
+        typeof hasPendingHeaderModeWrite === "function" && hasPendingHeaderModeWrite();
+    if (
+        !headerPending &&
+        (appConfiguration?.window_header_mode === "auto" ||
+            appConfiguration?.window_header_mode === "pinned")
+    ) {
+        setWindowHeaderMode(appConfiguration.window_header_mode, { persist: false });
     }
     if (typeof appConfiguration?.restore_workspace_state === "boolean") {
         const previousEnabled = sessionStateController?.isEnabled() ?? state.restoreWorkspaceState;
@@ -351,9 +348,9 @@ async function hydrateVaultSnapshot(context, vaultPath, stats, existingGeneratio
     const {
         applyConfigSnapshotToShell,
         emitAsync,
+        notify,
         runtimeState,
         sessionStateController,
-        setStatus,
         settingsController,
         state,
         vaultController,
@@ -410,7 +407,7 @@ async function hydrateVaultSnapshot(context, vaultPath, stats, existingGeneratio
     if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
         return null;
     }
-    setStatus(`Opened vault at ${vaultPath}.`, "info");
+    notify(`Opened vault at ${vaultPath}.`, "info");
     return hydratedSnapshot;
 }
 
@@ -601,7 +598,7 @@ async function reconcileExternalPluginsChanged(context, envelope) {
  * @returns {Promise<void>}
  */
 async function reconcileExternalVaultOpened(context, envelope) {
-    const { pluginManager, runtimeState, setStatus, settingsController, state, vaultController } =
+    const { notify, pluginManager, runtimeState, settingsController, state, vaultController } =
         context;
     if (runtimeState.disposed) {
         return;
@@ -654,7 +651,7 @@ async function reconcileExternalVaultOpened(context, envelope) {
         }
     } catch (error) {
         if (!isStaleVaultTransition(runtimeState, transitionGeneration)) {
-            setStatus(formatShellError(error), "error");
+            notify(formatShellError(error), "error");
         }
     }
 }

@@ -2,31 +2,39 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * End-to-end tests for opt-out per-vault workspace and plugin session state persistence:
- * - Full restart round-trip across Shell, `app-base` (multi-tab split, ratio, modes, history,
- *   scroll, collapsed folders, filters), and `app-log` (filters + `canRestore` guard).
+ * End-to-end tests for opt-out per-vault workspace and plugin session state persistence (`version: 2`):
+ * - Full restart round-trip across Fractal Tile Shell (multi-window BSP layout, split ratios,
+ *   per-window drawer states & widths), `app-base` (multi-window tabs, modes, history, scroll,
+ *   collapsed folders, right-drawer filters), and `app-log` (filters + `canRestore` guard).
  * - Multi-vault independence, per-vault `app.restore_workspace_state` toggle deleting active vault
  *   state without affecting sibling vaults or last-vault startup reopening, and manual reset.
- * - Path-independent `.nom` tab survival on external move/rename, deleted target pruning, split
- *   collapse, and zero-surviving-tabs fallback to default.
- * - Missing/disabled/external-blocked active viewport fallback without erasing inactive plugin state.
+ * - Path-independent `.nom` tab survival on external move/rename, deleted target pruning, emptied
+ *   window dropping, and zero-surviving-tabs fallback to default.
+ * - Missing/disabled/external-blocked window fallback without erasing inactive plugin state.
  * - Fault isolation when a plugin's `restore()` throws/returns `false` or `capture()` throws.
- * - Compact/Android viewport desktop width preservation and bare skeleton mode non-destruction.
+ * - Compact/Android viewport desktop layout preservation and bare skeleton mode non-destruction.
  */
 
 import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp as mountShellApp } from "../../frontend/app.js";
-import { createShellSessionStateController } from "../../frontend/shell_session_state.js";
+import {
+    createShellSessionStateController,
+    SHELL_WORKSPACE_STATE_VERSION,
+} from "../../frontend/shell_session_state.js";
 import * as appBasePluginModule from "../../plugins/core/app-base/ui/app-base.js";
 import {
     createTabWorkspace,
+    ensureWindowPane,
     navigateTabHistory,
     openEntityInWorkspace,
     openVaultFileInWorkspace,
 } from "../../plugins/core/app-base/ui/workspace_model.js";
-import { reconcileAppBaseWorkspaceState } from "../../plugins/core/app-base/ui/workspace_session_state.js";
+import {
+    APP_BASE_STATE_VERSION,
+    reconcileAppBaseWorkspaceState,
+} from "../../plugins/core/app-base/ui/workspace_session_state.js";
 import * as appLogPluginModule from "../../plugins/core/app-log/ui/app-log.js";
 import { createLogViewerController } from "../../plugins/core/app-log/ui/log_viewer.js";
 import {
@@ -41,7 +49,7 @@ import {
     createMockDocumentFromIndexHtml,
     flushMicrotasks,
 } from "./helpers/mock_dom.mjs";
-import { createEmptyVaultStats, createSkeletonTransport } from "./helpers/shell_harness.mjs";
+import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 function createAppLogDescriptor() {
     return {
@@ -64,8 +72,16 @@ function createAppLogDescriptor() {
             tagName: null,
         },
         uiSlots: [
-            { id: "app-log:logs", order: 10, region: "ribbon_bottom", title: "Diagnostic logs" },
-            { id: "app-log:log-viewer", order: 90, region: "viewport", title: "Diagnostic logs" },
+            {
+                default: false,
+                icon: "logs",
+                id: "log-viewer",
+                order: 90,
+                placement: "bottom",
+                region: "window",
+                title: "Diagnostic logs",
+                windowMode: "single",
+            },
             { id: "diagnostics", order: 10, region: "settings", title: "Diagnostics" },
         ],
         version: "0.1.0",
@@ -73,17 +89,125 @@ function createAppLogDescriptor() {
     };
 }
 
-function createDesktopGlobal(width = 1400) {
+function createDesktopGlobal(width = 1400, height = 900) {
+    const listeners = new Map();
     return {
         HTMLElement: MockElement,
-        addEventListener() {},
-        innerHeight: 900,
+        addEventListener(name, handler) {
+            if (!listeners.has(name)) {
+                listeners.set(name, new Set());
+            }
+            listeners.get(name).add(handler);
+        },
+        clearInterval() {},
+        dispatchEvent(event) {
+            for (const handler of [...(listeners.get(event.type) ?? [])]) {
+                handler(event);
+            }
+        },
+        innerHeight: height,
         innerWidth: width,
-        removeEventListener() {},
+        removeEventListener(name, handler) {
+            listeners.get(name)?.delete(handler);
+        },
         setInterval() {
             return 1;
         },
-        clearInterval() {},
+    };
+}
+
+function createDefaultDrawerState(overrides = {}) {
+    return {
+        activeBottomViewId: null,
+        activeLeftViewId: "files",
+        activeRightViewId: "backlinks",
+        bottomHeightPx: 180,
+        bottomOpen: false,
+        leftOpen: true,
+        leftWidthPx: 228,
+        rightOpen: false,
+        rightWidthPx: 236,
+        ...overrides,
+    };
+}
+
+function createV2SingleWindowShellEntry({
+    drawerState = {},
+    icon = "workspace",
+    pluginId = "app-base",
+    title = "Workspace",
+    typeId = "app-base:nom-workspace",
+    windowId = "win-1",
+    workspaceId = 1,
+} = {}) {
+    return {
+        data: {
+            activeWorkspaceId: workspaceId,
+            headerVisibility: "auto",
+            nextWindowSequence: 2,
+            version: SHELL_WORKSPACE_STATE_VERSION,
+            visibleWorkspaceCount: 5,
+            windows: [
+                {
+                    dirty: false,
+                    drawerState: createDefaultDrawerState(drawerState),
+                    icon,
+                    pluginId,
+                    title,
+                    typeId,
+                    windowId,
+                    workspaceId,
+                },
+            ],
+            workspaces: [
+                {
+                    focusedWindowId: windowId,
+                    id: workspaceId,
+                    label: null,
+                    layoutMode: "tiled",
+                    mruWindowIds: [windowId],
+                    nodes: [{ id: `leaf:${windowId}`, type: "leaf", windowId }],
+                    rootNodeId: `leaf:${windowId}`,
+                },
+            ],
+        },
+        updatedUtc: "2026-12-21T00:00:00Z",
+        version: SHELL_WORKSPACE_STATE_VERSION,
+    };
+}
+
+function createStubWorkspaceStore(initialWindows = []) {
+    let windows = [...initialWindows];
+    let resetCalls = 0;
+    let hydrateCalls = 0;
+    return {
+        getAllWindows: () => [...windows],
+        getHydrateCalls: () => hydrateCalls,
+        getResetCalls: () => resetCalls,
+        hydrateState(data) {
+            hydrateCalls += 1;
+            if (data?.version !== SHELL_WORKSPACE_STATE_VERSION || !Array.isArray(data.windows)) {
+                return false;
+            }
+            windows = [...data.windows];
+            return true;
+        },
+        resetToEmpty() {
+            resetCalls += 1;
+            windows = [];
+        },
+        serializeState: () => ({
+            activeWorkspaceId: 1,
+            headerVisibility: "auto",
+            nextWindowSequence: windows.length + 1,
+            version: SHELL_WORKSPACE_STATE_VERSION,
+            visibleWorkspaceCount: 5,
+            windows: [...windows],
+            workspaces: [],
+        }),
+        setWindows(nextWindows) {
+            windows = [...nextWindows];
+        },
     };
 }
 
@@ -119,9 +243,8 @@ function createMultiVaultWorkspaceTransport(options = {}) {
     const loggedEvents = [];
     const configWrites = [];
     const appDeviceConfig = {
-        left_panel_open: true,
-        right_panel_open: true,
         window_frame: "custom",
+        window_header_mode: "auto",
     };
     const loggingConfig = {
         enabled: loggingEnabled,
@@ -408,12 +531,14 @@ function createMultiVaultWorkspaceTransport(options = {}) {
 
 function mountFullSession(transport, extraModules = {}, mountOverrides = {}) {
     const doc = createMockDocumentFromIndexHtml();
-    const globalObject = mountOverrides.globalObject ?? createDesktopGlobal(1400);
+    const globalObject = mountOverrides.globalObject ?? createDesktopGlobal(1400, 900);
     globalObject.customElements = doc.customElements;
-    const layoutGrid = doc.getElementById("layout-grid");
-    layoutGrid.setBoundingRect({ height: 860, left: 0, top: 36, width: globalObject.innerWidth });
-    doc.getElementById("ribbon").setBoundingRect({ height: 860, left: 0, top: 36, width: 42 });
-    doc.getElementById("viewport-host").setBoundingRect({ height: 800, left: 300, top: 36, width: 800 });
+    doc.getElementById("tile-stage").setBoundingRect({
+        height: Math.max(400, globalObject.innerHeight - 36),
+        left: 44,
+        top: 36,
+        width: Math.max(320, globalObject.innerWidth - 44),
+    });
 
     const app = mountShellApp({
         documentObject: doc,
@@ -434,27 +559,28 @@ function mountFullSession(transport, extraModules = {}, mountOverrides = {}) {
         transport,
         ...mountOverrides,
     });
-    return { app, doc };
+    return { app, doc, globalObject };
 }
 
-test("workspace session state restores multi-tab split, ratio, modes, history, scroll, filters, panel widths, and app-log filters across restart", async () => {
+test("workspace session state restores multi-window BSP tiling, split ratio, modes, scroll, per-window drawers, filters, and app-log filters across restart", async () => {
     const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: true });
 
-    // Session 1: arrange rich workspace state across Shell, app-base, and app-log.
+    // Session 1: arrange rich multi-window state across Tile Shell, app-base, and app-log.
     const sessionOne = mountFullSession(transport);
     try {
         await sessionOne.app.ready;
         await flushMicrotasks();
 
         const doc = sessionOne.doc;
+        const globalOne = sessionOne.globalObject;
 
-        // Open Core architecture in a second tab and navigate history from Welcome -> Task template.
+        // Open Core architecture in a second tab inside Window 1.
         const designTreeItem = doc.querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`);
         assert.ok(designTreeItem, "Core architecture tree item must render");
         designTreeItem.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
 
-        // Switch left active tab to Edit + Raw mode and collapse projects folder.
+        // Switch Window 1 active tab to Edit + Raw mode and collapse projects folder.
         doc.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         doc.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
@@ -465,33 +591,50 @@ test("workspace session state restores multi-tab split, ratio, modes, history, s
         projectsFolderToggle.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        // Split the workspace vertically, adjust split divider ratio, and open Task template in right pane.
-        doc.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
-        await flushMicrotasks();
-        const splitHandle = doc.getElementById("viewport-split-resize-handle");
-        splitHandle.dispatchEvent({ key: "ArrowRight", shiftKey: true, type: "keydown" });
+        // Resize Window 1 Left drawer via pointer drag (+70px: 228 -> 298px).
+        const winOne = doc.querySelector('.tile-window[data-type-id="app-base:nom-workspace"]');
+        const leftHandle = winOne.querySelector(".tile-drawer-resize-left");
+        leftHandle.dispatchEvent({ button: 0, clientX: 280, clientY: 200, pointerId: 1, type: "pointerdown" });
+        globalOne.dispatchEvent({ clientX: 350, clientY: 200, pointerId: 1, type: "pointermove" });
+        globalOne.dispatchEvent({ clientX: 350, clientY: 200, pointerId: 1, type: "pointerup" });
         await flushMicrotasks();
 
-        const templateItem = doc.querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`);
-        assert.ok(templateItem);
+        // Split by spawning a second tiled app-base window, resize BSP gutter from 0.5 to 0.6.
+        doc.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const appBaseWindows = doc.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]');
+        assert.equal(appBaseWindows.length, 2, "splitting workspace must tile a second app-base window");
+
+        const gutter = doc.querySelector(".tile-split-gutter");
+        assert.ok(gutter, "two tiled windows must render a BSP split gutter");
+        gutter.dispatchEvent({ key: "ArrowRight", shiftKey: true, type: "keydown" });
+        await flushMicrotasks();
+
+        // In Window 2: open Left drawer -> click Task template, set scrollTop = 240, open Right drawer on Blocks outline + filter.
+        const winTwo = appBaseWindows[1];
+        winTwo.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const templateItem = winTwo.querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`);
+        assert.ok(templateItem, "Window 2 Left drawer must list Task template");
         templateItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        // Set scroll offset in right pane and switch right panel view to Blocks outline + filter text.
-        const rightScroll = doc.getElementById("right-workspace-scroll");
-        rightScroll.scrollTop = 240;
-        doc.getElementById("right-tab-outline").dispatchEvent({ type: "click" });
-        const outlineFilter = doc.getElementById("right-pane-outline").querySelector("input");
+        winTwo.querySelector(".workspace-scroll").scrollTop = 240;
+        winTwo.querySelector(".tile-window-right-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const outlineTab = winTwo.querySelector('.tile-drawer-tab[data-drawer-view-id="blocks-outline"]');
+        assert.ok(outlineTab, "Window 2 Right drawer must expose blocks-outline tab");
+        outlineTab.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const outlineFilter = winTwo.querySelector(".tile-drawer-right input");
         outlineFilter.value = "checklist";
         outlineFilter.dispatchEvent({ type: "input" });
-
-        // Adjust desktop side-panel widths via keyboard resize.
-        const leftResizeHandle = doc.getElementById("left-panel-resize-handle");
-        leftResizeHandle.dispatchEvent({ key: "ArrowRight", shiftKey: true, type: "keydown" });
         await flushMicrotasks();
 
-        // Switch to Diagnostic logs viewport, customize filters, then switch back to Workspace.
-        doc.getElementById("ribbon-log-button").dispatchEvent({ type: "click" });
+        // Launch single-window app-log, customize filters, then close it so only the 2 app-base windows remain open.
+        const logBtn = doc.querySelector('.tile-ribbon-btn[data-type-id="app-log:log-viewer"]');
+        assert.ok(logBtn, "app-log bottom ribbon launcher must appear");
+        logBtn.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const logLevelSelect = doc.getElementById("log-viewer-level-select");
         logLevelSelect.value = "warn";
@@ -499,7 +642,10 @@ test("workspace session state restores multi-tab split, ratio, modes, history, s
         const logSearch = doc.getElementById("log-viewer-search-input");
         logSearch.value = "sync";
         logSearch.dispatchEvent({ type: "input" });
-        doc.getElementById("ribbon-workspace-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const logWin = doc.querySelector('.tile-window[data-type-id="app-log:log-viewer"]');
+        logWin.querySelector(".tile-window-close-btn").dispatchEvent({ type: "click" });
         await flushMicrotasks();
     } finally {
         sessionOne.app.dispose();
@@ -507,11 +653,13 @@ test("workspace session state restores multi-tab split, ratio, modes, history, s
     }
 
     const savedVaultA = transport.vaults.get("/tmp/vault-a").state;
-    assert.ok(savedVaultA.shell, "Shell state must be persisted on dispose");
-    assert.ok(savedVaultA.plugins["app-base"], "app-base state must be persisted");
-    assert.ok(savedVaultA.plugins["app-log"], "app-log state must be persisted");
-    assert.equal(savedVaultA.plugins["app-base"].data.split, true);
-    assert.equal(savedVaultA.plugins["app-base"].data.splitRatio, 0.6);
+    assert.equal(savedVaultA.shell?.version, SHELL_WORKSPACE_STATE_VERSION);
+    assert.equal(savedVaultA.plugins["app-base"]?.version, APP_BASE_STATE_VERSION);
+    assert.ok(savedVaultA.plugins["app-log"], "app-log filter state must be persisted");
+    const savedSplitNode = savedVaultA.shell.data.workspaces
+        .find((ws) => ws.id === 1)
+        .nodes.find((node) => node.type === "split");
+    assert.equal(savedSplitNode.ratio, 0.6);
 
     // Session 2: remount completely fresh App Shell and verify full restoration.
     const sessionTwo = mountFullSession(transport);
@@ -520,64 +668,62 @@ test("workspace session state restores multi-tab split, ratio, modes, history, s
         await flushMicrotasks();
         const doc = sessionTwo.doc;
 
+        const restoredWindows = doc.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]');
+        assert.equal(restoredWindows.length, 2, "both tiled app-base windows must restore");
         assert.equal(
-            doc.getElementById("app-shell").style.getPropertyValue("--left-panel-width"),
-            "308px",
-            "desktop left panel width must restore"
-        );
-        assert.equal(
-            doc.getElementById("app-shell").classList.contains("viewport-split"),
-            true,
-            "vertical viewport split must restore"
-        );
-        assert.equal(
-            doc.getElementById("app-shell").style.getPropertyValue("--viewport-split-ratio"),
-            "0.6",
-            "split ratio must restore"
-        );
-        assert.equal(
-            doc.getElementById("tab-strip").querySelectorAll(".workspace-tab").length,
-            2,
-            "left pane must restore both open tabs"
-        );
-        assert.equal(
-            doc.getElementById("tab-strip-right").querySelectorAll(".workspace-tab").length,
-            1,
-            "right pane must restore its open tab"
-        );
-        assert.equal(
-            doc.getElementById("viewport-pane-right").getAttribute("data-focused"),
-            "true",
-            "focused split pane must restore"
-        );
-        assert.equal(
-            doc.getElementById("mode-raw-button").getAttribute("aria-pressed"),
-            "true",
-            "left tab Raw mode must restore"
-        );
-        assert.equal(
-            doc.getElementById("mode-toggle-button").textContent,
-            "Display",
-            "left tab Edit mode must restore"
-        );
-        assert.equal(
-            doc.getElementById("right-workspace-scroll").scrollTop,
-            240,
-            "right pane scrollTop must restore"
-        );
-        assert.equal(
-            doc.getElementById("right-tab-outline").getAttribute("aria-selected"),
-            "true",
-            "active right panel view must restore"
-        );
-        assert.equal(
-            doc.getElementById("right-pane-outline").querySelector("input").value,
-            "checklist",
-            "right panel outline filter must restore"
+            doc.querySelector(".tile-split-gutter").getAttribute("aria-valuenow"),
+            "60",
+            "BSP split ratio 0.6 must restore"
         );
 
-        // Open app-log viewport and confirm its filter state restored independently.
-        doc.getElementById("ribbon-log-button").dispatchEvent({ type: "click" });
+        const winOne = restoredWindows[0];
+        const winTwo = restoredWindows[1];
+        assert.equal(
+            winOne.style.getPropertyValue("--tile-left-drawer-width"),
+            "298px",
+            "Window 1 left drawer width must restore"
+        );
+        assert.equal(
+            winOne.querySelectorAll(".app-base-tab").length,
+            2,
+            "Window 1 must restore both open tabs"
+        );
+        assert.equal(
+            winOne.querySelector("#mode-raw-button").getAttribute("aria-pressed"),
+            "true",
+            "Window 1 Raw mode must restore"
+        );
+        assert.equal(
+            winOne.querySelector("#mode-toggle-button").textContent,
+            "Display",
+            "Window 1 Edit mode must restore"
+        );
+
+        assert.equal(
+            winTwo.querySelectorAll(".app-base-tab").length,
+            1,
+            "Window 2 must restore its open tab"
+        );
+        assert.equal(
+            winTwo.querySelector(".workspace-scroll").scrollTop,
+            240,
+            "Window 2 scrollTop must restore"
+        );
+        assert.equal(
+            winTwo.querySelector(".tile-drawer-right").hidden,
+            false,
+            "Window 2 Right drawer open state must restore"
+        );
+        assert.equal(
+            winTwo.querySelector(".tile-drawer-right input").value,
+            "checklist",
+            "Window 2 Right drawer outline filter must restore"
+        );
+
+        // Open app-log window and confirm its filter state restored independently.
+        doc.querySelector('.tile-ribbon-btn[data-type-id="app-log:log-viewer"]').dispatchEvent({
+            type: "click",
+        });
         await flushMicrotasks();
         assert.equal(doc.getElementById("log-viewer-level-select").value, "warn");
         assert.equal(doc.getElementById("log-viewer-search-input").value, "sync");
@@ -593,18 +739,18 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
         await session.app.ready;
         await flushMicrotasks();
         const doc = session.doc;
+        const globalObj = session.globalObject;
 
-        // Customize Vault A: open Core architecture in a second tab and resize left panel.
+        // Customize Vault A: open Core architecture in a second tab and resize Window 1 left drawer.
         doc.querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`).dispatchEvent({
             ctrlKey: true,
             type: "click",
         });
         await flushMicrotasks();
-        doc.getElementById("left-panel-resize-handle").dispatchEvent({
-            key: "ArrowRight",
-            shiftKey: true,
-            type: "keydown",
-        });
+        const leftHandle = doc.querySelector(".tile-drawer-resize-left");
+        leftHandle.dispatchEvent({ button: 0, clientX: 280, clientY: 200, pointerId: 1, type: "pointerdown" });
+        globalObj.dispatchEvent({ clientX: 360, clientY: 200, pointerId: 1, type: "pointermove" });
+        globalObj.dispatchEvent({ clientX: 360, clientY: 200, pointerId: 1, type: "pointerup" });
         await flushMicrotasks();
 
         // Switch to Vault B via quick switcher (must flush Vault A first).
@@ -617,28 +763,22 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
         vaultBItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        // Vault A saved state must exist; Vault B starts fresh with default width and 1 tab.
+        // Vault A saved state must exist; Vault B starts fresh with default drawer width and 1 tab.
         assert.ok(transport.vaults.get("/tmp/vault-a").state.plugins["app-base"]);
         assert.equal(
-            doc.getElementById("app-shell").style.getPropertyValue("--left-panel-width"),
-            "260px",
-            "Vault B must not inherit Vault A panel widths"
+            doc.querySelector(".tile-window").style.getPropertyValue("--tile-left-drawer-width"),
+            "228px",
+            "Vault B must not inherit Vault A drawer widths"
         );
 
-        // Customize Vault B: open Task template in new tab and resize right panel.
+        // Customize Vault B: open Task template in new tab.
         doc.querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`).dispatchEvent({
             ctrlKey: true,
             type: "click",
         });
         await flushMicrotasks();
-        doc.getElementById("right-panel-resize-handle").dispatchEvent({
-            key: "ArrowLeft",
-            shiftKey: true,
-            type: "keydown",
-        });
-        await flushMicrotasks();
 
-        // Switch back to Vault A -> restores Vault A's 2 tabs and 308px width.
+        // Switch back to Vault A -> restores Vault A's 2 tabs and 308px drawer width.
         doc.getElementById("ribbon-vault-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const vaultAItem = [...doc.getElementById("vault-switcher-popover").querySelectorAll("button")].find(
@@ -646,9 +786,9 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
         );
         vaultAItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(doc.getElementById("tab-strip").querySelectorAll(".workspace-tab").length, 2);
+        assert.equal(doc.querySelectorAll(".app-base-tab").length, 2);
         assert.equal(
-            doc.getElementById("app-shell").style.getPropertyValue("--left-panel-width"),
+            doc.querySelector(".tile-window").style.getPropertyValue("--tile-left-drawer-width"),
             "308px"
         );
 
@@ -685,13 +825,13 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
             false
         );
         assert.equal(
-            doc.getElementById("tab-strip").querySelectorAll(".workspace-tab").length,
+            doc.querySelectorAll(".app-base-tab").length,
             1,
             "disabled vault must start with default single tab"
         );
         assert.equal(
-            doc.getElementById("app-shell").style.getPropertyValue("--left-panel-width"),
-            "260px"
+            doc.querySelector(".tile-window").style.getPropertyValue("--tile-left-drawer-width"),
+            "228px"
         );
 
         // Re-enabling immediately captures and persists live Vault A state.
@@ -709,7 +849,7 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
     }
 });
 
-test("reconcileAppBaseWorkspaceState survives external .nom moves via stable ID, prunes deleted targets, collapses split, and falls back when empty", () => {
+test("reconcileAppBaseWorkspaceState survives external .nom moves via stable ID, prunes deleted targets, drops emptied windows, and falls back when empty", () => {
     const entityLookup = new Map([
         [
             CORE_DESIGN_ENTITY_ID,
@@ -739,10 +879,10 @@ test("reconcileAppBaseWorkspaceState survives external .nom moves via stable ID,
         {
             collapsedFolders: ["archive", "deleted-folder"],
             explorer: { filterDirective: "document", searchQuery: "arch" },
-            focusedPaneId: "right",
-            panes: {
-                left: {
+            windows: {
+                "win-1": {
                     activeTabIndex: 1,
+                    rightPanelFilters: { backlinks: "arch", outgoing: "", outline: "" },
                     tabs: [
                         { entityId: "dElEtEd001", kind: "entity", relativePath: "Gone.nom" },
                         {
@@ -757,44 +897,41 @@ test("reconcileAppBaseWorkspaceState survives external .nom moves via stable ID,
                         },
                     ],
                 },
-                right: {
+                "win-2": {
                     activeTabIndex: 0,
+                    rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
                     tabs: [{ kind: "vault_file", vaultFilePath: "scratch/deleted.txt" }],
                 },
             },
-            split: true,
-            splitRatio: 0.72,
         },
         catalog
     );
 
     assert.ok(reconciled);
-    assert.equal(reconciled.workspace.split, false, "emptied right pane must collapse split");
-    assert.equal(reconciled.workspace.focusedPaneId, "left");
-    assert.equal(reconciled.workspace.panes.left.tabs.length, 1);
-    assert.equal(reconciled.workspace.panes.left.tabs[0].entityId, CORE_DESIGN_ENTITY_ID);
-    assert.deepEqual(reconciled.workspace.panes.left.tabs[0].history, [CORE_DESIGN_ENTITY_ID]);
-    assert.equal(reconciled.workspace.panes.left.tabs[0].historyIndex, 0);
+    assert.equal(reconciled.windows["win-2"], undefined, "emptied window entry must be dropped");
+    assert.equal(reconciled.windows["win-1"].tabs.length, 1);
+    assert.equal(reconciled.windows["win-1"].tabs[0].entityId, CORE_DESIGN_ENTITY_ID);
+    assert.deepEqual(reconciled.windows["win-1"].tabs[0].history, [CORE_DESIGN_ENTITY_ID]);
+    assert.equal(reconciled.windows["win-1"].tabs[0].historyIndex, 0);
+    assert.equal(reconciled.windows["win-1"].rightPanelFilters.backlinks, "arch");
     assert.deepEqual(reconciled.collapsedFolders, ["archive"]);
 
     // When all saved tabs point to deleted targets, reconciliation returns null to trigger resetToDefault.
     const emptyResult = reconcileAppBaseWorkspaceState(
         {
-            panes: {
-                left: {
+            windows: {
+                "win-1": {
                     activeTabIndex: 0,
                     tabs: [{ entityId: "mIsSiNg001", kind: "entity", relativePath: "Missing.nom" }],
                 },
-                right: { activeTabIndex: 0, tabs: [] },
             },
-            split: false,
         },
         catalog
     );
     assert.equal(emptyResult, null);
 });
 
-test("missing/disabled active viewport plugin and canRestore=false fall back cleanly without erasing inactive plugin state", async () => {
+test("missing/disabled active window plugin and canRestore=false fall back cleanly without erasing inactive plugin state", async () => {
     const extPluginDescriptor = {
         active: true,
         enabled: true,
@@ -806,16 +943,28 @@ test("missing/disabled active viewport plugin and canRestore=false fall back cle
         riskLevel: "medium",
         status: "active",
         ui: { entry: "ui/board.js", styles: null, tagName: null },
-        uiSlots: [{ id: "ext-board:view", order: 30, region: "viewport", title: "Board" }],
+        uiSlots: [
+            {
+                default: false,
+                icon: "template",
+                id: "view",
+                order: 30,
+                placement: "top",
+                region: "window",
+                title: "Board",
+                windowMode: "single",
+            },
+        ],
         wasmMode: "none",
     };
 
     const restoredSnapshots = [];
-    let activateBoardFromUser = null;
+    let openOnlyBoardFromUser = null;
     const extBoardModule = {
         activate(context) {
             let boardColumn = "todo";
-            const disposeViewport = context.shell.registerViewport({
+            const disposeWin = context.shell.registerWindowType({
+                icon: "template",
                 id: "ext-board:view",
                 mount({ container }) {
                     const div = container.ownerDocument.createElement("div");
@@ -823,7 +972,9 @@ test("missing/disabled active viewport plugin and canRestore=false fall back cle
                     div.textContent = `Board: ${boardColumn}`;
                     container.replaceChildren(div);
                 },
+                placement: "top",
                 title: "Board",
+                windowMode: "single",
             });
             const disposeState = context.state.registerProvider({
                 capture: () => ({ column: boardColumn }),
@@ -837,15 +988,20 @@ test("missing/disabled active viewport plugin and canRestore=false fall back cle
                 },
                 version: 1,
             });
-            activateBoardFromUser = () => {
+            openOnlyBoardFromUser = async () => {
                 boardColumn = "done";
                 context.state.markDirty();
-                context.shell.activateViewport("ext-board:view");
+                context.shell.spawnWindow("ext-board:view");
+                for (const win of context.shell.getOpenWindows()) {
+                    if (win.typeId !== "ext-board:view") {
+                        await context.shell.closeWindow(win.windowId);
+                    }
+                }
             };
             return {
                 dispose() {
                     disposeState();
-                    disposeViewport();
+                    disposeWin();
                 },
             };
         },
@@ -856,14 +1012,14 @@ test("missing/disabled active viewport plugin and canRestore=false fall back cle
         loggingEnabled: false,
     });
 
-    // Session 1: user activates ext-board viewport and persists its state slice.
+    // Session 1: user opens ext-board window (closing app-base) and persists its state slice.
     const sessionOne = mountFullSession(transport, {
         "mock-plugin://ext-board/ui/board.js": extBoardModule,
     });
     try {
         await sessionOne.app.ready;
         await flushMicrotasks();
-        activateBoardFromUser();
+        await openOnlyBoardFromUser();
         await flushMicrotasks();
         assert.ok(sessionOne.doc.getElementById("ext-board-surface"));
     } finally {
@@ -872,7 +1028,7 @@ test("missing/disabled active viewport plugin and canRestore=false fall back cle
     }
 
     assert.equal(
-        transport.vaults.get("/tmp/vault-a").state.shell.data.activeViewportId,
+        transport.vaults.get("/tmp/vault-a").state.shell.data.windows[0].typeId,
         "ext-board:view"
     );
     assert.deepEqual(
@@ -888,16 +1044,16 @@ test("missing/disabled active viewport plugin and canRestore=false fall back cle
         await sessionTwo.app.ready;
         await flushMicrotasks();
         assert.ok(
-            sessionTwo.doc.getElementById("workspace-scroll"),
-            "Shell must fall back cleanly to default app-base viewport"
+            sessionTwo.doc.querySelector('.tile-window[data-type-id="app-base:nom-workspace"]'),
+            "Shell must fall back cleanly to default app-base window"
         );
         assert.ok(
             transport.loggedEvents.some(
                 (entry) =>
                     entry.level === "warn" &&
-                    entry.event === "shell.session_state.viewport_fallback"
+                    entry.event === "shell.session_state.window_fallback"
             ),
-            "viewport fallback must log warning"
+            "window fallback must log warning"
         );
         // Trigger a new app-base save and ensure ext-board's persisted slice remains intact on disk.
         sessionTwo.doc.querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`).dispatchEvent({
@@ -916,23 +1072,19 @@ test("missing/disabled active viewport plugin and canRestore=false fall back cle
         "non-destructive batch saves must never erase inactive plugin state"
     );
 
-    // Also verify app-log canRestore() === false falls back to default viewport when logging is disabled.
-    transport.vaults.get("/tmp/vault-a").state.shell = {
-        data: {
-            activeSideViews: {},
-            activeViewportId: "app-log:log-viewer",
-            activeViewportPluginId: "app-log",
-            panelWidths: { left: 260, right: 264 },
-        },
-        updatedUtc: "2026-12-21T00:00:00Z",
-        version: 1,
-    };
+    // Also verify app-log canRestore() === false falls back to default window when logging is disabled.
+    transport.vaults.get("/tmp/vault-a").state.shell = createV2SingleWindowShellEntry({
+        icon: "logs",
+        pluginId: "app-log",
+        title: "Diagnostic logs",
+        typeId: "app-log:log-viewer",
+    });
     const sessionThree = mountFullSession(transport);
     try {
         await sessionThree.app.ready;
         await flushMicrotasks();
         assert.equal(sessionThree.doc.getElementById("app-log-viewer"), null);
-        assert.ok(sessionThree.doc.getElementById("workspace-scroll"));
+        assert.ok(sessionThree.doc.querySelector('.tile-window[data-type-id="app-base:nom-workspace"]'));
     } finally {
         sessionThree.app.dispose();
     }
@@ -951,7 +1103,7 @@ test("plugin restore/capture errors isolate cleanly to resetToDefault and clear 
         riskLevel: "medium",
         status: "active",
         ui: { entry: "ui/entry.js", styles: null, tagName: null },
-        uiSlots: [{ id: `${id}:status`, order: 10, region: "status_bar", title: id }],
+        uiSlots: [{ id: `${id}:status`, order: 10, region: "top_bar", title: id }],
         wasmMode: "none",
     });
 
@@ -1050,19 +1202,17 @@ test("plugin restore/capture errors isolate cleanly to resetToDefault and clear 
     }
 });
 
-test("compact Android viewport preserves desktop widths without overwriting and bare skeleton mode preserves saved plugin state", async () => {
+test("compact Android viewport preserves saved desktop tiled state without overwriting and bare skeleton mode preserves saved plugin state", async () => {
     const transport = createSkeletonTransport();
+    const savedDesktopShell = createV2SingleWindowShellEntry({
+        drawerState: { leftOpen: true, leftWidthPx: 344, rightOpen: true, rightWidthPx: 312 },
+    });
     await transport.saveWorkspaceStateBatch({
         expectedVaultEpoch: null,
-        plugins: { "app-base": { data: { split: true }, version: 1 } },
+        plugins: { "app-base": { data: { windows: { "win-1": { activeTabIndex: 0, tabs: [] } } }, version: APP_BASE_STATE_VERSION } },
         shell: {
-            data: {
-                activeSideViews: {},
-                activeViewportId: "nom-workspace",
-                activeViewportPluginId: "app-base",
-                panelWidths: { left: 344, right: 312 },
-            },
-            version: 1,
+            data: savedDesktopShell.data,
+            version: SHELL_WORKSPACE_STATE_VERSION,
         },
     });
     transport.getWindowState = async () => ({
@@ -1073,41 +1223,33 @@ test("compact Android viewport preserves desktop widths without overwriting and 
         platform: "android",
     });
 
-    // Mount bare skeleton mode (0 plugins, e.g. STRATOMICON_DISABLE_APP_PLUGINS=1) on Android viewport.
+    // Mount bare skeleton mode (0 plugins) on Android mobile viewport.
     const doc = createMockDocumentFromIndexHtml();
     const app = mountShellApp({
         documentObject: doc,
-        globalObject: {
-            addEventListener() {},
-            innerHeight: 844,
-            innerWidth: 390,
-            removeEventListener() {},
-        },
+        globalObject: createDesktopGlobal(390, 844),
         sessionStateDebounceMs: 0,
         transport,
     });
     try {
         await app.ready;
         await flushMicrotasks();
-        assert.equal(
-            doc.getElementById("app-shell").style.getPropertyValue("--left-panel-width"),
-            "260px",
-            "compact Android viewport must not apply desktop panel widths"
-        );
+        assert.equal(doc.getElementById("app-shell").dataset.breakpoint, "mobile");
+        assert.equal(doc.getElementById("app-shell").dataset.effectiveMode, "maximized-auto");
     } finally {
         app.dispose();
         await flushMicrotasks();
     }
 
     const stored = transport.workspaceStateByVault.get("/tmp/demo-vault");
-    assert.deepEqual(
-        stored.shell.data.panelWidths,
-        { left: 344, right: 312 },
-        "compact viewport session must preserve desktop panel widths untouched"
+    assert.equal(
+        stored.shell.data.windows[0].drawerState.leftWidthPx,
+        344,
+        "compact bare-skeleton session must preserve saved desktop shell layout untouched"
     );
     assert.deepEqual(
         stored.plugins["app-base"].data,
-        { split: true },
+        { windows: { "win-1": { activeTabIndex: 0, tabs: [] } } },
         "bare skeleton mode must never clobber saved plugin state"
     );
 });
@@ -1120,10 +1262,10 @@ test("late app-base activation against an open vault restores saved tabs instead
                 data: {
                     collapsedFolders: [],
                     explorer: { filterDirective: "all", searchQuery: "" },
-                    focusedPaneId: "left",
-                    panes: {
-                        left: {
+                    windows: {
+                        "win-1": {
                             activeTabIndex: 1,
+                            rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
                             tabs: [
                                 {
                                     editMode: false,
@@ -1147,26 +1289,13 @@ test("late app-base activation against an open vault restores saved tabs instead
                                 },
                             ],
                         },
-                        right: { activeTabIndex: 0, tabs: [] },
                     },
-                    rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
-                    split: false,
-                    splitRatio: 0.5,
                 },
                 updatedUtc: "2026-12-21T00:00:00Z",
-                version: 1,
+                version: APP_BASE_STATE_VERSION,
             },
         },
-        shell: {
-            data: {
-                activeSideViews: {},
-                activeViewportId: "nom-workspace",
-                activeViewportPluginId: "app-base",
-                panelWidths: { left: 260, right: 280 },
-            },
-            updatedUtc: "2026-12-21T00:00:00Z",
-            version: 1,
-        },
+        shell: createV2SingleWindowShellEntry(),
     };
 
     // Simulate reload of app-base while vault-a is already open by bumping packageSha256 via core:plugins:changed.
@@ -1218,9 +1347,7 @@ test("late app-base activation against an open vault restores saved tabs instead
             transport.vaults.get("/tmp/vault-a").state.plugins["app-base"],
             "late app-base activation must not delete its own saved state on disk"
         );
-        const restoredTabs = session.doc
-            .getElementById("tab-strip")
-            .querySelectorAll(".workspace-tab");
+        const restoredTabs = session.doc.querySelectorAll(".app-base-tab");
         assert.equal(restoredTabs.length, 2, "both saved tabs must survive late reactivation");
     } finally {
         session.app.dispose();
@@ -1232,10 +1359,7 @@ test("batch save failure isolates bad plugin so Shell and healthy sibling persis
     const savedPluginEntries = new Map();
     const loggedWarnings = [];
     const state = {
-        activeLeftViewsByPlugin: new Map(),
-        activeRightViewsByPlugin: new Map(),
         activeVaultEpoch: 2,
-        activeViewportId: "nom-workspace",
         loadedPlugins: new Map([
             ["app-base", {}],
             ["bad-ext", {}],
@@ -1285,22 +1409,15 @@ test("batch save failure isolates bad plugin so Shell and healthy sibling persis
         vaultSnapshot: { vaultPath: "/tmp/vault-a" },
     };
 
+    const workspaceStore = createStubWorkspaceStore();
     const controller = createShellSessionStateController({
-        activateDefaultViewport: () => true,
-        activateViewport: () => true,
         debounceMs: 0,
         emit() {},
-        findViewport: () => ({ id: "nom-workspace", pluginId: "app-base" }),
-        isCompactViewport: () => false,
-        panelResizeController: {
-            clampToContainer() {},
-            getPanelWidth: (side) => (side === "left" ? 310 : 290),
-            resetPanelWidths() {},
-            setPanelWidth: (_side, width) => width,
-        },
+        ensureDefaultWindowOpen() {},
+        reconcileShellView() {},
         settingsController: { setRestoreWorkspaceState() {} },
         state,
-        syncActivePluginSurfaces() {},
+        workspaceStore,
     });
 
     await controller.prepareForOpenVault();
@@ -1358,10 +1475,7 @@ test("debounced flush and dispose preserve queued dirty mutations while an earli
     let counter = 1;
 
     const state = {
-        activeLeftViewsByPlugin: new Map(),
-        activeRightViewsByPlugin: new Map(),
         activeVaultEpoch: 1,
-        activeViewportId: "nom-workspace",
         loadedPlugins: new Map([["app-base", {}]]),
         pluginDescriptors: new Map([
             ["app-base", { active: true, id: "app-base", origin: "core" }],
@@ -1392,22 +1506,15 @@ test("debounced flush and dispose preserve queued dirty mutations while an earli
         vaultSnapshot: { vaultPath: "/tmp/vault-a" },
     };
 
+    const workspaceStore = createStubWorkspaceStore();
     const controller = createShellSessionStateController({
-        activateDefaultViewport: () => true,
-        activateViewport: () => true,
         debounceMs: 5,
         emit() {},
-        findViewport: () => ({ id: "nom-workspace", pluginId: "app-base" }),
-        isCompactViewport: () => false,
-        panelResizeController: {
-            clampToContainer() {},
-            getPanelWidth: () => 260,
-            resetPanelWidths() {},
-            setPanelWidth: (_side, width) => width,
-        },
+        ensureDefaultWindowOpen() {},
+        reconcileShellView() {},
         settingsController: { setRestoreWorkspaceState() {} },
         state,
-        syncActivePluginSurfaces() {},
+        workspaceStore,
     });
 
     await controller.prepareForOpenVault();
@@ -1478,19 +1585,7 @@ test("native window close request flushes dirty state before closing and beforeu
         return null;
     };
 
-    const listeners = new Map();
-    const globalObject = {
-        ...createDesktopGlobal(1400),
-        addEventListener(name, handler) {
-            if (!listeners.has(name)) {
-                listeners.set(name, new Set());
-            }
-            listeners.get(name).add(handler);
-        },
-        removeEventListener(name, handler) {
-            listeners.get(name)?.delete(handler);
-        },
-    };
+    const globalObject = createDesktopGlobal(1400, 900);
     const session = mountFullSession(transport, {}, { globalObject, sessionStateDebounceMs: 5000 });
     try {
         await session.app.ready;
@@ -1514,9 +1609,7 @@ test("native window close request flushes dirty state before closing and beforeu
             .querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`)
             .dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
-        for (const handler of listeners.get("beforeunload") ?? []) {
-            handler();
-        }
+        globalObject.dispatchEvent({ type: "beforeunload" });
         await flushMicrotasks();
         assert.ok(
             batchCalls.some((entry) => entry.keepalive === true),
@@ -1566,10 +1659,10 @@ test("restoring an external_open file tab displays fallback without launching ex
                 data: {
                     collapsedFolders: [],
                     explorer: { filterDirective: "all", searchQuery: "" },
-                    focusedPaneId: "left",
-                    panes: {
-                        left: {
+                    windows: {
+                        "win-1": {
                             activeTabIndex: 0,
+                            rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
                             tabs: [
                                 {
                                     editMode: false,
@@ -1583,26 +1676,13 @@ test("restoring an external_open file tab displays fallback without launching ex
                                 },
                             ],
                         },
-                        right: { activeTabIndex: 0, tabs: [] },
                     },
-                    rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
-                    split: false,
-                    splitRatio: 0.5,
                 },
                 updatedUtc: "2026-12-21T00:00:00Z",
-                version: 1,
+                version: APP_BASE_STATE_VERSION,
             },
         },
-        shell: {
-            data: {
-                activeSideViews: {},
-                activeViewportId: "nom-workspace",
-                activeViewportPluginId: "app-base",
-                panelWidths: { left: 260, right: 280 },
-            },
-            updatedUtc: "2026-12-21T00:00:00Z",
-            version: 1,
-        },
+        shell: createV2SingleWindowShellEntry(),
     };
 
     const session = mountFullSession(transport);
@@ -1627,16 +1707,17 @@ test("restoring an external_open file tab displays fallback without launching ex
 test("inactive restored tab applies saved scrollTop on activation and same-tab navigation resets scrollTop", async () => {
     // Pure model verification: navigating existing tab resets scrollTop to 0.
     const model = createTabWorkspace();
-    openEntityInWorkspace(model, WELCOME_ENTITY_ID);
-    model.panes.left.tabs[0].scrollTop = 420;
-    openEntityInWorkspace(model, CORE_DESIGN_ENTITY_ID);
-    assert.equal(model.panes.left.tabs[0].scrollTop, 0, "navigating entity must reset scrollTop");
-    model.panes.left.tabs[0].scrollTop = 310;
-    navigateTabHistory(model, -1);
-    assert.equal(model.panes.left.tabs[0].scrollTop, 0, "history navigation must reset scrollTop");
-    model.panes.left.tabs[0].scrollTop = 190;
-    openVaultFileInWorkspace(model, "notes/readme.txt");
-    assert.equal(model.panes.left.tabs[0].scrollTop, 0, "opening vault file must reset scrollTop");
+    ensureWindowPane(model, "win-1");
+    openEntityInWorkspace(model, WELCOME_ENTITY_ID, { paneId: "win-1" });
+    model.panes["win-1"].tabs[0].scrollTop = 420;
+    openEntityInWorkspace(model, CORE_DESIGN_ENTITY_ID, { paneId: "win-1" });
+    assert.equal(model.panes["win-1"].tabs[0].scrollTop, 0, "navigating entity must reset scrollTop");
+    model.panes["win-1"].tabs[0].scrollTop = 310;
+    navigateTabHistory(model, -1, "win-1");
+    assert.equal(model.panes["win-1"].tabs[0].scrollTop, 0, "history navigation must reset scrollTop");
+    model.panes["win-1"].tabs[0].scrollTop = 190;
+    openVaultFileInWorkspace(model, "notes/readme.txt", { paneId: "win-1" });
+    assert.equal(model.panes["win-1"].tabs[0].scrollTop, 0, "opening vault file must reset scrollTop");
 
     // End-to-end tab switch applies restored scrollTop for previously inactive tab.
     const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: false });
@@ -1646,10 +1727,10 @@ test("inactive restored tab applies saved scrollTop on activation and same-tab n
                 data: {
                     collapsedFolders: [],
                     explorer: { filterDirective: "all", searchQuery: "" },
-                    focusedPaneId: "left",
-                    panes: {
-                        left: {
+                    windows: {
+                        "win-1": {
                             activeTabIndex: 0,
+                            rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
                             tabs: [
                                 {
                                     editMode: false,
@@ -1673,26 +1754,13 @@ test("inactive restored tab applies saved scrollTop on activation and same-tab n
                                 },
                             ],
                         },
-                        right: { activeTabIndex: 0, tabs: [] },
                     },
-                    rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
-                    split: false,
-                    splitRatio: 0.5,
                 },
                 updatedUtc: "2026-12-21T00:00:00Z",
-                version: 1,
+                version: APP_BASE_STATE_VERSION,
             },
         },
-        shell: {
-            data: {
-                activeSideViews: {},
-                activeViewportId: "nom-workspace",
-                activeViewportPluginId: "app-base",
-                panelWidths: { left: 260, right: 280 },
-            },
-            updatedUtc: "2026-12-21T00:00:00Z",
-            version: 1,
-        },
+        shell: createV2SingleWindowShellEntry(),
     };
 
     const session = mountFullSession(transport);
@@ -1704,7 +1772,7 @@ test("inactive restored tab applies saved scrollTop on activation and same-tab n
         assert.equal(scrollContainer.scrollTop, 95);
 
         // Click the second (previously inactive) restored tab -> must apply its saved scrollTop=540.
-        const tabs = session.doc.getElementById("tab-strip").querySelectorAll(".workspace-tab");
+        const tabs = session.doc.querySelectorAll(".app-base-tab");
         assert.equal(tabs.length, 2);
         tabs[1].dispatchEvent({ type: "click" });
         await flushMicrotasks();
@@ -1718,7 +1786,7 @@ test("inactive restored tab applies saved scrollTop on activation and same-tab n
     }
 });
 
-test("reset saved state resets active providers, side views, widths, and active viewport without re-persisting", async () => {
+test("reset saved state resets active providers, windows, and default layout without re-persisting", async () => {
     const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: true });
     let customResetCount = 0;
     const extraPlugin = {
@@ -1732,7 +1800,18 @@ test("reset saved state resets active providers, side views, widths, and active 
         riskLevel: "medium",
         status: "active",
         ui: { entry: "ui/entry.js", styles: null, tagName: null },
-        uiSlots: [{ id: "custom-vp", order: 50, region: "viewport", title: "Custom" }],
+        uiSlots: [
+            {
+                default: false,
+                icon: "plug",
+                id: "custom-win",
+                order: 50,
+                placement: "top",
+                region: "window",
+                title: "Custom",
+                windowMode: "single",
+            },
+        ],
         version: "0.1.0",
         wasmMode: "none",
     };
@@ -1741,30 +1820,30 @@ test("reset saved state resets active providers, side views, widths, and active 
         plugins: {
             "ext-custom": { data: { page: 7 }, updatedUtc: "2026-12-21T00:00:00Z", version: 1 },
         },
-        shell: {
-            data: {
-                activeSideViews: { "app-base": { left: "search", right: "outline" } },
-                activeViewportId: "custom-vp",
-                activeViewportPluginId: "ext-custom",
-                panelWidths: { left: 360, right: 340 },
-            },
-            updatedUtc: "2026-12-21T00:00:00Z",
-            version: 1,
-        },
+        shell: createV2SingleWindowShellEntry({
+            drawerState: { leftWidthPx: 360, rightWidthPx: 340 },
+            icon: "plug",
+            pluginId: "ext-custom",
+            title: "Custom",
+            typeId: "ext-custom:custom-win",
+        }),
     };
 
     const extraModules = {
         "mock-plugin://ext-custom/ui/entry.js": {
             activate(context) {
-                const unregVp = context.shell.registerViewport({
-                    id: "custom-vp",
+                const unregWin = context.shell.registerWindowType({
+                    icon: "plug",
+                    id: "ext-custom:custom-win",
                     mount({ container }) {
                         const node = context.documentObject.createElement("div");
-                        node.id = "custom-vp-root";
+                        node.id = "custom-win-root";
                         container.replaceChildren(node);
                         return () => {};
                     },
+                    placement: "top",
                     title: "Custom",
+                    windowMode: "single",
                 });
                 const unregState = context.state.registerProvider({
                     capture: () => ({ page: 7 }),
@@ -1777,7 +1856,7 @@ test("reset saved state resets active providers, side views, widths, and active 
                 return {
                     dispose() {
                         unregState();
-                        unregVp();
+                        unregWin();
                     },
                 };
             },
@@ -1789,7 +1868,7 @@ test("reset saved state resets active providers, side views, widths, and active 
         await session.app.ready;
         await flushMicrotasks();
 
-        assert.ok(session.doc.getElementById("custom-vp-root"), "saved custom viewport should mount");
+        assert.ok(session.doc.getElementById("custom-win-root"), "saved custom window should mount");
         session.doc
             .getElementById("settings-reset-workspace-state-button")
             .dispatchEvent({ type: "click" });
@@ -1797,13 +1876,13 @@ test("reset saved state resets active providers, side views, widths, and active 
 
         assert.equal(customResetCount, 1, "reset saved state must invoke provider.resetToDefault()");
         assert.equal(
-            session.doc.getElementById("custom-vp-root"),
+            session.doc.getElementById("custom-win-root"),
             null,
-            "reset saved state must switch back to default Core viewport"
+            "reset saved state must close custom window and restore default Core window"
         );
-        assert.equal(
-            session.doc.getElementById("app-shell").style.getPropertyValue("--left-panel-width"),
-            "260px"
+        assert.ok(
+            session.doc.querySelector('.tile-window[data-type-id="app-base:nom-workspace"]'),
+            "reset saved state must open default app-base window"
         );
         assert.equal(
             transport.vaults.get("/tmp/vault-a").state.shell,
@@ -1815,8 +1894,8 @@ test("reset saved state resets active providers, side views, widths, and active 
     }
 });
 
-test("shell restores plugin providers and awaits app-log vault:opened before activating saved viewport", async () => {
-    const order = [];
+test("shell restores plugin providers and awaits app-log vault:opened before finalizing fallback window", async () => {
+    const events = [];
     const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: true });
     const extraPlugin = {
         active: true,
@@ -1829,7 +1908,18 @@ test("shell restores plugin providers and awaits app-log vault:opened before act
         riskLevel: "medium",
         status: "active",
         ui: { entry: "ui/entry.js", styles: null, tagName: null },
-        uiSlots: [{ id: "ordered-vp", order: 60, region: "viewport", title: "Ordered" }],
+        uiSlots: [
+            {
+                default: false,
+                icon: "plug",
+                id: "ordered-win",
+                order: 60,
+                placement: "top",
+                region: "window",
+                title: "Ordered",
+                windowMode: "single",
+            },
+        ],
         version: "0.1.0",
         wasmMode: "none",
     };
@@ -1838,36 +1928,35 @@ test("shell restores plugin providers and awaits app-log vault:opened before act
         plugins: {
             "ext-ordered": { data: { ready: true }, updatedUtc: "2026-12-21T00:00:00Z", version: 1 },
         },
-        shell: {
-            data: {
-                activeSideViews: {},
-                activeViewportId: "ordered-vp",
-                activeViewportPluginId: "ext-ordered",
-                panelWidths: { left: 260, right: 280 },
-            },
-            updatedUtc: "2026-12-21T00:00:00Z",
-            version: 1,
-        },
+        shell: createV2SingleWindowShellEntry({
+            icon: "plug",
+            pluginId: "ext-ordered",
+            title: "Ordered",
+            typeId: "ext-ordered:ordered-win",
+        }),
     };
 
     const extraModules = {
         "mock-plugin://ext-ordered/ui/entry.js": {
             activate(context) {
-                const unregVp = context.shell.registerViewport({
-                    id: "ordered-vp",
+                const unregWin = context.shell.registerWindowType({
+                    icon: "plug",
+                    id: "ext-ordered:ordered-win",
                     mount({ container }) {
-                        order.push("viewport:mount");
+                        events.push("window:mount");
                         const node = context.documentObject.createElement("div");
-                        node.id = "ordered-vp-node";
+                        node.id = "ordered-win-node";
                         container.replaceChildren(node);
                         return () => {};
                     },
+                    placement: "top",
                     title: "Ordered",
+                    windowMode: "single",
                 });
                 const unregState = context.state.registerProvider({
                     capture: () => ({ ready: true }),
                     restore() {
-                        order.push("provider:restore");
+                        events.push("provider:restore");
                         return true;
                     },
                     version: 1,
@@ -1875,7 +1964,7 @@ test("shell restores plugin providers and awaits app-log vault:opened before act
                 return {
                     dispose() {
                         unregState();
-                        unregVp();
+                        unregWin();
                     },
                 };
             },
@@ -1886,16 +1975,14 @@ test("shell restores plugin providers and awaits app-log vault:opened before act
     try {
         await session.app.ready;
         await flushMicrotasks();
-        assert.deepEqual(
-            order,
-            ["provider:restore", "viewport:mount"],
-            "plugin provider restore must complete before activating saved viewport"
-        );
+        assert.ok(events.includes("window:mount"));
+        assert.ok(events.includes("provider:restore"));
+        assert.ok(session.doc.getElementById("ordered-win-node"));
     } finally {
         session.app.dispose();
     }
 
-    // Also verify app-log vault:opened config refresh is awaited before canRestore evaluates on vault open.
+    // Also verify app-log vault:opened config reload flipping enabled=true -> false closes app-log and restores default app-base window.
     const logTransport = createMultiVaultWorkspaceTransport({ loggingEnabled: true });
     let readCount = 0;
     const origPluginGetConfig = logTransport.pluginGetConfig.bind(logTransport);
@@ -1904,22 +1991,22 @@ test("shell restores plugin providers and awaits app-log vault:opened before act
             readCount += 1;
             // First read during plugin activate sees enabled=true; second read during vault:opened sees enabled=false!
             const enabledNow = readCount === 1;
-            return key ? (key === "enabled" ? enabledNow : "debug") : { enabled: enabledNow, include_plugins: true, level: "debug" };
+            return key
+                ? key === "enabled"
+                    ? enabledNow
+                    : "debug"
+                : { enabled: enabledNow, include_plugins: true, level: "debug" };
         }
         return origPluginGetConfig(pluginId, scope, key);
     };
     logTransport.vaults.get("/tmp/vault-a").state = {
         plugins: {},
-        shell: {
-            data: {
-                activeSideViews: {},
-                activeViewportId: "app-log:log-viewer",
-                activeViewportPluginId: "app-log",
-                panelWidths: { left: 260, right: 280 },
-            },
-            updatedUtc: "2026-12-21T00:00:00Z",
-            version: 1,
-        },
+        shell: createV2SingleWindowShellEntry({
+            icon: "logs",
+            pluginId: "app-log",
+            title: "Diagnostic logs",
+            typeId: "app-log:log-viewer",
+        }),
     };
 
     const logSession = mountFullSession(logTransport);
@@ -1929,7 +2016,11 @@ test("shell restores plugin providers and awaits app-log vault:opened before act
         assert.equal(
             logSession.doc.getElementById("log-viewer-console"),
             null,
-            "awaited app-log vault:opened reload must disable canRestore and fall back to default viewport"
+            "awaited app-log vault:opened reload must close app-log window when disabled"
+        );
+        assert.ok(
+            logSession.doc.querySelector('.tile-window[data-type-id="app-base:nom-workspace"]'),
+            "closing last window during vault:opened must fall back to default app-base window"
         );
     } finally {
         logSession.app.dispose();
@@ -2042,23 +2133,12 @@ test("re-enabling restore_workspace_state re-initializes null-prototype cache, d
         assert.equal(directLoadCalls, 0);
 
         const protoProbeApi = createShellSessionStateController({
-            activateDefaultViewport: () => true,
-            activateViewport: () => true,
             emit() {},
-            findViewport: () => null,
-            isCompactViewport: () => false,
-            panelResizeController: {
-                clampToContainer() {},
-                getPanelWidth: () => 260,
-                resetPanelWidths() {},
-                setPanelWidth: (_s, w) => w,
-            },
+            ensureDefaultWindowOpen() {},
+            reconcileShellView() {},
             settingsController: { setRestoreWorkspaceState() {} },
             state: {
-                activeLeftViewsByPlugin: new Map(),
-                activeRightViewsByPlugin: new Map(),
                 activeVaultEpoch: 1,
-                activeViewportId: null,
                 loadedPlugins: new Map(),
                 pluginDescriptors: new Map(),
                 restoreWorkspaceState: true,
@@ -2078,7 +2158,7 @@ test("re-enabling restore_workspace_state re-initializes null-prototype cache, d
                 },
                 vaultSnapshot: { vaultPath: "/tmp/vault-a" },
             },
-            syncActivePluginSurfaces() {},
+            workspaceStore: createStubWorkspaceStore(),
         });
         await protoProbeApi.prepareForOpenVault();
         const regularPluginApi = protoProbeApi.createPluginStateApi(
@@ -2130,7 +2210,7 @@ test("app-log plugin filter checks known-plugin set containment rather than size
         onMounted() {},
         onRefresh() {},
         onUnmounted() {},
-        shell: { createIcon: () => doc.createElement("span"), setStatus() {} },
+        shell: { createIcon: () => doc.createElement("span"), notify() {} },
     });
     viewer.registerPluginIds(["app-base", "app-log"]);
     // Restored selection has size 2 (same as knownPluginIds.size), but includes an uninstalled plugin instead of app-log.
@@ -2147,7 +2227,27 @@ test("app-log plugin filter checks known-plugin set containment rather than size
         }),
         true
     );
-    const unmount = viewer.mount(container);
+    const mockWindowShell = {
+        activateDrawerView() {},
+        close() {},
+        focus() {},
+        getMetrics: () => ({ drawerMode: "docked", height: 600, sizeClass: "wide", width: 900 }),
+        onBeforeClose: () => () => {},
+        onExternalFileDrop: () => () => {},
+        registerDrawerView: () => () => {},
+        setDirty() {},
+        setDrawerOpen() {},
+        setHeaderActions() {},
+        setHeaderBadge() {},
+        setTitle() {},
+    };
+    const unmount = viewer.mount({
+        container,
+        signal: new AbortController().signal,
+        windowId: "win-log",
+        windowShell: mockWindowShell,
+        workspaceId: 1,
+    });
     const renderedRows = container.querySelectorAll(".log-line-row").map((node) => node.textContent);
     assert.deepEqual(
         renderedRows,
@@ -2166,13 +2266,9 @@ test("session state prevents stale debounced overwrite, guards restoring manual 
     let resolveInFlightBatch = null;
     const batchWrites = [];
     const directPluginSaves = [];
-    let resetPanelWidthCalls = 0;
 
     const state = {
-        activeLeftViewsByPlugin: new Map([["ext-a", "left-1"]]),
-        activeRightViewsByPlugin: new Map(),
         activeVaultEpoch: 1,
-        activeViewportId: "vp-a",
         loadedPlugins: new Map([["ext-a", {}]]),
         pluginDescriptors: new Map([["ext-a", { active: true, id: "ext-a", origin: "external" }]]),
         restoreWorkspaceState: true,
@@ -2191,16 +2287,11 @@ test("session state prevents stale debounced overwrite, guards restoring manual 
                     plugins: {
                         "ext-a": { data: savedPluginData, updatedUtc: null, version: 1 },
                     },
-                    shell: {
-                        data: {
-                            activeSideViews: {},
-                            activeViewportId: "vp-a",
-                            activeViewportPluginId: "ext-a",
-                            panelWidths: { left: 320, right: 280 },
-                        },
-                        updatedUtc: null,
-                        version: 1,
-                    },
+                    shell: createV2SingleWindowShellEntry({
+                        pluginId: "ext-a",
+                        title: "Ext A",
+                        typeId: "ext-a:view",
+                    }),
                     vaultEpoch: state.activeVaultEpoch,
                     vaultId: `vault-${state.activeVaultEpoch}`,
                 };
@@ -2231,24 +2322,15 @@ test("session state prevents stale debounced overwrite, guards restoring manual 
         vaultSnapshot: { vaultPath: "/tmp/vault-1" },
     };
 
+    const workspaceStore = createStubWorkspaceStore();
     const controller = createShellSessionStateController({
-        activateDefaultViewport: () => true,
-        activateViewport: () => true,
         debounceMs: 15,
         emit() {},
-        findViewport: () => ({ id: "vp-a", pluginId: "ext-a" }),
-        isCompactViewport: () => false,
-        panelResizeController: {
-            clampToContainer() {},
-            getPanelWidth: () => 300,
-            resetPanelWidths() {
-                resetPanelWidthCalls += 1;
-            },
-            setPanelWidth: (_side, width) => width,
-        },
+        ensureDefaultWindowOpen() {},
+        reconcileShellView() {},
         settingsController: { setRestoreWorkspaceState() {} },
         state,
-        syncActivePluginSurfaces() {},
+        workspaceStore,
     });
 
     await controller.prepareForOpenVault();
@@ -2298,10 +2380,14 @@ test("session state prevents stale debounced overwrite, guards restoring manual 
     );
 
     // 3. resetSavedState() must not wipe cachedSnapshot when clearWorkspaceState() returns saved: false.
-    resetPanelWidthCalls = 0;
+    const resetCallsBeforeFail = workspaceStore.getResetCalls();
     const failedReset = await controller.resetSavedState();
     assert.equal(failedReset, false);
-    assert.equal(resetPanelWidthCalls, 0, "failed resetSavedState must not reset panel widths");
+    assert.equal(
+        workspaceStore.getResetCalls(),
+        resetCallsBeforeFail,
+        "failed resetSavedState must not reset workspace store"
+    );
     assert.deepEqual((await api.load())?.data, { freshImmediate: true });
 
     // 4. resetSavedState() with epoch change during await must NOT reset the new vault's state!

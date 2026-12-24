@@ -51,7 +51,7 @@ fn seed_plugin_persistence_fixture(vault_dir: &Path) -> Result<(), Box<dyn std::
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 6rEqWaSm01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.3.0\n",
+            "    plugin_spec 0.4.0\n",
             "    id req-wasm-ext\n",
             "    name \"Required WASM tool\"\n",
             "    version 0.1.0\n",
@@ -194,7 +194,7 @@ fn core_api_loads_external_vault_plugins_and_enforces_wasm_trust_policy() {
         r#"NOM 1.0.0
 
 plugin 1cUsTwSm01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id custom-wasm
     name "Custom WASM"
     version 0.1.0
@@ -269,7 +269,7 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     fs::create_dir_all(&external_dir).expect("external plugin dir must create");
     fs::write(
         external_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 4cUsTnOt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id custom-note-tool\n    name \"Custom note tool\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 4cUsTnOt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id custom-note-tool\n    name \"Custom note tool\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("external manifest must write");
 
@@ -483,7 +483,7 @@ fn core_api_discovers_mock_external_plugin_exposes_path_rescans_and_enforces_iso
     fs::create_dir_all(&late_dir).expect("create late-external dir");
     fs::write(
         late_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7lAtEeXt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id late-external\n    name \"Late External\"\n    version 0.1.0\n    origin external\n    description \"Added after startup.\"\n}\n",
+        "NOM 1.0.0\n\nplugin 7lAtEeXt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id late-external\n    name \"Late External\"\n    version 0.1.0\n    origin external\n    description \"Added after startup.\"\n}\n",
     )
     .expect("write late-external manifest");
 
@@ -586,9 +586,9 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
         repo_root
             .join("docs")
             .join("specs")
-            .join("strat-plugin-spec-0.3.0.md"),
+            .join("strat-plugin-spec-0.4.0-draft.md"),
     )
-    .expect("read strat-plugin-spec-0.3.0.md");
+    .expect("read strat-plugin-spec-0.4.0-draft.md");
 
     let section_marker = "### B.4 Core `plugin` Manifest Ruleset (`STRAT-RULESET 0.5.0`)";
     let section_start = spec_text
@@ -613,8 +613,10 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
     let manifest_paths = [
         repo_root.join("plugins/core/app-base/plugin.nom"),
         repo_root.join("plugins/core/app-log/plugin.nom"),
+        repo_root.join("plugins/core/mermaid/plugin.nom"),
         repo_root.join("plugins/core/pdf/plugin.nom"),
         repo_root.join("plugins/examples/mock-external/plugin.nom"),
+        repo_root.join("plugins/examples/task-tracker/plugin.nom"),
     ];
     for manifest_path in &manifest_paths {
         let raw_manifest = fs::read_to_string(manifest_path).expect("read repository plugin.nom");
@@ -646,7 +648,7 @@ fn desktop_host_permissions_persist_hash_pinned_and_invalidate_on_package_change
     fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
     fs::write(
         plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7fIlEsHo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write os:launch\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/entry.js\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7fIlEsHo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write os:launch\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/entry.js\"\n    }\n}\n",
     )
     .expect("write plugin.nom");
     fs::write(
@@ -985,7 +987,7 @@ fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pin
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7hOsTcOr01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.3.0\n",
+            "    plugin_spec 0.4.0\n",
             "    id host-core\n",
             "    name \"Host Core\"\n",
             "    version 0.1.0\n",
@@ -1196,7 +1198,7 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
     fs::create_dir_all(decl_dir.join("rulesets")).expect("create declarative plugin dir");
     fs::write(
         decl_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7dEcLaR001 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-declarative\n    name \"Declarative schema\"\n    version 0.1.0\n    origin external\n    ruleset_file rs-main 2026-12-06T00:00:00Z {\n        path \"rulesets/schema.nom\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7dEcLaR001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-declarative\n    name \"Declarative schema\"\n    version 0.1.0\n    origin external\n    ruleset_file rs-main 2026-12-06T00:00:00Z {\n        path \"rulesets/schema.nom\"\n    }\n}\n",
     )
     .expect("write declarative manifest");
     fs::write(
@@ -1209,7 +1211,7 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
     fs::create_dir_all(&wasm_dir).expect("create wasm plugin dir");
     fs::write(
         wasm_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7wAsMoNl01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-wasm-only\n    name \"External WASM only\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"tool.wasm\"\n        mode required\n        commands run\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7wAsMoNl01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-wasm-only\n    name \"External WASM only\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"tool.wasm\"\n        mode required\n        commands run\n    }\n}\n",
     )
     .expect("write wasm-only manifest");
     fs::write(wasm_dir.join("tool.wasm"), b"\0asm\x01\0\0\0").expect("write dummy wasm");
@@ -1218,7 +1220,7 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
     fs::create_dir_all(ui_dir.join("ui")).expect("create ui-only plugin dir");
     fs::write(
         ui_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7uIoNlY001 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-ui-only\n    name \"External UI only\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/panel.js\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7uIoNlY001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-ui-only\n    name \"External UI only\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/panel.js\"\n    }\n}\n",
     )
     .expect("write ui-only manifest");
     fs::write(
@@ -1231,7 +1233,7 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
     fs::create_dir_all(combo_dir.join("ui")).expect("create combined plugin dir");
     fs::write(
         combo_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7uIwAsM001 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-ui-wasm\n    name \"External UI and WASM\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/panel.js\"\n    }\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"helper.wasm\"\n        mode optional\n        commands run\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7uIwAsM001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-ui-wasm\n    name \"External UI and WASM\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/panel.js\"\n    }\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"helper.wasm\"\n        mode optional\n        commands run\n    }\n}\n",
     )
     .expect("write combined manifest");
     fs::write(

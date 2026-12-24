@@ -3,8 +3,8 @@
 
 /**
  * Mandatory core `app-base` visual workspace plugin entry point for Stratomicon.
- * Wires runtime state, controllers, App Shell regions, `context.signal` disposal, and `.nom`
- * Custom Elements purely via `context.shell` and `context.transport`.
+ * Wires multi-window runtime state, controllers, Fractal Tile Shell registrations,
+ * `context.signal` disposal, and `.nom` Custom Elements purely via `context.shell` and `context.transport`.
  */
 
 import {
@@ -12,11 +12,8 @@ import {
     bindQuickSwitcherListeners,
     buildContextMenuActions,
     registerEditorSettings,
-    registerLeftPanelViews,
-    registerRibbonActions,
-    registerRightPanelViews,
-    registerStatusItems,
-    registerViewport,
+    registerTopBarStatusItems,
+    registerWorkspaceWindowType,
 } from "./app_base_registrations.js";
 import { createWorkspaceRuntime, disposeWorkspaceRuntime } from "./app_base_runtime.js";
 import { registerCoreNomComponents } from "./block_components.js";
@@ -37,7 +34,7 @@ import {
  */
 
 /**
- * Activates the core `app-base` UI plugin inside the Stratomicon App Shell.
+ * Activates the core `app-base` UI plugin inside the Stratomicon Fractal Tile App Shell.
  * Honors `context.signal` both when already aborted and on live unload abort.
  * @param {ShellPluginContext} context Host-supplied plugin context (`shell`, `transport`, `signal`, `documentObject`, `globalObject`).
  * @returns {{ dispose: () => void }}
@@ -72,12 +69,9 @@ export function activate(context) {
 
     const contextMenuActions = buildContextMenuActions(runtime, controllers);
     runtime.contextMenuActions = contextMenuActions;
-    registerStatusItems(runtime, controllers, disposers);
+    registerTopBarStatusItems(runtime, controllers, disposers);
     registerEditorSettings(runtime, controllers, disposers);
-    registerLeftPanelViews(runtime, controllers, disposers);
-    registerRightPanelViews(runtime, controllers, disposers);
-    registerRibbonActions(runtime, disposers);
-    registerViewport(runtime, controllers, disposers);
+    registerWorkspaceWindowType(runtime, controllers, disposers);
 
     bindQuickSwitcherListeners(runtime, controllers, disposers);
     bindGlobalWorkspaceListeners(runtime, controllers, contextMenuActions, disposers);
@@ -121,7 +115,7 @@ export function activate(context) {
 }
 
 /**
- * Registers all `app-base` `STRAT-PLUGIN 0.3.0` entity and block Custom Elements into `globalObject`.
+ * Registers all `app-base` `STRAT-PLUGIN 0.4.0` entity and block Custom Elements into `globalObject`.
  * @param {StratomiconGlobalObject} [globalObject] Target host global scope.
  */
 export function registerNomComponents(globalObject) {

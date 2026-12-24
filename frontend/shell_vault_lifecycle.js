@@ -26,19 +26,19 @@ export const WINDOW_CLOSE_FLUSH_TIMEOUT_MS = 500;
 
 /**
  * Creates vault activation, open, rebuild, workspace-state setting, and window-close helpers.
- * @param {{ emitAsync: (eventName: string, payload?: unknown) => Promise<void>, flushPendingPanelConfigWrites?: () => Promise<void>, getEventController: () => { applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined) => void }, getPluginManager: () => ShellPluginManager, getSessionStateController: () => { captureAndFlushAll: () => Promise<boolean>, flush: (options?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean>, prepareForOpenVault: () => Promise<void>, resetSavedState: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void } | null, getSettingsController: () => ShellSettingsController, getVaultController: () => ShellVaultController, setStatus: (message: string, tone?: string) => void, state: VaultLifecycleHostState }} context Vault lifecycle dependencies.
+ * @param {{ emitAsync: (eventName: string, payload?: unknown) => Promise<void>, flushPendingShellConfigWrites?: () => Promise<void>, getEventController: () => { applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined) => void }, getPluginManager: () => ShellPluginManager, getSessionStateController: () => { captureAndFlushAll: () => Promise<boolean>, flush: (options?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean>, prepareForOpenVault: () => Promise<void>, resetSavedState: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void } | null, getSettingsController: () => ShellSettingsController, getVaultController: () => ShellVaultController, notify: (message: string, tone?: string) => void, state: VaultLifecycleHostState }} context Vault lifecycle dependencies.
  * @returns {{ activateVaultSnapshot: (snapshot: VaultSnapshot, statusMessage?: string | null) => Promise<VaultSnapshot | null>, flushAndCloseWindow: () => Promise<void>, flushSessionStateBeforeVaultChange: () => Promise<void>, handleResetWorkspaceState: () => Promise<void>, handleRestoreWorkspaceStateChange: (nextEnabled: boolean) => Promise<void>, openVaultPath: (rawPath: string, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, triggerRebuildIndex: () => Promise<IndexStats | null> }}
  */
 export function createShellVaultLifecycle(context) {
     const {
         emitAsync,
-        flushPendingPanelConfigWrites,
+        flushPendingShellConfigWrites,
         getEventController,
         getPluginManager,
         getSessionStateController,
         getSettingsController,
         getVaultController,
-        setStatus,
+        notify,
         state,
     } = context;
 
@@ -111,7 +111,7 @@ export function createShellVaultLifecycle(context) {
         if (isStaleVaultTransition(state, transitionGeneration)) {
             return null;
         }
-        await pluginManager.reconcileUiPlugins(plugins);
+        await pluginManager.reconcileUiPlugins(plugins, { skipDefaultWindow: true });
         if (isStaleVaultTransition(state, transitionGeneration)) {
             return null;
         }
@@ -127,7 +127,7 @@ export function createShellVaultLifecycle(context) {
         if (isStaleVaultTransition(state, transitionGeneration)) {
             return null;
         }
-        setStatus(statusMessage ?? `Opened vault at ${snapshot.vaultPath}.`, "info");
+        notify(statusMessage ?? `Opened vault at ${snapshot.vaultPath}.`, "info");
         return snapshot;
     };
 
@@ -155,7 +155,7 @@ export function createShellVaultLifecycle(context) {
             return await activateVaultSnapshot(snapshot);
         } catch (error) {
             if (!isStaleVaultTransition(state, transitionGeneration)) {
-                setStatus(formatShellError(error), "error");
+                notify(formatShellError(error), "error");
             }
             if (openOptions.throwOnError) {
                 throw error;
@@ -182,10 +182,10 @@ export function createShellVaultLifecycle(context) {
                 state.vaultSnapshot = { ...state.vaultSnapshot, stats };
             }
             await emitAsync("index:rebuilt", { stats });
-            setStatus("Rebuilt SQLite index from canonical .nom files.", "success");
+            notify("Rebuilt SQLite index from canonical .nom files.", "success");
             return stats;
         } catch (error) {
-            setStatus(formatShellError(error), "error");
+            notify(formatShellError(error), "error");
             return null;
         }
     };
@@ -217,9 +217,9 @@ export function createShellVaultLifecycle(context) {
             sessionStateController.setEnabled(normalized);
             if (normalized) {
                 await sessionStateController.captureAndFlushAll();
-                setStatus("Enabled workspace state restoration for this vault.", "success");
+                notify("Enabled workspace state restoration for this vault.", "success");
             } else {
-                setStatus(
+                notify(
                     "Disabled workspace state restoration and cleared saved state for this vault.",
                     "info"
                 );
@@ -229,7 +229,7 @@ export function createShellVaultLifecycle(context) {
                 state.restoreWorkspaceState,
                 state.vaultSnapshot !== null
             );
-            setStatus(formatShellError(error), "error");
+            notify(formatShellError(error), "error");
         }
     };
 
@@ -240,9 +240,9 @@ export function createShellVaultLifecycle(context) {
         }
         try {
             await sessionStateController.resetSavedState();
-            setStatus("Cleared saved workspace state for this vault.", "info");
+            notify("Cleared saved workspace state for this vault.", "info");
         } catch (error) {
-            setStatus(formatShellError(error), "error");
+            notify(formatShellError(error), "error");
         }
     };
 
@@ -257,7 +257,7 @@ export function createShellVaultLifecycle(context) {
             await flushWithTimeout(
                 sessionStateController,
                 WINDOW_CLOSE_FLUSH_TIMEOUT_MS,
-                flushPendingPanelConfigWrites
+                flushPendingShellConfigWrites
             );
             await state.transport?.closeWindow();
         } catch (error) {
@@ -279,20 +279,20 @@ export function createShellVaultLifecycle(context) {
 }
 
 /**
- * Flushes pending session state and in-flight panel config writes before closing the desktop
+ * Flushes pending session state and in-flight shell config writes before closing the desktop
  * window, bounded by `timeoutMs`.
  * @param {{ flush: (options?: { immediate?: boolean }) => Promise<boolean> } | null} controller Session state controller.
  * @param {number} timeoutMs Upper bound wait time in milliseconds.
- * @param {(() => Promise<void>) | undefined} [flushPendingPanelConfigWrites] Optional panel config write barrier.
+ * @param {(() => Promise<void>) | undefined} [flushPendingShellConfigWrites] Optional shell config write barrier.
  * @returns {Promise<void>}
  */
-export async function flushWithTimeout(controller, timeoutMs, flushPendingPanelConfigWrites) {
+export async function flushWithTimeout(controller, timeoutMs, flushPendingShellConfigWrites) {
     const pendingFlushes = [];
     if (controller && typeof controller.flush === "function") {
         pendingFlushes.push(controller.flush({ immediate: true }).catch(() => false));
     }
-    if (typeof flushPendingPanelConfigWrites === "function") {
-        pendingFlushes.push(flushPendingPanelConfigWrites().catch(() => {}));
+    if (typeof flushPendingShellConfigWrites === "function") {
+        pendingFlushes.push(flushPendingShellConfigWrites().catch(() => {}));
     }
     if (pendingFlushes.length === 0) {
         return;

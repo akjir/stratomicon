@@ -1,0 +1,218 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 820" width="1200" height="820" role="img" aria-labelledby="title desc">
+  <title id="title">Stratomicon Plugin Isolation Architecture and Abstraction Layers</title>
+  <desc id="desc">Layered architecture diagram showing Stratomicon's four plugin execution models (Declarative-Only, Sandboxed External JS iframe, Sandboxed WASM ABI v2, and Verified Core), the uniform plugin abstraction and UI library layer (context.shell, windowShell, context.ui, capability proxies), the hard security boundary, and the protected Host Core.</desc>
+  <defs>
+    <style>
+      .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
+      .panel { fill: #161b22; stroke: #2a3442; stroke-width: 1.2; }
+      .tier-decl { fill: rgba(70, 190, 138, 0.11); stroke: #46be8a; stroke-width: 1.5; }
+      .tier-ext { fill: rgba(181, 137, 255, 0.12); stroke: #b589ff; stroke-width: 1.8; }
+      .tier-wasm { fill: rgba(227, 170, 79, 0.12); stroke: #e3aa4f; stroke-width: 1.6; }
+      .tier-core { fill: rgba(94, 159, 248, 0.12); stroke: #5e9ff8; stroke-width: 1.5; }
+      .wall-box { fill: #1b1626; stroke: #b589ff; stroke-width: 2; stroke-dasharray: 6 3; }
+      .api-card { fill: #121822; stroke: #3a4a60; stroke-width: 1.3; }
+      .host-card { fill: #141a22; stroke: #2e3a4a; stroke-width: 1.3; }
+      .danger-line { stroke: #e46868; stroke-width: 2.2; stroke-dasharray: 8 5; }
+      .danger-pill { fill: #2c1518; stroke: #e46868; stroke-width: 1.4; }
+      .pipe-blue { stroke: #5e9ff8; stroke-width: 2; fill: none; }
+      .pipe-purple { stroke: #b589ff; stroke-width: 2.2; fill: none; }
+      .pipe-green { stroke: #46be8a; stroke-width: 2; fill: none; }
+      .pipe-amber { stroke: #e3aa4f; stroke-width: 2; fill: none; }
+      .title-lg { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 18px; font-weight: 700; fill: #e8edf4; }
+      .title-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 14px; font-weight: 700; fill: #e8edf4; }
+      .title-sm { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12.5px; font-weight: 700; fill: #e8edf4; }
+      .label-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11.5px; font-weight: 600; fill: #d8e1ec; }
+      .label-muted { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11px; fill: #93a1b5; }
+      .mono { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #cfe2ff; }
+      .mono-green { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #9be7c4; }
+      .mono-purple { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #decbff; }
+      .mono-amber { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #f4d08c; }
+      .mono-red { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10.5px; font-weight: 600; fill: #f49b9b; }
+    </style>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#5e9ff8" />
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b589ff" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#46be8a" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e3aa4f" />
+    </marker>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="8" y="8" width="1184" height="804" rx="12" class="bg-canvas" />
+
+  <!-- Title -->
+  <text x="28" y="38" class="title-lg">From a Plugin's Viewpoint: Isolation Walls, Uniform Abstractions, and Libraries</text>
+  <text x="28" y="57" class="label-muted">Goal: "As isolated as necessary, with as much freedom as possible." Every plugin (including app-base) talks only to clean abstractions.</text>
+
+  <!-- ================= BAND 1: THE FOUR PLUGIN EXECUTION REALMS ================= -->
+  <text x="28" y="84" class="title-md">1. Four Plugin Execution Models (Different Technical Isolation Walls, Same Capabilities Model)</text>
+
+  <!-- Card 1: Declarative-Only -->
+  <g transform="translate(28, 96)">
+    <rect x="0" y="0" width="268" height="206" rx="8" class="tier-decl" />
+    <text x="14" y="24" class="title-sm">A. Declarative-Only Plugin</text>
+    <text x="14" y="42" class="mono-green">e.g. task-tracker (Low risk)</text>
+    <line x1="14" y1="52" x2="254" y2="52" stroke="#2c5345" />
+    <text x="14" y="72" class="label-md">Isolation: DataModelOnly</text>
+    <text x="14" y="92" class="label-muted">• Ships only .nom rulesets + views</text>
+    <text x="14" y="110" class="label-muted">• Executes ZERO JavaScript</text>
+    <text x="14" y="128" class="label-muted">• Executes ZERO WebAssembly</text>
+    <text x="14" y="150" class="label-muted">Rendered natively by the trusted</text>
+    <text x="14" y="166" class="label-muted">Shell as multi-window tiles</text>
+    <text x="14" y="182" class="label-muted">(Table, List, Kanban Board).</text>
+  </g>
+
+  <!-- Card 2: External JS UI (Hard iframe wall) -->
+  <g transform="translate(314, 96)">
+    <rect x="0" y="0" width="300" height="206" rx="8" class="tier-ext" />
+    <text x="14" y="24" class="title-sm">B. External JS UI Plugin</text>
+    <text x="14" y="42" class="mono-purple">e.g. mock-external (Sandboxed UI)</text>
+    <rect x="12" y="54" width="276" height="140" rx="6" class="wall-box" />
+    <text x="24" y="74" class="mono-purple">&lt;iframe sandbox="allow-scripts"&gt;</text>
+    <text x="24" y="93" class="label-muted">• Opaque origin "null" + SHA-256 CSP</text>
+    <text x="24" y="110" class="label-muted">• connect-src 'none' (no network)</text>
+    <text x="24" y="127" class="label-muted">• Full UI freedom inside own window:</text>
+    <text x="24" y="144" class="label-muted">  receives stratomicon-ui.css + context.ui</text>
+    <text x="24" y="161" class="label-muted">  + windowShell drawers in-frame!</text>
+    <text x="24" y="180" class="mono-purple">Talks out ONLY via plugin-bridge/1 RPC</text>
+  </g>
+
+  <!-- Card 3: Sandboxed WASM -->
+  <g transform="translate(632, 96)">
+    <rect x="0" y="0" width="252" height="206" rx="8" class="tier-wasm" />
+    <text x="14" y="24" class="title-sm">C. Sandboxed WASM Plugin</text>
+    <text x="14" y="42" class="mono-amber">e.g. pdf / external compute</text>
+    <line x1="14" y1="52" x2="238" y2="52" stroke="#5a4926" />
+    <text x="14" y="72" class="label-md">Isolation: wasmi ABI v2</text>
+    <text x="14" y="92" class="label-muted">• Pure-Rust interpreter (no JIT)</text>
+    <text x="14" y="110" class="label-muted">• Fuel + 16 MiB memory cap</text>
+    <text x="14" y="128" class="label-muted">• Streaming read-only file slices</text>
+    <text x="14" y="146" class="label-muted">• External requires hash-pinned</text>
+    <text x="14" y="162" class="label-muted">  SHA-256 user approval.</text>
+    <text x="14" y="184" class="mono-amber">Runs off CoreApi mutex lock</text>
+  </g>
+
+  <!-- Card 4: Verified Core (100% Pure Plugin) -->
+  <g transform="translate(902, 96)">
+    <rect x="0" y="0" width="270" height="206" rx="8" class="tier-core" />
+    <text x="14" y="24" class="title-sm">D. Verified Core Plugin</text>
+    <text x="14" y="42" class="mono">app-base, app-log, mermaid, pdf</text>
+    <line x1="14" y1="52" x2="256" y2="52" stroke="#2c4360" />
+    <text x="14" y="72" class="label-md">Compile-time SHA-256 Whitelist</text>
+    <text x="14" y="92" class="label-muted">• Runs in Shell realm for zero-</text>
+    <text x="14" y="108" class="label-muted">  latency 60fps .nom editing.</text>
+    <text x="14" y="128" class="label-muted">• 100% PURE PLUGIN: zero</text>
+    <text x="14" y="144" class="label-muted">  hardcodes or DOM ID hooks</text>
+    <text x="14" y="160" class="label-muted">  in frontend/ Shell code!</text>
+    <text x="14" y="184" class="mono">Removable via DISABLE_APP_PLUGINS</text>
+  </g>
+
+  <!-- Arrows from Band 1 to Band 2 -->
+  <line x1="162" y1="302" x2="162" y2="354" class="pipe-green" marker-end="url(#arrow-green)" />
+  <text x="170" y="334" class="mono-green">Host query + render</text>
+
+  <line x1="464" y1="302" x2="464" y2="354" class="pipe-purple" marker-end="url(#arrow-purple)" />
+  <text x="472" y="334" class="mono-purple">MessageChannel RPC</text>
+
+  <line x1="758" y1="302" x2="758" y2="354" class="pipe-amber" marker-end="url(#arrow-amber)" />
+  <text x="766" y="334" class="mono-amber">WASM Host ABI v2</text>
+
+  <line x1="1037" y1="302" x2="1037" y2="354" class="pipe-blue" marker-end="url(#arrow-blue)" />
+  <text x="900" y="334" class="mono">Direct frozen proxies</text>
+
+  <!-- ================= BAND 2: UNIFORM ABSTRACTIONS & LIBRARIES ================= -->
+  <rect x="28" y="358" width="1144" height="196" rx="10" class="panel" />
+  <text x="44" y="384" class="title-md">2. Uniform Plugin Abstraction &amp; Library Layer (Frozen Capabilities: What Every Plugin Uses)</text>
+
+  <!-- Abstraction Box 1: context.shell -->
+  <rect x="44" y="398" width="268" height="140" rx="7" class="api-card" />
+  <text x="58" y="418" class="title-sm">context.shell</text>
+  <text x="58" y="438" class="mono">• registerWindowType(spec)</text>
+  <text x="58" y="455" class="mono">• spawnWindow / focus / close</text>
+  <text x="58" y="472" class="mono">• openEntity(id, blockId)</text>
+  <text x="58" y="489" class="mono">• registerTopBarStatusItem</text>
+  <text x="58" y="506" class="mono">• registerSettingsSection</text>
+  <text x="58" y="523" class="mono">• notify(msg, tone, onUndo)</text>
+
+  <!-- Abstraction Box 2: windowShell -->
+  <rect x="326" y="398" width="268" height="140" rx="7" class="api-card" />
+  <text x="340" y="418" class="title-sm">windowContext.windowShell</text>
+  <text x="340" y="438" class="mono">• setTitle / setDirty / badge</text>
+  <text x="340" y="455" class="mono">• registerDrawerView(L|R|B)</text>
+  <text x="340" y="472" class="mono">• setDrawerOpen / activate</text>
+  <text x="340" y="489" class="mono">• setHeaderActions(elements)</text>
+  <text x="340" y="506" class="mono">• getMetrics() / focus()</text>
+  <text x="340" y="523" class="mono">• onBeforeClose / FileDrop</text>
+
+  <!-- Abstraction Box 3: context.ui -->
+  <rect x="608" y="398" width="268" height="140" rx="7" class="api-card" />
+  <text x="622" y="418" class="title-sm">context.ui (stratomicon-ui)</text>
+  <text x="622" y="438" class="mono">• components (16 .skit-* UI)</text>
+  <text x="622" y="455" class="mono">• theme (Tier 2 Dark/Light)</text>
+  <text x="622" y="472" class="mono">• dom (safe builders, SVG)</text>
+  <text x="622" y="489" class="mono">• overlays (confirm/prompt)</text>
+  <text x="622" y="506" class="mono">• selection / pointerDrag</text>
+  <text x="622" y="523" class="mono">• shortcuts / splitWorkspace</text>
+
+  <!-- Abstraction Box 4: Capability Proxies -->
+  <rect x="890" y="398" width="266" height="140" rx="7" class="api-card" />
+  <text x="904" y="418" class="title-sm">Scoped Data &amp; OS Proxies</text>
+  <text x="904" y="438" class="mono">• context.transport (pinned)</text>
+  <text x="904" y="455" class="mono">• context.config (own scope)</text>
+  <text x="904" y="472" class="mono">• context.files (file:write)</text>
+  <text x="904" y="489" class="mono">• context.state (own slice)</text>
+  <text x="904" y="506" class="mono">• context.log (PLUGIN:&lt;id&gt;)</text>
+  <text x="904" y="523" class="mono">• context.systemFs (hash-pin)</text>
+
+  <!-- ================= HARD SECURITY BOUNDARY ================= -->
+  <line x1="28" y1="588" x2="1172" y2="588" class="danger-line" />
+  <rect x="184" y="572" width="832" height="30" rx="15" class="danger-pill" />
+  <text x="600" y="591" text-anchor="middle" class="mono-red">HARD BOUNDARY: Plugins NEVER touch directly: window.__TAURI__  |  fetch()  |  Shell DOM  |  Other plugins' state  |  Raw disk config.nom</text>
+
+  <!-- ================= BAND 3: PROTECTED HOST CORE ================= -->
+  <text x="28" y="630" class="title-md">3. Protected Host Core (Entity-Blind Engine, Transport, and Single Source of Truth)</text>
+
+  <rect x="28" y="644" width="266" height="144" rx="8" class="host-card" />
+  <text x="42" y="668" class="title-sm">Fractal Tile App Shell</text>
+  <text x="42" y="688" class="label-muted">• Owns Ribbon, Top Bar, Stage</text>
+  <text x="42" y="706" class="label-muted">• Owns BSP tree &amp; WindowShell</text>
+  <text x="42" y="724" class="label-muted">• Enforces single vs multi mode</text>
+  <text x="42" y="742" class="label-muted">• Enforces plugin-bridge/1 RPC</text>
+  <text x="42" y="766" class="mono">frontend/ (Zero domain logic)</text>
+
+  <line x1="294" y1="716" x2="322" y2="716" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <rect x="326" y="644" width="248" height="144" rx="8" class="host-card" />
+  <text x="340" y="668" class="title-sm">Unified Transport Layer</text>
+  <text x="340" y="688" class="label-muted">• Tauri v2 IPC (Win/Linux/Android)</text>
+  <text x="340" y="706" class="label-muted">• axum HTTP/SSE (Local server)</text>
+  <text x="340" y="724" class="label-muted">• stratomicon-plugin:// assets</text>
+  <text x="340" y="742" class="label-muted">• 1:1 api-contract.json parity</text>
+  <text x="340" y="766" class="mono">frontend/transport*.js</text>
+
+  <line x1="574" y1="716" x2="602" y2="716" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <rect x="606" y="644" width="260" height="144" rx="8" class="host-card" />
+  <text x="620" y="668" class="title-sm">CoreBridge &amp; CoreApi</text>
+  <text x="620" y="688" class="label-muted">• Permission &amp; origin enforcement</text>
+  <text x="620" y="706" class="label-muted">• 5-stage MutationCoordinator</text>
+  <text x="620" y="724" class="label-muted">• Active STRAT-RULESET compiler</text>
+  <text x="620" y="742" class="label-muted">• Shared by GUI + MCP server</text>
+  <text x="620" y="766" class="mono">crates/stratomicon-core</text>
+
+  <line x1="866" y1="716" x2="894" y2="716" class="pipe-green" marker-end="url(#arrow-green)" />
+
+  <rect x="898" y="644" width="274" height="144" rx="8" class="tier-decl" />
+  <text x="912" y="668" class="title-sm">Vault &amp; Local Persistence</text>
+  <text x="912" y="688" class="label-muted">• .nom files (Sole Source of Truth)</text>
+  <text x="912" y="706" class="label-muted">• SQLite v6 (Disposable cache)</text>
+  <text x="912" y="724" class="label-muted">• config.nom (3-tier settings)</text>
+  <text x="912" y="742" class="label-muted">• workspace_state.json (v2 flat)</text>
+  <text x="912" y="766" class="mono-green">Zero plugin direct disk access</text>
+</svg>

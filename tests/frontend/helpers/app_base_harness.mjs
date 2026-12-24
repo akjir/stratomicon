@@ -653,7 +653,7 @@ export function createDefaultActiveSchema(overrides = {}) {
 }
 
 /**
- * Creates the core `app-base` `STRAT-PLUGIN 0.3.0` plugin descriptor fixture.
+ * Creates the core `app-base` `STRAT-PLUGIN 0.4.0` plugin descriptor fixture.
  * @returns {PluginDescriptor}
  */
 export function createAppBasePluginDescriptor() {
@@ -731,12 +731,14 @@ export function createAppBasePluginDescriptor() {
         },
         uiSlots: [
             {
+                capabilities: ["nom_entity_host"],
                 default: true,
                 id: "nom-workspace",
                 order: 10,
-                region: "viewport",
-                tabs: true,
+                placement: "top",
+                region: "window",
                 title: "Workspace",
+                windowMode: "multi",
             },
             {
                 id: "editor-settings",

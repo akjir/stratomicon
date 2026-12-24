@@ -104,7 +104,9 @@ test("Notes and templates both support unlocked block add, remove, Up/Down, and 
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 3);
         assert.equal(
-            documentObject.getElementById("status-message").textContent.includes("linked document"),
+            (documentObject.querySelectorAll(".tile-toast-message").at(-1)?.textContent ?? "").includes(
+                "linked document"
+            ),
             false,
             "Saving a template must not report automatic propagation"
         );
@@ -394,7 +396,7 @@ test("workspace-scroll-fill toggles cleanly across Display, Raw .nom, raw text f
         await flushMicrotasks();
         assert.equal(workspaceScroll.classList.contains("workspace-scroll-fill"), true);
 
-        documentObject.getElementById("new-tab-button").dispatchEvent({ type: "click" });
+        documentObject.querySelector(".app-base-tab-add").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(
             workspaceScroll.classList.contains("workspace-scroll-fill"),
@@ -403,8 +405,8 @@ test("workspace-scroll-fill toggles cleanly across Display, Raw .nom, raw text f
         );
 
         const firstTabButton = documentObject
-            .getElementById("tab-strip")
-            .querySelector(".workspace-tab-button");
+            .querySelector(".app-base-tabbar")
+            .querySelector(".app-base-tab");
         firstTabButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(
@@ -544,7 +546,10 @@ test("heading building blocks render H1 to H6 borderlessly with numbering, inlin
             "XSS payload must render verbatim as inert text"
         );
 
-        // 4. Verify Right panel Blocks outline shows level, optional number, and heading plain text
+        // 4. Verify Right drawer Blocks outline shows level, optional number, and heading plain text
+        documentObject.querySelector(".tile-window-right-toggle")?.click();
+        documentObject.querySelector('.tile-drawer-tab[data-drawer-view-id="blocks-outline"]')?.click();
+        await flushMicrotasks();
         const outlineItems = documentObject
             .getElementById("block-outline-list")
             .querySelectorAll(".outline-item");
@@ -679,6 +684,9 @@ test("Code block supports Add block bar, optional language, verbatim Display/Edi
         await app.ready;
         const modeButton = documentObject.getElementById("mode-toggle-button");
         const displayBlocks = documentObject.getElementById("display-blocks");
+        documentObject.querySelector(".tile-window-right-toggle")?.click();
+        documentObject.querySelector('.tile-drawer-tab[data-drawer-view-id="blocks-outline"]')?.click();
+        await flushMicrotasks();
         const outlineList = documentObject.getElementById("block-outline-list");
 
         // 1. Switch to Edit mode and add a Code block via the Add block bar.

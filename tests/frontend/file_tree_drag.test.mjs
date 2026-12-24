@@ -355,8 +355,8 @@ test("sidepanel hides extensions, renames .nom and non-.nom inline, drags onto f
         renamedRawButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const activeTab = documentObject
-            .getElementById("tab-strip")
-            .querySelector(".workspace-tab-active");
+            .querySelector(".app-base-tabbar")
+            .querySelector('.app-base-tab[aria-selected="true"]');
         assert.ok(activeTab.textContent.includes("meeting notes"));
         assert.equal(activeTab.textContent.includes(".txt"), false);
 
@@ -565,8 +565,8 @@ test("reactive vault_file_moved core events update open non-.nom tab paths and d
         await flushMicrotasks();
 
         const activeTab = documentObject
-            .getElementById("tab-strip")
-            .querySelector(".workspace-tab-active");
+            .querySelector(".app-base-tabbar")
+            .querySelector('.app-base-tab[aria-selected="true"]');
         assert.ok(activeTab.textContent.includes("external-moved"));
         assert.equal(activeTab.textContent.includes(".txt"), false);
     } finally {
@@ -677,8 +677,9 @@ test("sidepanel folder context menu and F2 rename folders inline and handle file
     try {
         await app.ready;
         const documentList = documentObject.getElementById("document-list");
-        const statusMessage = documentObject.getElementById("status-message");
-        const statusBar = documentObject.getElementById("status-bar");
+        const latestToast = () => documentObject.querySelectorAll(".tile-toast").at(-1);
+        const latestToastText = () =>
+            latestToast()?.querySelector(".tile-toast-message")?.textContent ?? "";
         const menu = documentObject.body.querySelector(".context-menu");
 
         // Open a .nom document inside projects/ so we verify active path chip updates after rename.
@@ -730,7 +731,7 @@ test("sidepanel folder context menu and F2 rename folders inline and handle file
         await flushMicrotasks();
         assert.ok(documentList.querySelector(".tree-rename-input"));
         assert.equal(transport.calls.pluginRenameFolder.length, 0);
-        assert.equal(statusBar.dataset.tone, "error");
+        assert.equal(latestToast()?.dataset.tone, "error");
 
         // 3. Backend collision with existing folder (case-insensitive) keeps input open on Enter.
         renameInput.value = "TEMPLATES";
@@ -741,10 +742,10 @@ test("sidepanel folder context menu and F2 rename folders inline and handle file
             "Folder collision on Enter must keep inline input open for correction"
         );
         assert.equal(
-            statusMessage.textContent,
+            latestToastText(),
             "A folder with that name already exists in this location."
         );
-        assert.equal(statusBar.dataset.tone, "error");
+        assert.equal(latestToast()?.dataset.tone, "error");
 
         // 4. Backend collision with existing file (case-insensitive) keeps input open on Enter.
         renameInput.value = "readme";
@@ -755,7 +756,7 @@ test("sidepanel folder context menu and F2 rename folders inline and handle file
             "File collision on Enter must keep inline input open for correction"
         );
         assert.equal(
-            statusMessage.textContent,
+            latestToastText(),
             "A file with that name already exists in this location."
         );
 
@@ -765,7 +766,7 @@ test("sidepanel folder context menu and F2 rename folders inline and handle file
         await flushMicrotasks();
         assert.equal(documentList.querySelector(".tree-rename-input"), null);
         assert.equal(
-            statusMessage.textContent,
+            latestToastText(),
             "A file with that name already exists in this location."
         );
 

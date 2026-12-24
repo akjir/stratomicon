@@ -45,18 +45,20 @@ export function clearReactiveRefreshTimer(runtime) {
 /**
  * Hides the viewport external-change conflict banner and clears conflict metadata on `paneId` (or `"all"`).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
+ * @param {string | "all"} [paneId] Target window ID or `"all"`.
  */
 export function hideExternalChangeBanner(runtime, controllers, paneId) {
     if (paneId === "all") {
-        for (const pane of [runtime.panes.left, runtime.panes.right]) {
+        for (const pane of runtime.getVisiblePanes()) {
             clearPaneExternalConflictBanner(runtime, controllers, pane);
         }
         controllers?.conflict?.syncIndicators();
         return;
     }
     const pane = runtime.getPane(paneId);
-    clearPaneExternalConflictBanner(runtime, controllers, pane);
+    if (pane !== null) {
+        clearPaneExternalConflictBanner(runtime, controllers, pane);
+    }
     controllers?.conflict?.syncIndicators();
 }
 
@@ -155,7 +157,7 @@ export async function refreshActiveEntityLinks(runtime, controllers) {
  * Deduplicates by shared `DocumentInstance` so split views trigger at most one backend read.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {{ force?: boolean, paneId?: ViewportPaneId }} [reloadOptions] Reload behavior flags.
+ * @param {{ force?: boolean, paneId?: string }} [reloadOptions] Reload behavior flags.
  * @returns {Promise<void>}
  */
 export async function reloadActiveEntityFromDisk(runtime, controllers, reloadOptions = {}) {
@@ -163,10 +165,9 @@ export async function reloadActiveEntityFromDisk(runtime, controllers, reloadOpt
     if (!force && runtime.state.inFlightSavePromise !== null) {
         return;
     }
-    const targetPanes =
-        reloadOptions.paneId === "left" || reloadOptions.paneId === "right"
-            ? [runtime.getPane(reloadOptions.paneId)]
-            : runtime.getVisiblePanes();
+    const explicitPane =
+        typeof reloadOptions.paneId === "string" ? runtime.getPane(reloadOptions.paneId) : null;
+    const targetPanes = explicitPane !== null ? [explicitPane] : runtime.getVisiblePanes();
     const seenDocs = new Set();
     for (const pane of targetPanes) {
         if (pane.document !== null) {
@@ -183,15 +184,14 @@ export async function reloadActiveEntityFromDisk(runtime, controllers, reloadOpt
  * Reloads active non-`.nom` vault files from disk across target or visible panes, preserving unsaved raw-text edits.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {{ force?: boolean, paneId?: ViewportPaneId }} [reloadOptions] Reload behavior flags.
+ * @param {{ force?: boolean, paneId?: string }} [reloadOptions] Reload behavior flags.
  * @returns {Promise<void>}
  */
 export async function reloadActiveVaultFileFromDisk(runtime, controllers, reloadOptions = {}) {
     const force = Boolean(reloadOptions.force);
-    const targetPanes =
-        reloadOptions.paneId === "left" || reloadOptions.paneId === "right"
-            ? [runtime.getPane(reloadOptions.paneId)]
-            : runtime.getVisiblePanes();
+    const explicitPane =
+        typeof reloadOptions.paneId === "string" ? runtime.getPane(reloadOptions.paneId) : null;
+    const targetPanes = explicitPane !== null ? [explicitPane] : runtime.getVisiblePanes();
     const seenDocs = new Set();
     for (const pane of targetPanes) {
         if (pane.activeVaultFile === null) {
@@ -335,12 +335,15 @@ export function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
 /**
  * Displays the external-change conflict banner in `paneId` and records its message and metadata.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId} paneId Target viewport pane ID.
+ * @param {string} paneId Target window ID.
  * @param {string} message Banner explanation text.
  * @param {AppBaseExternalConflict} conflictInfo Metadata describing the conflicted resource.
  */
 export function showExternalChangeBanner(runtime, paneId, message, conflictInfo) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     pane.externalChangeConflict = {
         ...conflictInfo,
         message,

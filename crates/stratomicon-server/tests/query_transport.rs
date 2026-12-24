@@ -24,7 +24,7 @@ mod tests {
     const ACME_PLUGIN_MANIFEST: &str = r#"NOM 1.0.0
 
 plugin 9aCmEpLg02 2026-12-01T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id acme
     name "Acme HTTP"
     version 0.1.0

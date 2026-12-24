@@ -149,7 +149,7 @@ fn simple_ui_manifest(plugin_id: &str, version: &str, origin: &str) -> String {
         r#"NOM 1.0.0
 
 plugin 1pKgTeSt01 2026-12-06T00:00:00Z {{
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id {plugin_id}
     name "Plugin {plugin_id}"
     version {version}
@@ -756,7 +756,7 @@ fn external_nomp_with_wasm_enforces_pending_approval_policy() {
     let manifest = r#"NOM 1.0.0
 
 plugin 2eXtWaSm01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id ext-wasm
     name "External archive WASM"
     version 0.1.0
@@ -893,7 +893,7 @@ fn nomp_archive_and_directory_validate_and_read_active_ruleset_files() {
     let manifest = r#"NOM 1.0.0
 
 plugin 3rUlEsEt01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id rule-demo
     name "Rule demo"
     version 0.1.0
@@ -1001,7 +1001,7 @@ fn core_vault_seeds_verify_presence_utf8_and_size_across_nomp_and_directory() {
     let manifest = r#"NOM 1.0.0
 
 plugin 4sEeDcOr01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id seed-core
     name "Seed core"
     version 0.1.0

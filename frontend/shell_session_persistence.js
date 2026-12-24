@@ -3,39 +3,16 @@
 
 /**
  * Pure JSON validation, null-prototype snapshot map helpers, and fault-isolated transport
- * persistence utilities for the App Shell workspace session state coordinator.
+ * persistence utilities for the Fractal Tile App Shell workspace session state coordinator.
  */
 
 import { isPluginActive } from "./shell_dom.js";
+import { SERIALIZED_STATE_VERSION } from "./tile_types.js";
 
 export const DEFAULT_SESSION_STATE_DEBOUNCE_MS = 450;
-export const SHELL_WORKSPACE_STATE_VERSION = 1;
+export const SHELL_WORKSPACE_STATE_VERSION = SERIALIZED_STATE_VERSION;
 
 const MAX_PLUGIN_STATE_VERSION = 1_000_000;
-
-/**
- * Collects per-plugin active left and right panel view selections for serialization.
- * @param {ShellHostState} state Shared shell host state.
- * @returns {Record<string, { left: string | null, right: string | null }>}
- */
-export function buildActiveSideViewsSnapshot(state) {
-    /** @type {Record<string, { left: string | null, right: string | null }>} */
-    const snapshot = {};
-    const pluginIds = new Set([
-        ...state.activeLeftViewsByPlugin.keys(),
-        ...state.activeRightViewsByPlugin.keys(),
-    ]);
-    for (const pluginId of pluginIds) {
-        if (!isPluginLoadedAndActive(state, pluginId)) {
-            continue;
-        }
-        snapshot[pluginId] = {
-            left: state.activeLeftViewsByPlugin.get(pluginId) ?? null,
-            right: state.activeRightViewsByPlugin.get(pluginId) ?? null,
-        };
-    }
-    return snapshot;
-}
 
 /**
  * Captures and JSON-validates one dirty plugin's state payload without propagating plugin errors.
@@ -361,15 +338,6 @@ export function mergePersistedBatchIntoSnapshot(
     return nextSnapshot;
 }
 
-/**
- * Persists Shell and each plugin slice independently so one faulty plugin cannot block sibling saves.
- * @param {StratomiconTransport} transport Active transport adapter.
- * @param {WorkspaceStateBatchUpdate} batch Prepared batch payload.
- * @param {{ keepalive?: boolean } | undefined} requestOptions Optional transport request options.
- * @param {(pluginId: string, eventName: string, fields: Record<string, unknown>) => void} logPluginWarning Plugin logger.
- * @param {(eventName: string, fields: Record<string, unknown>) => void} logUiWarning Shell logger.
- * @returns {Promise<{ savedAny: boolean, savedPlugins: Record<string, WorkspaceStatePayload>, savedShell: WorkspaceStatePayload | null }>}
- */
 async function persistEntriesIndividually(
     transport,
     batch,
@@ -430,15 +398,6 @@ async function persistEntriesIndividually(
     return { savedAny, savedPlugins, savedShell };
 }
 
-/**
- * Saves one plugin workspace state slice via direct endpoint or single-entry batch fallback.
- * @param {StratomiconTransport} transport Active transport adapter.
- * @param {string} pluginId Target plugin ID.
- * @param {WorkspaceStatePayload} payload Serialized plugin state payload.
- * @param {number | null | undefined} expectedVaultEpoch Expected active vault epoch.
- * @param {{ keepalive?: boolean } | undefined} requestOptions Optional request flags.
- * @returns {Promise<boolean>}
- */
 async function persistSinglePluginSlice(
     transport,
     pluginId,
@@ -466,13 +425,6 @@ async function persistSinglePluginSlice(
     return false;
 }
 
-/**
- * Saves the Shell workspace state slice via direct endpoint or single-entry batch fallback.
- * @param {StratomiconTransport} transport Active transport adapter.
- * @param {WorkspaceStateBatchUpdate} batch Source batch containing `shell`.
- * @param {{ keepalive?: boolean } | undefined} requestOptions Optional request flags.
- * @returns {Promise<boolean>}
- */
 async function persistSingleShellSlice(transport, batch, requestOptions) {
     if (!batch.shell) {
         return false;

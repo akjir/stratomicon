@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Diagnostic log viewport controller, filter/toolbar event wiring, and clipboard export
- * coordination for the core `app-log` plugin.
+ * Single-window Diagnostic logs controller managing the central live console, Left Filter drawer,
+ * Bottom Event detail drawer, Window Shell error/warning header badge, and clipboard export.
  */
 
 import {
@@ -19,7 +19,12 @@ import {
     toggleSetEntry,
     validateLogViewerFilterState,
 } from "./log_filter_model.js";
-import { buildLogViewerDom, renderTogglePillRow } from "./log_viewer_dom.js";
+import {
+    buildLogDetailDrawerDom,
+    buildLogFilterDrawerDom,
+    buildLogViewerSurfaceDom,
+    renderTogglePillRow,
+} from "./log_viewer_dom.js";
 import {
     handleConsoleScroll,
     renderConsoleLines,
@@ -27,12 +32,16 @@ import {
 } from "./log_virtual_console.js";
 
 /**
- * @typedef {ReturnType<typeof buildLogViewerDom>} LogViewerElements
+ * @typedef {ReturnType<typeof buildLogViewerSurfaceDom>} LogSurfaceElements
+ * @typedef {ReturnType<typeof buildLogFilterDrawerDom>} LogFilterElements
+ * @typedef {ReturnType<typeof buildLogDetailDrawerDom>} LogDetailElements
  */
 
 /**
  * @typedef {{
  *   autoFollow: boolean,
+ *   detailElements: LogDetailElements | null,
+ *   filterElements: LogFilterElements | null,
  *   filteredLines: Array<LogLineEntry>,
  *   hasCustomPluginSelection: boolean,
  *   knownPluginIds: Set<string>,
@@ -40,24 +49,30 @@ import {
  *   lastVirtualRange: { endIndex: number, startIndex: number, totalCount: number } | null,
  *   minimumLevel: string,
  *   searchText: string,
+ *   selectedLineText: string | null,
  *   selectedPlugins: Set<string>,
  *   selectedSubsystems: Set<string>,
- *   viewportElements: LogViewerElements | null,
+ *   surfaceElements: LogSurfaceElements | null,
  *   viewportMounted: boolean,
+ *   windowShell: Readonly<WindowShellApi> | null,
  * }} LogViewerState
  */
 
 /**
- * Creates the mount, filter, render, and toolbar controller for the Diagnostic logs viewport.
- * @param {{ documentObject: Document, getSnapshot: () => LogSnapshot | null, globalObject: StratomiconGlobalObject, onClearLogs: () => Promise<void> | void, onMounted: () => void, onRefresh: () => void, onStateChanged?: () => void, onUnmounted: () => void, shell: ShellPluginApi }} options Controller dependencies.
- * @returns {{ applyFilterState: (saved: { data: unknown, version: number }) => boolean, getFilterState: () => Record<string, unknown>, isMounted: () => boolean, mount: (container: HTMLElement) => () => void, registerPluginIds: (pluginIds: Iterable<string>) => void, render: () => void, resetFilterState: () => void }}
+ * Creates the mount, filter, detail drawer, render, and toolbar controller for `app-log`.
+ * @param {{ documentObject: Document, getSnapshot: () => LogSnapshot | null, globalObject: StratomiconGlobalObject, onClearLogs: () => Promise<void> | void, onMounted: () => void, onRefresh: () => void, onStateChanged?: () => void, onUnmounted: () => void, shell: Readonly<ShellPluginApi> }} options Controller dependencies.
+ * @returns {{ applyFilterState: (saved: { data: unknown, version: number }) => boolean, getFilterState: () => Record<string, unknown>, isMounted: () => boolean, mount: (windowContext: Readonly<WindowMountContext>) => () => void, registerPluginIds: (pluginIds: Iterable<string>) => void, render: () => void, resetFilterState: () => void }}
  */
 export function createLogViewerController(options) {
     /** @type {LogViewerState} */
     const viewerState = {
         ...createInitialFilterState(),
-        viewportElements: null,
+        detailElements: null,
+        filterElements: null,
+        selectedLineText: null,
+        surfaceElements: null,
         viewportMounted: false,
+        windowShell: null,
     };
 
     const notifyStateChanged = () => {
@@ -66,34 +81,77 @@ export function createLogViewerController(options) {
         }
     };
 
+    const syncDetailDrawer = () => {
+        const detail = viewerState.detailElements;
+        if (!detail) {
+            return;
+        }
+        if (!viewerState.selectedLineText) {
+            detail.metaLabel.textContent = "Click any log line to inspect its full payload.";
+            detail.pre.textContent = "No event selected.";
+            detail.copyButton.disabled = true;
+            return;
+        }
+        detail.metaLabel.textContent = "Selected log event";
+        detail.pre.textContent = viewerState.selectedLineText;
+        detail.copyButton.disabled = false;
+    };
+
+    const syncWindowHeaderBadge = (snapshot) => {
+        if (!viewerState.windowShell) {
+            return;
+        }
+        const errorCount = Number(snapshot?.errorCount ?? 0);
+        const warningCount = Number(snapshot?.warningCount ?? 0);
+        if (errorCount > 0) {
+            viewerState.windowShell.setHeaderBadge(
+                errorCount === 1 ? "1 error" : `${errorCount} errors`,
+                "error"
+            );
+        } else if (warningCount > 0) {
+            viewerState.windowShell.setHeaderBadge(
+                warningCount === 1 ? "1 warn" : `${warningCount} warns`,
+                "warn"
+            );
+        } else {
+            viewerState.windowShell.setHeaderBadge(null);
+        }
+    };
+
     const render = () => {
-        const elements = viewerState.viewportElements;
-        if (!elements) {
+        const surface = viewerState.surfaceElements;
+        if (!surface) {
             return;
         }
         const snapshot = options.getSnapshot();
-        elements.metadataSummary.textContent =
+        surface.metadataSummary.textContent =
             snapshot?.headerSummary ?? "Diagnostic logging is initializing.";
-        elements.metadataSummary.title = snapshot?.activeFilePath ?? snapshot?.activeFileName ?? "";
-        elements.statsCounter.textContent = formatLogStatsCounter(snapshot);
-        elements.levelSelect.value = viewerState.minimumLevel;
-        if (elements.searchInput.value !== viewerState.searchText) {
-            elements.searchInput.value = viewerState.searchText;
+        surface.metadataSummary.title = snapshot?.activeFilePath ?? snapshot?.activeFileName ?? "";
+        surface.statsCounter.textContent = formatLogStatsCounter(snapshot);
+        syncWindowHeaderBadge(snapshot);
+
+        const filters = viewerState.filterElements;
+        if (filters) {
+            filters.levelSelect.value = viewerState.minimumLevel;
+            if (filters.searchInput.value !== viewerState.searchText) {
+                filters.searchInput.value = viewerState.searchText;
+            }
+            renderFilterPills(
+                options.documentObject,
+                filters,
+                viewerState,
+                render,
+                notifyStateChanged
+            );
         }
-        renderFilterPills(
-            options.documentObject,
-            elements,
-            viewerState,
-            render,
-            notifyStateChanged
-        );
         renderConsoleLines(
             options.documentObject,
-            elements.consoleBody,
+            surface.consoleBody,
             viewerState,
             snapshot,
             collectFilteredLines(viewerState, snapshot)
         );
+        syncDetailDrawer();
     };
 
     const resetFilterState = () => {
@@ -132,24 +190,109 @@ export function createLogViewerController(options) {
         return true;
     };
 
-    const mount = (container) => {
+    const mount = (windowContext) => {
+        const { container, windowShell } = windowContext;
+        /** @type {Array<() => void>} */
         const disposers = [];
-        const elements = buildLogViewerDom(options.documentObject, options.shell);
-        container.replaceChildren(elements.root);
-        viewerState.viewportElements = elements;
+        const surface = buildLogViewerSurfaceDom(options.documentObject, options.shell);
+        container.replaceChildren(surface.root);
+        viewerState.surfaceElements = surface;
+        viewerState.windowShell = windowShell;
         viewerState.viewportMounted = true;
         viewerState.lastPillsSignature = "";
         viewerState.lastVirtualRange = null;
 
-        bindViewerToolbarListeners(disposers, elements, viewerState, options, notifyStateChanged);
-        bindViewerFilterListeners(
+        bindViewerToolbarListeners(disposers, surface, viewerState, options, notifyStateChanged);
+        registerDomListener(
             disposers,
-            options.documentObject,
-            elements,
-            viewerState,
-            render,
-            notifyStateChanged
+            surface.consoleBody,
+            "scroll",
+            () => {
+                handleConsoleScroll(
+                    options.documentObject,
+                    surface.consoleBody,
+                    viewerState,
+                    notifyStateChanged
+                );
+            },
+            { passive: true }
         );
+        registerDomListener(disposers, surface.consoleBody, "click", (event) => {
+            const target = /** @type {HTMLElement | null} */ (event.target);
+            const row = target?.closest?.(".log-line-row") ?? null;
+            if (!row) {
+                return;
+            }
+            viewerState.selectedLineText = row.textContent ?? "";
+            syncDetailDrawer();
+            windowShell.setDrawerOpen("bottom", true);
+        });
+
+        disposers.push(
+            windowShell.registerDrawerView("left", {
+                default: true,
+                icon: "search",
+                id: "filter",
+                mount: (drawerContainer) => {
+                    const filterDisposers = [];
+                    const filters = buildLogFilterDrawerDom(options.documentObject);
+                    drawerContainer.replaceChildren(filters.root);
+                    viewerState.filterElements = filters;
+                    viewerState.lastPillsSignature = "";
+                    bindViewerFilterListeners(
+                        filterDisposers,
+                        filters,
+                        viewerState,
+                        render,
+                        notifyStateChanged
+                    );
+                    render();
+                    return () => {
+                        disposeListenerList(filterDisposers);
+                        viewerState.filterElements = null;
+                        viewerState.lastPillsSignature = "";
+                    };
+                },
+                order: 10,
+                title: "Filter",
+            })
+        );
+
+        disposers.push(
+            windowShell.registerDrawerView("bottom", {
+                default: true,
+                icon: "logs",
+                id: "event-detail",
+                mount: (drawerContainer) => {
+                    const detailDisposers = [];
+                    const detail = buildLogDetailDrawerDom(options.documentObject);
+                    drawerContainer.replaceChildren(detail.root);
+                    viewerState.detailElements = detail;
+                    registerDomListener(detailDisposers, detail.copyButton, "click", () => {
+                        if (viewerState.selectedLineText) {
+                            void copyTextToClipboard(
+                                options.globalObject,
+                                options.shell,
+                                viewerState,
+                                viewerState.selectedLineText,
+                                "Copied selected diagnostic log line to clipboard."
+                            );
+                        }
+                    });
+                    syncDetailDrawer();
+                    return () => {
+                        disposeListenerList(detailDisposers);
+                        viewerState.detailElements = null;
+                    };
+                },
+                order: 10,
+                title: "Event detail",
+            })
+        );
+
+        if (windowShell.getMetrics().sizeClass !== "compact") {
+            windowShell.setDrawerOpen("left", true);
+        }
 
         render();
         options.onMounted();
@@ -162,7 +305,10 @@ export function createLogViewerController(options) {
             unmounted = true;
             options.onUnmounted();
             viewerState.viewportMounted = false;
-            viewerState.viewportElements = null;
+            viewerState.surfaceElements = null;
+            viewerState.filterElements = null;
+            viewerState.detailElements = null;
+            viewerState.windowShell = null;
             viewerState.filteredLines = [];
             viewerState.lastPillsSignature = "";
             viewerState.lastVirtualRange = null;
@@ -181,23 +327,7 @@ export function createLogViewerController(options) {
     };
 }
 
-/**
- * Binds filter input, select, bulk-pill, and console auto-follow / virtual scroll listeners.
- * @param {Array<() => void>} disposers Disposer collection.
- * @param {Document} documentObject DOM factory.
- * @param {LogViewerElements} elements Mounted log viewer elements.
- * @param {LogViewerState} viewerState Mutable viewer filter and scroll state.
- * @param {() => void} render Re-render callback.
- * @param {() => void} notifyStateChanged State mutation callback.
- */
-function bindViewerFilterListeners(
-    disposers,
-    documentObject,
-    elements,
-    viewerState,
-    render,
-    notifyStateChanged
-) {
+function bindViewerFilterListeners(disposers, elements, viewerState, render, notifyStateChanged) {
     registerDomListener(disposers, elements.levelSelect, "change", () => {
         viewerState.minimumLevel = elements.levelSelect.value || "debug";
         render();
@@ -230,25 +360,8 @@ function bindViewerFilterListeners(
         render();
         notifyStateChanged();
     });
-    registerDomListener(
-        disposers,
-        elements.consoleBody,
-        "scroll",
-        () => {
-            handleConsoleScroll(documentObject, elements.consoleBody, viewerState, notifyStateChanged);
-        },
-        { passive: true }
-    );
 }
 
-/**
- * Binds toolbar action buttons for refresh, clipboard copy, scroll-to-bottom, and log clear.
- * @param {Array<() => void>} disposers Disposer collection.
- * @param {LogViewerElements} elements Mounted log viewer elements.
- * @param {LogViewerState} viewerState Mutable viewer state.
- * @param {{ documentObject: Document, getSnapshot: () => LogSnapshot | null, globalObject: StratomiconGlobalObject, onClearLogs: () => Promise<void> | void, onRefresh: () => void, shell: ShellPluginApi }} options Toolbar dependencies.
- * @param {() => void} notifyStateChanged State mutation callback.
- */
 function bindViewerToolbarListeners(disposers, elements, viewerState, options, notifyStateChanged) {
     registerDomListener(disposers, elements.refreshButton, "click", () => {
         options.onRefresh();
@@ -286,20 +399,12 @@ function bindViewerToolbarListeners(disposers, elements, viewerState, options, n
     });
 }
 
-/**
- * Copies diagnostic log text to the system clipboard and updates shell status when still mounted.
- * @param {StratomiconGlobalObject} globalObject Host window/global scope.
- * @param {ShellPluginApi} shell Host shell API.
- * @param {LogViewerState} viewerState Active viewer lifecycle state.
- * @param {string} text Formatted log text to copy.
- * @param {string} successMessage Status message shown after copying.
- */
 async function copyTextToClipboard(globalObject, shell, viewerState, text, successMessage) {
     if (!viewerState.viewportMounted) {
         return;
     }
     if (typeof text !== "string" || text.length === 0) {
-        shell.setStatus("No diagnostic log entries to copy.", "info");
+        shell.notify("No diagnostic log entries to copy.", "info");
         return;
     }
     if (typeof shell?.copyText === "function") {
@@ -312,7 +417,7 @@ async function copyTextToClipboard(globalObject, shell, viewerState, text, succe
         if (!viewerState.viewportMounted) {
             return;
         }
-        shell.setStatus(
+        shell.notify(
             copied ? successMessage : "Could not copy diagnostic logs to clipboard.",
             copied ? "success" : "warn"
         );
@@ -320,25 +425,21 @@ async function copyTextToClipboard(globalObject, shell, viewerState, text, succe
     }
     const clipboard = globalObject?.navigator?.clipboard;
     if (!clipboard || typeof clipboard.writeText !== "function") {
-        shell.setStatus("Could not copy diagnostic logs to clipboard.", "warn");
+        shell.notify("Could not copy diagnostic logs to clipboard.", "warn");
         return;
     }
     try {
         await clipboard.writeText(text);
         if (viewerState.viewportMounted) {
-            shell.setStatus(successMessage, "success");
+            shell.notify(successMessage, "success");
         }
     } catch (error) {
         if (viewerState.viewportMounted) {
-            shell.setStatus(formatLogError(error), "error");
+            shell.notify(formatLogError(error), "error");
         }
     }
 }
 
-/**
- * Invokes and clears all listener disposers recorded during mount.
- * @param {Array<() => void>} disposers Recorded disposer callbacks.
- */
 function disposeListenerList(disposers) {
     for (const disposeListener of disposers) {
         disposeListener();
@@ -346,14 +447,6 @@ function disposeListenerList(disposers) {
     disposers.length = 0;
 }
 
-/**
- * Registers a DOM event listener and records its removal callback in `disposers`.
- * @param {Array<() => void>} disposers Disposer collection.
- * @param {EventTarget | null | undefined} target Target element.
- * @param {string} eventName DOM event name.
- * @param {(event: Event) => void} handler Event callback.
- * @param {AddEventListenerOptions} [listenerOptions] Optional listener flags.
- */
 function registerDomListener(disposers, target, eventName, handler, listenerOptions) {
     if (target && typeof target.addEventListener === "function") {
         target.addEventListener(eventName, handler, listenerOptions);
@@ -361,14 +454,6 @@ function registerDomListener(disposers, target, eventName, handler, listenerOpti
     }
 }
 
-/**
- * Re-renders subsystem and plugin source filter pill rows only when known sources or selections change.
- * @param {Document} documentObject DOM factory.
- * @param {LogViewerElements} elements Mounted viewer elements.
- * @param {LogViewerState} viewerState Viewer source filter state.
- * @param {() => void} render Re-render callback.
- * @param {() => void} notifyStateChanged State mutation callback.
- */
 function renderFilterPills(documentObject, elements, viewerState, render, notifyStateChanged) {
     const sortedPlugins = [...viewerState.knownPluginIds].sort((left, right) =>
         left.localeCompare(right)

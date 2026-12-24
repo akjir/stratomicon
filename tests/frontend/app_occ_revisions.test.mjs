@@ -59,8 +59,7 @@ function createTestRuntime(transport, initialDetail) {
         getVisiblePanes: () => [leftPane],
         panes: { left: leftPane, right: rightPane },
         shell: {
-            getActivePanelViewId: () => "files",
-            setStatus(message, tone) {
+            notify(message, tone) {
                 statusHistory.push({ message, tone });
             },
         },

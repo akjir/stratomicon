@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Vault snapshot application, initial tab bootstrap, workspace session state restoration, and
- * assembly of the `app-base` reactive synchronization controller.
+ * Vault snapshot application, initial multi-window tab bootstrap, workspace session state restoration,
+ * and assembly of the `app-base` reactive synchronization controller.
  */
 
 import { registerCoreEventHandlers } from "./core_event_handlers.js";
@@ -14,8 +14,8 @@ import {
     reloadActiveVaultFileFromDisk,
     showExternalChangeBanner,
 } from "./external_conflict_sync.js";
-import { createTabWorkspace, getActiveTab } from "./workspace_model.js";
-import { resetPaneRuntimeState, syncPaneHeaderSplitButtons } from "./workspace_pane_state.js";
+import { createTabWorkspace, ensureWindowPane, getActiveTab } from "./workspace_model.js";
+import { resetPaneRuntimeState } from "./workspace_pane_state.js";
 import {
     APP_BASE_STATE_VERSION,
     reconcileAppBaseWorkspaceState,
@@ -60,12 +60,12 @@ export function createReactiveSyncController(runtime, controllers) {
 /**
  * Restores the saved scroll offset for `paneId` when no deep-linked block scroll overrides it.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId} paneId Restored pane ID.
+ * @param {string} paneId Restored window ID.
  */
 function applyRestoredPaneScrollTop(runtime, paneId) {
     const pane = runtime.getPane(paneId);
     const activeTab = getActiveTab(runtime.state.workspace, paneId);
-    const scrollElement = pane.viewport?.workspaceScroll;
+    const scrollElement = pane?.viewport?.workspaceScroll;
     if (!scrollElement || activeTab === null || activeTab.highlightedBlockId !== null) {
         return;
     }
@@ -75,7 +75,7 @@ function applyRestoredPaneScrollTop(runtime, paneId) {
 }
 
 /**
- * Applies an initial or newly opened vault snapshot, resets any vertical split, and opens the initial entity.
+ * Applies an initial or newly opened vault snapshot, resets open windows, and opens or restores tabs.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {VaultSnapshot | null | undefined} snapshot Vault snapshot emitted by the App Shell.
@@ -85,17 +85,18 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     if (!snapshot) {
         return;
     }
-    const { shell, state } = runtime;
+    const { state } = runtime;
     clearReactiveRefreshTimer(runtime);
     controllers.conflict?.closeActiveDialog();
     controllers.save.clearAutoSaveTimer("all");
     controllers.save.clearRawValidationTimer("all");
     controllers.inline.clearPendingInlineBlur("all");
-    runtime.fileDragController?.cancel();
-    resetPaneRuntimeState(runtime.panes.right);
-    resetPaneRuntimeState(runtime.panes.left);
-    if (shell.isViewportSplit?.()) {
-        shell.setViewportSplit(false);
+    for (const pane of runtime.getVisiblePanes()) {
+        pane.fileDragController?.cancel();
+        resetPaneRuntimeState(pane);
+        pane.backlinksFilter = "";
+        pane.outgoingFilter = "";
+        pane.outlineFilter = "";
     }
     state.vaultGeneration += 1;
     const expectedGeneration = state.vaultGeneration;
@@ -103,6 +104,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.catalogResyncQueued = false;
     state.lastIndexHealthStatus = snapshot.indexHealth?.status ?? "current";
     state.lastObservedEventSeq = 0;
+    state.pendingDefaultOpen = false;
     state.renamingFilePath = null;
     state.renamingFolderPath = null;
     state.isCommittingRename = false;
@@ -123,13 +125,11 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.searchRequestSeq += 1;
     state.searchResults = [];
     state.searchTotalCount = 0;
-    state.backlinksFilter = "";
-    state.outgoingFilter = "";
-    state.outlineFilter = "";
-    state.splitRatio = 0.5;
     state.workspace = createTabWorkspace();
+    for (const windowId of runtime.windows.keys()) {
+        ensureWindowPane(state.workspace, windowId);
+    }
     syncFilterInputsFromState(runtime);
-    syncPaneHeaderSplitButtons(runtime);
     await controllers.save.refreshActiveSchema();
     if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
         return;
@@ -148,17 +148,18 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
 
 /**
  * Opens the default initial tab for the active vault (starter note, first entity, first invalid
- * `.nom`, or an empty tab) after clearing any split state.
+ * `.nom`, or an empty tab) in the primary mounted `app-base` window.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
  */
 async function openDefaultInitialTab(runtime, controllers) {
-    const { shell, state } = runtime;
-    resetPaneRuntimeState(runtime.panes.right);
-    resetPaneRuntimeState(runtime.panes.left);
-    if (shell.isViewportSplit?.()) {
-        shell.setViewportSplit(false);
+    const { state } = runtime;
+    for (const pane of runtime.getVisiblePanes()) {
+        resetPaneRuntimeState(pane);
+        pane.backlinksFilter = "";
+        pane.outgoingFilter = "";
+        pane.outlineFilter = "";
     }
     state.collapsedFolders.clear();
     state.filterDirective = "all";
@@ -170,15 +171,23 @@ async function openDefaultInitialTab(runtime, controllers) {
     state.searchRequestSeq += 1;
     state.searchResults = [];
     state.searchTotalCount = 0;
-    state.backlinksFilter = "";
-    state.outgoingFilter = "";
-    state.outlineFilter = "";
-    state.splitRatio = 0.5;
     state.workspace = createTabWorkspace();
+    for (const windowId of runtime.windows.keys()) {
+        ensureWindowPane(state.workspace, windowId);
+    }
     syncFilterInputsFromState(runtime);
-    syncPaneHeaderSplitButtons(runtime);
     controllers.explorer.syncSearchFilters();
     controllers.explorer.renderFileTree();
+
+    const primaryPane = runtime.getFocusedPane();
+    if (primaryPane === null) {
+        state.pendingDefaultOpen = true;
+        return;
+    }
+    state.pendingDefaultOpen = false;
+    if (primaryPane.windowShell?.getMetrics?.()?.sizeClass !== "compact") {
+        primaryPane.windowShell?.setDrawerOpen("left", true);
+    }
 
     const preferred =
         state.allEntities.find((entry) => entry.id === PREFERRED_STARTER_ENTITY_ID) ??
@@ -189,18 +198,26 @@ async function openDefaultInitialTab(runtime, controllers) {
             ? (state.vaultFiles.find((entry) => entry?.isNom && !entry.entityId) ?? null)
             : null;
     if (preferred !== null) {
-        await controllers.navigation.openEntityById(preferred.id, null, { paneId: "left" });
+        await controllers.navigation.openEntityById(preferred.id, null, {
+            paneId: primaryPane.paneId,
+        });
     } else if (firstInvalidNom !== null) {
         await controllers.navigation.openVaultFileByPath(firstInvalidNom.relativePath, {
-            paneId: "left",
+            paneId: primaryPane.paneId,
         });
     } else {
-        await controllers.navigation.loadActiveTabFromBackend("left", false);
+        await controllers.navigation.loadActiveTabFromBackend(primaryPane.paneId, false);
+    }
+
+    for (const pane of runtime.getVisiblePanes()) {
+        if (pane !== primaryPane) {
+            await controllers.navigation.loadActiveTabFromBackend(pane.paneId, false);
+        }
     }
 }
 
 /**
- * Reconciles and restores a persisted `app-base` workspace session snapshot.
+ * Reconciles and restores a persisted multi-window `app-base` workspace session snapshot (`version: 2`).
  * Returns `false` when the saved payload is incompatible or no tabs survive disk reconciliation.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
@@ -208,7 +225,7 @@ async function openDefaultInitialTab(runtime, controllers) {
  * @returns {Promise<boolean>}
  */
 async function restoreSavedWorkspaceState(runtime, controllers, saved) {
-    const { shell, state } = runtime;
+    const { state } = runtime;
     if (!saved || saved.version !== APP_BASE_STATE_VERSION) {
         return false;
     }
@@ -225,71 +242,111 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
         return false;
     }
 
+    const mountedPanes = runtime.getVisiblePanes();
+    if (mountedPanes.length === 0) {
+        state.pendingDefaultOpen = true;
+        return true;
+    }
+
     const expectedGeneration = state.vaultGeneration;
-    resetPaneRuntimeState(runtime.panes.right);
-    resetPaneRuntimeState(runtime.panes.left);
-    state.workspace = reconciled.workspace;
+    for (const pane of mountedPanes) {
+        resetPaneRuntimeState(pane);
+    }
     state.collapsedFolders = new Set(reconciled.collapsedFolders);
     state.filterDirective = reconciled.explorer.filterDirective;
     state.searchQuery = reconciled.explorer.searchQuery;
-    state.backlinksFilter = reconciled.rightPanelFilters.backlinks;
-    state.outgoingFilter = reconciled.rightPanelFilters.outgoing;
-    state.outlineFilter = reconciled.rightPanelFilters.outline;
-    state.splitRatio = reconciled.splitRatio;
-    syncFilterInputsFromState(runtime);
+    state.workspace = createTabWorkspace();
+    state.workspace.nextTabNumber = Math.max(1, reconciled.nextTabNumber);
 
-    if (state.workspace.split) {
-        if (shell.getActiveViewportId() === "nom-workspace") {
-            shell.setViewportSplit(true, {
-                focusPane: state.workspace.focusedPaneId,
-                ratio: state.splitRatio,
-            });
+    const remainingSavedEntries = new Map(Object.entries(reconciled.windows));
+    /** @type {Array<{ paneId: string }>} */
+    const restoredPanes = [];
+
+    // First pass: exact windowId match with hydrated Tile Shell windows.
+    for (const pane of mountedPanes) {
+        const exact = remainingSavedEntries.get(pane.paneId);
+        if (exact) {
+            remainingSavedEntries.delete(pane.paneId);
+            state.workspace.panes[pane.paneId] = {
+                activeTabId: exact.activeTabId,
+                tabs: exact.tabs,
+            };
+            pane.backlinksFilter = exact.rightPanelFilters.backlinks;
+            pane.outgoingFilter = exact.rightPanelFilters.outgoing;
+            pane.outlineFilter = exact.rightPanelFilters.outline;
+            restoredPanes.push({ paneId: pane.paneId });
         }
-    } else if (shell.isViewportSplit?.()) {
-        shell.setViewportSplit(false);
     }
 
-    syncPaneHeaderSplitButtons(runtime);
+    // Second pass: assign remaining saved window tab sets to any unmatched mounted windows.
+    const fallbackQueue = [...remainingSavedEntries.values()];
+    for (const pane of mountedPanes) {
+        if (Object.hasOwn(state.workspace.panes, pane.paneId)) {
+            continue;
+        }
+        const fallback = fallbackQueue.shift() ?? null;
+        if (fallback !== null) {
+            state.workspace.panes[pane.paneId] = {
+                activeTabId: fallback.activeTabId,
+                tabs: fallback.tabs,
+            };
+            pane.backlinksFilter = fallback.rightPanelFilters.backlinks;
+            pane.outgoingFilter = fallback.rightPanelFilters.outgoing;
+            pane.outlineFilter = fallback.rightPanelFilters.outline;
+            restoredPanes.push({ paneId: pane.paneId });
+        } else {
+            ensureWindowPane(state.workspace, pane.paneId);
+            pane.backlinksFilter = "";
+            pane.outgoingFilter = "";
+            pane.outlineFilter = "";
+        }
+    }
+
+    const shellFocused = runtime.shell.getFocusedWindowId?.() ?? null;
+    state.workspace.focusedPaneId =
+        shellFocused !== null && Object.hasOwn(state.workspace.panes, shellFocused)
+            ? shellFocused
+            : mountedPanes[0].paneId;
+
+    syncFilterInputsFromState(runtime);
     controllers.explorer.syncSearchFilters();
     controllers.navigation.pushTabsToShell();
 
-    await controllers.navigation.loadActiveTabFromBackend("left", false, { fromRestore: true });
-    if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
-        return true;
-    }
-    applyRestoredPaneScrollTop(runtime, "left");
-
-    if (state.workspace.split) {
-        await controllers.navigation.loadActiveTabFromBackend("right", false, { fromRestore: true });
+    for (const pane of mountedPanes) {
+        await controllers.navigation.loadActiveTabFromBackend(pane.paneId, false, {
+            fromRestore: true,
+        });
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return true;
         }
-        applyRestoredPaneScrollTop(runtime, "right");
+        applyRestoredPaneScrollTop(runtime, pane.paneId);
     }
 
     state.collapsedFolders = new Set(reconciled.collapsedFolders);
     controllers.explorer.syncRightPanelViews();
     controllers.explorer.renderFileTree();
     controllers.navigation.pushTabsToShell();
-    return true;
+    return restoredPanes.length > 0;
 }
 
 /**
- * Synchronizes mounted Search and Right-panel filter input DOM elements from `runtime.state`.
+ * Synchronizes mounted Search and Right-drawer filter input DOM elements across all windows.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  */
 function syncFilterInputsFromState(runtime) {
-    const { elements, state } = runtime;
-    if (elements.search?.searchInput) {
-        elements.search.searchInput.value = state.searchQuery;
-    }
-    if (elements.backlinks?.filterInput) {
-        elements.backlinks.filterInput.value = state.backlinksFilter;
-    }
-    if (elements.outgoing?.filterInput) {
-        elements.outgoing.filterInput.value = state.outgoingFilter;
-    }
-    if (elements.outline?.filterInput) {
-        elements.outline.filterInput.value = state.outlineFilter;
+    const { state } = runtime;
+    for (const pane of runtime.getVisiblePanes()) {
+        if (pane.drawers.search?.searchInput) {
+            pane.drawers.search.searchInput.value = state.searchQuery;
+        }
+        if (pane.drawers.backlinks?.filterInput) {
+            pane.drawers.backlinks.filterInput.value = pane.backlinksFilter;
+        }
+        if (pane.drawers.outgoing?.filterInput) {
+            pane.drawers.outgoing.filterInput.value = pane.outgoingFilter;
+        }
+        if (pane.drawers.outline?.filterInput) {
+            pane.drawers.outline.filterInput.value = pane.outlineFilter;
+        }
     }
 }

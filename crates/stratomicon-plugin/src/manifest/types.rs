@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Declarative `STRAT-PLUGIN 0.3.0` data model and constants for `plugin.nom` manifests.
+//! Declarative `STRAT-PLUGIN 0.4.0-draft` data model and constants for `plugin.nom` manifests.
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,12 @@ pub const DEFAULT_HANDLER_PRIORITY: u32 = 100;
 
 /// Default sort order applied to UI slot contributions when omitted in `plugin.nom`.
 pub const DEFAULT_UI_SLOT_ORDER: u32 = 100;
+
+/// Default minimum height in pixels for a Tile Window slot (`region window`).
+pub const DEFAULT_WINDOW_MIN_HEIGHT: u32 = 180;
+
+/// Default minimum width in pixels for a Tile Window slot (`region window`).
+pub const DEFAULT_WINDOW_MIN_WIDTH: u32 = 280;
 
 /// Maximum permitted `block_handler` blocks inside a single plugin manifest (`STRAT-PLUGIN-006`).
 pub const MAX_MANIFEST_BLOCK_HANDLERS: usize = 64;
@@ -46,6 +52,9 @@ pub const MAX_MANIFEST_PERMISSIONS: usize = 16;
 /// Maximum permitted `ruleset_file` blocks inside a single plugin manifest.
 pub const MAX_MANIFEST_RULESETS: usize = 16;
 
+/// Maximum permitted capability tokens inside a single `ui_slot.capabilities` field.
+pub const MAX_MANIFEST_SLOT_CAPABILITIES: usize = 8;
+
 /// Maximum permitted `ui_slot` blocks inside a single plugin manifest.
 pub const MAX_MANIFEST_UI_SLOTS: usize = 32;
 
@@ -64,11 +73,23 @@ pub const MAX_RULESET_FILE_BYTES: usize = 262_144;
 /// Maximum permitted UTF-8 byte length of one packaged `vault_seed` `.nom` file (`256 KiB`).
 pub const MAX_SEED_FILE_BYTES: usize = 262_144;
 
+/// Maximum permitted `min_height` declaration for a Tile Window slot (`region window`).
+pub const MAX_WINDOW_MIN_HEIGHT: u32 = 1_200;
+
+/// Maximum permitted `min_width` declaration for a Tile Window slot (`region window`).
+pub const MAX_WINDOW_MIN_WIDTH: u32 = 1_600;
+
+/// Minimum permitted `min_height` declaration for a Tile Window slot (`region window`).
+pub const MIN_WINDOW_MIN_HEIGHT: u32 = 140;
+
+/// Minimum permitted `min_width` declaration for a Tile Window slot (`region window`).
+pub const MIN_WINDOW_MIN_WIDTH: u32 = 180;
+
 /// Canonical manifest filename at the root of every plugin directory or `.nomp` archive.
 pub const PLUGIN_MANIFEST_FILE_NAME: &str = "plugin.nom";
 
 /// Exact supported `STRAT-PLUGIN` manifest specification version (`STRAT-PLUGIN-004`).
-pub const PLUGIN_SPEC_VERSION: &str = "0.3.0";
+pub const PLUGIN_SPEC_VERSION: &str = "0.4.0";
 
 /// Declarative `.nom` Top-Level Block Web Component handler inside `plugin.nom` (`STRAT-PLUGIN-005`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -275,7 +296,7 @@ impl PluginManifest {
             || self
                 .ui_slots
                 .iter()
-                .any(|slot| slot.region == UiRegion::RibbonBottom)
+                .any(|slot| slot.placement == Some(SlotPlacement::Bottom))
             || self.permissions.iter().any(|permission| {
                 matches!(
                     permission,
@@ -435,32 +456,54 @@ pub struct ViewDeclSpec {
     pub path: String,
 }
 
-/// Canonical App Shell region targeted by a plugin UI contribution (`UI Framework 0.1.0`).
+/// Ribbon launcher placement for `window` and `ribbon_action` slots (`STRAT-PLUGIN 0.4.0-draft`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotPlacement {
+    /// Core-only lower ribbon slot directly above the Shell Vault switcher and Settings controls.
+    Bottom,
+    /// Omit a Ribbon launcher button (window launched programmatically or via shortcuts).
+    None,
+    /// Standard top plugin rail in Region A (Ribbon).
+    #[default]
+    Top,
+}
+
+impl SlotPlacement {
+    /// Returns the canonical lowercase placement token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::None => "none",
+            Self::Top => "top",
+        }
+    }
+
+    /// Parses a manifest `placement` token into [`SlotPlacement`].
+    #[must_use]
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value {
+            "bottom" => Some(Self::Bottom),
+            "none" => Some(Self::None),
+            "top" => Some(Self::Top),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical Fractal Tile App Shell region targeted by a plugin UI contribution (`STRAT-PLUGIN 0.4.0-draft`).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiRegion {
-    /// Collapsible lower panel between Left and Right panels below Viewport (region 7).
-    BottomPanel,
-    /// Left collapsible side panel view (region 2).
-    LeftPanel,
-    /// Optional bottom bar inside the left side panel (region 2 footer).
-    LeftPanelFooter,
-    /// Far-left vertical action ribbon (region 4).
-    Ribbon,
-    /// Core-only bottom area of the far-left ribbon directly above the vault switcher (region 4 bottom).
-    RibbonBottom,
-    /// Right collapsible side panel view (region 3).
-    RightPanel,
-    /// Optional bottom bar inside the right side panel (region 3 footer).
-    RightPanelFooter,
+    /// Standalone action launcher in Region A (Ribbon) without a dedicated window type.
+    RibbonAction,
     /// Settings modal options section contributed by a plugin.
     Settings,
-    /// Full-width bottom status bar (region 1).
-    StatusBar,
-    /// Top chrome titlebar contribution (region 6).
-    Titlebar,
-    /// Central plugin-replaceable viewport surface (region 5).
-    Viewport,
+    /// Compact status, sync, or conflict pill mounted in the right cluster of Region B (Top Bar).
+    TopBar,
+    /// Spawnable Tile Window Type mounted inside its own `WindowShell` on Region C (Tiling Stage).
+    Window,
 }
 
 impl UiRegion {
@@ -468,17 +511,10 @@ impl UiRegion {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::BottomPanel => "bottom_panel",
-            Self::LeftPanel => "left_panel",
-            Self::LeftPanelFooter => "left_panel_footer",
-            Self::Ribbon => "ribbon",
-            Self::RibbonBottom => "ribbon_bottom",
-            Self::RightPanel => "right_panel",
-            Self::RightPanelFooter => "right_panel_footer",
+            Self::RibbonAction => "ribbon_action",
             Self::Settings => "settings",
-            Self::StatusBar => "status_bar",
-            Self::Titlebar => "titlebar",
-            Self::Viewport => "viewport",
+            Self::TopBar => "top_bar",
+            Self::Window => "window",
         }
     }
 
@@ -486,75 +522,103 @@ impl UiRegion {
     #[must_use]
     pub fn from_str_name(value: &str) -> Option<Self> {
         match value {
-            "bottom_panel" => Some(Self::BottomPanel),
-            "left_panel" => Some(Self::LeftPanel),
-            "left_panel_footer" => Some(Self::LeftPanelFooter),
-            "ribbon" => Some(Self::Ribbon),
-            "ribbon_bottom" => Some(Self::RibbonBottom),
-            "right_panel" => Some(Self::RightPanel),
-            "right_panel_footer" => Some(Self::RightPanelFooter),
+            "ribbon_action" => Some(Self::RibbonAction),
             "settings" => Some(Self::Settings),
-            "status_bar" => Some(Self::StatusBar),
-            "titlebar" => Some(Self::Titlebar),
-            "viewport" => Some(Self::Viewport),
+            "top_bar" => Some(Self::TopBar),
+            "window" => Some(Self::Window),
             _ => None,
         }
     }
 }
 
-/// Horizontal alignment inside bar-style shell slots (`status_bar`, panel footers).
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UiSlotAlignment {
-    /// Align contribution toward the start (left) edge.
-    Left,
-    /// Align contribution toward the end (right) edge.
-    Right,
-}
-
-impl UiSlotAlignment {
-    /// Returns the canonical lowercase alignment identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Right => "right",
-        }
-    }
-
-    /// Parses a manifest alignment token into [`UiSlotAlignment`].
-    #[must_use]
-    pub fn from_str_name(value: &str) -> Option<Self> {
-        match value {
-            "left" => Some(Self::Left),
-            "right" => Some(Self::Right),
-            _ => None,
-        }
-    }
-}
-
-/// Declarative App Shell UI slot contribution declared inside `plugin.nom`.
+/// Declarative Fractal Tile App Shell UI slot contribution declared inside `plugin.nom`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSlotSpec {
-    /// Optional horizontal alignment inside bar-style regions.
-    pub align: Option<UiSlotAlignment>,
-    /// True when this contribution is the preferred default view for its region.
+    /// Declared entity-blind Shell routing capabilities (permitted only when `region == Window`).
+    #[serde(default)]
+    pub capabilities: Vec<WindowCapability>,
+    /// True when this contribution is the preferred initial window type or default entity host.
     pub default: bool,
-    /// Optional validated icon token identifier rendered in headers or the ribbon.
+    /// Optional validated icon token identifier rendered in the Ribbon, Window Header, and Fast Switcher.
     pub icon: Option<String>,
     /// Stable lowercase slot identifier unique within the owning plugin.
     pub id: String,
+    /// Minimum preferred tile height in pixels (present only when `region == Window`).
+    pub min_height: Option<u32>,
+    /// Minimum preferred tile width in pixels (present only when `region == Window`).
+    pub min_width: Option<u32>,
     /// Deterministic display sort order (lower numbers render first).
     pub order: u32,
-    /// Target App Shell region.
+    /// Ribbon launcher placement (present only for `Window` and `RibbonAction`).
+    pub placement: Option<SlotPlacement>,
+    /// Target Fractal Tile App Shell region.
     pub region: UiRegion,
-    /// True when a `viewport` contribution requests shell-managed tabs in the titlebar.
-    pub tabs: bool,
     /// Optional custom HTML element tag name backing this slot.
     pub tag_name: Option<String>,
     /// Human-readable Sentence-case display label or tooltip.
     pub title: String,
+    /// Single-window vs multi-window cardinality (present only when `region == Window`).
+    pub window_mode: Option<WindowMode>,
+}
+
+/// Entity-blind Shell routing capability declared on a `region window` slot (`STRAT-PLUGIN 0.4.0-draft`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowCapability {
+    /// Capable of hosting and opening `.nom` entities via `shell.openEntity(entityId, blockId)`.
+    NomEntityHost,
+}
+
+impl WindowCapability {
+    /// Returns the canonical lowercase capability token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NomEntityHost => "nom_entity_host",
+        }
+    }
+
+    /// Parses a manifest capability token into [`WindowCapability`].
+    #[must_use]
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value {
+            "nom_entity_host" => Some(Self::NomEntityHost),
+            _ => None,
+        }
+    }
+}
+
+/// Instance cardinality policy for a Tile Window Type (`STRAT-PLUGIN 0.4.0-draft`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMode {
+    /// Allows unlimited independent tiled window instances across all workspaces.
+    #[default]
+    Multi,
+    /// Enforces a hard cap of at most one live window instance across all workspaces (`1..9`).
+    Single,
+}
+
+impl WindowMode {
+    /// Returns the canonical lowercase window mode token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Multi => "multi",
+            Self::Single => "single",
+        }
+    }
+
+    /// Parses a manifest `window_mode` token into [`WindowMode`].
+    #[must_use]
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value {
+            "multi" => Some(Self::Multi),
+            "single" => Some(Self::Single),
+            _ => None,
+        }
+    }
 }
 
 /// Optional vanilla JavaScript Web Component UI specification.

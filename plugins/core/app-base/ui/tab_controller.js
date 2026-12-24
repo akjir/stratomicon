@@ -2,15 +2,14 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Dual-pane tab lifecycle actions, history navigation, interlink routing, entity deletion cleanup,
- * and App Shell Titlebar tab synchronization for `app-base`.
+ * Per-window tab lifecycle actions, history navigation, interlink routing, entity deletion cleanup,
+ * real tile-window splitting, and internal document tab bar + Window Shell header sync for `app-base`.
  */
 
 import { applyEntityDeletedCatalogDelta, commitCatalogDeltaUi } from "./catalog_store.js";
 import { buildTabMenuItems } from "./context_menu_items.js";
 import { detachPaneFromDocument } from "./document_pane_sync.js";
 import { capturePaneScrollTop, loadActiveTabFromBackend, openEntityById } from "./pane_loader.js";
-import { collapseSplitInShell } from "./split_controller.js";
 import {
     extractVaultFileName,
     formatErrorMessage,
@@ -29,17 +28,18 @@ import {
     openNewEmptyTab,
     removeEntityFromWorkspace,
 } from "./workspace_model.js";
-import { isPaneRuntimeEmpty, syncPaneHeaderSplitButtons } from "./workspace_pane_state.js";
+import { isPaneRuntimeEmpty } from "./workspace_pane_state.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  * @typedef {import("./workspace_types.js").WorkspaceTab} WorkspaceTab
  */
 
 /**
- * Deletes a `.nom` entity by stable ID and updates open tabs across both panes without disturbing
- * unrelated sibling `.txt`, binary, or invalid-`.nom` panes.
+ * Deletes a `.nom` entity by stable ID and updates open tabs across all mounted windows without
+ * disturbing unrelated sibling `.txt`, binary, or invalid-`.nom` windows.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} targetId Stable entity ID to delete.
@@ -56,7 +56,7 @@ export async function deleteEntityById(runtime, controllers, targetId) {
         state.stats = await transport.deleteEntity(targetId);
         controllers.save.refreshStatsBar();
         const deletedDoc = runtime.documentStore?.findByEntityId(targetId) ?? null;
-        for (const pane of [runtime.panes.left, runtime.panes.right]) {
+        for (const pane of runtime.getVisiblePanes()) {
             if (pane.activeDetail?.file.entity.id === targetId || pane.document === deletedDoc) {
                 controllers.renderer.disposeActiveDisplayView(pane.paneId);
                 detachPaneFromDocument(runtime, pane);
@@ -76,19 +76,9 @@ export async function deleteEntityById(runtime, controllers, targetId) {
         deletedDoc?.close();
         const removed = removeEntityFromWorkspace(state.workspace, targetId);
         commitCatalogDeltaUi(runtime, controllers, applyEntityDeletedCatalogDelta(state, targetId));
-        if (removed.collapsedSplit) {
-            collapseSplitInShell(runtime, controllers, removed.promotedRightToLeft);
-            if (
-                !removed.promotedRightToLeft &&
-                (removed.touchedPanes.includes("left") || isPaneRuntimeEmpty(runtime.panes.left))
-            ) {
-                await loadActiveTabFromBackend(runtime, controllers, "left", false);
-            }
-        } else {
-            for (const pane of runtime.getVisiblePanes()) {
-                if (removed.touchedPanes.includes(pane.paneId) || isPaneRuntimeEmpty(pane)) {
-                    await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
-                }
+        for (const pane of runtime.getVisiblePanes()) {
+            if (removed.touchedPanes.includes(pane.paneId) || isPaneRuntimeEmpty(pane)) {
+                await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
             }
         }
         controllers.save.setNotice(`Deleted ${targetId}.`, "info");
@@ -99,67 +89,72 @@ export async function deleteEntityById(runtime, controllers, targetId) {
 }
 
 /**
- * Switches the active workspace tab in `paneId` after flushing unsaved changes and focuses that pane.
+ * Switches the active workspace tab in `paneId` after flushing unsaved changes and focuses that window.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} paneId Target pane ID.
+ * @param {string} paneId Target window ID.
  * @param {string} tabId Target tab identifier.
  * @returns {Promise<void>}
  */
 export async function handleActivateTab(runtime, controllers, paneId, tabId) {
     const { shell, state } = runtime;
-    const resolvedPaneId = paneId === "right" ? "right" : "left";
-    const workspacePane = state.workspace.panes[resolvedPaneId];
+    const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
+    const workspacePane = state.workspace.panes[pane.paneId];
+    if (!workspacePane) {
+        return;
+    }
     if (tabId === workspacePane.activeTabId) {
-        if (state.workspace.split) {
-            shell.setFocusedViewportPane(resolvedPaneId);
-        }
+        shell.focusWindow(pane.paneId);
         return;
     }
-    if (!(await controllers.save.ensureActiveChangesSaved(resolvedPaneId))) {
+    if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
         return;
     }
-    capturePaneScrollTop(runtime, resolvedPaneId);
-    if (activateTab(state.workspace, tabId, resolvedPaneId)) {
-        if (state.workspace.split) {
-            shell.setFocusedViewportPane(resolvedPaneId);
-        }
-        await loadActiveTabFromBackend(runtime, controllers, resolvedPaneId, false);
+    capturePaneScrollTop(runtime, pane.paneId);
+    if (activateTab(state.workspace, tabId, pane.paneId)) {
+        shell.focusWindow(pane.paneId);
+        await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
         runtime.markSessionStateDirty();
     }
 }
 
 /**
- * Closes every tab in `paneId` except `keepTabId`, saving first when that pane's active tab changes.
+ * Closes every tab in `paneId` except `keepTabId`, saving first when that window's active tab changes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} paneId Target pane ID.
+ * @param {string} paneId Target window ID.
  * @param {string} keepTabId Tab identifier to preserve.
  * @returns {Promise<void>}
  */
 export async function handleCloseOtherTabs(runtime, controllers, paneId, keepTabId) {
     const { state } = runtime;
-    const resolvedPaneId = paneId === "right" ? "right" : "left";
-    const switchedActive = keepTabId !== state.workspace.panes[resolvedPaneId].activeTabId;
-    if (switchedActive && !(await controllers.save.ensureActiveChangesSaved(resolvedPaneId))) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null || !state.workspace.panes[pane.paneId]) {
         return;
     }
-    if (!closeOtherTabs(state.workspace, keepTabId, resolvedPaneId)) {
+    const switchedActive = keepTabId !== state.workspace.panes[pane.paneId].activeTabId;
+    if (switchedActive && !(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
+        return;
+    }
+    if (!closeOtherTabs(state.workspace, keepTabId, pane.paneId)) {
         return;
     }
     if (switchedActive) {
-        await loadActiveTabFromBackend(runtime, controllers, resolvedPaneId, false);
+        await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
     } else {
-        pushTabsToShell(runtime, controllers);
+        pushTabsToShell(runtime, controllers, pane.paneId);
     }
     runtime.markSessionStateDirty();
 }
 
 /**
- * Closes a tab in `paneId`, flushing edits first when closing the active tab and collapsing empty split panes.
+ * Closes a tab in `paneId`, flushing edits first when closing the active tab.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} paneId Owning pane ID.
+ * @param {string} paneId Owning window ID.
  * @param {string} tabId Tab identifier to close.
  * @returns {Promise<void>}
  */
@@ -169,21 +164,19 @@ export async function handleCloseTab(runtime, controllers, paneId, tabId) {
     if (location === null) {
         return;
     }
-    const resolvedPaneId = paneId === "left" || paneId === "right" ? paneId : location.paneId;
-    const isClosingActive = state.workspace.panes[resolvedPaneId].activeTabId === tabId;
+    const resolvedPaneId =
+        typeof paneId === "string" && Object.hasOwn(state.workspace.panes, paneId)
+            ? paneId
+            : location.paneId;
+    const isClosingActive = state.workspace.panes[resolvedPaneId]?.activeTabId === tabId;
     if (isClosingActive && !(await controllers.save.ensureActiveChangesSaved(resolvedPaneId))) {
         return;
     }
     const closed = closeTab(state.workspace, tabId, resolvedPaneId);
-    if (closed.collapsedSplit) {
-        collapseSplitInShell(runtime, controllers, closed.promotedRightToLeft);
-        runtime.markSessionStateDirty();
-        return;
-    }
     if (closed.closedActive) {
         await loadActiveTabFromBackend(runtime, controllers, resolvedPaneId, false);
     } else {
-        pushTabsToShell(runtime, controllers);
+        pushTabsToShell(runtime, controllers, resolvedPaneId);
     }
     runtime.markSessionStateDirty();
 }
@@ -193,11 +186,14 @@ export async function handleCloseTab(runtime, controllers, paneId, tabId) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {number} delta History offset (`-1` or `1`).
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function handleNavigateHistory(runtime, controllers, delta, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
         return;
     }
@@ -214,7 +210,7 @@ export async function handleNavigateHistory(runtime, controllers, delta, paneId)
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} targetId Target document ID.
  * @param {string | null} blockId Optional target block ID.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 export function handleNavigateLink(runtime, controllers, targetId, blockId, paneId) {
     if (!runtime.state.entityLookup.has(targetId)) {
@@ -225,110 +221,156 @@ export function handleNavigateLink(runtime, controllers, targetId, blockId, pane
 }
 
 /**
- * Opens a new empty tab in `paneId` (defaulting to focused pane) after saving any active edits in that pane.
+ * Opens a new empty tab in `paneId` (defaulting to focused window) after saving any active edits.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function handleNewEmptyTab(runtime, controllers, paneId) {
     const { shell, state } = runtime;
-    const targetPaneId =
-        paneId === "left" || paneId === "right" ? paneId : state.workspace.focusedPaneId;
-    if (
-        (targetPaneId === "left" || state.workspace.split) &&
-        !(await controllers.save.ensureActiveChangesSaved(targetPaneId))
-    ) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null) {
         return;
     }
-    const wasSplit = state.workspace.split;
-    const createdTab = openNewEmptyTab(state.workspace, targetPaneId);
+    if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
+        return;
+    }
+    const createdTab = openNewEmptyTab(state.workspace, pane.paneId);
     if (createdTab === null) {
         controllers.save.setNotice("Maximum number of open tabs reached.", "error");
         return;
     }
-    if (!wasSplit && state.workspace.split) {
-        shell.setViewportSplit(true, { focusPane: targetPaneId });
-    } else if (state.workspace.split) {
-        shell.setFocusedViewportPane(targetPaneId);
-    }
-    syncPaneHeaderSplitButtons(runtime);
-    await loadActiveTabFromBackend(runtime, controllers, targetPaneId, false);
+    shell.focusWindow(pane.paneId);
+    await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
     runtime.markSessionStateDirty();
 }
 
 /**
- * Pushes the pane-aware workspace tab lists and callbacks to the App Shell titlebar tab strips.
+ * Spawns a real tiled `app-base:nom-workspace` window next to `sourcePaneId` seeded with a duplicate
+ * of `sourceTabId` (or the active tab of `sourcePaneId`).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string | null} [sourcePaneId] Source window ID.
+ * @param {string | null} [sourceTabId] Optional tab ID to duplicate into the spawned window.
+ * @param {"bottom" | "right"} [placement] Tile split direction relative to `sourcePaneId`.
+ * @returns {Promise<void>}
  */
-export function pushTabsToShell(runtime, controllers) {
+export async function handleSplitPane(
+    runtime,
+    controllers,
+    sourcePaneId = null,
+    sourceTabId = null,
+    placement = "right"
+) {
     const { shell, state } = runtime;
-    if (shell.getActiveViewportId() !== "nom-workspace") {
+    const sourcePane = runtime.getPane(sourcePaneId);
+    if (sourcePane === null) {
         return;
     }
-    const leftTabs = buildShellTabDescriptors(
-        getPaneTabs(state.workspace, "left"),
-        state.entityLookup
-    );
-    const rightTabs = state.workspace.split
-        ? buildShellTabDescriptors(getPaneTabs(state.workspace, "right"), state.entityLookup)
-        : [];
-    shell.setTabsState({
-        onActivate: (paneId, tabId) => {
-            void handleActivateTab(runtime, controllers, paneId, tabId);
-        },
-        onClose: (paneId, tabId) => {
-            void handleCloseTab(runtime, controllers, paneId, tabId);
-        },
-        onContextMenu: (paneId, tabId, event) => {
-            if (
-                shell.getActiveViewportId() !== "nom-workspace" ||
-                shell.isModalOpen?.() ||
-                runtime.contextMenuActions === null
-            ) {
-                return;
-            }
-            runtime.autocomplete.close();
-            const items = buildTabMenuItems(paneId, tabId, {
-                actions: runtime.contextMenuActions,
-                canRevealInExplorer: Boolean(
-                    shell.getPlatformCapabilities?.()?.revealInExplorerSupported
-                ),
-                state,
-            });
-            shell.showContextMenu(event.clientX, event.clientY, items);
-        },
-        onMoveTab: (moveRequest) => {
-            void controllers.navigation.handleMoveTab(moveRequest);
-        },
-        onNewTab: (paneId) => {
-            void handleNewEmptyTab(runtime, controllers, paneId);
-        },
-        panes: {
-            left: {
-                activeTabId: state.workspace.panes.left.activeTabId,
-                tabs: leftTabs,
-            },
-            right: state.workspace.split
-                ? {
-                      activeTabId: state.workspace.panes.right.activeTabId,
-                      tabs: rightTabs,
-                  }
-                : null,
-        },
+    const paneTabs = getPaneTabs(state.workspace, sourcePane.paneId);
+    const sourceTab =
+        (sourceTabId ? paneTabs.find((tab) => tab.id === sourceTabId) : null) ??
+        getActiveTab(state.workspace, sourcePane.paneId);
+    runtime.pendingWindowSeed =
+        sourceTab !== null
+            ? {
+                  editMode: Boolean(sourceTab.editMode),
+                  entityId: sourceTab.entityId,
+                  highlightedBlockId: sourceTab.highlightedBlockId,
+                  rawMode: Boolean(sourceTab.rawMode),
+                  vaultFilePath: sourceTab.vaultFilePath,
+              }
+            : null;
+    const spawnedId = shell.spawnWindow("app-base:nom-workspace", {
+        placement,
+        targetWindowId: sourcePane.paneId,
     });
+    if (spawnedId === null) {
+        runtime.pendingWindowSeed = null;
+        controllers.save.setNotice("Could not open split window.", "error");
+        return;
+    }
+    runtime.markSessionStateDirty();
+}
+
+/**
+ * Spawns a new tiled `app-base:nom-workspace` window alongside `sourcePaneId` seeded with `entityId`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string} entityId Stable entity identifier.
+ * @param {"bottom" | "right"} [placement] Split direction.
+ * @param {string} [sourcePaneId] Reference window ID.
+ */
+export function openEntityToSide(runtime, entityId, placement = "right", sourcePaneId) {
+    const sourcePane = runtime.getPane(sourcePaneId);
+    runtime.pendingWindowSeed = {
+        editMode: false,
+        entityId,
+        highlightedBlockId: null,
+        rawMode: false,
+        vaultFilePath: null,
+    };
+    const spawnedId = runtime.shell.spawnWindow("app-base:nom-workspace", {
+        placement,
+        targetWindowId: sourcePane?.paneId,
+    });
+    if (spawnedId === null) {
+        runtime.pendingWindowSeed = null;
+    }
+}
+
+/**
+ * Spawns a new tiled `app-base:nom-workspace` window alongside `sourcePaneId` seeded with `relativePath`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string} relativePath Vault-relative file path.
+ * @param {"bottom" | "right"} [placement] Split direction.
+ * @param {string} [sourcePaneId] Reference window ID.
+ */
+export function openVaultFileToSide(runtime, relativePath, placement = "right", sourcePaneId) {
+    const sourcePane = runtime.getPane(sourcePaneId);
+    runtime.pendingWindowSeed = {
+        editMode: false,
+        entityId: null,
+        highlightedBlockId: null,
+        rawMode: false,
+        vaultFilePath: relativePath,
+    };
+    const spawnedId = runtime.shell.spawnWindow("app-base:nom-workspace", {
+        placement,
+        targetWindowId: sourcePane?.paneId,
+    });
+    if (spawnedId === null) {
+        runtime.pendingWindowSeed = null;
+    }
+}
+
+/**
+ * Renders each mounted window's internal document tab strip and synchronizes its Window Shell title and dirty indicator.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string | null} [paneId] Optional single window ID to update (defaults to all mounted windows).
+ */
+export function pushTabsToShell(runtime, controllers, paneId = null) {
+    const targetPanes =
+        typeof paneId === "string" && runtime.windows.has(paneId)
+            ? [runtime.windows.get(paneId)]
+            : runtime.getMountedPanes();
+    for (const pane of targetPanes) {
+        if (pane) {
+            renderWindowTabStrip(runtime, controllers, pane);
+        }
+    }
 }
 
 /**
  * Updates disabled states on `paneId`'s viewport back and forward history navigation buttons.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 export function refreshHistoryButtons(runtime, paneId) {
     const pane = runtime.getPane(paneId);
-    const viewport = pane.viewport;
-    if (!viewport) {
+    const viewport = pane?.viewport;
+    if (!pane || !viewport) {
         return;
     }
     const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
@@ -337,25 +379,120 @@ export function refreshHistoryButtons(runtime, paneId) {
 }
 
 /**
- * Maps one pane's internal workspace tab records into Shell Titlebar tab descriptors.
- * @param {Array<WorkspaceTab>} tabs Ordered pane tabs.
- * @param {Map<string, EntitySummary>} entityLookup Indexed entity lookup map.
- * @returns {Array<ShellTabDescriptor>}
+ * Renders the internal `.app-base-tab-list` and updates `pane.windowShell` title and dirty dot for one window.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
  */
-function buildShellTabDescriptors(tabs, entityLookup) {
-    return tabs.map((tab) => {
-        const summary = tab.entityId ? (entityLookup.get(tab.entityId) ?? null) : null;
-        const vaultFileLabel = tab.vaultFilePath
-            ? splitFileNameStemExtension(extractVaultFileName(tab.vaultFilePath)).displayName ||
-              tab.vaultFilePath
-            : null;
-        const title = summary
-            ? summary.titlePlain || summary.id
-            : (vaultFileLabel ?? tab.entityId ?? "New tab");
-        return {
-            id: tab.id,
-            title,
-            tooltip: summary ? summary.relativePath : (tab.vaultFilePath ?? title),
-        };
-    });
+function renderWindowTabStrip(runtime, controllers, pane) {
+    const { documentObject, shell, state } = runtime;
+    const viewport = pane.viewport;
+    const paneId = pane.paneId;
+    const workspacePane = state.workspace.panes[paneId];
+    const tabs = workspacePane?.tabs ?? [];
+    const activeTabId = workspacePane?.activeTabId ?? "";
+
+    const descriptors = tabs.map((tab) => buildTabDescriptor(tab, state.entityLookup));
+    const activeDescriptor =
+        descriptors.find((entry) => entry.id === activeTabId) ?? descriptors[0] ?? null;
+
+    if (pane.windowShell) {
+        const nextTitle =
+            activeDescriptor && activeDescriptor.title !== "New tab"
+                ? activeDescriptor.title
+                : "Workspace";
+        pane.windowShell.setTitle(nextTitle);
+        const isDirty = Boolean(
+            controllers.save?.isPaneNomDirty(paneId) ||
+                (pane.activeVaultFile?.kind === "raw_text" && pane.rawTextEditor?.isDirty())
+        );
+        pane.windowShell.setDirty(isDirty);
+    }
+
+    if (!viewport?.tabList) {
+        return;
+    }
+
+    const fragment = documentObject.createDocumentFragment();
+    for (const descriptor of descriptors) {
+        const isActive = descriptor.id === activeTabId;
+        const tabEl = documentObject.createElement("div");
+        tabEl.className = "app-base-tab";
+        tabEl.setAttribute("role", "tab");
+        tabEl.setAttribute("aria-selected", String(isActive));
+        tabEl.dataset.tabId = descriptor.id;
+        tabEl.dataset.paneId = paneId;
+        tabEl.title = descriptor.tooltip;
+        tabEl.tabIndex = isActive ? 0 : -1;
+
+        const titleSpan = documentObject.createElement("span");
+        titleSpan.className = "app-base-tab-title";
+        titleSpan.textContent = descriptor.title;
+
+        const closeBtn = documentObject.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "app-base-tab-close";
+        closeBtn.setAttribute("aria-label", `Close ${descriptor.title}`);
+        closeBtn.title = "Close tab (Ctrl+W)";
+        closeBtn.appendChild(shell.createIcon("close", "ui-icon-xs"));
+
+        tabEl.addEventListener("click", (event) => {
+            if (event.target === closeBtn || closeBtn.contains(/** @type {Node} */ (event.target))) {
+                return;
+            }
+            void handleActivateTab(runtime, controllers, paneId, descriptor.id);
+        });
+        tabEl.addEventListener("auxclick", (event) => {
+            if (event.button === 1) {
+                event.preventDefault();
+                void handleCloseTab(runtime, controllers, paneId, descriptor.id);
+            }
+        });
+        tabEl.addEventListener("contextmenu", (event) => {
+            if (shell.isModalOpen?.() || runtime.contextMenuActions === null) {
+                return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            runtime.autocomplete.close();
+            const items = buildTabMenuItems(paneId, descriptor.id, {
+                actions: runtime.contextMenuActions,
+                canRevealInExplorer: Boolean(
+                    shell.getPlatformCapabilities?.()?.revealInExplorerSupported
+                ),
+                state,
+            });
+            shell.showContextMenu(event.clientX, event.clientY, items);
+        });
+        closeBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            void handleCloseTab(runtime, controllers, paneId, descriptor.id);
+        });
+
+        tabEl.append(titleSpan, closeBtn);
+        fragment.appendChild(tabEl);
+    }
+    viewport.tabList.replaceChildren(fragment);
+}
+
+/**
+ * Formats one internal workspace tab record into title and tooltip metadata.
+ * @param {WorkspaceTab} tab Workspace tab record.
+ * @param {Map<string, EntitySummary>} entityLookup Indexed entity lookup map.
+ * @returns {{ id: string, title: string, tooltip: string }}
+ */
+function buildTabDescriptor(tab, entityLookup) {
+    const summary = tab.entityId ? (entityLookup.get(tab.entityId) ?? null) : null;
+    const vaultFileLabel = tab.vaultFilePath
+        ? splitFileNameStemExtension(extractVaultFileName(tab.vaultFilePath)).displayName ||
+          tab.vaultFilePath
+        : null;
+    const title = summary
+        ? summary.titlePlain || summary.id
+        : (vaultFileLabel ?? tab.entityId ?? "New tab");
+    return {
+        id: tab.id,
+        title,
+        tooltip: summary ? summary.relativePath : (tab.vaultFilePath ?? title),
+    };
 }

@@ -90,21 +90,21 @@ test("split views on the same document share one DocumentInstance without duplic
             listVaultFiles: transport.counts.listVaultFiles,
         };
 
-        // Split right duplicates the Welcome tab into right pane -> MUST reuse shared DocumentInstance.
+        // Split right spawns a second tiled window -> MUST reuse shared DocumentInstance.
         documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
+        const secondWindowId = documentObject.querySelectorAll(".tile-window")[1]?.dataset.windowId;
+        assert.ok(secondWindowId, "Splitting must spawn a second app-base tile window");
+        const secondEl = (id) => documentObject.getElementById(`${secondWindowId}-${id}`);
 
-        assert.equal(
-            documentObject.getElementById("right-doc-id-badge").textContent,
-            WELCOME_ENTITY_ID
-        );
+        assert.equal(secondEl("doc-id-badge").textContent, WELCOME_ENTITY_ID);
         assert.equal(
             transport.counts.getEntity,
             1,
-            "opening the same entity in a split view must reuse the shared DocumentInstance without duplicate getEntity"
+            "opening the same entity in a second tiled window must reuse the shared DocumentInstance without duplicate getEntity"
         );
 
-        // Switch Left pane to Edit mode and edit a text block.
+        // Switch Window 1 to Edit mode and edit a text block.
         documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const leftTextSurface = documentObject
@@ -119,11 +119,9 @@ test("split views on the same document share one DocumentInstance without duplic
         leftTextarea.dispatchEvent({ type: "input" });
         await flushMicrotasks();
 
-        // Sibling Right pane (in Display mode) must reflect the live shared draft immediately.
+        // Sibling Window 2 (in Display mode) must reflect the live shared draft immediately.
         assert.ok(
-            documentObject
-                .getElementById("right-display-blocks")
-                .textContent.includes("Synchronized split-view draft"),
+            secondEl("display-blocks").textContent.includes("Synchronized split-view draft"),
             "edit in View A must propagate immediately through shared DocumentInstance to View B"
         );
 
@@ -132,9 +130,9 @@ test("split views on the same document share one DocumentInstance without duplic
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 1);
         assert.equal(
-            documentObject.getElementById("right-raw-nom-editor").value,
+            secondEl("raw-nom-editor").value,
             documentObject.getElementById("raw-nom-editor").value,
-            "committed save must sync saved raw source across both split views"
+            "committed save must sync saved raw source across both tiled windows"
         );
         assert.deepEqual(
             {
@@ -146,15 +144,15 @@ test("split views on the same document share one DocumentInstance without duplic
             "edits and saves through DocumentStore must trigger zero full catalog reloads"
         );
 
-        // Next edit in Right pane (Raw Edit) must chain the updated revision from Left pane's save without conflict!
-        documentObject.getElementById("right-mode-toggle-button").dispatchEvent({ type: "click" });
+        // Next edit in Window 2 (Raw Edit) must chain the updated revision from Window 1's save without conflict!
+        secondEl("mode-toggle-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        documentObject.getElementById("right-mode-raw-button").dispatchEvent({ type: "click" });
+        secondEl("mode-raw-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const rightRawEditor = documentObject.getElementById("right-raw-nom-editor");
+        const rightRawEditor = secondEl("raw-nom-editor");
         rightRawEditor.value = `${rightRawEditor.value}// Chained edit from right pane\n`;
         rightRawEditor.dispatchEvent({ type: "input" });
-        documentObject.getElementById("right-raw-save-button").dispatchEvent({ type: "click" });
+        secondEl("raw-save-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
         assert.equal(transport.calls.saveEntity.length, 1);
@@ -162,9 +160,9 @@ test("split views on the same document share one DocumentInstance without duplic
         assert.notEqual(
             transport.calls.saveRawNomFile[0].expectedRevision,
             transport.calls.saveEntityRevisions[0],
-            "Right pane save must chain the fresh revision committed by Left pane"
+            "Window 2 save must chain the fresh revision committed by Window 1"
         );
-        assert.equal(documentObject.getElementById("right-external-change-banner").hidden, true);
+        assert.equal(secondEl("external-change-banner").hidden, true);
         assert.ok(
             documentObject
                 .getElementById("raw-nom-editor")
@@ -191,9 +189,12 @@ test("external event while Dirty puts both split views into Conflict and single 
         await app.ready;
         await flushMicrotasks();
 
-        // Open Welcome in both Left and Right panes.
+        // Open Welcome in two tiled windows.
         documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
+        const secondWindowId = documentObject.querySelectorAll(".tile-window")[1]?.dataset.windowId;
+        assert.ok(secondWindowId);
+        const secondEl = (id) => documentObject.getElementById(`${secondWindowId}-${id}`);
 
         // Verify same-revision echo in Clean state triggers zero getEntity reload and zero Conflict.
         const initialDetail = await transport.getEntity(WELCOME_ENTITY_ID);
@@ -217,7 +218,7 @@ test("external event while Dirty puts both split views into Conflict and single 
             "same-revision event in Clean must not trigger reload"
         );
         assert.equal(documentObject.getElementById("external-change-banner").hidden, true);
-        assert.equal(documentObject.getElementById("right-external-change-banner").hidden, true);
+        assert.equal(secondEl("external-change-banner").hidden, true);
 
         // Make Left pane dirty (Edit mode -> inline text edit).
         documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
@@ -257,37 +258,33 @@ test("external event while Dirty puts both split views into Conflict and single 
             "Left view must enter Conflict on differing external revision"
         );
         assert.equal(
-            documentObject.getElementById("right-external-change-banner").hidden,
+            secondEl("external-change-banner").hidden,
             false,
-            "Right view sharing the same DocumentInstance must also enter Conflict"
+            "Second tiled window sharing the same DocumentInstance must also enter Conflict"
         );
         assert.equal(textarea.value, "Local unsaved draft before external change");
 
-        // Clicking Reload on Right view fetches disk state ONCE and clears Conflict on BOTH views!
+        // Clicking Reload on Window 2 fetches disk state ONCE and clears Conflict on BOTH views!
         const getCountBeforeReload = transport.counts.getEntity;
-        documentObject
-            .getElementById("right-external-change-reload-button")
-            .dispatchEvent({ type: "click" });
+        secondEl("external-change-reload-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
         assert.equal(
             transport.counts.getEntity,
             getCountBeforeReload + 1,
-            "Reloading a shared DocumentInstance must issue exactly one getEntity RPC for both split views"
+            "Reloading a shared DocumentInstance must issue exactly one getEntity RPC for both tiled views"
         );
         assert.equal(documentObject.getElementById("external-change-banner").hidden, true);
-        assert.equal(documentObject.getElementById("right-external-change-banner").hidden, true);
+        assert.equal(secondEl("external-change-banner").hidden, true);
         assert.ok(
             documentObject
                 .getElementById("display-blocks")
                 .textContent.includes("External MCP content"),
-            "Left pane must reflect reloaded disk content"
+            "Window 1 must reflect reloaded disk content"
         );
         assert.ok(
-            documentObject
-                .getElementById("right-display-blocks")
-                .textContent.includes("External MCP content"),
-            "Right pane must reflect reloaded disk content"
+            secondEl("display-blocks").textContent.includes("External MCP content"),
+            "Window 2 must reflect reloaded disk content"
         );
     } finally {
         app.dispose();
@@ -437,12 +434,12 @@ test("closing one split view keeps the other active and closing the last view or
         textarea.dispatchEvent({ type: "input" });
         await flushMicrotasks();
 
-        // Close Right pane -> Left pane remains undisturbed and completes its autosave!
-        documentObject
-            .getElementById("right-close-split-pane-button")
-            .dispatchEvent({ type: "click" });
+        // Close Window 2 -> Window 1 remains undisturbed and completes its autosave!
+        const secondWindowEl = documentObject.querySelectorAll(".tile-window")[1];
+        assert.ok(secondWindowEl);
+        secondWindowEl.querySelector(".tile-window-close-btn").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("app-shell").classList.contains("viewport-split"), false);
+        assert.equal(documentObject.querySelectorAll(".tile-window").length, 1);
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
         await waitMs(90);

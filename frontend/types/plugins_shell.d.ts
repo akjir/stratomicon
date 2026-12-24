@@ -3,7 +3,7 @@
 
 /**
  * Ambient TypeScript contracts for plugin manifests, config, diagnostic logs, core events,
- * per-vault workspace state, the 7-region App Shell host, and UI plugin contexts.
+ * per-vault workspace state, the 3-Region Fractal Tile App Shell host, and UI plugin contexts.
  */
 
 /** Configuration scope selector DTO. */
@@ -23,7 +23,7 @@ interface ConfigSnapshot {
     rawNom: string;
 }
 
-/** Declarative `STRAT-CONFIG 0.8.0` section and tier policy override from `plugin.nom`. */
+/** Declarative `STRAT-CONFIG 0.9.0` section and tier policy override from `plugin.nom`. */
 interface ConfigSectionSpec {
     description: string;
     section: string;
@@ -35,7 +35,7 @@ interface RulesetDeclSpec {
     path: string;
 }
 
-/** Declarative zero-code `.nom` view file reference from `plugin.nom` (`STRAT-PLUGIN 0.4.0-draft`). */
+/** Declarative zero-code `.nom` view file reference from `plugin.nom` (`STRAT-PLUGIN 0.4.0`). */
 interface ViewDeclSpec {
     path: string;
 }
@@ -64,7 +64,7 @@ interface DeclarativeViewSortSpec {
     field?: string | null;
 }
 
-/** Declarative query source specification compiled into a Step 14 `VaultQuery`. */
+/** Declarative query source specification compiled into a `VaultQuery`. */
 interface DeclarativeViewSourceSpec {
     blockType?: string | null;
     entityType?: string | null;
@@ -119,17 +119,23 @@ interface DeclarativeViewSpec {
     viewType: "table" | "list" | "board";
 }
 
-/** Declarative App Shell UI slot contribution from `plugin.nom`. */
+/** Window instance cardinality declared on a `region window` slot (`STRAT-PLUGIN 0.4.0`). */
+type TileWindowMode = "multi" | "single";
+
+/** Declarative Tile Shell UI slot contribution from `plugin.nom` (`STRAT-PLUGIN 0.4.0`). */
 interface UiSlotSpec {
-    align: string | null;
+    capabilities: string[];
     default: boolean;
     icon: string | null;
     id: string;
+    minHeight: number | null;
+    minWidth: number | null;
     order: number;
-    region: string;
-    tabs: boolean;
+    placement: "bottom" | "none" | "top";
+    region: "ribbon_action" | "settings" | "top_bar" | "window" | string;
     tagName: string | null;
     title: string;
+    windowMode: TileWindowMode;
 }
 
 /** Optional vanilla JS UI entry specification from `plugin.nom`. */
@@ -139,7 +145,7 @@ interface UiSpec {
     tagName: string | null;
 }
 
-/** Declarative `.nom` Top-Level Block Web Component handler from `plugin.nom` (`STRAT-PLUGIN 0.3.0`). */
+/** Declarative `.nom` Top-Level Block Web Component handler from `plugin.nom`. */
 interface BlockHandlerSpec {
     appliesTo: string[];
     directive: string;
@@ -147,41 +153,41 @@ interface BlockHandlerSpec {
     tagName: string;
 }
 
-/** Declarative `.nom` root Entity Web Component handler from `plugin.nom` (`STRAT-PLUGIN 0.3.0`). */
+/** Declarative `.nom` root Entity Web Component handler from `plugin.nom`. */
 interface EntityHandlerSpec {
     directive: string;
     priority: number;
     tagName: string;
 }
 
-/** Core-only starter vault seed declaration from `plugin.nom` (`STRAT-PLUGIN 0.3.0`). */
+/** Core-only starter vault seed declaration from `plugin.nom`. */
 interface VaultSeedSpec {
     source: string;
     target: string;
 }
 
-/** Source code auditability classification separate from technical isolation (`STRAT-PLUGIN 0.4.0-draft`). */
+/** Source code auditability classification separate from technical isolation. */
 type PluginCodeAuditability =
     | "declarative_data"
     | "inspectable_script"
     | "mixed_script_and_opaque_wasm"
     | "opaque_binary";
 
-/** Runtime execution model classification (`STRAT-PLUGIN 0.4.0-draft`). */
+/** Runtime execution model classification. */
 type PluginExecutionModel =
     | "core_integrated"
     | "declarative_only"
     | "isolated_iframe_context"
     | "wasm_sandbox";
 
-/** Technical runtime isolation boundary actually enforced (`STRAT-PLUGIN 0.4.0-draft`). */
+/** Technical runtime isolation boundary actually enforced. */
 type PluginIsolationLevel =
     | "data_model_only"
     | "iframe_sandbox"
     | "none"
     | "wasm_sandbox";
 
-/** Trust and explicit-consent requirement derived from origin and execution model (`STRAT-PLUGIN 0.4.0-draft`). */
+/** Trust and explicit-consent requirement derived from origin and execution model. */
 type PluginTrustRequirement =
     | "built_in_trusted"
     | "explicit_user_trust"
@@ -432,65 +438,333 @@ interface ContextMenuController {
     open: (clientX: number, clientY: number, items: ContextMenuItem[]) => void;
 }
 
-/** Canonical viewport split pane slot identifier. */
-type ViewportPaneId = "left" | "right";
+/* =========================================================================
+   Fractal Tile App Shell Geometry, BSP Tree, Window Shell, & Workspace Store
+   ========================================================================= */
 
-/** Single shell-managed titlebar tab entry. */
-interface ShellTabEntry {
-    closable?: boolean;
-    dirty?: boolean;
+/** Fractal binary space partition split orientation. */
+type BspAxis = "row" | "column";
+
+/** BSP leaf node representing a single tiled plugin window. */
+interface BspLeafNode {
+    id: string;
+    type: "leaf";
+    windowId: string;
+}
+
+/** BSP internal split node subdividing space between two child subtrees. */
+interface BspSplitNode {
+    axis: BspAxis;
+    first: BspNode;
+    id: string;
+    preserveSplit?: boolean;
+    ratio: number;
+    second: BspNode;
+    type: "split";
+}
+
+/** Immutable Binary Space Partitioning tree node. */
+type BspNode = BspLeafNode | BspSplitNode;
+
+/** Rectangle in stage-local CSS pixels. */
+interface TileRect {
+    height: number;
+    width: number;
+    x: number;
+    y: number;
+}
+
+/** Interactive split gutter descriptor emitted by `computeStageLayout`. */
+interface TileGutterDescriptor {
+    axis: BspAxis;
+    bounds: TileRect;
+    height: number;
+    ratio: number;
+    splitId: string;
+    width: number;
+    x: number;
+    y: number;
+}
+
+/** Computed geometry output produced by `computeStageLayout`. */
+interface TileStageLayout {
+    exceedsStageBounds: boolean;
+    gutters: TileGutterDescriptor[];
+    leafRects: Map<string, TileRect>;
+    requiredSize: { height: number; width: number };
+    splitRects: Map<string, TileRect>;
+}
+
+/** Resolved drop target for window drag-and-drop tiling or workspace transfer. */
+type TileDropTarget =
+    | {
+          kind: "workspace";
+          workspaceId: number;
+      }
+    | {
+          kind: "root";
+          placement: "root-bottom" | "root-left" | "root-right" | "root-top";
+          previewRect: TileRect;
+      }
+    | {
+          kind: "leaf";
+          placement: "bottom" | "center" | "left" | "right" | "top";
+          previewRect: TileRect;
+          targetWindowId: string;
+      };
+
+/** Resolved responsive presentation policy for the Fractal Tile App Shell. */
+interface TilePresentationPolicy {
+    autoMaximizeReason: "mobile" | "overflow" | null;
+    breakpoint: "desktop" | "mobile" | "tablet" | "ultrawide";
+    effectiveMode: "maximized-auto" | "maximized-user" | "tiled";
+    gapPx: number;
+    gutterHitPx: number;
+    headerMode: "hover-reveal" | "pinned" | "touch-bar";
+    outerGapPx: number;
+    ribbonPlacement: "bottom" | "left";
+    splitWidthMultiplier: number;
+}
+
+/** Per-window opt-in drawer side identifier. */
+type WindowDrawerSide = "bottom" | "left" | "right";
+
+/** Persisted per-window drawer open/width/active-tab state. */
+interface WindowDrawerState {
+    activeBottomViewId: string | null;
+    activeLeftViewId: string | null;
+    activeRightViewId: string | null;
+    bottomHeightPx: number;
+    bottomOpen: boolean;
+    leftOpen: boolean;
+    leftWidthPx: number;
+    rightOpen: boolean;
+    rightWidthPx: number;
+}
+
+/** Opt-in drawer view descriptor registered via `windowShell.registerDrawerView`. */
+interface WindowDrawerViewSpec {
+    default?: boolean;
     icon?: string;
     id: string;
-    kind?: string;
+    mount: (
+        container: HTMLElement,
+        context?: { signal: AbortSignal }
+    ) => (() => void) | { dispose: () => void } | void;
+    onActivate?: () => void;
+    order?: number;
     title: string;
-    tooltip?: string;
 }
 
-/** Alias for a titlebar tab descriptor used by workspace plugins. */
-type ShellTabDescriptor = ShellTabEntry;
-
-/** Single pane tab list and active tab ID provided inside `ShellTabsState.panes`. */
-interface ShellTabPaneState {
-    activeTabId: string | null;
-    tabs: ShellTabEntry[];
+/** Current live dimensions and responsive size class of a mounted Tile Window. */
+interface WindowMetrics {
+    drawerMode: "docked" | "overlay";
+    height: number;
+    sizeClass: "compact" | "medium" | "wide";
+    width: number;
 }
 
-/** Tab move or reorder request emitted by Shell pointer drag-and-drop. */
-interface ShellTabMoveRequest {
-    sourcePaneId: ViewportPaneId;
-    tabId: string;
-    targetIndex: number;
-    targetPaneId: ViewportPaneId;
+/** Frozen per-window mini-shell API injected as `windowContext.windowShell`. */
+interface WindowShellApi {
+    activateDrawerView: (side: WindowDrawerSide, viewId: string) => void;
+    close: () => void;
+    focus: () => void;
+    getMetrics: () => WindowMetrics;
+    onBeforeClose: (guard: () => Promise<boolean> | boolean) => () => void;
+    onExternalFileDrop: (handler: (event: ExternalFileDropEvent) => void) => () => void;
+    registerDrawerView: (side: WindowDrawerSide, spec: WindowDrawerViewSpec) => () => void;
+    setDirty: (dirty: boolean) => void;
+    setDrawerOpen: (side: WindowDrawerSide, open: boolean) => void;
+    setHeaderActions: (elements: HTMLElement[]) => void;
+    setHeaderBadge: (text: string | null, tone?: "error" | "info" | "success" | "warn") => void;
+    setTitle: (nextTitle: string) => void;
 }
 
-/** Frozen mount context passed into `registerViewport({ mount })` for each mounted pane. */
-interface ShellViewportPaneMountContext {
+/** Frozen mount context passed into `registerWindowType({ mount })` for each window instance. */
+interface WindowMountContext {
     container: HTMLElement;
-    paneId: ViewportPaneId;
+    readonly signal: AbortSignal;
+    windowId: string;
+    windowShell: Readonly<WindowShellApi>;
+    workspaceId: number;
 }
 
-/** Snapshot of the active viewport's split and focus layout returned by `shell.getViewportLayout()`. */
-interface ShellViewportLayout {
-    focusedPaneId: ViewportPaneId;
-    split: boolean;
-    splitRatio: number;
-    viewportId: string | null;
+/** Mounted per-window mini-shell controller owned by `tiling_stage.js`. */
+interface MountedWindowShell {
+    applyGeometry: (
+        rect: TileRect,
+        optionsSnapshot?: { headerMode?: string; isMaximized?: boolean }
+    ) => void;
+    canClose: () => Promise<boolean>;
+    closeOverlayDrawers: () => boolean;
+    deliverExternalFileDrop: (payload: ExternalFileDropEvent) => boolean;
+    dispose: () => void;
+    getDrawerAvailability: () => { bottom: boolean; left: boolean; right: boolean };
+    getDrawerState: () => WindowDrawerState;
+    mountPlugin: (typeSpec: TileWindowTypeRegistration | null, workspaceId: number) => void;
+    root: HTMLElement;
+    setDrawerWidthLive: (side: "left" | "right", nextWidthPx: number) => number;
+    setExternalDrawerMirror: (
+        mirrorConfig: {
+            availability: { bottom: boolean; left: boolean; right: boolean };
+            onCommand: (command: {
+                open?: boolean;
+                side: WindowDrawerSide;
+                type: "activate-view" | "set-open" | "toggle";
+                viewId?: string;
+            }) => void;
+            state: { bottomOpen: boolean; leftOpen: boolean; rightOpen: boolean };
+        } | null
+    ) => void;
+    setFocused: (focused: boolean) => void;
+    setHidden: (hidden: boolean) => void;
+    syncRecord: (nextRecord: TileWindowRecord) => void;
+    toggleDrawer: (side: WindowDrawerSide, explicitOpen?: boolean | null) => boolean;
+    typeId: string;
+    windowId: string;
+    windowShellApi: Readonly<WindowShellApi>;
 }
 
-/** Pane-aware tab bar state provided by an opt-in Viewport plugin. */
-interface ShellTabsState {
-    onActivate?: (paneId: ViewportPaneId, tabId: string) => void;
-    onClose?: (paneId: ViewportPaneId, tabId: string) => void;
-    onContextMenu?: (paneId: ViewportPaneId, tabId: string, event: MouseEvent) => void;
-    onMoveTab?: (moveRequest: ShellTabMoveRequest) => void;
-    onNewTab?: (paneId: ViewportPaneId) => void;
-    panes: {
-        left: ShellTabPaneState;
-        right?: ShellTabPaneState | null;
-    };
+/** Live tiled window instance metadata tracked in `TileWorkspaceStore`. */
+interface TileWindowRecord {
+    badge: { text: string; tone: string } | null;
+    dirty: boolean;
+    drawerState: WindowDrawerState;
+    icon: string;
+    pluginId: string;
+    title: string;
+    typeId: string;
+    windowId: string;
+    workspaceId: number;
 }
 
-/** Mounted `.nom` entity or block handler Web Component contract (`STRAT-PLUGIN 0.3.0`). */
+/** Public descriptor for an open window returned by `shell.getOpenWindows()`. */
+interface ShellOpenWindowInfo {
+    dirty: boolean;
+    icon: string;
+    pluginId: string;
+    title: string;
+    typeId: string;
+    windowId: string;
+    workspaceId: number;
+}
+
+/** Registered plugin window type specification stored in `TileWorkspaceStore`. */
+interface TileWindowTypeRegistration {
+    canRestore: (() => boolean) | null;
+    capabilities: string[];
+    default: boolean;
+    description: string;
+    icon: string;
+    minHeightPx: number;
+    minWidthPx: number;
+    mount: ((context: Readonly<WindowMountContext>) => (() => void) | { dispose: () => void } | void) | null;
+    onOpenEntity:
+        | ((payload: {
+              blockId: string | null;
+              entityId: string;
+              newWindow: boolean;
+              windowId: string;
+          }) => void)
+        | null;
+    order: number;
+    origin: string;
+    placement: "bottom" | "none" | "top";
+    pluginId: string;
+    ribbonVisible: boolean | (() => boolean);
+    singleton: boolean;
+    title: string;
+    typeId: string;
+    windowMode: TileWindowMode;
+}
+
+/** Single numbered workspace record (`1..=9`) stored in `TileWorkspaceStore`. */
+interface TileWorkspaceRecord {
+    focusedWindowId: string | null;
+    id: number;
+    label: string | null;
+    layoutMode: "maximized" | "tiled";
+    mruWindowIds: string[];
+    root: BspNode | null;
+}
+
+/** Pure multi-workspace tiling state store interface returned by `createWorkspaceStore`. */
+interface TileWorkspaceStore {
+    balanceWorkspace: (workspaceId?: number) => boolean;
+    canUndo: () => boolean;
+    closeWindow: (windowId: string, closeOptions?: { recordUndo?: boolean }) => boolean;
+    expandWorkspaces: () => number;
+    findEntityHostWindowType: () => TileWindowTypeRegistration | null;
+    focusSpatialNeighbor: (direction: string, stageRect: TileRect) => string | null;
+    focusWindow: (windowId: string, focusOptions?: { switchWorkspace?: boolean }) => boolean;
+    getActiveWorkspace: () => TileWorkspaceRecord;
+    getActiveWorkspaceId: () => number;
+    getAllWindows: () => TileWindowRecord[];
+    getDefaultWindowType: () => TileWindowTypeRegistration | null;
+    getHeaderVisibility: () => "auto" | "pinned";
+    getMinSizeMap: () => Map<string, { height: number; width: number }>;
+    getVisibleWorkspaceCount: () => number;
+    getWindow: (windowId: string) => TileWindowRecord | null;
+    getWindowCountByType: (typeId: string, workspaceId?: number | null) => number;
+    getWindowType: (typeId: string) => TileWindowTypeRegistration | null;
+    getWindowTypes: () => TileWindowTypeRegistration[];
+    getWorkspace: (workspaceId: number) => TileWorkspaceRecord | null;
+    getWorkspaceWindows: (workspaceId?: number) => TileWindowRecord[];
+    hydrateState: (
+        rawSnapshot: unknown,
+        hydrateOptions?: {
+            isWindowEligible?: (
+                item: Record<string, any>,
+                typeSpec: TileWindowTypeRegistration
+            ) => boolean;
+            preserveHeaderVisibility?: boolean;
+        }
+    ) => boolean;
+    launchFromRibbon: (
+        typeId: string,
+        launchOptions?: Record<string, any>
+    ) => TileWindowRecord | null;
+    moveOrSwapWindow: (
+        sourceWindowId: string,
+        dropTarget: TileDropTarget,
+        moveOptions?: { follow?: boolean; stageRect?: TileRect }
+    ) => boolean;
+    moveWindowToWorkspace: (
+        windowId: string,
+        targetWorkspaceId: number,
+        moveOptions?: { follow?: boolean; splitWidthMultiplier?: number; stageRect?: TileRect }
+    ) => boolean;
+    registerWindowType: (registration: Record<string, any>) => void;
+    renameWorkspace: (workspaceId: number, label: string) => boolean;
+    resetToEmpty: () => void;
+    serializeState: () => Record<string, unknown>;
+    setHeaderVisibility: (mode: "auto" | "pinned") => void;
+    setLayoutMode: (workspaceId: number, mode: "maximized" | "tiled") => boolean;
+    setSplitRatio: (workspaceId: number, splitId: string, nextRatio: number) => boolean;
+    spawnWindow: (
+        typeId: string,
+        spawnOptions?: Record<string, any>
+    ) => TileWindowRecord | null;
+    subscribe: (listener: (change: { reason: string; workspaceId: number }) => void) => () => void;
+    swapSpatialNeighbor: (direction: string, stageRect: TileRect) => boolean;
+    switchWorkspace: (workspaceId: number) => boolean;
+    toggleMaximizeMode: (workspaceId?: number) => boolean;
+    toggleSplitAxis: (windowId: string) => boolean;
+    undoLastLayoutAction: () => boolean;
+    unloadPluginWindows: (pluginId: string) => number;
+    unregisterWindowType: (typeId: string) => boolean;
+    updateWindowDrawerState: (windowId: string, patch: Partial<WindowDrawerState>) => boolean;
+    updateWindowMeta: (
+        windowId: string,
+        patch: { badge?: { text: string; tone: string } | null; dirty?: boolean; icon?: string; title?: string }
+    ) => boolean;
+}
+
+/* =========================================================================
+   .nom Handlers, Sandboxed External Plugins, & Shell Plugin Capability APIs
+   ========================================================================= */
+
+/** Mounted `.nom` entity or block handler Web Component contract. */
 interface NomPluginHostElement extends HTMLElement {
     disconnectedCallback?: () => void;
     pluginContext?: NomPluginContext;
@@ -688,6 +962,7 @@ interface MountSandboxedPluginIframeOptions {
     nomCallbacks?: Record<string, unknown> | null;
     nomContext?: NomHandlerViewContext | null;
     now?: () => number;
+    onFocusFromSandbox?: () => void;
     onIframeMounted?: (info: {
         frameDocument: Readonly<{
             csp: string;
@@ -701,7 +976,6 @@ interface MountSandboxedPluginIframeOptions {
     }) => void;
     onPluginError?: (message: string) => void;
     onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void;
-    paneId?: ViewportPaneId;
     plugin:
         | PluginDescriptor
         | {
@@ -729,8 +1003,20 @@ interface MountSandboxedPluginIframeOptions {
     tagName?: string | null;
     title?: string;
     transport?: StratomiconTransport | Readonly<ScopedPluginTransport> | null;
+    uiKitStylesSource?: string | null;
     unmountTimeoutMs?: number;
     vaultEpoch?: number;
+    windowId?: string | null;
+    windowShellCallbacks?: {
+        close?: () => void;
+        focus?: () => void;
+        getMetrics?: () => WindowMetrics;
+        setDirty?: (dirty: boolean) => void;
+        setHeaderBadge?: (text: string | null, tone?: string) => void;
+        setTitle?: (title: string) => void;
+        syncDrawers?: (payload: Record<string, any>) => void;
+    } | null;
+    workspaceId?: number;
 }
 
 /** Mounted isolated `<iframe>` sandbox handle returned by `mountSandboxedPluginIframe`. */
@@ -955,32 +1241,32 @@ interface PluginLogApi {
     ) => Promise<LogRecordResponse>;
 }
 
-/** Shell surface capability API granted to each loaded UI plugin. */
+/** Uniform Tile Shell capability API granted to every UI plugin via `context.shell`. */
 interface ShellPluginApi {
-    activateDefaultViewport: (excludedViewportId?: string | null) => boolean;
-    activatePanelView: (side: "left" | "right", viewId: string) => boolean;
-    activateViewport: (viewportId: string) => boolean;
     closeSettings: () => void;
-    copyText?: (text: string) => Promise<boolean>;
+    closeWindow: (windowId: string) => Promise<boolean>;
+    copyText: (text: string) => Promise<boolean>;
     createIcon: (iconName: string, extraClass?: string) => SVGElement;
     emit: (eventName: string, payload?: unknown) => void;
     fileViews: Readonly<ShellFileViewsApi>;
-    getActivePanelViewId: (side: "left" | "right") => string | null;
-    getActiveViewportId: () => string | null;
-    getFocusedViewportPane: () => ViewportPaneId;
-    getPlatformCapabilities?: () => PlatformCapabilities | null;
+    focusWindow: (windowId: string) => boolean;
+    getFocusedWindowId: () => string | null;
+    getOpenWindows: () => ReadonlyArray<Readonly<ShellOpenWindowInfo>>;
+    getPlatformCapabilities: () => PlatformCapabilities | null;
     getTheme: () => string;
-    getVaultEpoch?: () => number;
+    getVaultEpoch: () => number;
     getVaultSnapshot: () => VaultSnapshot | null;
-    getViewportLayout: () => ShellViewportLayout;
     isContextMenuOpen: () => boolean;
-    isModalOpen?: () => boolean;
+    isModalOpen: () => boolean;
     isNodeInContextMenu: (node: Node | null | undefined) => boolean;
-    isPanelAvailable: (side: "left" | "right") => boolean;
-    isPanelOpen: (side: "left" | "right") => boolean;
-    isViewportSplit: () => boolean;
-    nomViews?: Readonly<ShellNomViewsApi>;
+    nomViews: Readonly<ShellNomViewsApi>;
+    notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void;
     on: (eventName: string, handler: (payload?: any) => void) => () => void;
+    openEntity: (
+        entityId: string,
+        blockId?: string | null,
+        openOptions?: { newWindow?: boolean; placement?: string }
+    ) => boolean;
     openSettings: (tabId?: string) => void;
     openVault: (
         rawPath: string | null,
@@ -988,38 +1274,14 @@ interface ShellPluginApi {
     ) => Promise<VaultSnapshot | null>;
     openVaultSwitcher: () => void;
     rebuildIndex: () => Promise<IndexStats | null>;
-    registerPanelFooter: (
-        side: "left" | "right",
-        spec: {
-            id: string;
-            mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
-            order?: number;
-            pane?: ViewportPaneId;
-        }
-    ) => () => void;
-    registerPanelView: (
-        side: "left" | "right",
-        spec: {
-            default?: boolean;
-            icon?: string;
-            id: string;
-            mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
-            onActivate?: () => void;
-            order?: number;
-            paneClassName?: string;
-            paneElementId?: string;
-            tabElementId?: string;
-            title?: string;
-        }
-    ) => () => void;
+    refreshRibbon: () => void;
     registerRibbonAction: (spec: {
-        elementId?: string;
         icon?: string;
         id: string;
         isActive?: () => boolean;
         onClick: () => void;
         order?: number;
-        placement?: "top" | "bottom";
+        placement?: "bottom" | "top";
         title?: string;
         tooltip?: string;
     }) => () => void;
@@ -1030,51 +1292,52 @@ interface ShellPluginApi {
         mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
         onActivate?: () => void;
         order?: number;
-        paneElementId?: string;
-        tabElementId?: string;
         title?: string;
     }) => () => void;
-    registerStatusItem: (spec: {
-        align?: "left" | "right";
+    registerTopBarStatusItem: (spec: {
         id: string;
         mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
         order?: number;
     }) => () => void;
-    registerTitlebarItem: (spec: {
-        id: string;
-        mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
-        order?: number;
-        pane?: ViewportPaneId;
-    }) => () => void;
-    registerViewport: (spec: {
+    registerWindowType: (spec: {
         canRestore?: () => boolean;
+        capabilities?: string[];
         default?: boolean;
+        description?: string;
+        icon?: string;
         id: string;
+        minHeight?: number;
+        minWidth?: number;
         mount: (
-            context: Readonly<ShellViewportPaneMountContext>
+            context: Readonly<WindowMountContext>
         ) => (() => void) | { dispose: () => void } | void;
-        onExternalFileDrop?: (event: ExternalFileDropEvent) => void;
-        onFocusPane?: (paneId: ViewportPaneId) => void;
+        onOpenEntity?: (payload: {
+            blockId: string | null;
+            entityId: string;
+            newWindow: boolean;
+            windowId: string;
+        }) => void;
         order?: number;
-        splittable?: boolean;
-        tabs?: boolean;
+        placement?: "bottom" | "none" | "top";
+        ribbonVisible?: boolean | (() => boolean);
         title?: string;
+        windowMode?: TileWindowMode;
     }) => () => void;
-    setFocusedViewportPane: (paneId: ViewportPaneId) => boolean;
-    setPanelOpen: (side: "left" | "right", isOpen: boolean) => void;
-    setStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void;
-    setTabsState: (nextTabsState: ShellTabsState | null) => void;
     setTheme: (nextTheme: string) => void;
-    setTitlebarTitle: (title: string, paneId?: ViewportPaneId) => void;
-    setViewportSplit: (
-        split: boolean,
-        splitOptions?: { focusPane?: ViewportPaneId; ratio?: number }
-    ) => boolean;
-    showConfirm?: (spec: ShellDialogSpec) => Promise<boolean>;
+    showConfirm: (spec: ShellDialogSpec) => Promise<boolean>;
     showContextMenu: (clientX: number, clientY: number, items: ContextMenuItem[]) => void;
-    showDialog?: (spec: ShellDialogSpec) => { close: () => void };
-    showPopover?: (spec: ShellPopoverSpec) => { close: () => void };
-    showPrompt?: (spec: ShellPromptSpec) => Promise<string | null>;
+    showDialog: (spec: ShellDialogSpec) => { close: () => void };
+    showPopover: (spec: ShellPopoverSpec) => { close: () => void };
+    showPrompt: (spec: ShellPromptSpec) => Promise<string | null>;
+    spawnWindow: (
+        typeId: string,
+        spawnOptions?: {
+            placement?: "auto" | "bottom" | "left" | "right" | "top";
+            targetWindowId?: string;
+            title?: string;
+            workspaceId?: number;
+        }
+    ) => string | null;
     toggleTheme: () => void;
 }
 
@@ -1088,7 +1351,7 @@ interface ShellPluginContext {
     importPluginModule: (url: string) => Promise<unknown>;
     log: Readonly<PluginLogApi>;
     plugin: PluginDescriptor;
-    shell: ShellPluginApi;
+    shell: Readonly<ShellPluginApi>;
     readonly signal: AbortSignal;
     state?: Readonly<PluginStateApi>;
     systemFs?: Readonly<SystemFsHostApi>;
@@ -1096,63 +1359,25 @@ interface ShellPluginContext {
     ui: Readonly<StratomiconUiApi>;
 }
 
-/** Registered side-panel view descriptor tracked by the App Shell host. */
-interface ShellPanelViewEntry {
-    container: HTMLElement;
-    default: boolean;
-    icon: string;
-    id: string;
-    onActivate: (() => void) | null;
-    order: number;
-    pluginId: string;
-    tabElementId: string | null;
-    title: string;
-}
-
 /** Registered ribbon action descriptor tracked by the App Shell host. */
 interface ShellRibbonActionEntry {
-    elementId: string | null;
     icon: string;
     id: string;
     isActive: (() => boolean) | null;
     onClick: () => void;
     order: number;
-    placement: "top" | "bottom";
+    placement: "bottom" | "top";
     pluginId: string;
     title: string;
     tooltip: string;
 }
 
-/** Registered DOM slot item tracked by the App Shell host (panel footer or titlebar). */
-interface ShellSlotItemEntry {
+/** Registered Top Bar plugin status item tracked by the App Shell host. */
+interface ShellTopBarItemEntry {
     container: HTMLElement;
     id: string;
     order: number;
-    pane?: ViewportPaneId;
     pluginId: string;
-}
-
-/** Registered status bar item tracked by the App Shell host. */
-interface ShellStatusItemEntry extends ShellSlotItemEntry {
-    align: "left" | "right";
-}
-
-/** Registered viewport contribution tracked by the App Shell host. */
-interface ShellViewportEntry {
-    canRestore?: (() => boolean) | null;
-    default: boolean;
-    id: string;
-    mount: (
-        context: Readonly<ShellViewportPaneMountContext>
-    ) => (() => void) | { dispose: () => void } | void;
-    onExternalFileDrop?: ((event: ExternalFileDropEvent) => void) | null;
-    onFocusPane?: ((paneId: ViewportPaneId) => void) | null;
-    order: number;
-    origin?: string;
-    pluginId: string;
-    splittable: boolean;
-    tabs: boolean;
-    title: string;
 }
 
 /** Loaded UI plugin runtime handle stored in `ShellHostState.loadedPlugins`. */
@@ -1168,44 +1393,30 @@ interface ShellLoadedPluginHandle {
 
 /** Monomorphic mutable state object owned by `createShellHost`. */
 interface ShellHostState {
-    activeLeftViewsByPlugin: Map<string, string>;
-    activeRightViewsByPlugin: Map<string, string>;
     activeVaultEpoch: number;
-    activeViewportId: string | null;
     coreEventUnsubscribe: (() => void) | null;
+    disposed: boolean;
     eventListeners: Map<string, Set<(payload?: unknown) => void>>;
     externalFileDropUnsubscribe: (() => void) | null;
-    focusedViewportPane: ViewportPaneId;
+    externalPluginSessionGeneration: number;
     lastCoreEventSeq: number;
-    leftFooterItems: ShellSlotItemEntry[];
-    leftPanelOpen: boolean;
-    leftViews: ShellPanelViewEntry[];
     loadedPlugins: Map<string, ShellLoadedPluginHandle>;
     loadingPlugins: Set<string>;
     openingVaultPath: string | null;
+    openingVaultToken: symbol | null;
     platformCapabilities: PlatformCapabilities | null;
     pluginDescriptors: Map<string, PluginDescriptor>;
+    pluginSessionGeneration: number;
     restoreWorkspaceState: boolean;
     ribbonActions: ShellRibbonActionEntry[];
     ribbonBottomActions: ShellRibbonActionEntry[];
-    rightFooterItems: ShellSlotItemEntry[];
-    rightPanelOpen: boolean;
-    rightViews: ShellPanelViewEntry[];
-    statusItems: ShellStatusItemEntry[];
-    tabListPane: ViewportPaneId | null;
-    tabsState: ShellTabsState | null;
     theme: string;
-    titlebarItems: ShellSlotItemEntry[];
+    topBarItems: ShellTopBarItemEntry[];
     transport: StratomiconTransport | null;
-    undoHandler: (() => void) | null;
     vaultSnapshot: VaultSnapshot | null;
-    viewportPaneCleanups: {
-        left: (() => void) | null;
-        right: (() => void) | null;
-    };
-    viewportSplit: boolean;
-    viewports: ShellViewportEntry[];
+    vaultTransitionGeneration: number;
     windowCloseRequestedUnsubscribe: (() => void) | null;
+    windowHeaderMode: "auto" | "pinned";
     windowState: WindowState;
     windowStateChangedUnsubscribe: (() => void) | null;
 }
@@ -1214,6 +1425,7 @@ interface ShellHostState {
 interface ShellSettingsController {
     closeSettings: () => void;
     dispose: () => void;
+    getActiveSectionPluginId: () => string | null;
     openSettings: (tabId?: string) => void;
     refreshFileHandlers: () => Promise<FileHandlerPreference[]>;
     refreshPluginsList: () => Promise<PluginDescriptor[]>;
@@ -1227,8 +1439,6 @@ interface ShellSettingsController {
             mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
             onActivate?: () => void;
             order?: number;
-            paneElementId?: string;
-            tabElementId?: string;
             title?: string;
         },
         sectionOptions?: { isCore?: boolean }
@@ -1243,6 +1453,7 @@ interface ShellSettingsController {
     setRestoreWorkspaceState?: (enabled: boolean, hasActiveVault?: boolean) => void;
     setTheme: (theme: string) => void;
     setTransport: (transport: StratomiconTransport | null) => void;
+    setWindowHeaderMode?: (mode: "auto" | "pinned") => void;
     setWindowState: (windowState: WindowState) => void;
 }
 
@@ -1268,9 +1479,15 @@ interface ShellPluginManager {
         plugin: PluginDescriptor,
         registrationDisposers?: Set<() => void>,
         signal?: AbortSignal | null
-    ) => ShellPluginApi;
-    loadUiPlugins: (plugins: PluginDescriptor[]) => Promise<void>;
-    reconcileUiPlugins: (plugins: PluginDescriptor[]) => Promise<void>;
+    ) => Readonly<ShellPluginApi>;
+    loadUiPlugins: (
+        plugins: PluginDescriptor[],
+        loadOptions?: { skipDefaultWindow?: boolean }
+    ) => Promise<void>;
+    reconcileUiPlugins: (
+        plugins: PluginDescriptor[],
+        reconcileOptions?: { skipDefaultWindow?: boolean }
+    ) => Promise<void>;
     trimLazyPluginRuntimes: () => void;
     unloadAllPlugins: () => void;
     unloadExternalUiPlugins: () => void;
@@ -1279,49 +1496,40 @@ interface ShellPluginManager {
 
 /** Internal context passed from `createShellHost` to `createShellPluginManager`. */
 interface ShellPluginManagerContext {
-    activateDefaultViewport: (excludedViewportId?: string | null) => boolean;
-    activatePanelView: (side: "left" | "right", viewId: string) => boolean;
-    activateViewport: (viewportId: string) => boolean;
     autoSaveDebounceMs?: number;
+    closeWindowById: (windowId: string) => Promise<boolean>;
     contextMenu: ContextMenuController;
     copyText?: (text: string) => Promise<boolean>;
-    disposeViewportPanes?: () => void;
     documentObject: Document;
     elements: Record<string, any>;
     emit: (eventName: string, payload?: unknown) => void;
-    ensureActiveViewport: () => void;
+    ensureDefaultWindowOpen: () => void;
     fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"];
-    getActivePluginId: () => string | null;
-    getViewportSplitRatio?: () => number;
+    focusWindowById: (windowId: string) => boolean;
+    focusWindowFromSandbox?: (windowId: string) => void;
+    getFocusedPluginId: () => string | null;
+    getWindowShell?: (windowId: string) => MountedWindowShell | null;
     globalObject: StratomiconGlobalObject;
     importPluginModule: (url: string) => Promise<unknown>;
     isModalOpen?: () => boolean;
-    isPanelAvailable: (side: "left" | "right") => boolean;
+    isPluginSettingsTabActive?: (pluginId: string) => boolean;
+    notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void;
     on: (eventName: string, handler: (payload?: any) => void) => () => void;
     onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"];
+    openEntity: (
+        entityId: string,
+        blockId?: string | null,
+        openOptions?: { newWindow?: boolean; placement?: string }
+    ) => boolean;
     openVaultPath: (
         rawPath: string | null,
         openOptions?: { mustExist?: boolean; seedIfEmpty?: boolean; throwOnError?: boolean }
     ) => Promise<VaultSnapshot | null>;
     overlayController?: ShellOverlayController;
-    renderRibbonActions: () => void;
-    renderSidePanel: (side: "left" | "right") => void;
-    renderSidePanelFooter: (side: "left" | "right") => void;
-    renderStatusItems: () => void;
-    renderTabsBar: () => void;
-    renderTitlebarSlot: () => void;
-    setFocusedViewportPane: (paneId: ViewportPaneId) => boolean;
-    setPanelOpen: (
-        side: "left" | "right",
-        isOpen: boolean,
-        panelOptions?: { persist?: boolean }
-    ) => void;
-    setStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void;
-    setTheme: (nextTheme: string) => void;
-    setViewportSplit: (
-        split: boolean,
-        splitOptions?: { focusPane?: ViewportPaneId; ratio?: number }
-    ) => boolean;
+    reconcileShellView: () => void;
+    registerWindowIframe?: (windowId: string, iframeElement: HTMLIFrameElement) => void;
+    renderRibbon: () => void;
+    renderTopBar: () => void;
     sessionStateController?: {
         createPluginStateApi: (
             plugin: PluginDescriptor,
@@ -1329,19 +1537,24 @@ interface ShellPluginManagerContext {
             isAlive: () => boolean
         ) => Readonly<PluginStateApi>;
     };
+    setTheme: (nextTheme: string) => void;
     settingsController: ShellSettingsController;
+    spawnWindowByType: (
+        typeId: string,
+        spawnOptions?: Record<string, any>
+    ) => TileWindowRecord | null;
     state: ShellHostState;
-    syncActivePluginSurfaces: () => void;
-    syncPanelLayout: () => void;
     toggleTheme: () => void;
     triggerRebuildIndex: () => Promise<IndexStats | null>;
     vaultController: ShellVaultController;
+    workspaceStore: TileWorkspaceStore;
 }
 
-/** Root 6-region App Shell host instance returned by `createShellHost`. */
+/** Root 3-Region Fractal Tile App Shell host instance returned by `createShellHost`. */
 interface ShellHost {
     bootstrap: (transport: StratomiconTransport) => Promise<void>;
     dispose: () => void;
     elements: Record<string, HTMLElement | null>;
     setBackendUnavailable: (error: unknown) => void;
+    workspaceStore: TileWorkspaceStore;
 }

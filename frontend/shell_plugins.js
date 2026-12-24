@@ -52,12 +52,13 @@ const MAX_MID_LOAD_RECONCILE_RETRIES = 4;
 export function createShellPluginManager(context) {
     const {
         documentObject,
-        ensureActiveViewport,
+        ensureDefaultWindowOpen,
         overlayController,
-        renderRibbonActions,
-        renderStatusItems,
+        reconcileShellView,
+        renderRibbon,
+        renderTopBar,
         state,
-        syncActivePluginSurfaces,
+        workspaceStore,
     } = context;
     const runtimeState = /** @type {PluginSessionHostState} */ (state);
     const declarativeViews = createShellDeclarativeViewsManager(context);
@@ -66,10 +67,12 @@ export function createShellPluginManager(context) {
         buildShellApiForPlugin(context, plugin, registrationDisposers, signal);
 
     const refreshSurfacesAfterUnload = () => {
-        ensureActiveViewport();
-        syncActivePluginSurfaces();
-        renderRibbonActions();
-        renderStatusItems();
+        if (state.vaultSnapshot !== null && workspaceStore.getAllWindows().length === 0) {
+            ensureDefaultWindowOpen();
+        }
+        reconcileShellView();
+        renderRibbon();
+        renderTopBar();
     };
 
     const unloadPluginById = (pluginId) => {
@@ -78,11 +81,10 @@ export function createShellPluginManager(context) {
         const disposedDeclarative = declarativeViews.unloadPluginById(pluginId);
         purgePluginStylesheets(documentObject, pluginId);
         if (!handle) {
-            return disposedLazy || disposedDeclarative;
+            const removedWindows = workspaceStore.unloadPluginWindows(pluginId) > 0;
+            return disposedLazy || disposedDeclarative || removedWindows;
         }
         state.loadedPlugins.delete(pluginId);
-        state.activeLeftViewsByPlugin.delete(pluginId);
-        state.activeRightViewsByPlugin.delete(pluginId);
         overlayController?.closeForOwner(pluginId);
         try {
             handle.abortController?.abort();
@@ -95,6 +97,7 @@ export function createShellPluginManager(context) {
             // Always run host-tracked teardown even when plugin dispose() throws.
         } finally {
             runAllTrackedDisposers(handle.registrationDisposers);
+            workspaceStore.unloadPluginWindows(pluginId);
             removeStylesheetLink(handle.styleLink);
         }
         return true;
@@ -139,12 +142,10 @@ export function createShellPluginManager(context) {
         state.loadedPlugins.clear();
         state.loadingPlugins.clear();
         state.pluginDescriptors.clear();
-        state.activeLeftViewsByPlugin.clear();
-        state.activeRightViewsByPlugin.clear();
         refreshSurfacesAfterUnload();
     };
 
-    const loadUiPlugins = async (plugins) => {
+    const loadUiPlugins = async (plugins, loadOptions = {}) => {
         if (runtimeState.disposed) {
             return;
         }
@@ -158,11 +159,18 @@ export function createShellPluginManager(context) {
             await loadSingleUiPlugin(context, plugin, createShellApiForPlugin, 0);
         }
         if (!runtimeState.disposed) {
-            ensureActiveViewport();
+            if (
+                !loadOptions.skipDefaultWindow &&
+                state.vaultSnapshot !== null &&
+                workspaceStore.getAllWindows().length === 0
+            ) {
+                ensureDefaultWindowOpen();
+            }
+            reconcileShellView();
         }
     };
 
-    const reconcileUiPlugins = async (plugins) => {
+    const reconcileUiPlugins = async (plugins, reconcileOptions = {}) => {
         if (runtimeState.disposed) {
             return;
         }
@@ -195,9 +203,15 @@ export function createShellPluginManager(context) {
             purgePluginStylesheets(documentObject, pluginId);
         }
         removeOrphanPluginStylesheets(documentObject, activeAnyIds);
-        await loadUiPlugins(pluginList);
+        await loadUiPlugins(pluginList, reconcileOptions);
         if (removedAny && !runtimeState.disposed) {
-            refreshSurfacesAfterUnload();
+            if (!reconcileOptions.skipDefaultWindow) {
+                refreshSurfacesAfterUnload();
+            } else {
+                reconcileShellView();
+                renderRibbon();
+                renderTopBar();
+            }
         }
     };
 
@@ -315,13 +329,15 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin, retr
     const {
         autoSaveDebounceMs,
         documentObject,
-        ensureActiveViewport,
+        ensureDefaultWindowOpen,
         globalObject,
         importPluginModule,
+        notify,
         overlayController,
+        reconcileShellView,
         sessionStateController,
-        setStatus,
         state,
+        workspaceStore,
     } = context;
     const runtimeState = /** @type {PluginSessionHostState} */ (state);
 
@@ -479,7 +495,7 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin, retr
             styleLink
         );
         if (!runtimeState.disposed) {
-            setStatus(`Failed to load UI plugin ${plugin.id}: ${formatShellError(error)}`, "error");
+            notify(`Failed to load UI plugin ${plugin.id}: ${formatShellError(error)}`, "error");
         }
     } finally {
         state.loadingPlugins.delete(plugin.id);
@@ -499,7 +515,10 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin, retr
         await loadSingleUiPlugin(context, latest, createShellApiForPlugin, retryDepth + 1);
     }
     if (!runtimeState.disposed) {
-        ensureActiveViewport();
+        if (state.vaultSnapshot !== null && workspaceStore.getAllWindows().length === 0) {
+            ensureDefaultWindowOpen();
+        }
+        reconcileShellView();
     }
 }
 

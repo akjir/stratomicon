@@ -8,8 +8,8 @@
  * `allow-same-origin`, `allow-top-navigation`, or `allow-popups`), a restrictive per-frame
  * Content-Security-Policy (`default-src 'none'`, `connect-src 'none'`, hash-pinned bootstrap +
  * local `blob:` module imports), authenticated `MessageChannel` handshakes, typed `plugin-bridge/1`
- * RPC routed strictly through `ScopedPluginTransport`, theme/resize/CoreEvent synchronization,
- * crash isolation, and leak-free teardown.
+ * RPC routed strictly through `ScopedPluginTransport`, Tile Window drawer coordination, focus
+ * propagation (`sandbox:focus`), `stratomicon-ui.css` injection, crash isolation, and clean teardown.
  */
 
 import {
@@ -30,10 +30,9 @@ import {
     appendPackageVersionQuery,
     createPluginLogApi,
     isPluginActive,
-    isValidSidePanel,
 } from "./shell_dom.js";
 import { UI_TOKENS, readThemeSnapshot } from "./stratomicon-ui/theme_helpers.js";
-import { fetchPluginAssetText } from "./transport_plugin_assets.js";
+import { fetchPluginAssetText, fetchUiKitStylesText } from "./transport_plugin_assets.js";
 
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 export const DEFAULT_UNMOUNT_TIMEOUT_MS = 120;
@@ -44,8 +43,8 @@ const SANDBOX_IFRAME_DATA_ATTR = "data-stratomicon-plugin-sandbox";
 
 /**
  * Activates an external UI plugin strictly inside sandboxed `<iframe>` instances mapped from its
- * manifest `uiSlots` (or a hidden background sandbox frame when declaring zero `uiSlots`), never
- * executing external plugin JS via main-realm `import()`.
+ * manifest `uiSlots` (`window`, `top_bar`, `ribbon_action`, `settings`) or a hidden background
+ * sandbox frame when declaring zero `uiSlots`.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {PluginDescriptor} plugin Verified external plugin descriptor.
  * @param {(pluginDescriptor: PluginDescriptor, disposers: Set<(() => void) & { isRevocation?: boolean }>, signal?: AbortSignal | null) => Readonly<ShellPluginApi>} createShellApiForPlugin Guarded shell API factory.
@@ -73,25 +72,17 @@ export function activateSandboxedExternalPlugin(
     /** @type {Set<SandboxedIframeMountHandle>} */
     const activeHandles = new Set();
     const uiSlots = Array.isArray(plugin.uiSlots) ? plugin.uiSlots : [];
-    const viewportSlots = uiSlots.filter((slot) => slot?.region === "viewport");
 
-    /**
-     * @param {HTMLElement} container
-     * @param {string} surface
-     * @param {string | null} slotId
-     * @param {ViewportPaneId} [paneId]
-     */
-    const mountSlotFrame = (container, surface, slotId, paneId = "left") => {
-        const runtimeState = /** @type {ShellHostState & { disposed?: boolean }} */ (state);
+    const mountSlotFrame = (container, surface, slotId, extraOptions = {}) => {
         const handle = mountSandboxedPluginIframe(container, {
             documentObject,
             fetchAssetText: context.fetchPluginAssetText,
             globalObject,
-            isAlive: () => isContextAlive() && !runtimeState.disposed,
+            isAlive: () => isContextAlive() && !state.disposed,
             isPluginActive: () => isPluginActive(state.pluginDescriptors.get(plugin.id)),
+            onFocusFromSandbox: extraOptions.onFocusFromSandbox,
             onIframeMounted: context.onSandboxIframeMounted,
             onShellEvent: on,
-            paneId,
             plugin,
             scopedConfig,
             scopedFiles,
@@ -101,9 +92,12 @@ export function activateSandboxedExternalPlugin(
             shellApi,
             slotId,
             surface,
-            title: plugin.name || plugin.id,
+            title: extraOptions.title ?? plugin.name ?? plugin.id,
             transport: state.transport,
             vaultEpoch: state.activeVaultEpoch,
+            windowId: extraOptions.windowId ?? null,
+            windowShellCallbacks: extraOptions.windowShellCallbacks ?? null,
+            workspaceId: extraOptions.workspaceId ?? 1,
         });
         activeHandles.add(handle);
         return {
@@ -117,13 +111,13 @@ export function activateSandboxedExternalPlugin(
 
     registerManifestSlotsInSandbox({
         activeHandles,
+        context,
         documentObject,
         mountSlotFrame,
         plugin,
         registrationDisposers,
         shellApi,
         uiSlots,
-        viewportSlots,
     });
 
     const disposeAll = () => {
@@ -138,8 +132,7 @@ export function activateSandboxedExternalPlugin(
 
 /**
  * Creates, mounts, and wires one isolated `<iframe sandbox="allow-scripts">` hosting an external
- * plugin UI surface, enforcing strict CSP, authenticated `MessageChannel` handshake, typed
- * `plugin-bridge/1` RPC dispatch, theme/resize/CoreEvent syncing, error cards, and clean teardown.
+ * plugin UI surface.
  * @param {HTMLElement} container Host DOM mount container.
  * @param {MountSandboxedPluginIframeOptions} options Mount configuration and host capabilities.
  * @returns {SandboxedIframeMountHandle}
@@ -149,9 +142,10 @@ export function mountSandboxedPluginIframe(container, options) {
     const globalObject = options.globalObject ?? globalThis;
     const plugin = options.plugin;
     const pluginId = String(plugin?.id ?? "");
-    const surface = options.surface ?? "viewport";
+    const surface = options.surface ?? "window";
     const slotId = options.slotId ?? null;
-    const paneId = options.paneId === "right" ? "right" : "left";
+    const windowId = options.windowId ?? null;
+    const workspaceId = Number.isSafeInteger(options.workspaceId) ? options.workspaceId : 1;
     const handshakeTimeoutMs = resolvePositiveMs(
         options.handshakeTimeoutMs,
         DEFAULT_HANDSHAKE_TIMEOUT_MS
@@ -193,6 +187,9 @@ export function mountSandboxedPluginIframe(container, options) {
     iframe.setAttribute("data-sandbox-csp", frameDocument.csp);
     if (slotId !== null) {
         iframe.setAttribute("data-plugin-slot-id", slotId);
+    }
+    if (windowId !== null) {
+        iframe.setAttribute("data-window-id", windowId);
     }
     iframe.setAttribute("title", options.title ?? plugin?.name ?? pluginId);
     if (surface === "background") {
@@ -261,6 +258,7 @@ export function mountSandboxedPluginIframe(container, options) {
         scopedSystemFs,
         scopedTransport,
         shellApi: options.shellApi ?? null,
+        windowShellCallbacks: options.windowShellCallbacks ?? null,
     });
 
     const revokeFrameBlob = () => {
@@ -501,6 +499,10 @@ export function mountSandboxedPluginIframe(container, options) {
                 }
                 return;
             }
+            if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "sandbox:focus") {
+                options.onFocusFromSandbox?.();
+                return;
+            }
             if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "plugin:error") {
                 const message =
                     typeof payload.message === "string" && payload.message.length > 0
@@ -509,7 +511,9 @@ export function mountSandboxedPluginIframe(container, options) {
                 if (payload.fatal) {
                     renderLocalPluginError(message);
                 } else {
-                    void scopedLog.warn("plugin_sandbox.runtime_error", { surface }, message).catch(() => {});
+                    void scopedLog
+                        .warn("plugin_sandbox.runtime_error", { surface }, message)
+                        .catch(() => {});
                     if (typeof options.onPluginError === "function") {
                         options.onPluginError(message);
                     }
@@ -561,7 +565,6 @@ export function mountSandboxedPluginIframe(container, options) {
         iframe,
         isDisposedOrUnmounting: () => disposed || unmounting,
         options,
-        paneId,
         plugin,
         renderLocalPluginError,
         revokeFrameBlob,
@@ -573,6 +576,8 @@ export function mountSandboxedPluginIframe(container, options) {
         },
         slotId,
         surface,
+        windowId,
+        workspaceId,
     });
 
     return {
@@ -598,7 +603,10 @@ export function mountSandboxedPluginIframe(container, options) {
             }
             sendEvent("nom:update", latestNomContext);
             if (latestNomTheme !== null) {
-                sendEvent("theme:changed", buildThemePayload(documentObject, globalObject, latestNomTheme));
+                sendEvent(
+                    "theme:changed",
+                    buildThemePayload(documentObject, globalObject, latestNomTheme)
+                );
             }
         },
     };
@@ -606,7 +614,7 @@ export function mountSandboxedPluginIframe(container, options) {
 
 /**
  * Serializes the safe data-only subset of a `.nom` entity/block view context for cross-realm
- * delivery over `MessageChannel` (stripping functions, DOM elements, and Core callbacks).
+ * delivery over `MessageChannel`.
  * @param {NomHandlerViewContext | null | undefined} nomContext Live `.nom` handler context.
  * @returns {Record<string, unknown>}
  */
@@ -634,13 +642,6 @@ export function serializeNomContextSnapshot(nomContext) {
     };
 }
 
-/**
- * Renders a safe-DOM error notice inside a plugin's own container when the sandbox fails or crashes.
- * @param {Document} documentObject Host DOM document.
- * @param {string} pluginLabel Plugin display name or ID.
- * @param {string} reasonMessage Sanitized error message.
- * @returns {HTMLElement}
- */
 function buildSandboxErrorCard(documentObject, pluginLabel, reasonMessage) {
     const card = documentObject.createElement("section");
     card.className = "plugin-sandbox-error-card";
@@ -659,13 +660,6 @@ function buildSandboxErrorCard(documentObject, pluginLabel, reasonMessage) {
     return card;
 }
 
-/**
- * Captures the host document's current theme polarity and Tier 2 CSS custom-property map.
- * @param {Document} documentObject Host DOM document.
- * @param {Record<string, any>} globalObject Host window/global object.
- * @param {string | null} [explicitTheme] Optional explicit theme polarity override.
- * @returns {{ theme: "dark" | "light", tokens: Record<string, string> }}
- */
 function buildThemePayload(documentObject, globalObject, explicitTheme = null) {
     const snapshot = readThemeSnapshot(documentObject, globalObject);
     const theme =
@@ -681,11 +675,6 @@ function buildThemePayload(documentObject, globalObject, explicitTheme = null) {
     return { theme, tokens: cssVarMap };
 }
 
-/**
- * Generates a 128-bit lowercase hexadecimal nonce for authenticating the iframe `MessageChannel` handshake.
- * @param {Record<string, any>} globalObject Host window or test global scope.
- * @returns {string}
- */
 function createHandshakeNonce(globalObject) {
     const bytes = new Uint8Array(16);
     const cryptoApi = globalObject?.crypto ?? globalThis?.crypto ?? null;
@@ -699,12 +688,6 @@ function createHandshakeNonce(globalObject) {
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-/**
- * Fetches verified entry JS and optional stylesheet CSS on the host and completes the authenticated
- * `MessageChannel` handshake with the newly mounted sandbox `<iframe>`.
- * @param {Record<string, any>} context Internal initialization context.
- * @returns {Promise<boolean>}
- */
 async function initializeSandboxSession(context) {
     const {
         attachHostObservers,
@@ -721,7 +704,6 @@ async function initializeSandboxSession(context) {
         iframe,
         isDisposedOrUnmounting,
         options,
-        paneId,
         plugin,
         renderLocalPluginError,
         revokeFrameBlob,
@@ -729,6 +711,8 @@ async function initializeSandboxSession(context) {
         setHandshakeTimer,
         slotId,
         surface,
+        windowId,
+        workspaceId,
     } = context;
 
     const ChannelCtor = globalObject?.MessageChannel ?? globalThis?.MessageChannel ?? null;
@@ -741,10 +725,13 @@ async function initializeSandboxSession(context) {
         typeof globalObject?.location?.href === "string" ? globalObject.location.href : null;
     const fetchAsset = options.fetchAssetText ?? fetchPluginAssetText;
     const entryPath = options.entryPath ?? plugin?.ui?.entry ?? null;
-    const stylesPath = options.stylesPath !== undefined ? options.stylesPath : (plugin?.ui?.styles ?? null);
+    const stylesPath =
+        options.stylesPath !== undefined ? options.stylesPath : (plugin?.ui?.styles ?? null);
 
     let entrySource = typeof options.entrySource === "string" ? options.entrySource : null;
     let stylesSource = typeof options.stylesSource === "string" ? options.stylesSource : null;
+    let uiKitStylesSource =
+        typeof options.uiKitStylesSource === "string" ? options.uiKitStylesSource : null;
 
     if (entrySource === null) {
         const rawEntryUrl =
@@ -792,6 +779,13 @@ async function initializeSandboxSession(context) {
         }
     }
 
+    if (uiKitStylesSource === null && baseHref) {
+        uiKitStylesSource = await fetchUiKitStylesText({
+            baseHref,
+            signal: fetchAbortController.signal,
+        });
+    }
+
     if (isDisposedOrUnmounting()) {
         return false;
     }
@@ -803,7 +797,6 @@ async function initializeSandboxSession(context) {
         handler: options.handler ?? null,
         nomContext: getLatestNomContext(),
         nonce,
-        paneId,
         plugin: serializePluginDescriptorSnapshot(plugin),
         protocol: PLUGIN_BRIDGE_PROTOCOL,
         size: {
@@ -816,7 +809,10 @@ async function initializeSandboxSession(context) {
         tagName: options.tagName ?? null,
         themeSnapshot: buildThemePayload(documentObject, globalObject),
         type: "host:init",
+        uiKitStylesSource,
         vaultEpoch: Number.isFinite(options.vaultEpoch) ? options.vaultEpoch : 0,
+        windowId,
+        workspaceId,
     });
     const initPayload = buildInitPayload();
 
@@ -903,30 +899,82 @@ async function initializeSandboxSession(context) {
     return ok;
 }
 
-/**
- * Registers manifest-declared external plugin UI slots onto the App Shell, mounting an isolated
- * sandboxed `<iframe>` inside every slot container.
- * @param {{ activeHandles: Set<SandboxedIframeMountHandle>, documentObject: Document, mountSlotFrame: (container: HTMLElement, surface: string, slotId: string | null, paneId?: ViewportPaneId) => { dispose: () => void, handle: SandboxedIframeMountHandle }, plugin: PluginDescriptor, registrationDisposers: Set<(() => void) & { isRevocation?: boolean }>, shellApi: Readonly<ShellPluginApi>, uiSlots: Array<UiSlotSpec>, viewportSlots: Array<UiSlotSpec> }} args Slot registration dependencies.
- */
 function registerManifestSlotsInSandbox(args) {
     const {
         activeHandles,
+        context,
         documentObject,
         mountSlotFrame,
         plugin,
         registrationDisposers,
         shellApi,
         uiSlots,
-        viewportSlots,
     } = args;
-    const primaryViewportId = viewportSlots[0]?.id ?? null;
+    const windowSlots = uiSlots.filter((slot) => slot?.region === "window");
+    const primaryWindowTypeId = windowSlots[0] ? `${plugin.id}:${windowSlots[0].id}` : null;
     let registeredAnySlot = false;
 
     for (const slot of uiSlots) {
         if (!slot || typeof slot.region !== "string" || typeof slot.id !== "string") {
             continue;
         }
-        if (slot.region === "settings") {
+        if (slot.region === "window") {
+            registeredAnySlot = true;
+            const fullTypeId = `${plugin.id}:${slot.id}`;
+            shellApi.registerWindowType({
+                capabilities: Array.isArray(slot.capabilities) ? slot.capabilities : [],
+                default: Boolean(slot.default),
+                description: plugin.description || plugin.name || plugin.id,
+                icon: slot.icon ?? "plug",
+                id: fullTypeId,
+                minHeight: slot.minHeight ?? undefined,
+                minWidth: slot.minWidth ?? undefined,
+                mount(windowContext) {
+                    const { container, windowId, windowShell, workspaceId } = windowContext;
+                    const mounted = mountSlotFrame(container, "window", slot.id, {
+                        onFocusFromSandbox: () => {
+                            context.focusWindowFromSandbox?.(windowId);
+                        },
+                        title: slot.title || plugin.name || plugin.id,
+                        windowId,
+                        windowShellCallbacks: {
+                            close: () => windowShell.close(),
+                            focus: () => windowShell.focus(),
+                            getMetrics: () => windowShell.getMetrics(),
+                            setDirty: (dirty) => windowShell.setDirty(dirty),
+                            setHeaderBadge: (text, tone) =>
+                                windowShell.setHeaderBadge(text, /** @type {any} */ (tone)),
+                            setTitle: (nextTitle) => windowShell.setTitle(nextTitle),
+                            syncDrawers: (payload) => {
+                                const hostShell = context.getWindowShell?.(windowId);
+                                hostShell?.setExternalDrawerMirror({
+                                    availability: {
+                                        bottom: Boolean(payload?.availability?.bottom),
+                                        left: Boolean(payload?.availability?.left),
+                                        right: Boolean(payload?.availability?.right),
+                                    },
+                                    onCommand: (command) => {
+                                        mounted.handle.sendEvent("window:drawer-command", command);
+                                    },
+                                    state: {
+                                        bottomOpen: Boolean(payload?.state?.bottomOpen),
+                                        leftOpen: Boolean(payload?.state?.leftOpen),
+                                        rightOpen: Boolean(payload?.state?.rightOpen),
+                                    },
+                                });
+                            },
+                        },
+                        workspaceId,
+                    });
+                    context.registerWindowIframe?.(windowId, mounted.handle.element);
+                    return () => mounted.dispose();
+                },
+                order: slot.order,
+                placement: slot.placement === "none" ? "none" : "top",
+                title: slot.title || plugin.name || plugin.id,
+                windowMode: slot.windowMode === "single" ? "single" : "multi",
+            });
+        } else if (slot.region === "settings") {
             registeredAnySlot = true;
             let mountedSlot = null;
             shellApi.registerSettingsSection({
@@ -944,94 +992,33 @@ function registerManifestSlotsInSandbox(args) {
                 order: slot.order,
                 title: slot.title || plugin.name || plugin.id,
             });
-        } else if (slot.region === "viewport") {
+        } else if (slot.region === "top_bar") {
             registeredAnySlot = true;
-            shellApi.registerViewport({
-                default: Boolean(slot.default),
+            shellApi.registerTopBarStatusItem({
                 id: slot.id,
-                mount({ container, paneId }) {
-                    const mounted = mountSlotFrame(container, "viewport", slot.id, paneId);
+                mount(container) {
+                    const mounted = mountSlotFrame(container, "top_bar", slot.id);
                     return () => mounted.dispose();
                 },
                 order: slot.order,
-                splittable: false,
-                tabs: Boolean(slot.tabs),
-                title: slot.title || plugin.name || plugin.id,
             });
-        } else if (slot.region === "ribbon") {
+        } else if (slot.region === "ribbon_action") {
             registeredAnySlot = true;
             shellApi.registerRibbonAction({
                 icon: slot.icon ?? "plug",
                 id: slot.id,
-                isActive: () =>
-                    primaryViewportId !== null && shellApi.getActiveViewportId() === primaryViewportId,
                 onClick() {
-                    if (primaryViewportId !== null) {
-                        shellApi.activateViewport(primaryViewportId);
+                    if (primaryWindowTypeId !== null) {
+                        shellApi.spawnWindow(primaryWindowTypeId);
                     }
                     for (const handle of activeHandles) {
                         handle.sendEvent("slot:action", { slotId: slot.id });
                     }
                 },
                 order: slot.order,
+                placement: "top",
                 title: slot.title || plugin.name || plugin.id,
                 tooltip: slot.title || plugin.name || plugin.id,
-            });
-        } else if (slot.region === "left_panel" || slot.region === "right_panel") {
-            const side = slot.region === "right_panel" ? "right" : "left";
-            if (!isValidSidePanel(side)) {
-                continue;
-            }
-            registeredAnySlot = true;
-            let mountedSlot = null;
-            shellApi.registerPanelView(side, {
-                default: Boolean(slot.default),
-                icon: slot.icon ?? "plug",
-                id: slot.id,
-                mount(container) {
-                    mountedSlot = mountSlotFrame(container, slot.region, slot.id);
-                    return () => {
-                        mountedSlot?.dispose();
-                        mountedSlot = null;
-                    };
-                },
-                onActivate() {
-                    mountedSlot?.handle.sendEvent("slot:activate", { slotId: slot.id });
-                },
-                order: slot.order,
-                title: slot.title || slot.id,
-            });
-        } else if (slot.region === "left_panel_footer" || slot.region === "right_panel_footer") {
-            const side = slot.region === "right_panel_footer" ? "right" : "left";
-            registeredAnySlot = true;
-            shellApi.registerPanelFooter(side, {
-                id: slot.id,
-                mount(container) {
-                    const mounted = mountSlotFrame(container, slot.region, slot.id);
-                    return () => mounted.dispose();
-                },
-                order: slot.order,
-            });
-        } else if (slot.region === "status_bar") {
-            registeredAnySlot = true;
-            shellApi.registerStatusItem({
-                align: slot.align === "left" ? "left" : "right",
-                id: slot.id,
-                mount(container) {
-                    const mounted = mountSlotFrame(container, "status_bar", slot.id);
-                    return () => mounted.dispose();
-                },
-                order: slot.order,
-            });
-        } else if (slot.region === "titlebar") {
-            registeredAnySlot = true;
-            shellApi.registerTitlebarItem({
-                id: slot.id,
-                mount(container) {
-                    const mounted = mountSlotFrame(container, "titlebar", slot.id);
-                    return () => mounted.dispose();
-                },
-                order: slot.order,
             });
         }
     }
@@ -1052,32 +1039,16 @@ function registerManifestSlotsInSandbox(args) {
     }
 }
 
-/**
- * Resolves a positive finite millisecond value with a deterministic fallback.
- * @param {unknown} rawMs Candidate timeout duration.
- * @param {number} fallbackMs Default duration.
- * @returns {number}
- */
 function resolvePositiveMs(rawMs, fallbackMs) {
     return typeof rawMs === "number" && Number.isFinite(rawMs) && rawMs > 0 ? rawMs : fallbackMs;
 }
 
-/**
- * Normalizes a surface identifier into a safe CSS class suffix.
- * @param {string} surface Surface identifier.
- * @returns {string}
- */
 function sanitizeClassSuffix(surface) {
-    return String(surface ?? "panel")
+    return String(surface ?? "window")
         .toLowerCase()
         .replace(/[^a-z0-9_-]/g, "-");
 }
 
-/**
- * Extracts a minimal, plain-JSON snapshot of a plugin descriptor for delivery into the sandbox.
- * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, name?: string, origin?: string, permissions?: Array<string>, uiSlots?: Array<UiSlotSpec>, version?: string } | null | undefined} plugin Verified plugin descriptor.
- * @returns {Record<string, unknown>}
- */
 function serializePluginDescriptorSnapshot(plugin) {
     return {
         approvedHostPermissions: Array.isArray(plugin?.approvedHostPermissions)

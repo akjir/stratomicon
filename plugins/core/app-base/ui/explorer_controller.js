@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Thin facade assembling the `app-base` explorer tree, file actions, search, quick-switcher,
- * and right-panel inspector controller.
+ * Thin facade assembling the `app-base` per-window explorer tree, file actions, search,
+ * quick-switcher, and right-drawer inspector controller.
  */
 
 import {
@@ -50,7 +50,7 @@ import {
  */
 
 /**
- * Creates the explorer, right-panel, quick-switcher, and drawer controller for `app-base`.
+ * Creates the explorer, right-drawer, quick-switcher, and drawer controller for `app-base`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime state and host handles.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {AppBaseExplorerController}
@@ -67,36 +67,38 @@ export function createExplorerController(runtime, controllers) {
             commitInlineFolderRename(runtime, controllers, folderPath, rawNextFolderName, options),
         copyInterlinkToken: (token) => copyInterlinkToken(runtime, controllers, token),
         copyPlainText: (text, label = "text") => copyPlainText(runtime, controllers, text, label),
-        createEmptyFileInFolder: (folderPath = "") =>
-            createEmptyFileInFolder(runtime, controllers, folderPath),
-        createFolderPath: (rawFolderPath) => createFolderPath(runtime, controllers, rawFolderPath),
+        createEmptyFileInFolder: (folderPath = "", paneId) =>
+            createEmptyFileInFolder(runtime, controllers, folderPath, paneId),
+        createFolderPath: (rawFolderPath, paneId) =>
+            createFolderPath(runtime, controllers, rawFolderPath, paneId),
         createFromTemplate: (templateDetail, paneId) =>
             createFromTemplate(runtime, controllers, templateDetail, paneId),
-        handleCreateEntitySubmit: (event) =>
-            handleCreateEntitySubmit(runtime, controllers, event),
+        handleCreateEntitySubmit: (event, paneId) =>
+            handleCreateEntitySubmit(runtime, controllers, event, paneId),
         handleMoveEntitySubmit: (event, paneId) =>
             handleMoveEntitySubmit(runtime, controllers, event, paneId),
         moveFileToFolder: (sourceRelativePath, targetFolderPath) =>
             moveFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath),
         moveVaultFileToPath: (oldRelativePath, newRelativePath, options = {}) =>
             moveVaultFileToPath(runtime, controllers, oldRelativePath, newRelativePath, options),
-        openCreateDrawer: (preset = "entity:document", folderPrefix = "") =>
-            openCreateDrawer(runtime, preset, folderPrefix),
-        openFolderDrawer: (folderPrefix = "") => openFolderDrawer(runtime, folderPrefix),
+        openCreateDrawer: (preset = "entity:document", folderPrefix = "", paneId) =>
+            openCreateDrawer(runtime, preset, folderPrefix, paneId),
+        openFolderDrawer: (folderPrefix = "", paneId) =>
+            openFolderDrawer(runtime, folderPrefix, paneId),
         openQuickSwitcher: () => openQuickSwitcher(runtime, controllers),
         rebuildLookupAndSelectors: () => rebuildLookupAndSelectors(runtime, controllers),
         renameVaultFolder: (oldFolderPath, newFolderName, options = {}) =>
             renameVaultFolder(runtime, controllers, oldFolderPath, newFolderName, options),
-        renderFileTree: () => renderFileTree(runtime, controllers),
+        renderFileTree: (paneId) => renderFileTree(runtime, controllers, paneId),
         revealFileInExplorer: (relativePath) =>
             revealFileInExplorer(runtime, controllers, relativePath),
         scrollToBlock: (blockId, paneId) => scrollToBlock(runtime, blockId, paneId),
-        startInlineFileRename: (relativePath) =>
-            startInlineFileRename(runtime, controllers, relativePath),
-        startInlineFolderRename: (folderPath) =>
-            startInlineFolderRename(runtime, controllers, folderPath),
-        syncRightPanelViews: () => syncRightPanelViews(runtime, controllers),
-        syncSearchFilters: () => syncSearchFilters(runtime, controllers),
+        startInlineFileRename: (relativePath, paneId) =>
+            startInlineFileRename(runtime, controllers, relativePath, paneId),
+        startInlineFolderRename: (folderPath, paneId) =>
+            startInlineFolderRename(runtime, controllers, folderPath, paneId),
+        syncRightPanelViews: (paneId) => syncRightPanelViews(runtime, controllers, paneId),
+        syncSearchFilters: (paneId) => syncSearchFilters(runtime, controllers, paneId),
         toggleCollapseAllFolders: () => toggleCollapseAllFolders(runtime, controllers),
         toggleFolderCollapsed: (folderPath) =>
             toggleFolderCollapsed(runtime, controllers, folderPath),

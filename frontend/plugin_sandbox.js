@@ -84,18 +84,17 @@ export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "config:changed",
     "file-handlers:changed",
     "index:rebuilt",
-    "panel-view:changed",
-    "panel:toggled",
     "plugins:changed",
     "session-state:changed",
     "shell:external-file-drop",
     "shell:open-entity",
     "theme:changed",
     "vault:opened",
-    "viewport:changed",
-    "viewport:focus-changed",
-    "viewport:split-changed",
-    "viewport:split-ratio-changed",
+    "window:closed",
+    "window:drawer-command",
+    "window:focused",
+    "window:opened",
+    "workspace:changed",
 ]);
 
 /**

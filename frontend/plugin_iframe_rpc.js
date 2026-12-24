@@ -64,25 +64,50 @@ const PUBLIC_EXTERNAL_CONFIG_MODULES = new Set(["editor", "global"]);
 const RATE_WINDOW_MS = 1_000;
 const SYSTEM_FS_RPC_METHODS = new Map([
     ["systemFs.cancelJob", (api, params) => api.cancelJob(params.jobId)],
-    ["systemFs.compressEntries", (api, params) => api.compressEntries(params.paths, params.targetArchivePath, params.options ?? null)],
-    ["systemFs.copyEntries", (api, params) => api.copyEntries(params.sourcePaths, params.targetDir, params.options ?? null)],
-    ["systemFs.createDirectory", (api, params) => api.createDirectory(params.parentPath, params.name)],
+    [
+        "systemFs.compressEntries",
+        (api, params) =>
+            api.compressEntries(params.paths, params.targetArchivePath, params.options ?? null),
+    ],
+    [
+        "systemFs.copyEntries",
+        (api, params) => api.copyEntries(params.sourcePaths, params.targetDir, params.options ?? null),
+    ],
+    [
+        "systemFs.createDirectory",
+        (api, params) => api.createDirectory(params.parentPath, params.name),
+    ],
     ["systemFs.createFile", (api, params) => api.createFile(params.parentPath, params.name)],
-    ["systemFs.deletePermanently", (api, params) => api.deletePermanently(params.paths, params.options ?? null)],
+    [
+        "systemFs.deletePermanently",
+        (api, params) => api.deletePermanently(params.paths, params.options ?? null),
+    ],
     ["systemFs.emptyTrash", (api) => api.emptyTrash()],
     ["systemFs.getCapabilities", (api) => api.getCapabilities()],
-    ["systemFs.listDirectory", (api, params) => api.listDirectory(params.path, params.options ?? null)],
+    [
+        "systemFs.listDirectory",
+        (api, params) => api.listDirectory(params.path, params.options ?? null),
+    ],
     ["systemFs.listOpenWithApps", (api, params) => api.listOpenWithApps(params.path)],
     ["systemFs.listPlaces", (api) => api.listPlaces()],
     ["systemFs.listRecents", (api, params) => api.listRecents(params.options ?? null)],
     ["systemFs.listTrash", (api) => api.listTrash()],
-    ["systemFs.moveEntries", (api, params) => api.moveEntries(params.sourcePaths, params.targetDir, params.options ?? null)],
+    [
+        "systemFs.moveEntries",
+        (api, params) => api.moveEntries(params.sourcePaths, params.targetDir, params.options ?? null),
+    ],
     ["systemFs.openTerminal", (api, params) => api.openTerminal(params.directoryPath)],
     ["systemFs.openWithApp", (api, params) => api.openWithApp(params.path, params.appId ?? null)],
     ["systemFs.renameEntry", (api, params) => api.renameEntry(params.path, params.newName)],
     ["systemFs.restoreTrashEntries", (api, params) => api.restoreTrashEntries(params.ids)],
-    ["systemFs.searchDirectory", (api, params) => api.searchDirectory(params.rootPath, params.options ?? null)],
-    ["systemFs.setExecutable", (api, params) => api.setExecutable(params.path, Boolean(params.executable))],
+    [
+        "systemFs.searchDirectory",
+        (api, params) => api.searchDirectory(params.rootPath, params.options ?? null),
+    ],
+    [
+        "systemFs.setExecutable",
+        (api, params) => api.setExecutable(params.path, Boolean(params.executable)),
+    ],
     ["systemFs.statPath", (api, params) => api.statPath(params.path)],
     ["systemFs.trashEntries", (api, params) => api.trashEntries(params.paths)],
     ["systemFs.unwatchDirectory", (api, params) => api.unwatchDirectory(params.watchId)],
@@ -94,8 +119,8 @@ export { PLUGIN_BRIDGE_PROTOCOL };
 
 /**
  * Creates a host-side `plugin-bridge/1` RPC dispatcher bound to one verified external plugin's
- * scoped capabilities (`ScopedPluginTransport`, config, files, log, state, systemFs, shell, and
- * optional `.nom` or file-handler callbacks).
+ * scoped capabilities (`ScopedPluginTransport`, config, files, log, state, systemFs, shell,
+ * windowShell, and optional `.nom` or file-handler callbacks).
  * @param {{
  *   fileCallbacks?: { onOpenExternally?: () => void } | null,
  *   isAlive: () => boolean,
@@ -114,6 +139,7 @@ export { PLUGIN_BRIDGE_PROTOCOL };
  *   scopedSystemFs?: Readonly<SystemFsHostApi> | null,
  *   scopedTransport: Readonly<ScopedPluginTransport>,
  *   shellApi?: Readonly<ShellPluginApi> | null,
+ *   windowShellCallbacks?: { close?: () => void, focus?: () => void, getMetrics?: () => WindowMetrics, setDirty?: (dirty: boolean) => void, setHeaderBadge?: (text: string | null, tone?: string) => void, setTitle?: (title: string) => void, syncDrawers?: (payload: Record<string, any>) => void } | null,
  * }} options Bound host capabilities and limits.
  * @returns {{ dispose: () => void, handleRequest: (rawMessage: unknown) => Promise<PluginBridgeResponse> }}
  */
@@ -213,17 +239,19 @@ export function createPluginBridgeRpcDispatcher(options) {
                 rpcTimeoutMs
             );
             if (disposed || !options.isAlive()) {
-                return buildErrorResponse(id, "plugin_unloaded", "Plugin sandbox is no longer active.");
+                return buildErrorResponse(
+                    id,
+                    "plugin_unloaded",
+                    "Plugin sandbox is no longer active."
+                );
             }
-            /** @type {PluginBridgeResponse} */
-            const response = {
+            return /** @type {PluginBridgeResponse} */ ({
                 id,
                 ok: true,
                 protocol: PLUGIN_BRIDGE_PROTOCOL,
                 result: result === undefined ? null : result,
                 type: "rpc:response",
-            };
-            return response;
+            });
         } catch (error) {
             return buildErrorResponseFromException(id, error);
         } finally {
@@ -256,7 +284,6 @@ export function inspectUntrustedPayloadBounds(value, maxBytes) {
 /**
  * Filters and sanitizes a `CoreEventEnvelope` for forwarding to an external plugin sandbox
  * according strictly to the plugin's verified permissions and approved host permissions.
- * Returns `null` when the event is not authorized for the plugin.
  * @param {CoreEventEnvelope | null | undefined} envelope Committed core event envelope.
  * @param {{ approvedHostPermissions?: Array<string>, id?: string, permissions?: Array<string> } | null | undefined} plugin Verified plugin descriptor.
  * @returns {{ envelope: CoreEventEnvelope, topic: string, vaultEpoch: number } | null}
@@ -301,7 +328,10 @@ export function filterCoreEventForPlugin(envelope, plugin) {
     }
 
     if (eventType === "config_changed") {
-        if (!permissions.has("config:read") || !isReadableExternalConfigScope(envelope.event.scope, pluginId)) {
+        if (
+            !permissions.has("config:read") ||
+            !isReadableExternalConfigScope(envelope.event.scope, pluginId)
+        ) {
             return null;
         }
         return { envelope, topic, vaultEpoch: envelope.vaultEpoch };
@@ -333,8 +363,9 @@ export function validatePluginBridgeRequest(rawMessage, maxPayloadBytes = MAX_RP
             ok: false,
         };
     }
-    const candidateId = extractValidRequestId(rawMessage.id);
-    if (rawMessage.protocol !== PLUGIN_BRIDGE_PROTOCOL) {
+    const messageRecord = /** @type {Record<string, any>} */ (rawMessage);
+    const candidateId = extractValidRequestId(messageRecord.id);
+    if (messageRecord.protocol !== PLUGIN_BRIDGE_PROTOCOL) {
         return {
             code: "invalid_protocol",
             id: candidateId,
@@ -342,7 +373,7 @@ export function validatePluginBridgeRequest(rawMessage, maxPayloadBytes = MAX_RP
             ok: false,
         };
     }
-    if (rawMessage.type !== "rpc:request") {
+    if (messageRecord.type !== "rpc:request") {
         return {
             code: "invalid_request",
             id: candidateId,
@@ -359,9 +390,9 @@ export function validatePluginBridgeRequest(rawMessage, maxPayloadBytes = MAX_RP
         };
     }
     if (
-        typeof rawMessage.method !== "string" ||
-        rawMessage.method.trim().length === 0 ||
-        rawMessage.method.length > MAX_RPC_METHOD_LENGTH
+        typeof messageRecord.method !== "string" ||
+        messageRecord.method.trim().length === 0 ||
+        messageRecord.method.length > MAX_RPC_METHOD_LENGTH
     ) {
         return {
             code: "unknown_method",
@@ -370,7 +401,7 @@ export function validatePluginBridgeRequest(rawMessage, maxPayloadBytes = MAX_RP
             ok: false,
         };
     }
-    const rawParams = rawMessage.params === undefined ? {} : rawMessage.params;
+    const rawParams = messageRecord.params === undefined ? {} : messageRecord.params;
     if (!isPlainObject(rawParams)) {
         return {
             code: "invalid_params",
@@ -393,19 +424,12 @@ export function validatePluginBridgeRequest(rawMessage, maxPayloadBytes = MAX_RP
     }
     return {
         id: candidateId,
-        method: rawMessage.method,
+        method: messageRecord.method,
         ok: true,
         params: /** @type {Record<string, any>} */ (rawParams),
     };
 }
 
-/**
- * Races an RPC handler promise against a bounded host timeout without leaking timers.
- * @template T
- * @param {Promise<T>} promise Target handler promise.
- * @param {number} timeoutMs Timeout duration in milliseconds.
- * @returns {Promise<T>}
- */
 function awaitWithTimeout(promise, timeoutMs) {
     return new Promise((resolve, reject) => {
         let settled = false;
@@ -447,14 +471,6 @@ function awaitWithTimeout(promise, timeoutMs) {
     });
 }
 
-/**
- * Builds a structured `plugin-bridge/1` error response envelope.
- * @param {number | string | null} id Correlated request ID.
- * @param {string} code Machine-readable error code.
- * @param {string} message Sanitized Sentence-case error message.
- * @param {{ currentRevision?: string | null, expectedRevision?: string | null } | null} [details] Optional OCC conflict metadata.
- * @returns {PluginBridgeResponse}
- */
 function buildErrorResponse(id, code, message, details = null) {
     /** @type {PluginBridgeErrorPayload} */
     const errorPayload = { code, message };
@@ -464,21 +480,15 @@ function buildErrorResponse(id, code, message, details = null) {
     if (details !== null && Object.hasOwn(details, "currentRevision")) {
         errorPayload.currentRevision = details.currentRevision;
     }
-    return {
+    return /** @type {PluginBridgeResponse} */ ({
         error: errorPayload,
         id,
         ok: false,
         protocol: PLUGIN_BRIDGE_PROTOCOL,
         type: "rpc:response",
-    };
+    });
 }
 
-/**
- * Converts a caught host exception into a sanitized `plugin-bridge/1` error response.
- * @param {number | string | null} id Correlated request ID.
- * @param {unknown} error Caught exception.
- * @returns {PluginBridgeResponse}
- */
 function buildErrorResponseFromException(id, error) {
     if (error instanceof TransportError) {
         const details =
@@ -501,13 +511,6 @@ function buildErrorResponseFromException(id, error) {
     return buildErrorResponse(id, "rpc_error", "Plugin RPC operation failed.");
 }
 
-/**
- * Builds the declarative allowlisted RPC dispatch table bound strictly to one plugin's host
- * capability proxies (`ScopedPluginTransport`, config, files, log, systemFs, shell, and surface
- * callbacks). Shell-admin and Core-only methods are intentionally omitted.
- * @param {Parameters<typeof createPluginBridgeRpcDispatcher>[0]} options Bound host capabilities.
- * @returns {Map<string, (params: Record<string, any>) => unknown>}
- */
 function buildRpcMethodTable(options) {
     const {
         fileCallbacks = null,
@@ -519,6 +522,7 @@ function buildRpcMethodTable(options) {
         scopedSystemFs = null,
         scopedTransport,
         shellApi = null,
+        windowShellCallbacks = null,
     } = options;
     const pluginId = String(plugin?.id ?? "");
     const invokeOptionalTransport = (methodName, args) => {
@@ -535,7 +539,6 @@ function buildRpcMethodTable(options) {
 
     /** @type {Map<string, (params: Record<string, any>) => unknown>} */
     const table = new Map([
-        // Scoped configuration (`config:read` / `config:write` + own scope)
         ["config.get", (params) => scopedConfig.get(params.scope, params.key ?? null)],
         [
             "config.removeOption",
@@ -545,8 +548,6 @@ function buildRpcMethodTable(options) {
             "config.setOption",
             (params) => scopedConfig.setOption(params.key, params.value, params.scope ?? null),
         ],
-
-        // Plugin-attributed diagnostic logging (`PLUGIN:<pluginId>`)
         [
             "log.event",
             (params) =>
@@ -557,8 +558,6 @@ function buildRpcMethodTable(options) {
                     typeof params.message === "string" ? params.message : null
                 ),
         ],
-
-        // Per-vault disposable workspace state (own `<pluginId>` slice only)
         [
             "state.clear",
             (params) =>
@@ -578,8 +577,6 @@ function buildRpcMethodTable(options) {
                     params.expectedVaultEpoch ?? null
                 ),
         ],
-
-        // Scoped transport methods (all gated by `ScopedPluginTransport`)
         [
             "transport.call",
             (params) =>
@@ -735,30 +732,20 @@ function buildRpcMethodTable(options) {
 
     attachSystemFsRpcMethods(table, scopedSystemFs, pluginId);
     attachShellRpcMethods(table, shellApi);
+    attachWindowShellRpcMethods(table, windowShellCallbacks);
     attachSurfaceRpcMethods(table, nomCallbacks, fileCallbacks, scopedTransport, plugin);
     return table;
 }
 
-/**
- * Registers allowlisted non-Core `shell.*` RPC methods backed by the host's guarded `shellApi`.
- * @param {Map<string, (params: Record<string, any>) => unknown>} table Target RPC method map.
- * @param {Readonly<ShellPluginApi> | null} shellApi Host-owned guarded plugin shell API.
- */
 function attachShellRpcMethods(table, shellApi) {
     if (shellApi === null) {
         return;
     }
-    table.set("shell.activateDefaultViewport", (params) =>
-        shellApi.activateDefaultViewport(params.excludedViewportId ?? null)
-    );
-    table.set("shell.activatePanelView", (params) =>
-        shellApi.activatePanelView(params.side, params.viewId)
-    );
-    table.set("shell.activateViewport", (params) => shellApi.activateViewport(params.viewportId));
     table.set("shell.closeSettings", () => {
         shellApi.closeSettings();
         return true;
     });
+    table.set("shell.closeWindow", (params) => shellApi.closeWindow(String(params.windowId ?? "")));
     table.set("shell.copyText", (params) => shellApi.copyText(String(params.text ?? "")));
     table.set("shell.emit", (params) => {
         const eventName = params.eventName;
@@ -772,28 +759,29 @@ function attachShellRpcMethods(table, shellApi) {
         shellApi.emit(String(eventName), params.payload);
         return true;
     });
+    table.set("shell.focusWindow", (params) => shellApi.focusWindow(String(params.windowId ?? "")));
+    table.set("shell.getFocusedWindowId", () => shellApi.getFocusedWindowId());
+    table.set("shell.getOpenWindows", () => shellApi.getOpenWindows());
     table.set("shell.getPlatformCapabilities", () => shellApi.getPlatformCapabilities());
     table.set("shell.getTheme", () => shellApi.getTheme());
     table.set("shell.getVaultEpoch", () => shellApi.getVaultEpoch());
-    table.set("shell.getViewportLayout", () => shellApi.getViewportLayout());
-    table.set("shell.openSettings", (params) => {
-        shellApi.openSettings(params.tabId);
-        return true;
-    });
-    table.set("shell.setPanelOpen", (params) => {
-        shellApi.setPanelOpen(params.side, Boolean(params.open));
-        return true;
-    });
-    table.set("shell.setStatus", (params) => {
+    table.set("shell.notify", (params) => {
         const tone =
             params.tone === "error" || params.tone === "warn" || params.tone === "success"
                 ? params.tone
                 : "info";
-        shellApi.setStatus(String(params.message ?? ""), tone);
+        shellApi.notify(String(params.message ?? ""), tone);
         return true;
     });
-    table.set("shell.setTitlebarTitle", (params) => {
-        shellApi.setTitlebarTitle(String(params.title ?? ""), params.paneId ?? null);
+    table.set("shell.openEntity", (params) =>
+        shellApi.openEntity(
+            String(params.entityId ?? ""),
+            typeof params.blockId === "string" ? params.blockId : null,
+            isPlainObject(params.options) ? params.options : {}
+        )
+    );
+    table.set("shell.openSettings", (params) => {
+        shellApi.openSettings(params.tabId);
         return true;
     });
     table.set("shell.showConfirm", (params) =>
@@ -814,16 +802,48 @@ function attachShellRpcMethods(table, shellApi) {
             title: String(params.title ?? "Input"),
         })
     );
+    table.set("shell.spawnWindow", (params) =>
+        shellApi.spawnWindow(
+            String(params.typeId ?? ""),
+            isPlainObject(params.options) ? params.options : {}
+        )
+    );
 }
 
-/**
- * Registers `.nom` and file-handler surface callbacks only when the sandbox mounts that surface.
- * @param {Map<string, (params: Record<string, any>) => unknown>} table Target RPC method map.
- * @param {Record<string, any> | null} nomCallbacks Optional `.nom` handler callbacks.
- * @param {{ onOpenExternally?: () => void } | null} fileCallbacks Optional file-handler callbacks.
- * @param {Readonly<ScopedPluginTransport>} _scopedTransport Bound scoped transport.
- * @param {{ id?: string, permissions?: Array<string> } | null | undefined} plugin Plugin descriptor.
- */
+function attachWindowShellRpcMethods(table, windowShellCallbacks) {
+    if (!windowShellCallbacks) {
+        return;
+    }
+    table.set("windowShell.close", () => {
+        windowShellCallbacks.close?.();
+        return true;
+    });
+    table.set("windowShell.focus", () => {
+        windowShellCallbacks.focus?.();
+        return true;
+    });
+    table.set("windowShell.getMetrics", () => windowShellCallbacks.getMetrics?.() ?? null);
+    table.set("windowShell.setDirty", (params) => {
+        windowShellCallbacks.setDirty?.(Boolean(params.dirty));
+        return true;
+    });
+    table.set("windowShell.setHeaderBadge", (params) => {
+        windowShellCallbacks.setHeaderBadge?.(
+            typeof params.text === "string" ? params.text : null,
+            typeof params.tone === "string" ? params.tone : "info"
+        );
+        return true;
+    });
+    table.set("windowShell.setTitle", (params) => {
+        windowShellCallbacks.setTitle?.(String(params.title ?? ""));
+        return true;
+    });
+    table.set("windowShell.syncDrawers", (params) => {
+        windowShellCallbacks.syncDrawers?.(params);
+        return true;
+    });
+}
+
 function attachSurfaceRpcMethods(table, nomCallbacks, fileCallbacks, _scopedTransport, plugin) {
     if (nomCallbacks !== null) {
         table.set("nom.cancelInline", () => {
@@ -897,12 +917,6 @@ function attachSurfaceRpcMethods(table, nomCallbacks, fileCallbacks, _scopedTran
     }
 }
 
-/**
- * Registers `systemFs.*` RPC methods backed strictly by the plugin's hash-pinned `scopedSystemFs`.
- * @param {Map<string, (params: Record<string, any>) => unknown>} table Target RPC method map.
- * @param {Readonly<SystemFsHostApi> | null} scopedSystemFs Hash-pinned desktop System-FS API proxy.
- * @param {string} pluginId Verified plugin identifier.
- */
 function attachSystemFsRpcMethods(table, scopedSystemFs, pluginId) {
     const apiRecord = /** @type {Record<string, any> | null} */ (scopedSystemFs);
     for (const [rpcMethod, invoke] of SYSTEM_FS_RPC_METHODS) {
@@ -920,11 +934,6 @@ function attachSystemFsRpcMethods(table, scopedSystemFs, pluginId) {
     }
 }
 
-/**
- * Extracts a valid RPC request ID (safe positive integer or bounded non-empty string).
- * @param {unknown} rawId Candidate request ID.
- * @returns {number | string | null}
- */
 function extractValidRequestId(rawId) {
     if (typeof rawId === "number" && Number.isSafeInteger(rawId) && rawId > 0) {
         return rawId;
@@ -935,11 +944,6 @@ function extractValidRequestId(rawId) {
     return null;
 }
 
-/**
- * Returns true when `value` is a non-null, non-array plain JS object.
- * @param {unknown} value Candidate value.
- * @returns {value is Record<string, unknown>}
- */
 function isPlainObject(value) {
     if (typeof value !== "object" || value === null || Array.isArray(value)) {
         return false;
@@ -948,12 +952,6 @@ function isPlainObject(value) {
     return prototype === Object.prototype || prototype === null;
 }
 
-/**
- * Returns true when an external plugin is allowed to observe `config_changed` events for `scope`.
- * @param {ConfigScope | null | undefined} scope Event configuration scope.
- * @param {string} pluginId Verified external plugin identifier.
- * @returns {boolean}
- */
 function isReadableExternalConfigScope(scope, pluginId) {
     if (!scope || typeof scope !== "object" || typeof scope.name !== "string") {
         return false;
@@ -967,13 +965,6 @@ function isReadableExternalConfigScope(scope, pluginId) {
     return false;
 }
 
-/**
- * Recursively walks an untrusted RPC parameter tree checking depth, prototype keys, and UTF-8 bytes.
- * @param {unknown} node Current value node.
- * @param {number} depth Current nesting depth.
- * @param {number} maxBytes Maximum cumulative UTF-8 byte budget.
- * @param {{ bytes: number, code: string | null, ok: boolean }} state Mutable inspection accumulator.
- */
 function walkPayloadNode(node, depth, maxBytes, state) {
     if (!state.ok) {
         return;

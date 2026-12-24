@@ -644,11 +644,11 @@ mod tests {
             Some("custom")
         );
         assert_eq!(
-            initial.document.get_bool(
+            initial.document.get_str(
                 &ConfigScope::module("app").expect("scope"),
-                "left_panel_open"
+                "window_header_mode"
             ),
-            Some(true)
+            Some("auto")
         );
         assert_eq!(
             initial
@@ -664,23 +664,23 @@ mod tests {
                 ConfigValue::Bool(true),
             )
             .expect("setting server.auto_start must persist");
-        let _ = store
-            .set_option(
-                &ConfigScope::module("app").expect("scope"),
-                "left_panel_open",
-                ConfigValue::Bool(false),
-            )
-            .expect("setting app.left_panel_open must persist");
         let updated = store
             .set_option(
                 &ConfigScope::module("app").expect("scope"),
-                "right_panel_open",
-                ConfigValue::Bool(false),
+                "window_header_mode",
+                ConfigValue::String("pinned".to_owned()),
             )
-            .expect("setting app.right_panel_open must persist");
+            .expect("setting app.window_header_mode must persist");
         assert!(updated.raw_nom.contains("auto_start true\n"));
-        assert!(updated.raw_nom.contains("left_panel_open false\n"));
-        assert!(updated.raw_nom.contains("right_panel_open false\n"));
+        assert!(updated.raw_nom.contains("window_header_mode \"pinned\"\n"));
+        assert!(matches!(
+            store.set_option(
+                &ConfigScope::module("app").expect("scope"),
+                "window_header_mode",
+                ConfigValue::String("invalid".to_owned()),
+            ),
+            Err(CoreError::ConfigInvalidValue { .. })
+        ));
 
         let mut reloaded = ConfigStore::new();
         let loaded = reloaded

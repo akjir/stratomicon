@@ -50,12 +50,12 @@ import { formatErrorMessage, uncollapseAncestorFolders } from "./workspace_helpe
  * Renames the active `.nom` document file in `paneId` from the inline title editor while preserving its stable ID.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<boolean>}
  */
 export async function commitTitleRename(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane.activeDetail === null) {
+    if (pane === null || pane.activeDetail === null) {
         return false;
     }
     const rawTitle =
@@ -97,14 +97,15 @@ export async function commitTitleRename(runtime, controllers, paneId) {
  * Flushes any active unsaved edits in `paneId` before switching documents, tabs, or view modes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<boolean>}
  */
 export async function ensureActiveChangesSaved(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
     if (
-        pane.activeVaultFile === null &&
-        ((pane.activeDetail === null && pane.activeInvalidNom === null) || !pane.editMode)
+        pane === null ||
+        (pane.activeVaultFile === null &&
+            ((pane.activeDetail === null && pane.activeInvalidNom === null) || !pane.editMode))
     ) {
         return true;
     }
@@ -161,7 +162,7 @@ export async function ensureActiveChangesSaved(runtime, controllers, paneId) {
  * Skips Raw `.nom` Edit mode, which persists strictly through explicit Save actions.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
+ * @param {string | "all"} [paneId] Target window ID or `"all"`.
  * @returns {Promise<void>}
  */
 export async function flushPendingAutoSave(runtime, controllers, paneId) {
@@ -171,7 +172,10 @@ export async function flushPendingAutoSave(runtime, controllers, paneId) {
         }
         return;
     }
-    await flushPaneAutoSave(runtime, controllers, runtime.getPane(paneId));
+    const pane = runtime.getPane(paneId);
+    if (pane !== null) {
+        await flushPaneAutoSave(runtime, controllers, pane);
+    }
 }
 
 /**
@@ -181,7 +185,7 @@ export async function flushPendingAutoSave(runtime, controllers, paneId) {
  * @param {NomFile} filePayload Structured `.nom` file AST object.
  * @param {string} successMessage Notice displayed upon successful save.
  * @param {NomFile | null} [undoFile] Optional snapshot used for an Undo action.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<boolean>}
  */
 export async function saveStructuredEntity(
@@ -193,6 +197,9 @@ export async function saveStructuredEntity(
     paneId
 ) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return false;
+    }
     const targetEntityId = filePayload.entity.id;
     if (pane.activeDetail?.file.entity.id === targetEntityId) {
         clearAutoSaveTimer(runtime, pane.paneId);
@@ -223,10 +230,13 @@ export async function saveStructuredEntity(
  * Schedules a debounced autosave flush after editing activity in `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 export function scheduleAutoSave(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     clearAutoSaveTimer(runtime, pane.paneId);
     if (
         pane.externalChangeConflict?.revisionConflict ||

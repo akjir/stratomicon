@@ -380,7 +380,7 @@ pub(super) fn validate_core_option_value(
     let max_tab = i64::try_from(MAX_EDITOR_TAB_WIDTH).unwrap_or(8);
 
     match (normalized, key) {
-        ("app", "left_panel_open" | "right_panel_open" | "restore_workspace_state")
+        ("app", "restore_workspace_state")
         | ("core", "seed_starter_vault")
         | ("editor", "auto_format" | "auto_indent")
         | ("history", "enabled")
@@ -428,6 +428,10 @@ pub(super) fn validate_core_option_value(
         },
         ("app", "window_frame") => match value {
             ConfigValue::String(mode) if matches!(mode.as_str(), "custom" | "native") => Ok(()),
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("app", "window_header_mode") => match value {
+            ConfigValue::String(mode) if matches!(mode.as_str(), "auto" | "pinned") => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
         ("editor", "tab_width") => match value {

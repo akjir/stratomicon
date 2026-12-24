@@ -21,10 +21,13 @@ import { getEntityTags, setEntityTags } from "./nom_ast_helpers.js";
  * Cancels the active inline edit in `paneId` and reverts disk state when autosave already persisted draft edits.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 export function cancelInlineEdit(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     const { autocomplete, state } = runtime;
     controllers.save.clearAutoSaveTimer(pane.paneId);
     clearPendingInlineBlur(runtime, pane.paneId);
@@ -78,28 +81,34 @@ export function cancelInlineEdit(runtime, controllers, paneId) {
 /**
  * Clears any pending deferred inline blur commit task and timer on `paneId` (or `"all"` panes).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
+ * @param {string | "all"} [paneId] Target window ID or `"all"`.
  */
 export function clearPendingInlineBlur(runtime, paneId) {
     if (paneId === "all") {
-        for (const pane of [runtime.panes.left, runtime.panes.right]) {
+        for (const pane of runtime.getVisiblePanes()) {
             clearPaneBlurState(pane);
         }
         return;
     }
-    clearPaneBlurState(runtime.getPane(paneId));
+    const pane = runtime.getPane(paneId);
+    if (pane !== null) {
+        clearPaneBlurState(pane);
+    }
 }
 
 /**
  * Commits the currently active inline title or building-block edit in `paneId` to disk.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<boolean>}
  */
 export async function commitInlineEdit(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
     const { autocomplete, state } = runtime;
+    if (pane === null) {
+        return false;
+    }
     if (pane.isCommittingInline) {
         return true;
     }
@@ -150,12 +159,12 @@ export async function commitInlineEdit(runtime, controllers, paneId) {
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} rawTags Raw comma or space-separated tag input.
  * @param {boolean} fromBlur Whether triggered by focus loss instead of explicit submit.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function commitInlineTags(runtime, controllers, rawTags, fromBlur = false, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane.isCommittingInline) {
+    if (pane === null || pane.isCommittingInline) {
         return;
     }
     controllers.save.clearAutoSaveTimer(pane.paneId);
@@ -273,7 +282,7 @@ export function handleCapturePointerDown(runtime, event) {
 export function handleCapturePointerUp(runtime) {
     runtime.pointerState.pointerDown = false;
     runtime.pointerState.pointerDownTarget = null;
-    for (const pane of [runtime.panes.left, runtime.panes.right]) {
+    for (const pane of runtime.getVisiblePanes()) {
         if (pane.inlineBlurState.pendingTask !== null) {
             schedulePendingInlineBlur(runtime, pane);
         }
@@ -286,10 +295,13 @@ export function handleCapturePointerUp(runtime) {
  * @param {HTMLElement} editorRoot Active inline editor root element.
  * @param {FocusEvent} event Focus-out event.
  * @param {() => void} commitAction Commit callback to run if focus leaves.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 export function handleInlineFocusOut(runtime, editorRoot, event, commitAction, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     const { pointerState, shell } = runtime;
     const targetReference = pane.inlineTarget;
     if (
@@ -330,11 +342,11 @@ export function handleInlineFocusOut(runtime, editorRoot, event, commitAction, p
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {NomFile} updatedFile Updated working draft `NomFile`.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 export function handleInputFile(runtime, controllers, updatedFile, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane.activeDetail === null || !pane.editMode) {
+    if (pane === null || pane.activeDetail === null || !pane.editMode) {
         return;
     }
     pane.draftFile = updatedFile;
@@ -369,12 +381,12 @@ export function isPaneEntityStillActive(runtime, pane, capturedGeneration, expec
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBaseInlineTarget} nextTarget Inline target descriptor (`title`, `tags`, or `block`).
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function startInlineEdit(runtime, controllers, nextTarget, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane.activeDetail === null || !pane.editMode) {
+    if (pane === null || pane.activeDetail === null || !pane.editMode) {
         return;
     }
     const capturedGeneration = runtime.state.vaultGeneration;

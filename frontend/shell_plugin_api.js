@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Per-plugin frozen App Shell capability API builder (`shell`, `shell.fileViews`, `shell.nomViews`).
+ * Per-plugin frozen Fractal Tile App Shell capability API builder
+ * (`shell`, `shell.fileViews`, `shell.nomViews`).
  */
 
 import {
@@ -20,21 +21,17 @@ import {
     resolveInactiveEntityHandler,
 } from "./nom_plugin_views.js";
 import { isReservedShellEventTopic } from "./plugin_sandbox.js";
-import { isPluginActive, isValidSidePanel } from "./shell_dom.js";
+import { isPluginActive } from "./shell_dom.js";
 import { createShellIcon } from "./shell_icons.js";
 import {
-    createPanelFooterRegistrar,
-    createPanelViewRegistrar,
     createRibbonActionRegistrar,
-    createStatusItemRegistrar,
-    createTitlebarItemRegistrar,
-    createViewportRegistrar,
+    createTopBarStatusItemRegistrar,
+    createWindowTypeRegistrar,
 } from "./shell_plugin_registrars.js";
-import { assertValidShellTabsState } from "./shell_tabs.js";
 
 /**
  * Builds the frozen per-plugin `context.shell` API surface with revocation, Core privilege gates,
- * and automatic host-tracked disposer cleanup.
+ * entity-blind `openEntity` routing, and automatic host-tracked disposer cleanup.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {PluginDescriptor} plugin Verified plugin descriptor.
  * @param {Set<(() => void) & { isRevocation?: boolean }>} [registrationDisposers] Tracked disposer bucket.
@@ -48,72 +45,65 @@ export function createShellApiForPlugin(
     signal = null
 ) {
     const {
+        closeWindowById,
         contextMenu,
         copyText,
         documentObject,
-        elements,
         emit,
-        getActivePluginId,
-        getViewportSplitRatio,
+        focusWindowById,
+        getFocusedPluginId,
         globalObject,
         isModalOpen,
-        isPanelAvailable,
+        isPluginSettingsTabActive,
+        notify,
         on,
+        openEntity,
         openVaultPath,
         overlayController,
-        renderTabsBar,
-        setFocusedViewportPane,
-        setPanelOpen,
-        setStatus,
         setTheme,
-        setViewportSplit,
         settingsController,
+        spawnWindowByType,
         state,
         toggleTheme,
         triggerRebuildIndex,
         vaultController,
+        workspaceStore,
     } = context;
 
     const pluginId = plugin.id;
     const isCore = plugin.origin === "core";
     const ownedSettingsSectionIds = new Set();
-    const { isAlive, isOwnerOrCore, requireCoreShellAction, trackDisposer } =
-        createCapabilityGuards(plugin, registrationDisposers, signal, getActivePluginId);
+    const { isAlive, isAuthorizedInteractive, requireCoreShellAction, trackDisposer } =
+        createCapabilityGuards(
+            plugin,
+            registrationDisposers,
+            signal,
+            getFocusedPluginId,
+            isPluginSettingsTabActive
+        );
 
-    const registerPanelFooter = createPanelFooterRegistrar(context, pluginId);
-    const registerPanelView = createPanelViewRegistrar(context, plugin);
     const registerRibbonAction = createRibbonActionRegistrar(context, plugin);
-    const registerStatusItem = createStatusItemRegistrar(context, pluginId);
-    const registerTitlebarItem = createTitlebarItemRegistrar(context, pluginId);
-    const registerViewport = createViewportRegistrar(context, plugin);
+    const registerTopBarStatusItem = createTopBarStatusItemRegistrar(context, pluginId);
+    const registerWindowType = createWindowTypeRegistrar(context, plugin);
 
     return Object.freeze({
-        activateDefaultViewport(excludedViewportId = null) {
-            return isOwnerOrCore() ? context.activateDefaultViewport(excludedViewportId) : false;
-        },
-        activatePanelView(side, viewId) {
-            if (!isOwnerOrCore() || !isValidSidePanel(side)) {
-                return false;
-            }
-            return context.activatePanelView(side, viewId);
-        },
-        activateViewport(viewportId) {
-            if (!isAlive()) {
-                return false;
-            }
-            const target = state.viewports.find((entry) => entry.id === viewportId) ?? null;
-            if (!target || (!isCore && target.pluginId !== pluginId)) {
-                return false;
-            }
-            return context.activateViewport(viewportId);
-        },
         closeSettings() {
-            if (isOwnerOrCore()) {
+            if (isAuthorizedInteractive()) {
                 settingsController.closeSettings();
             }
         },
+        closeWindow(windowId) {
+            if (!isAlive() || typeof windowId !== "string") {
+                return Promise.resolve(false);
+            }
+            const record = workspaceStore.getWindow(windowId);
+            if (!record || (!isCore && record.pluginId !== pluginId)) {
+                return Promise.resolve(false);
+            }
+            return closeWindowById(windowId);
+        },
         copyText(text) {
-            if (!isOwnerOrCore() || typeof copyText !== "function") {
+            if (!isAuthorizedInteractive() || typeof copyText !== "function") {
                 return Promise.resolve(false);
             }
             const userActivation = globalObject?.navigator?.userActivation;
@@ -135,53 +125,69 @@ export function createShellApiForPlugin(
             }
             emit(eventName, payload);
         },
-        fileViews: buildFileViewsApi(plugin, context, isOwnerOrCore),
-        getActivePanelViewId(side) {
-            if (!isValidSidePanel(side)) {
-                return null;
+        fileViews: buildFileViewsApi(plugin, context, isAuthorizedInteractive),
+        focusWindow(windowId) {
+            if (!isAlive() || typeof windowId !== "string") {
+                return false;
             }
-            const activePluginId = getActivePluginId();
-            if (activePluginId === null) {
-                return null;
+            const record = workspaceStore.getWindow(windowId);
+            if (!record || (!isCore && record.pluginId !== pluginId)) {
+                return false;
             }
-            const activeMap =
-                side === "left" ? state.activeLeftViewsByPlugin : state.activeRightViewsByPlugin;
-            return activeMap.get(activePluginId) ?? null;
+            return focusWindowById(windowId);
         },
-        getActiveViewportId: () => state.activeViewportId,
-        getFocusedViewportPane: () => state.focusedViewportPane,
+        getFocusedWindowId() {
+            const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+            if (focusedId === null || isCore) {
+                return focusedId;
+            }
+            const record = workspaceStore.getWindow(focusedId);
+            return record?.pluginId === pluginId ? focusedId : null;
+        },
+        getOpenWindows() {
+            const all = workspaceStore.getAllWindows();
+            const visible = isCore ? all : all.filter((entry) => entry.pluginId === pluginId);
+            return visible.map((entry) =>
+                Object.freeze({
+                    dirty: entry.dirty,
+                    icon: entry.icon,
+                    pluginId: entry.pluginId,
+                    title: entry.title,
+                    typeId: entry.typeId,
+                    windowId: entry.windowId,
+                    workspaceId: entry.workspaceId,
+                })
+            );
+        },
         getPlatformCapabilities: () =>
             state.platformCapabilities ? { ...state.platformCapabilities } : null,
         getTheme: () => state.theme,
         getVaultEpoch: () => state.activeVaultEpoch,
         getVaultSnapshot: () => state.vaultSnapshot,
-        getViewportLayout: () => ({
-            focusedPaneId: state.focusedViewportPane,
-            split: state.viewportSplit,
-            splitRatio: typeof getViewportSplitRatio === "function" ? getViewportSplitRatio() : 0.5,
-            viewportId: state.activeViewportId,
-        }),
         isContextMenuOpen: () => contextMenu.isOpen(),
         isModalOpen: () => (typeof isModalOpen === "function" ? Boolean(isModalOpen()) : false),
         isNodeInContextMenu: (node) => contextMenu.containsNode(node),
-        isPanelAvailable: (side) => (isValidSidePanel(side) ? isPanelAvailable(side) : false),
-        isPanelOpen: (side) =>
-            side === "left"
-                ? state.leftPanelOpen
-                : side === "right"
-                  ? state.rightPanelOpen
-                  : false,
-        isViewportSplit: () => state.viewportSplit,
-        nomViews: buildNomViewsApi(context, plugin, isOwnerOrCore),
+        nomViews: buildNomViewsApi(context, plugin, isAuthorizedInteractive),
+        notify(message, tone = "info", undoHandler = null) {
+            if (isAuthorizedInteractive()) {
+                notify(message, tone, undoHandler);
+            }
+        },
         on(eventName, handler) {
             return isAlive() ? trackDisposer(on(eventName, handler)) : () => {};
+        },
+        openEntity(entityId, blockId = null, openOptions = {}) {
+            if (!isAlive() || typeof entityId !== "string" || entityId.trim().length === 0) {
+                return false;
+            }
+            return openEntity(entityId.trim(), blockId ?? null, openOptions);
         },
         openSettings(tabId) {
             if (!isAlive()) {
                 return;
             }
             if (tabId === undefined) {
-                if (!isOwnerOrCore()) {
+                if (!isAuthorizedInteractive()) {
                     return;
                 }
             } else if (!isCore && !ownedSettingsSectionIds.has(tabId)) {
@@ -201,11 +207,10 @@ export function createShellApiForPlugin(
             requireCoreShellAction("rebuildIndex");
             return triggerRebuildIndex();
         },
-        registerPanelFooter(side, spec) {
-            return isAlive() ? trackDisposer(registerPanelFooter(side, spec)) : () => {};
-        },
-        registerPanelView(side, spec) {
-            return isAlive() ? trackDisposer(registerPanelView(side, spec)) : () => {};
+        refreshRibbon() {
+            if (isAlive()) {
+                context.renderRibbon?.();
+            }
         },
         registerRibbonAction(spec) {
             return isAlive() ? trackDisposer(registerRibbonAction(spec)) : () => {};
@@ -225,85 +230,55 @@ export function createShellApiForPlugin(
                 disposeSection();
             });
         },
-        registerStatusItem(spec) {
-            return isAlive() ? trackDisposer(registerStatusItem(spec)) : () => {};
+        registerTopBarStatusItem(spec) {
+            return isAlive() ? trackDisposer(registerTopBarStatusItem(spec)) : () => {};
         },
-        registerTitlebarItem(spec) {
-            return isAlive() ? trackDisposer(registerTitlebarItem(spec)) : () => {};
-        },
-        registerViewport(spec) {
-            return isAlive() ? trackDisposer(registerViewport(spec)) : () => {};
-        },
-        setFocusedViewportPane(paneId) {
-            return isOwnerOrCore() ? setFocusedViewportPane(paneId) : false;
-        },
-        setPanelOpen(side, isOpen) {
-            if (isOwnerOrCore() && isValidSidePanel(side)) {
-                setPanelOpen(side, isOpen);
-            }
-        },
-        setStatus(message, tone = "info", undoHandler = null) {
-            if (isOwnerOrCore()) {
-                setStatus(message, tone, undoHandler);
-            }
-        },
-        setTabsState(nextTabsState) {
-            if (!isAlive() || getActivePluginId() !== pluginId) {
-                return;
-            }
-            assertValidShellTabsState(nextTabsState);
-            state.tabsState = nextTabsState;
-            renderTabsBar();
+        registerWindowType(spec) {
+            return isAlive() ? trackDisposer(registerWindowType(spec)) : () => {};
         },
         setTheme(nextTheme) {
             requireCoreShellAction("setTheme");
             setTheme(nextTheme);
         },
-        setTitlebarTitle(title, paneId = null) {
-            if (!isAlive() || getActivePluginId() !== pluginId) {
-                return;
-            }
-            const useRightPane =
-                paneId === "right" ||
-                (paneId === null && state.viewportSplit && state.focusedViewportPane === "right");
-            const targetNode = useRightPane
-                ? elements.titlebarSurfaceTitleRight
-                : elements.titlebarSurfaceTitle;
-            if (targetNode) {
-                targetNode.textContent = String(title ?? "Stratomicon");
-            }
-        },
-        setViewportSplit(split, splitOptions = {}) {
-            return isOwnerOrCore() ? setViewportSplit(split, splitOptions) : false;
-        },
         showConfirm(spec) {
-            if (!isOwnerOrCore() || !overlayController) {
+            if (!isAuthorizedInteractive() || !overlayController) {
                 return Promise.resolve(false);
             }
             return overlayController.showConfirm(spec, pluginId);
         },
         showContextMenu(clientX, clientY, items) {
-            if (isOwnerOrCore()) {
+            if (isAuthorizedInteractive()) {
                 contextMenu.open(clientX, clientY, items);
             }
         },
         showDialog(spec) {
-            if (!isOwnerOrCore() || !overlayController) {
+            if (!isAuthorizedInteractive() || !overlayController) {
                 return { close() {} };
             }
             return overlayController.showDialog(spec, pluginId);
         },
         showPopover(spec) {
-            if (!isOwnerOrCore() || !overlayController) {
+            if (!isAuthorizedInteractive() || !overlayController) {
                 return { close() {} };
             }
             return overlayController.showPopover(spec, pluginId);
         },
         showPrompt(spec) {
-            if (!isOwnerOrCore() || !overlayController) {
+            if (!isAuthorizedInteractive() || !overlayController) {
                 return Promise.resolve(null);
             }
             return overlayController.showPrompt(spec, pluginId);
+        },
+        spawnWindow(typeId, spawnOptions = {}) {
+            if (!isAlive() || typeof typeId !== "string") {
+                return null;
+            }
+            const typeSpec = workspaceStore.getWindowType(typeId);
+            if (!typeSpec || (!isCore && typeSpec.pluginId !== pluginId)) {
+                return null;
+            }
+            const record = spawnWindowByType(typeId, spawnOptions);
+            return record ? record.windowId : null;
         },
         toggleTheme() {
             requireCoreShellAction("toggleTheme");
@@ -312,16 +287,7 @@ export function createShellApiForPlugin(
     });
 }
 
-/**
- * Builds the frozen `shell.fileViews` helper object, ensuring mounted file-handler Web Components
- * receive strictly their own verified plugin descriptor and scoped transport, while blocking forged
- * containers or Core handler hijacking by non-Core callers.
- * @param {PluginDescriptor} plugin Plugin descriptor DTO.
- * @param {ShellPluginManagerContext} context Shell plugin manager context.
- * @param {() => boolean} isOwnerOrCore Active-owner or Core authorization predicate.
- * @returns {Readonly<ShellFileViewsApi>}
- */
-function buildFileViewsApi(plugin, context, isOwnerOrCore) {
+function buildFileViewsApi(plugin, context, isAuthorizedInteractive) {
     const { documentObject, emit, importPluginModule, settingsController, state } = context;
     const isCore = plugin.origin === "core";
     /** @type {ShellFileViewsApi} */
@@ -329,7 +295,7 @@ function buildFileViewsApi(plugin, context, isOwnerOrCore) {
         extractVaultFolderPath,
         formatVaultFileSize,
         mountPluginHostView(container, openedFile, mountOptions) {
-            if (!isOwnerOrCore() || !isGenuineHostContainer(container, documentObject)) {
+            if (!isAuthorizedInteractive() || !isGenuineHostContainer(container, documentObject)) {
                 return Promise.resolve({ dispose() {} });
             }
             const rawPluginId = openedFile?.pluginId;
@@ -356,7 +322,8 @@ function buildFileViewsApi(plugin, context, isOwnerOrCore) {
                 importModule: isCore
                     ? (mountOptions?.importModule ?? importPluginModule)
                     : importPluginModule,
-                isCurrentEpoch: () => isOwnerOrCore() && state.activeVaultEpoch === capturedEpoch,
+                isCurrentEpoch: () =>
+                    isAuthorizedInteractive() && state.activeVaultEpoch === capturedEpoch,
                 isPluginActive: (id) => isPluginActive(state.pluginDescriptors.get(id)),
                 onIframeMounted: context.onSandboxIframeMounted,
                 onOpenExternally: mountOptions?.onOpenExternally,
@@ -371,7 +338,7 @@ function buildFileViewsApi(plugin, context, isOwnerOrCore) {
     };
     if (isCore) {
         fileViewsApi.setAlwaysOpenExternally = async (extension, enabled) => {
-            if (!isOwnerOrCore()) {
+            if (!isAuthorizedInteractive()) {
                 return [];
             }
             if (!state.transport || typeof state.transport.setFileHandler !== "function") {
@@ -387,16 +354,7 @@ function buildFileViewsApi(plugin, context, isOwnerOrCore) {
     return Object.freeze(fileViewsApi);
 }
 
-/**
- * Builds the frozen `shell.nomViews` capability helper resolving and mounting `STRAT-PLUGIN 0.3.0`
- * `entity_handler` and `block_handler` Web Components with strict per-plugin scoping, container
- * document verification, and Core privilege isolation.
- * @param {ShellPluginManagerContext} context Shell plugin manager context.
- * @param {PluginDescriptor} callerPlugin Calling plugin descriptor.
- * @param {() => boolean} isOwnerOrCore Active-owner or Core authorization predicate.
- * @returns {Readonly<ShellNomViewsApi>}
- */
-function buildNomViewsApi(context, callerPlugin, isOwnerOrCore) {
+function buildNomViewsApi(context, callerPlugin, isAuthorizedInteractive) {
     const { documentObject, globalObject, importPluginModule, state } = context;
     const callerIsCore = callerPlugin.origin === "core";
 
@@ -407,7 +365,7 @@ function buildNomViewsApi(context, callerPlugin, isOwnerOrCore) {
     const mountResolvedMatch = (container, match, nomContext, mountOptions) => {
         if (
             match === null ||
-            !isOwnerOrCore() ||
+            !isAuthorizedInteractive() ||
             !isGenuineHostContainer(container, documentObject)
         ) {
             return Promise.resolve(null);
@@ -434,7 +392,7 @@ function buildNomViewsApi(context, callerPlugin, isOwnerOrCore) {
                 ? (mountOptions?.importModule ?? importPluginModule)
                 : importPluginModule,
             isCurrentEpoch: () =>
-                isOwnerOrCore() &&
+                isAuthorizedInteractive() &&
                 state.activeVaultEpoch === capturedEpoch &&
                 (callerIsCurrent === null || Boolean(callerIsCurrent())),
             isPluginActive: isPluginActiveNow,
@@ -512,14 +470,6 @@ function buildNomViewsApi(context, callerPlugin, isOwnerOrCore) {
     });
 }
 
-/**
- * Builds an immutable `OpenedPluginHandledFile` snapshot with identity, UI asset paths, and WASM
- * capability flags pinned strictly from the Shell's verified `targetDescriptor` to prevent TOCTOU
- * getters or cross-plugin descriptor spoofing.
- * @param {OpenedPluginHandledFile} openedFile Caller-supplied file payload.
- * @param {PluginDescriptor} targetDescriptor Verified active plugin descriptor.
- * @returns {Readonly<OpenedPluginHandledFile>}
- */
 function buildVerifiedOpenedFileSnapshot(openedFile, targetDescriptor) {
     const rawHandler = openedFile?.handler;
     const isHandlerObject = Boolean(rawHandler && typeof rawHandler === "object");
@@ -562,15 +512,13 @@ function buildVerifiedOpenedFileSnapshot(openedFile, targetDescriptor) {
     });
 }
 
-/**
- * Builds revocation and Core-privilege guards plus tracked disposer registration for a plugin activation.
- * @param {PluginDescriptor} plugin Verified plugin descriptor.
- * @param {Set<(() => void) & { isRevocation?: boolean }>} registrationDisposers Tracked disposer bucket.
- * @param {AbortSignal | null} signal Per-activation abort signal.
- * @param {() => string | null} getActivePluginId Active viewport plugin ID reader.
- * @returns {{ isAlive: () => boolean, isOwnerOrCore: () => boolean, requireCoreShellAction: (actionName: string) => void, trackDisposer: (disposer: unknown) => () => void }}
- */
-function createCapabilityGuards(plugin, registrationDisposers, signal, getActivePluginId) {
+function createCapabilityGuards(
+    plugin,
+    registrationDisposers,
+    signal,
+    getFocusedPluginId,
+    isPluginSettingsTabActive
+) {
     const pluginId = plugin.id;
     const isCore = plugin.origin === "core";
     let revoked = false;
@@ -581,7 +529,12 @@ function createCapabilityGuards(plugin, registrationDisposers, signal, getActive
     registrationDisposers.add(revokeCapability);
 
     const isAlive = () => !revoked && !signal?.aborted;
-    const isOwnerOrCore = () => isAlive() && (isCore || getActivePluginId() === pluginId);
+    const isAuthorizedInteractive = () =>
+        isAlive() &&
+        (isCore ||
+            getFocusedPluginId() === pluginId ||
+            (typeof isPluginSettingsTabActive === "function" &&
+                isPluginSettingsTabActive(pluginId)));
     const requireCoreShellAction = (actionName) => {
         if (!isAlive() || !isCore) {
             throw new Error(
@@ -605,16 +558,9 @@ function createCapabilityGuards(plugin, registrationDisposers, signal, getActive
         registrationDisposers.add(wrapped);
         return wrapped;
     };
-    return { isAlive, isOwnerOrCore, requireCoreShellAction, trackDisposer };
+    return { isAlive, isAuthorizedInteractive, requireCoreShellAction, trackDisposer };
 }
 
-/**
- * Returns true only when `container` is a genuine Element owned by `documentObject` without
- * forged own-property `replaceChildren` or `removeChild` interception traps.
- * @param {unknown} container Candidate DOM mount container.
- * @param {Document} documentObject Verified host DOM document.
- * @returns {boolean}
- */
 function isGenuineHostContainer(container, documentObject) {
     if (!container || typeof container !== "object") {
         return false;
@@ -633,12 +579,6 @@ function isGenuineHostContainer(container, documentObject) {
     return true;
 }
 
-/**
- * Strips Core-privileged workspace callbacks (`onCopyText`, `onOpenPluginSettings`) before passing
- * a `.nom` view context into a non-Core handler plugin.
- * @param {NomHandlerViewContext} nomContext Caller-supplied `.nom` view context.
- * @returns {NomHandlerViewContext}
- */
 function stripCorePrivilegedNomCallbacks(nomContext) {
     if (
         !nomContext ||

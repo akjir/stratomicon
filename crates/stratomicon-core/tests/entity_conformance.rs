@@ -20,7 +20,7 @@ use stratomicon_core::{
 const ACME_BOARD_MANIFEST: &str = r#"NOM 1.0.0
 
 plugin 9aCmEbRd01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id acme-board
     name "Acme board"
     version 0.1.0

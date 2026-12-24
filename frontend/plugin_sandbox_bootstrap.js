@@ -33,6 +33,7 @@ const SANDBOX_BASE_STYLES = [
     "    --warn-soft: rgba(227, 170, 79, 0.15);",
     "    --template: #ae89fa;",
     "    --template-soft: rgba(174, 137, 250, 0.15);",
+    "    --shadow-popover: 0 10px 28px rgba(0, 0, 0, 0.42);",
     "    --workspace-bg: var(--bg);",
     "    --chrome-bg: var(--surface);",
     "    --radius: 8px;",
@@ -41,27 +42,42 @@ const SANDBOX_BASE_STYLES = [
     "    --font-mono: ui-monospace, \"JetBrains Mono\", \"Cascadia Code\", monospace;",
     "}",
     "*, *::before, *::after { box-sizing: border-box; }",
+    "[hidden] { display: none !important; }",
     "html, body {",
     "    margin: 0;",
     "    padding: 0;",
     "    width: 100%;",
-    "    min-height: 100%;",
+    "    height: 100%;",
     "    background: transparent;",
     "    color: var(--text);",
     "    font-family: var(--font-sans);",
     "    font-size: 13px;",
     "    line-height: 1.5;",
     "}",
-    "#plugin-root { width: 100%; min-height: 100%; }",
+    "#plugin-root { width: 100%; height: 100%; display: flex; flex-direction: column; min-height: 0; }",
     ".muted-note { color: var(--text-muted); margin: 0; font-size: 12px; }",
+    ".tile-sandbox-window-body { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: row; overflow: hidden; }",
+    ".tile-sandbox-center { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }",
+    ".tile-sandbox-surface { flex: 1; min-width: 0; min-height: 0; overflow: auto; }",
+    ".tile-sandbox-drawer { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--chrome-bg); overflow: hidden; }",
+    ".tile-sandbox-drawer-left { width: 224px; flex-shrink: 0; border-right: 1px solid var(--border); }",
+    ".tile-sandbox-drawer-right { width: 232px; flex-shrink: 0; border-left: 1px solid var(--border); }",
+    ".tile-sandbox-drawer-bottom { height: 156px; flex-shrink: 0; border-top: 1px solid var(--border); }",
+    ".tile-sandbox-window-body[data-drawer-mode=\"overlay\"] .tile-sandbox-drawer-left { position: absolute; top: 0; bottom: 0; left: 0; z-index: 10; width: min(224px, 84%); box-shadow: var(--shadow-popover); }",
+    ".tile-sandbox-window-body[data-drawer-mode=\"overlay\"] .tile-sandbox-drawer-right { position: absolute; top: 0; bottom: 0; right: 0; z-index: 10; width: min(232px, 84%); box-shadow: var(--shadow-popover); }",
+    ".tile-sandbox-scrim { position: absolute; inset: 0; z-index: 9; background: rgba(0, 0, 0, 0.34); }",
+    ".tile-sandbox-drawer-tabs { display: flex; gap: 2px; padding: 5px 6px; border-bottom: 1px solid var(--border-subtle); background: var(--surface); flex-shrink: 0; overflow-x: auto; }",
+    ".tile-sandbox-drawer-tab { padding: 3px 8px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--text-muted); font: inherit; font-size: 11.5px; cursor: pointer; }",
+    ".tile-sandbox-drawer-tab[aria-selected=\"true\"] { background: var(--accent-soft); color: var(--accent); }",
+    ".tile-sandbox-drawer-body { flex: 1; min-height: 0; overflow: auto; padding: 8px; }",
     ".btn {",
     "    display: inline-flex; align-items: center; justify-content: center; gap: 6px;",
     "    border: 1px solid var(--border); border-radius: var(--radius-sm);",
     "    background: var(--surface-alt); color: var(--text); font: inherit; font-size: 12px;",
     "    padding: 5px 10px; cursor: pointer;",
     "}",
-    ".btn:hover:not(:disabled) { background: var(--surface-hover); }",
-    ".btn-primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }",
+    ".btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--accent); }",
+    ".btn-primary { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }",
     ".btn-subtle { background: transparent; border-color: var(--border); color: var(--text); }",
     ".btn-xs { padding: 3px 8px; font-size: 11.5px; }",
 ].join("\n");
@@ -95,9 +111,6 @@ export function buildSandboxBootstrapScriptSource() {
 
 /**
  * Builds the strict Content-Security-Policy string for external plugin sandbox `<iframe>` documents.
- * Forbids `'unsafe-inline'` scripts, `'unsafe-eval'`, outbound `connect-src`, nested frames,
- * plugins, `<base>`, and forms while permitting only the exact SHA-256-pinned bootstrap script
- * and local `blob:` module imports created inside the opaque sandbox realm.
  * @param {string} scriptSha256Base64 Base64-encoded SHA-256 digest of the inline bootstrap script.
  * @returns {string}
  */
@@ -289,15 +302,20 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
     let activeTokens = Object.freeze({});
     let activeSurface = "background";
     let activeSlotId = null;
-    let activePaneId = "left";
+    let activeWindowId = null;
+    let activeWorkspaceId = 1;
+    let activeWidthPx = 640;
+    let activeHeightPx = 480;
     let mountedElement = null;
     let activeNomBaseContext = null;
+    let activeWindowController = null;
     const lifecycleController = new AbortController();
     const pendingRequests = new Map();
     const eventListeners = new Map();
     const slotActivateHandlers = [];
     const slotActionHandlers = [];
     const mountedCleanups = [];
+    const stateProviders = [];
 
     const emitLocalEvent = (topic, payload) => {
         const listeners = eventListeners.get(topic);
@@ -329,6 +347,21 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         }
     };
 
+    const notifyHostFocus = () => {
+        if (disposed || activePort === null) {
+            return;
+        }
+        try {
+            activePort.postMessage({
+                protocol: PROTOCOL,
+                type: "sandbox:focus",
+                windowId: activeWindowId,
+            });
+        } catch {
+            // Ignore closed port errors.
+        }
+    };
+
     const applyThemeSnapshot = (snapshot) => {
         if (!snapshot || typeof snapshot !== "object") {
             return;
@@ -342,7 +375,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             rootElement.setAttribute("data-theme", activeTheme);
         }
         const nextTokens = {};
-        const tokenMap = snapshot.tokens && typeof snapshot.tokens === "object" ? snapshot.tokens : {};
+        const tokenMap =
+            snapshot.tokens && typeof snapshot.tokens === "object" ? snapshot.tokens : {};
         for (const [cssVar, cssValue] of Object.entries(tokenMap)) {
             if (typeof cssVar === "string" && cssVar.startsWith("--") && typeof cssValue === "string") {
                 nextTokens[cssVar] = cssValue;
@@ -356,14 +390,20 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
 
     const sendRpcRequest = (method, params) => {
         if (disposed || activePort === null) {
-            return Promise.reject(Object.assign(new Error("Plugin sandbox is disposed."), { code: "plugin_unloaded" }));
+            return Promise.reject(
+                Object.assign(new Error("Plugin sandbox is disposed."), { code: "plugin_unloaded" })
+            );
         }
         const requestId = nextRequestId;
         nextRequestId += 1;
         return new Promise((resolve, reject) => {
             const timerId = setTimeout(() => {
                 pendingRequests.delete(requestId);
-                reject(Object.assign(new Error(`RPC request ${method} timed out.`), { code: "rpc_timeout" }));
+                reject(
+                    Object.assign(new Error(`RPC request ${method} timed out.`), {
+                        code: "rpc_timeout",
+                    })
+                );
             }, RPC_CLIENT_TIMEOUT_MS);
             const timerHandle = /** @type {any} */ (timerId);
             if (typeof timerHandle?.unref === "function") {
@@ -381,13 +421,406 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             } catch {
                 clearTimeout(timerId);
                 pendingRequests.delete(requestId);
-                reject(Object.assign(new Error("Plugin bridge channel is closed."), { code: "plugin_unloaded" }));
+                reject(
+                    Object.assign(new Error("Plugin bridge channel is closed."), {
+                        code: "plugin_unloaded",
+                    })
+                );
             }
         });
     };
 
+    const buildSafeUiKit = () => {
+        const el = (tagName, attrs = {}, children = []) => {
+            const node = documentObject.createElement(tagName);
+            if (attrs && typeof attrs === "object") {
+                for (const [key, value] of Object.entries(attrs)) {
+                    if (value === undefined || value === null || value === false) {
+                        continue;
+                    }
+                    if (key === "className") {
+                        node.className = String(value);
+                    } else if (key === "text") {
+                        node.textContent = String(value);
+                    } else if (key.startsWith("on") && typeof value === "function") {
+                        node.addEventListener(key.slice(2).toLowerCase(), value);
+                    } else if (value === true) {
+                        node.setAttribute(key, "");
+                    } else {
+                        node.setAttribute(key, String(value));
+                    }
+                }
+            }
+            for (const child of Array.isArray(children) ? children : [children]) {
+                if (child === null || child === undefined || child === false) {
+                    continue;
+                }
+                if (typeof child === "string" || typeof child === "number") {
+                    node.appendChild(documentObject.createTextNode(String(child)));
+                } else {
+                    node.appendChild(child);
+                }
+            }
+            return node;
+        };
+        const clearChildren = (target) => {
+            if (target && typeof target.replaceChildren === "function") {
+                target.replaceChildren();
+            }
+        };
+        const dom = Object.freeze({
+            clearChildren,
+            createElement: el,
+            el,
+            text: (value) => documentObject.createTextNode(String(value ?? "")),
+        });
+        const components = Object.freeze({
+            badge: (opts = {}) =>
+                el("span", {
+                    className: opts.tone ? `sui-badge sui-badge-${opts.tone}` : "sui-badge",
+                    text: opts.text ?? opts.label ?? "",
+                }),
+            button: (opts = {}) => {
+                const variantClass =
+                    opts.variant === "primary"
+                        ? "sui-btn sui-btn-primary"
+                        : opts.variant === "danger"
+                          ? "sui-btn sui-btn-danger"
+                          : opts.variant === "ghost"
+                            ? "sui-btn sui-btn-ghost"
+                            : "sui-btn";
+                const sizeClass = opts.size === "xs" ? " sui-btn-xs" : "";
+                const btn = el("button", {
+                    "aria-label": opts.ariaLabel,
+                    className: `${variantClass}${sizeClass}`,
+                    disabled: Boolean(opts.disabled),
+                    text: opts.label ?? opts.text ?? "",
+                    title: opts.title,
+                    type: opts.type ?? "button",
+                });
+                if (typeof opts.onClick === "function") {
+                    btn.addEventListener("click", opts.onClick);
+                }
+                return btn;
+            },
+            emptyState: (opts = {}) =>
+                el("div", { className: "sui-empty-state" }, [
+                    el("div", { className: "sui-empty-state-title", text: opts.title ?? "" }),
+                    opts.description
+                        ? el("p", { className: "sui-empty-state-desc", text: opts.description })
+                        : null,
+                ]),
+            input: (opts = {}) => {
+                const node = el("input", {
+                    "aria-label": opts.ariaLabel ?? opts.placeholder,
+                    className: "sui-input",
+                    placeholder: opts.placeholder ?? "",
+                    type: opts.type ?? "text",
+                });
+                if (opts.value !== undefined) {
+                    node.value = String(opts.value);
+                }
+                if (typeof opts.onInput === "function") {
+                    node.addEventListener("input", (event) => opts.onInput(node.value, event));
+                }
+                if (typeof opts.onChange === "function") {
+                    node.addEventListener("change", (event) => opts.onChange(node.value, event));
+                }
+                return node;
+            },
+            panelCard: (opts = {}) =>
+                el("section", { className: "sui-card" }, [
+                    opts.title
+                        ? el("div", { className: "sui-card-title", text: opts.title })
+                        : null,
+                    ...(Array.isArray(opts.children) ? opts.children : []),
+                ]),
+            sectionHeader: (opts = {}) =>
+                el("div", { className: "sui-section-header" }, [
+                    el("div", { className: "sui-section-title", text: opts.title ?? "" }),
+                    opts.subtitle
+                        ? el("p", { className: "muted-note", text: opts.subtitle })
+                        : null,
+                ]),
+        });
+        const theme = Object.freeze({
+            getActiveTheme: () => activeTheme,
+            readThemeSnapshot: () => Object.freeze({ theme: activeTheme, tokens: activeTokens }),
+            readToken: (tokenVarName) => activeTokens[tokenVarName] ?? "",
+        });
+        return Object.freeze({
+            components,
+            dom,
+            theme,
+            version: "1.0.0-sandbox",
+        });
+    };
+
+    const buildInIframeWindowController = (rootElement) => {
+        const body = documentObject.createElement("div");
+        body.className = "tile-sandbox-window-body";
+        body.dataset.drawerMode = activeWidthPx < 520 ? "overlay" : "docked";
+
+        const makeDrawer = (side) => {
+            const root = documentObject.createElement("aside");
+            root.className = `tile-sandbox-drawer tile-sandbox-drawer-${side}`;
+            root.hidden = true;
+            const tabs = documentObject.createElement("div");
+            tabs.className = "tile-sandbox-drawer-tabs";
+            tabs.setAttribute("role", "tablist");
+            const content = documentObject.createElement("div");
+            content.className = "tile-sandbox-drawer-body";
+            root.append(tabs, content);
+            return { body: content, root, tabs };
+        };
+
+        const leftDrawer = makeDrawer("left");
+        const center = documentObject.createElement("div");
+        center.className = "tile-sandbox-center";
+        const surface = documentObject.createElement("div");
+        surface.className = "tile-sandbox-surface";
+        const bottomDrawer = makeDrawer("bottom");
+        center.append(surface, bottomDrawer.root);
+        const rightDrawer = makeDrawer("right");
+        const scrim = documentObject.createElement("div");
+        scrim.className = "tile-sandbox-scrim";
+        scrim.hidden = true;
+
+        body.append(leftDrawer.root, center, rightDrawer.root, scrim);
+        rootElement.replaceChildren(body);
+
+        const drawerViews = { bottom: [], left: [], right: [] };
+        const mountedDrawerCleanups = { bottom: null, left: null, right: null };
+        const mountedViewIds = { bottom: null, left: null, right: null };
+        const drawerState = {
+            activeBottomViewId: null,
+            activeLeftViewId: null,
+            activeRightViewId: null,
+            bottomOpen: false,
+            leftOpen: false,
+            rightOpen: false,
+        };
+        const drawersBySide = { bottom: bottomDrawer, left: leftDrawer, right: rightDrawer };
+
+        const syncToHost = () => {
+            const availability = {
+                bottom: drawerViews.bottom.length > 0,
+                left: drawerViews.left.length > 0,
+                right: drawerViews.right.length > 0,
+            };
+            void sendRpcRequest("windowShell.syncDrawers", {
+                availability,
+                state: {
+                    bottomOpen: availability.bottom && drawerState.bottomOpen,
+                    leftOpen: availability.left && drawerState.leftOpen,
+                    rightOpen: availability.right && drawerState.rightOpen,
+                },
+            }).catch(() => {});
+        };
+
+        const disposeDrawer = (side) => {
+            if (typeof mountedDrawerCleanups[side] === "function") {
+                try {
+                    mountedDrawerCleanups[side]();
+                } catch {
+                    // Isolate drawer cleanup errors.
+                }
+            }
+            mountedDrawerCleanups[side] = null;
+            mountedViewIds[side] = null;
+            drawersBySide[side].body.replaceChildren();
+        };
+
+        const renderSide = (side, isOpen) => {
+            const list = drawerViews[side];
+            const dom = drawersBySide[side];
+            const activeKey =
+                side === "left"
+                    ? "activeLeftViewId"
+                    : side === "right"
+                      ? "activeRightViewId"
+                      : "activeBottomViewId";
+            let activeId = drawerState[activeKey];
+            if (!list.some((view) => view.id === activeId)) {
+                activeId = list[0]?.id ?? null;
+                drawerState[activeKey] = activeId;
+            }
+            dom.tabs.hidden = list.length <= 1;
+            if (list.length > 1) {
+                const frag = documentObject.createDocumentFragment();
+                for (const view of list) {
+                    const btn = documentObject.createElement("button");
+                    btn.type = "button";
+                    btn.className = "tile-sandbox-drawer-tab";
+                    btn.setAttribute("role", "tab");
+                    btn.setAttribute("aria-selected", String(view.id === activeId));
+                    btn.textContent = view.title;
+                    btn.addEventListener("click", () => {
+                        drawerState[activeKey] = view.id;
+                        syncDrawersLayout();
+                    });
+                    frag.appendChild(btn);
+                }
+                dom.tabs.replaceChildren(frag);
+            } else {
+                dom.tabs.replaceChildren();
+            }
+            if (!isOpen || activeId === null) {
+                return;
+            }
+            if (mountedViewIds[side] === activeId) {
+                return;
+            }
+            disposeDrawer(side);
+            const spec = list.find((view) => view.id === activeId);
+            if (!spec) {
+                return;
+            }
+            mountedViewIds[side] = activeId;
+            const cleanup = spec.mount(dom.body, { signal: lifecycleController.signal });
+            mountedDrawerCleanups[side] =
+                typeof cleanup === "function"
+                    ? cleanup
+                    : cleanup && typeof cleanup.dispose === "function"
+                      ? () => cleanup.dispose()
+                      : null;
+        };
+
+        const syncDrawersLayout = () => {
+            const leftOpen = drawerViews.left.length > 0 && drawerState.leftOpen;
+            const rightOpen = drawerViews.right.length > 0 && drawerState.rightOpen;
+            const bottomOpen = drawerViews.bottom.length > 0 && drawerState.bottomOpen;
+            const overlay = activeWidthPx < 520 || (leftOpen && rightOpen && activeWidthPx < 760);
+            body.dataset.drawerMode = overlay ? "overlay" : "docked";
+            leftDrawer.root.hidden = !leftOpen;
+            rightDrawer.root.hidden = !rightOpen;
+            bottomDrawer.root.hidden = !bottomOpen;
+            scrim.hidden = !(overlay && (leftOpen || rightOpen));
+            renderSide("left", leftOpen);
+            renderSide("right", rightOpen);
+            renderSide("bottom", bottomOpen);
+            syncToHost();
+        };
+
+        const toggleSide = (side, explicitOpen = null) => {
+            if (!drawersBySide[side] || drawerViews[side].length === 0) {
+                return;
+            }
+            const openKey =
+                side === "left" ? "leftOpen" : side === "right" ? "rightOpen" : "bottomOpen";
+            const nextOpen =
+                explicitOpen === null ? !drawerState[openKey] : Boolean(explicitOpen);
+            drawerState[openKey] = nextOpen;
+            if (nextOpen && body.dataset.drawerMode === "overlay") {
+                if (side === "left") {
+                    drawerState.rightOpen = false;
+                } else if (side === "right") {
+                    drawerState.leftOpen = false;
+                }
+            }
+            syncDrawersLayout();
+        };
+
+        scrim.addEventListener("click", () => {
+            drawerState.leftOpen = false;
+            drawerState.rightOpen = false;
+            syncDrawersLayout();
+        });
+
+        const windowShellApi = Object.freeze({
+            activateDrawerView(side, viewId) {
+                if (!drawersBySide[side]) {
+                    return;
+                }
+                const activeKey =
+                    side === "left"
+                        ? "activeLeftViewId"
+                        : side === "right"
+                          ? "activeRightViewId"
+                          : "activeBottomViewId";
+                drawerState[activeKey] = viewId;
+                syncDrawersLayout();
+            },
+            close: () => sendRpcRequest("windowShell.close", {}),
+            focus: () => sendRpcRequest("windowShell.focus", {}),
+            getMetrics: () => ({
+                drawerMode: body.dataset.drawerMode === "overlay" ? "overlay" : "docked",
+                height: activeHeightPx,
+                sizeClass:
+                    activeWidthPx >= 760 ? "wide" : activeWidthPx >= 520 ? "medium" : "compact",
+                width: activeWidthPx,
+            }),
+            onBeforeClose: () => () => {},
+            onExternalFileDrop: () => () => {},
+            registerDrawerView(side, spec) {
+                if (
+                    !drawersBySide[side] ||
+                    !spec ||
+                    typeof spec.id !== "string" ||
+                    typeof spec.mount !== "function"
+                ) {
+                    return () => {};
+                }
+                const list = drawerViews[side];
+                if (list.length >= 12 || list.some((entry) => entry.id === spec.id)) {
+                    return () => {};
+                }
+                list.push({
+                    icon: spec.icon ?? "folder",
+                    id: spec.id,
+                    mount: spec.mount,
+                    title: spec.title ?? spec.id,
+                });
+                syncDrawersLayout();
+                return () => {
+                    const index = list.findIndex((entry) => entry.id === spec.id);
+                    if (index >= 0) {
+                        list.splice(index, 1);
+                        if (mountedViewIds[side] === spec.id) {
+                            disposeDrawer(side);
+                        }
+                        syncDrawersLayout();
+                    }
+                };
+            },
+            setDirty: (dirty) => sendRpcRequest("windowShell.setDirty", { dirty: Boolean(dirty) }),
+            setDrawerOpen: (side, open) => toggleSide(side, Boolean(open)),
+            setHeaderActions: () => {},
+            setHeaderBadge: (text, tone = "info") =>
+                sendRpcRequest("windowShell.setHeaderBadge", { text, tone }),
+            setTitle: (title) => sendRpcRequest("windowShell.setTitle", { title: String(title ?? "") }),
+        });
+
+        mountedCleanups.push(() => {
+            disposeDrawer("left");
+            disposeDrawer("right");
+            disposeDrawer("bottom");
+        });
+
+        return {
+            handleDrawerCommand(command) {
+                if (!command || typeof command !== "object") {
+                    return;
+                }
+                if (command.type === "toggle") {
+                    toggleSide(command.side);
+                } else if (command.type === "set-open") {
+                    toggleSide(command.side, Boolean(command.open));
+                } else if (command.type === "activate-view" && typeof command.viewId === "string") {
+                    windowShellApi.activateDrawerView(command.side, command.viewId);
+                }
+            },
+            onResize() {
+                syncDrawersLayout();
+            },
+            surface,
+            windowShellApi,
+        };
+    };
+
     const createSandboxContext = (initPayload) => {
         const pluginMeta = Object.freeze({ ...(initPayload.plugin ?? {}) });
+        const pluginId = String(pluginMeta.id ?? "");
         const rootElement = documentObject?.getElementById?.("plugin-root") ?? documentObject?.body;
         const onLocal = (topic, handler) => {
             if (typeof topic !== "string" || typeof handler !== "function") {
@@ -419,7 +852,14 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             if (activeSurface !== surfaceKind) {
                 return false;
             }
-            return activeSlotId === null || candidateId === undefined || candidateId === activeSlotId;
+            if (activeSlotId === null || candidateId === undefined) {
+                return true;
+            }
+            return (
+                candidateId === activeSlotId ||
+                candidateId === `${pluginId}:${activeSlotId}` ||
+                `${pluginId}:${candidateId}` === activeSlotId
+            );
         };
 
         const bridge = Object.freeze({
@@ -430,14 +870,18 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         const config = Object.freeze({
             get: (scope, key = null) => sendRpcRequest("config.get", { key, scope }),
             removeOption: (key, scope = null) => sendRpcRequest("config.removeOption", { key, scope }),
-            setOption: (key, value, scope = null) => sendRpcRequest("config.setOption", { key, scope, value }),
+            setOption: (key, value, scope = null) =>
+                sendRpcRequest("config.setOption", { key, scope, value }),
         });
         const files = Object.freeze({
             copyVaultFile: (sourceRelativePath, targetRelativePath) =>
                 sendRpcRequest("files.copyVaultFile", { sourceRelativePath, targetRelativePath }),
             deleteFolder: (relativePath, deleteOptions = {}) =>
                 sendRpcRequest("files.deleteFolder", {
-                    recursive: typeof deleteOptions === "boolean" ? deleteOptions : Boolean(deleteOptions?.recursive),
+                    recursive:
+                        typeof deleteOptions === "boolean"
+                            ? deleteOptions
+                            : Boolean(deleteOptions?.recursive),
                     relativePath,
                 }),
             deleteVaultFile: (relativePath, expectedRevision = null) =>
@@ -445,7 +889,11 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             moveFolder: (oldRelativePath, newRelativePath) =>
                 sendRpcRequest("files.moveFolder", { newRelativePath, oldRelativePath }),
             moveVaultFile: (oldRelativePath, newRelativePath, expectedRevision = null) =>
-                sendRpcRequest("files.moveVaultFile", { expectedRevision, newRelativePath, oldRelativePath }),
+                sendRpcRequest("files.moveVaultFile", {
+                    expectedRevision,
+                    newRelativePath,
+                    oldRelativePath,
+                }),
             renameFolder: (oldRelativePath, newName) =>
                 sendRpcRequest("files.renameFolder", { newName, oldRelativePath }),
         });
@@ -462,12 +910,64 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 sendRpcRequest("log.event", { event, fields, level: "warn", message }),
         });
         const state = Object.freeze({
-            clear: (expectedVaultEpoch = null) => sendRpcRequest("state.clear", { expectedVaultEpoch }),
+            clear: (expectedVaultEpoch = null) =>
+                sendRpcRequest("state.clear", { expectedVaultEpoch }),
             isEnabled: () => true,
             load: () => sendRpcRequest("state.load", {}),
-            markDirty: () => {},
-            registerProvider: () => () => {},
-            runRestore: () => Promise.resolve(false),
+            markDirty: () => {
+                for (const provider of stateProviders) {
+                    try {
+                        const data = provider.capture();
+                        if (data !== undefined) {
+                            void sendRpcRequest("state.save", {
+                                data,
+                                version: Number.isInteger(provider.version) ? provider.version : 1,
+                            }).catch(() => {});
+                        }
+                    } catch {
+                        // Isolate capture failures.
+                    }
+                }
+            },
+            registerProvider: (provider) => {
+                if (
+                    !provider ||
+                    typeof provider.capture !== "function" ||
+                    typeof provider.restore !== "function"
+                ) {
+                    return () => {};
+                }
+                stateProviders.push(provider);
+                if (provider.autoRestore !== false) {
+                    void sendRpcRequest("state.load", {})
+                        .then((entry) => {
+                            if (!disposed && entry && typeof entry === "object" && "data" in entry) {
+                                return provider.restore({
+                                    data: entry.data,
+                                    version: entry.version ?? 1,
+                                });
+                            }
+                            return undefined;
+                        })
+                        .catch(() => {});
+                }
+                return () => {
+                    const idx = stateProviders.indexOf(provider);
+                    if (idx >= 0) {
+                        stateProviders.splice(idx, 1);
+                    }
+                };
+            },
+            runRestore: async () => {
+                const entry = await sendRpcRequest("state.load", {});
+                if (!entry || typeof entry !== "object" || !("data" in entry)) {
+                    return false;
+                }
+                for (const provider of stateProviders) {
+                    await provider.restore({ data: entry.data, version: entry.version ?? 1 });
+                }
+                return true;
+            },
             save: (data, saveOptions = {}) =>
                 sendRpcRequest("state.save", {
                     data,
@@ -478,28 +978,38 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         const transport = Object.freeze({
             call: (command, args = {}) => sendRpcRequest("transport.call", { args, command }),
             createEntity: (request) => sendRpcRequest("transport.createEntity", { request }),
-            createFolder: (relativePath) => sendRpcRequest("transport.createFolder", { relativePath }),
+            createFolder: (relativePath) =>
+                sendRpcRequest("transport.createFolder", { relativePath }),
             deleteEntity: (entityId, expectedRevision = null) =>
                 sendRpcRequest("transport.deleteEntity", { entityId, expectedRevision }),
             getActiveSchema: () => sendRpcRequest("transport.getActiveSchema", {}),
             getEntity: (entityId) => sendRpcRequest("transport.getEntity", { entityId }),
-            getSyncRulesFor: (relativePath) => sendRpcRequest("transport.getSyncRulesFor", { relativePath }),
+            getSyncRulesFor: (relativePath) =>
+                sendRpcRequest("transport.getSyncRulesFor", { relativePath }),
             invokePluginCommand: (_ignored, command, payload = {}) =>
                 sendRpcRequest("transport.invokePluginCommand", { command, payload }),
             kind: "plugin-bridge/1",
             listEntities: (filter = {}) => sendRpcRequest("transport.listEntities", { filter }),
-            listEntitiesPage: (filter = {}) => sendRpcRequest("transport.listEntitiesPage", { filter }),
+            listEntitiesPage: (filter = {}) =>
+                sendRpcRequest("transport.listEntitiesPage", { filter }),
             listFolders: () => sendRpcRequest("transport.listFolders", {}),
             listVaultFiles: () => sendRpcRequest("transport.listVaultFiles", {}),
-            listVaultFilesPage: (filter = {}) => sendRpcRequest("transport.listVaultFilesPage", { filter }),
+            listVaultFilesPage: (filter = {}) =>
+                sendRpcRequest("transport.listVaultFilesPage", { filter }),
             moveEntity: (entityId, newRelativePath, expectedRevision = null) =>
-                sendRpcRequest("transport.moveEntity", { entityId, expectedRevision, newRelativePath }),
-            openFileExternally: (relativePath) => sendRpcRequest("transport.openFileExternally", { relativePath }),
+                sendRpcRequest("transport.moveEntity", {
+                    entityId,
+                    expectedRevision,
+                    newRelativePath,
+                }),
+            openFileExternally: (relativePath) =>
+                sendRpcRequest("transport.openFileExternally", { relativePath }),
             openVaultFile: (relativePath, mimeType = null) =>
                 sendRpcRequest("transport.openVaultFile", { mimeType, relativePath }),
             pluginClearWorkspaceState: (_ignored, expectedVaultEpoch = null) =>
                 sendRpcRequest("state.clear", { expectedVaultEpoch }),
-            pluginGetConfig: (_ignored, scope, key = null) => sendRpcRequest("config.get", { key, scope }),
+            pluginGetConfig: (_ignored, scope, key = null) =>
+                sendRpcRequest("config.get", { key, scope }),
             pluginGetWorkspaceState: () => sendRpcRequest("state.load", {}),
             pluginLogEvent: (_ignored, level, event, fields = {}, message = null) =>
                 sendRpcRequest("log.event", { event, fields, level, message }),
@@ -510,14 +1020,24 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             pluginSetConfigOption: (_ignored, key, value, scope = null) =>
                 sendRpcRequest("config.setOption", { key, scope, value }),
             queryVault: (query = {}) => sendRpcRequest("transport.queryVault", { query }),
-            readVaultFileBase64: (relativePath) => sendRpcRequest("transport.readVaultFileBase64", { relativePath }),
-            saveEntity: (file, expectedRevision) => sendRpcRequest("transport.saveEntity", { expectedRevision, file }),
+            readVaultFileBase64: (relativePath) =>
+                sendRpcRequest("transport.readVaultFileBase64", { relativePath }),
+            saveEntity: (file, expectedRevision) =>
+                sendRpcRequest("transport.saveEntity", { expectedRevision, file }),
             saveRawNom: (entityId, rawSource, expectedRevision) =>
                 sendRpcRequest("transport.saveRawNom", { entityId, expectedRevision, rawSource }),
             saveRawNomFile: (relativePath, rawSource, expectedRevision) =>
-                sendRpcRequest("transport.saveRawNomFile", { expectedRevision, rawSource, relativePath }),
+                sendRpcRequest("transport.saveRawNomFile", {
+                    expectedRevision,
+                    rawSource,
+                    relativePath,
+                }),
             saveRawTextFile: (relativePath, content, expectedRevision) =>
-                sendRpcRequest("transport.saveRawTextFile", { content, expectedRevision, relativePath }),
+                sendRpcRequest("transport.saveRawTextFile", {
+                    content,
+                    expectedRevision,
+                    relativePath,
+                }),
             validateRawNom: (rawSource, relativePath = null) =>
                 sendRpcRequest("transport.validateRawNom", { rawSource, relativePath }),
         });
@@ -580,34 +1100,23 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 sendRpcRequest("systemFs.openWithApp", { appId, path });
         }
         const systemFs = Object.freeze(systemFsMethods);
+
         const shell = Object.freeze({
-            activateDefaultViewport: (excludedViewportId = null) =>
-                sendRpcRequest("shell.activateDefaultViewport", { excludedViewportId }),
-            activatePanelView: (side, viewId) => sendRpcRequest("shell.activatePanelView", { side, viewId }),
-            activateViewport: (viewportId) => sendRpcRequest("shell.activateViewport", { viewportId }),
             closeSettings: () => sendRpcRequest("shell.closeSettings", {}),
+            closeWindow: (windowId) => sendRpcRequest("shell.closeWindow", { windowId }),
             copyText: (text) => sendRpcRequest("shell.copyText", { text }),
             emit: (eventName, payload) => sendRpcRequest("shell.emit", { eventName, payload }),
+            focusWindow: (windowId) => sendRpcRequest("shell.focusWindow", { windowId }),
+            getFocusedWindowId: () => sendRpcRequest("shell.getFocusedWindowId", {}),
+            getOpenWindows: () => sendRpcRequest("shell.getOpenWindows", {}),
             getPlatformCapabilities: () => sendRpcRequest("shell.getPlatformCapabilities", {}),
             getTheme: () => activeTheme,
             getVaultEpoch: () => activeVaultEpoch,
-            getViewportLayout: () => sendRpcRequest("shell.getViewportLayout", {}),
+            notify: (message, tone = "info") => sendRpcRequest("shell.notify", { message, tone }),
             on: onLocal,
+            openEntity: (entityId, blockId = null, options = {}) =>
+                sendRpcRequest("shell.openEntity", { blockId, entityId, options }),
             openSettings: (tabId) => sendRpcRequest("shell.openSettings", { tabId }),
-            registerPanelFooter: (side, spec) => {
-                const targetSurface = side === "right" ? "right_panel_footer" : "left_panel_footer";
-                return matchesSlot(targetSurface, spec?.id) ? runSurfaceMount(spec?.mount, rootElement) : () => {};
-            },
-            registerPanelView: (side, spec) => {
-                const targetSurface = side === "right" ? "right_panel" : "left_panel";
-                if (!matchesSlot(targetSurface, spec?.id)) {
-                    return () => {};
-                }
-                if (typeof spec?.onActivate === "function") {
-                    slotActivateHandlers.push(spec.onActivate);
-                }
-                return runSurfaceMount(spec?.mount, rootElement);
-            },
             registerRibbonAction: (spec) => {
                 if (typeof spec?.onClick === "function") {
                     slotActionHandlers.push({ id: spec.id, onClick: spec.onClick });
@@ -623,28 +1132,31 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 }
                 return runSurfaceMount(spec?.mount, rootElement);
             },
-            registerStatusItem: (spec) =>
-                matchesSlot("status_bar", spec?.id) ? runSurfaceMount(spec?.mount, rootElement) : () => {},
-            registerTitlebarItem: (spec) =>
-                matchesSlot("titlebar", spec?.id) ? runSurfaceMount(spec?.mount, rootElement) : () => {},
-            registerViewport: (spec) =>
-                matchesSlot("viewport", spec?.id)
-                    ? runSurfaceMount(spec?.mount, Object.freeze({ container: rootElement, paneId: activePaneId }))
-                    : () => {},
-            setPanelOpen: (side, open) => sendRpcRequest("shell.setPanelOpen", { open, side }),
-            setStatus: (message, tone = "info") => sendRpcRequest("shell.setStatus", { message, tone }),
-            setTitlebarTitle: (title, paneId = null) => sendRpcRequest("shell.setTitlebarTitle", { paneId, title }),
+            registerTopBarStatusItem: (spec) =>
+                matchesSlot("top_bar", spec?.id) ? runSurfaceMount(spec?.mount, rootElement) : () => {},
+            registerWindowType: (spec) => {
+                if (!matchesSlot("window", spec?.id)) {
+                    return () => {};
+                }
+                if (activeWindowController === null && rootElement) {
+                    activeWindowController = buildInIframeWindowController(rootElement);
+                }
+                const windowContext = Object.freeze({
+                    container: activeWindowController?.surface ?? rootElement,
+                    signal: lifecycleController.signal,
+                    windowId: activeWindowId,
+                    windowShell: activeWindowController?.windowShellApi ?? null,
+                    workspaceId: activeWorkspaceId,
+                });
+                return runSurfaceMount(spec?.mount, windowContext);
+            },
             showConfirm: (spec) => sendRpcRequest("shell.showConfirm", spec ?? {}),
             showPrompt: (spec) => sendRpcRequest("shell.showPrompt", spec ?? {}),
+            spawnWindow: (typeId, options = {}) =>
+                sendRpcRequest("shell.spawnWindow", { options, typeId }),
         });
-        const ui = Object.freeze({
-            theme: Object.freeze({
-                getActiveTheme: () => activeTheme,
-                readThemeSnapshot: () => Object.freeze({ theme: activeTheme, tokens: activeTokens }),
-                readToken: (tokenVarName) => activeTokens[tokenVarName] ?? "",
-            }),
-            version: "1.0.0-sandbox",
-        });
+
+        const ui = buildSafeUiKit();
 
         return Object.freeze({
             bridge,
@@ -654,7 +1166,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             globalObject: windowObject,
             log,
             plugin: pluginMeta,
-            pluginId: String(pluginMeta.id ?? ""),
+            pluginId,
             shell,
             signal: lifecycleController.signal,
             state,
@@ -688,6 +1200,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
     const onUnhandledRejection = (rejectionEvent) => {
         reportPluginError(rejectionEvent?.reason, false);
     };
+    const onInteractionFocus = () => {
+        notifyHostFocus();
+    };
 
     const performUnmount = () => {
         if (disposed) {
@@ -697,6 +1212,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         windowObject.removeEventListener?.("message", handleInitMessage);
         windowObject.removeEventListener?.("error", onWindowError);
         windowObject.removeEventListener?.("unhandledrejection", onUnhandledRejection);
+        documentObject?.removeEventListener?.("pointerdown", onInteractionFocus, true);
+        documentObject?.removeEventListener?.("focusin", onInteractionFocus);
         try {
             lifecycleController.abort();
         } catch {
@@ -704,7 +1221,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         }
         for (const pending of [...pendingRequests.values()]) {
             clearTimeout(pending.timerId);
-            pending.reject(Object.assign(new Error("Plugin sandbox unmounted."), { code: "plugin_unloaded" }));
+            pending.reject(
+                Object.assign(new Error("Plugin sandbox unmounted."), { code: "plugin_unloaded" })
+            );
         }
         pendingRequests.clear();
         for (const cleanup of [...mountedCleanups].reverse()) {
@@ -715,6 +1234,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             }
         }
         mountedCleanups.length = 0;
+        activeWindowController = null;
         if (mountedElement && typeof mountedElement.disconnectedCallback === "function") {
             try {
                 mountedElement.disconnectedCallback();
@@ -725,6 +1245,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         mountedElement = null;
         documentObject?.getElementById?.("plugin-root")?.replaceChildren?.();
         eventListeners.clear();
+        stateProviders.length = 0;
         if (activePort !== null) {
             try {
                 activePort.postMessage({ protocol: PROTOCOL, type: "sandbox:unmounted" });
@@ -758,7 +1279,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             }
             const errInfo = message.error && typeof message.error === "object" ? message.error : {};
             const err = Object.assign(
-                new Error(typeof errInfo.message === "string" ? errInfo.message : "Plugin RPC failed."),
+                new Error(
+                    typeof errInfo.message === "string" ? errInfo.message : "Plugin RPC failed."
+                ),
                 {
                     code: typeof errInfo.code === "string" ? errInfo.code : "rpc_error",
                     currentRevision: errInfo.currentRevision,
@@ -781,7 +1304,18 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             return;
         }
         if (message.event === "resize") {
+            if (Number.isFinite(message.payload?.width)) {
+                activeWidthPx = message.payload.width;
+            }
+            if (Number.isFinite(message.payload?.height)) {
+                activeHeightPx = message.payload.height;
+            }
+            activeWindowController?.onResize();
             emitLocalEvent("resize", message.payload);
+            return;
+        }
+        if (message.event === "window:drawer-command") {
+            activeWindowController?.handleDrawerCommand(message.payload);
             return;
         }
         if (message.event === "slot:activate") {
@@ -808,12 +1342,18 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             emitLocalEvent("slot:action", message.payload);
             return;
         }
-        if (message.event === "nom:update" && mountedElement !== null && activeNomBaseContext !== null) {
+        if (
+            message.event === "nom:update" &&
+            mountedElement !== null &&
+            activeNomBaseContext !== null
+        ) {
             const nextNom = buildNomContextProxy(message.payload);
             if (typeof mountedElement.updateNomContext === "function") {
                 mountedElement.updateNomContext(nextNom);
             } else if (typeof mountedElement.setPluginContext === "function") {
-                mountedElement.setPluginContext(Object.freeze({ ...activeNomBaseContext, nom: nextNom }));
+                mountedElement.setPluginContext(
+                    Object.freeze({ ...activeNomBaseContext, nom: nextNom })
+                );
             }
             return;
         }
@@ -831,11 +1371,35 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
     const loadAndMountPlugin = async (initPayload) => {
         activeSurface = typeof initPayload.surface === "string" ? initPayload.surface : "background";
         activeSlotId = typeof initPayload.slotId === "string" ? initPayload.slotId : null;
-        activePaneId = initPayload.paneId === "right" ? "right" : "left";
+        activeWindowId = typeof initPayload.windowId === "string" ? initPayload.windowId : null;
+        activeWorkspaceId = Number.isSafeInteger(initPayload.workspaceId)
+            ? initPayload.workspaceId
+            : 1;
+        if (Number.isFinite(initPayload.size?.width) && initPayload.size.width > 0) {
+            activeWidthPx = initPayload.size.width;
+        }
+        if (Number.isFinite(initPayload.size?.height) && initPayload.size.height > 0) {
+            activeHeightPx = initPayload.size.height;
+        }
         activeVaultEpoch = Number.isFinite(initPayload.vaultEpoch) ? initPayload.vaultEpoch : 0;
         applyThemeSnapshot(initPayload.themeSnapshot);
 
-        if (typeof initPayload.stylesSource === "string" && initPayload.stylesSource.length > 0 && documentObject?.head) {
+        if (
+            typeof initPayload.uiKitStylesSource === "string" &&
+            initPayload.uiKitStylesSource.length > 0 &&
+            documentObject?.head
+        ) {
+            const kitStyleNode = documentObject.createElement("style");
+            kitStyleNode.setAttribute("data-stratomicon-ui-kit", "true");
+            kitStyleNode.textContent = initPayload.uiKitStylesSource;
+            documentObject.head.appendChild(kitStyleNode);
+        }
+
+        if (
+            typeof initPayload.stylesSource === "string" &&
+            initPayload.stylesSource.length > 0 &&
+            documentObject?.head
+        ) {
             const styleNode = documentObject.createElement("style");
             styleNode.setAttribute("data-plugin-sandbox-style", String(initPayload.plugin?.id ?? ""));
             styleNode.textContent = initPayload.stylesSource;
@@ -948,7 +1512,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         ) {
             return;
         }
-        const transferredPort = Array.isArray(event.ports) ? event.ports[0] ?? null : null;
+        const transferredPort = Array.isArray(event.ports) ? (event.ports[0] ?? null) : null;
         if (transferredPort === null) {
             return;
         }
@@ -962,6 +1526,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         }
         windowObject.addEventListener?.("error", onWindowError);
         windowObject.addEventListener?.("unhandledrejection", onUnhandledRejection);
+        documentObject?.addEventListener?.("pointerdown", onInteractionFocus, true);
+        documentObject?.addEventListener?.("focusin", onInteractionFocus);
         void loadAndMountPlugin(event.data).catch((error) => {
             reportPluginError(error, true);
         });
@@ -974,11 +1540,6 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
     );
 }
 
-/**
- * Encodes a byte array into standard Base64 without relying on browser-only `btoa`.
- * @param {Uint8Array} bytes Raw binary bytes.
- * @returns {string}
- */
 function encodeBytesToBase64(bytes) {
     let output = "";
     for (let index = 0; index < bytes.length; index += 3) {
@@ -994,11 +1555,6 @@ function encodeBytesToBase64(bytes) {
     return output;
 }
 
-/**
- * Pads a raw byte array according to FIPS 180-4 SHA-256 512-bit block framing.
- * @param {Uint8Array} messageBytes Original message bytes.
- * @returns {Uint8Array}
- */
 function padSha256Message(messageBytes) {
     const bitLengthHigh = Math.floor((messageBytes.length * 8) / 0x1_0000_0000);
     const bitLengthLow = (messageBytes.length * 8) >>> 0;
@@ -1012,12 +1568,6 @@ function padSha256Message(messageBytes) {
     return padded;
 }
 
-/**
- * Performs an unsigned 32-bit bitwise right rotation.
- * @param {number} value Unsigned 32-bit integer.
- * @param {number} bits Rotation bit count.
- * @returns {number}
- */
 function rotateRight(value, bits) {
     return ((value >>> bits) | (value << (32 - bits))) >>> 0;
 }

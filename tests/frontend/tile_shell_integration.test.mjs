@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+import * as appLogPluginModule from "../../plugins/core/app-log/ui/app-log.js";
+import {
+    CORE_DESIGN_ENTITY_ID,
+    createAppBasePluginDescriptor,
+    createFakeTransport,
+    mountApp,
+} from "./helpers/app_base_harness.mjs";
+import {
+    REPOSITORY_ROOT,
+    createMockDocumentFromIndexHtml,
+    createMockGlobalObject,
+    flushMicrotasks,
+} from "./helpers/mock_dom.mjs";
+import {
+    createSandboxTestHarness,
+    settleSandboxMessages,
+} from "./helpers/sandbox_bridge.mjs";
+
+const MOCK_EXTERNAL_DIR = path.join(REPOSITORY_ROOT, "plugins", "examples", "mock-external");
+
+function createAppLogDescriptor() {
+    return {
+        active: true,
+        blockHandlers: [],
+        description: "Core diagnostic log viewer.",
+        enabled: true,
+        entityHandlers: [],
+        fileHandlers: [],
+        id: "app-log",
+        name: "Logs",
+        origin: "core",
+        packageFormat: "directory",
+        permissions: ["config:read", "log:read", "log:manage"],
+        required: true,
+        riskCategory: "inspectable_script",
+        riskLabel: "Medium",
+        riskLevel: "medium",
+        rulesetFiles: [],
+        status: "active",
+        sync: null,
+        ui: {
+            entry: "ui/app-log.js",
+            styles: "ui/app-log.css",
+            tagName: null,
+        },
+        uiSlots: [
+            {
+                id: "log-viewer",
+                order: 90,
+                placement: "bottom",
+                region: "window",
+                title: "Diagnostic logs",
+                windowMode: "single",
+            },
+            {
+                id: "logging-settings",
+                order: 35,
+                region: "settings",
+                title: "Logging",
+            },
+        ],
+        vaultSeeds: [],
+        version: "0.1.0",
+        wasmArtifactAvailable: false,
+        wasmCommands: [],
+        wasmDeclared: false,
+        wasmEnabled: false,
+    };
+}
+
+function createMockExternalDescriptor() {
+    return {
+        active: true,
+        blockHandlers: [],
+        description: "External sandboxed example plugin.",
+        enabled: true,
+        entityHandlers: [],
+        fileHandlers: [],
+        id: "mock-external",
+        name: "Mock external",
+        origin: "external",
+        packageFormat: "directory",
+        permissions: ["config:read", "config:write"],
+        required: false,
+        riskCategory: "external_script",
+        riskLabel: "Medium",
+        riskLevel: "medium",
+        rulesetFiles: [],
+        status: "active",
+        sync: null,
+        ui: {
+            entry: "ui/mock-external.js",
+            styles: "ui/mock-external.css",
+            tagName: null,
+        },
+        uiSlots: [
+            {
+                id: "mock-panel",
+                order: 50,
+                placement: "top",
+                region: "window",
+                title: "Mock external",
+                windowMode: "multi",
+            },
+            {
+                id: "mock-external-settings",
+                order: 60,
+                region: "settings",
+                title: "Mock external",
+            },
+        ],
+        vaultSeeds: [],
+        version: "0.1.0",
+        wasmArtifactAvailable: false,
+        wasmCommands: [],
+        wasmDeclared: false,
+        wasmEnabled: false,
+    };
+}
+
+async function createProductionTileShellHarness() {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const baseGlobal = createMockGlobalObject({
+        document: documentObject,
+        innerHeight: 860,
+        innerWidth: 1404,
+        matchMedia: () => ({ matches: false }),
+    });
+    const mockExternalModule = await import("../../plugins/examples/mock-external/ui/mock-external.js");
+    const sandboxBridge = createSandboxTestHarness({
+        baseGlobal,
+        modulesByPluginId: {
+            "mock-external": mockExternalModule,
+        },
+    });
+    const globalObject = sandboxBridge.globalObject;
+
+    const stage = documentObject.getElementById("tile-stage");
+    let stageWidth = 1360;
+    let stageHeight = 824;
+    stage.getBoundingClientRect = () => ({
+        bottom: stageHeight + 36,
+        height: stageHeight,
+        left: 44,
+        right: stageWidth + 44,
+        top: 36,
+        width: stageWidth,
+    });
+
+    const baseTransport = createFakeTransport({
+        extraPlugins: [
+            createAppLogDescriptor(),
+            createMockExternalDescriptor(),
+            {
+                active: true,
+                blockHandlers: [],
+                description: "Sibling test plugin probing shell.openEntity routing.",
+                enabled: true,
+                entityHandlers: [],
+                fileHandlers: [],
+                id: "test-probe",
+                name: "Test probe",
+                origin: "core",
+                packageFormat: "directory",
+                permissions: [],
+                required: false,
+                riskCategory: "inspectable_script",
+                riskLabel: "Low",
+                riskLevel: "low",
+                rulesetFiles: [],
+                status: "active",
+                sync: null,
+                ui: { entry: "ui/probe.js", styles: null, tagName: null },
+                uiSlots: [],
+                vaultSeeds: [],
+                version: "0.1.0",
+                wasmArtifactAvailable: false,
+                wasmCommands: [],
+                wasmDeclared: false,
+                wasmEnabled: false,
+            },
+        ],
+    });
+    let siblingShell = null;
+    const configWrites = [];
+    let appHeaderMode = "auto";
+    let loggingEnabled = true;
+
+    const transport = {
+        ...baseTransport,
+        async clearLogs() {
+            return { deletedFiles: 0 };
+        },
+        async getConfig() {
+            const config = await baseTransport.getConfig();
+            config.modules.app = {
+                restore_workspace_state: true,
+                window_frame: "custom",
+                window_header_mode: appHeaderMode,
+            };
+            config.modules.global = { theme: "dark" };
+            config.modules.logging = {
+                enabled: loggingEnabled,
+                level: "info",
+            };
+            return config;
+        },
+        async getLogStatus() {
+            return {
+                activeFilePath: "/tmp/logs/2026-12-24.log",
+                enabled: loggingEnabled,
+                level: "info",
+                logDirectory: "/tmp/logs",
+                retainedFiles: 1,
+                totalSizeBytes: 512,
+            };
+        },
+        async getWindowState() {
+            return {
+                available: true,
+                decorated: false,
+                frameMode: "custom",
+                maximized: false,
+                platform: "linux",
+            };
+        },
+        async listPlugins() {
+            return [
+                createAppBasePluginDescriptor(),
+                createAppLogDescriptor(),
+                createMockExternalDescriptor(),
+                {
+                    active: true,
+                    blockHandlers: [],
+                    description: "Sibling test plugin probing shell.openEntity routing.",
+                    enabled: true,
+                    entityHandlers: [],
+                    fileHandlers: [],
+                    id: "test-probe",
+                    name: "Test probe",
+                    origin: "core",
+                    packageFormat: "directory",
+                    permissions: [],
+                    required: false,
+                    riskCategory: "inspectable_script",
+                    riskLabel: "Low",
+                    riskLevel: "low",
+                    rulesetFiles: [],
+                    status: "active",
+                    sync: null,
+                    ui: { entry: "ui/probe.js", styles: null, tagName: null },
+                    uiSlots: [],
+                    vaultSeeds: [],
+                    version: "0.1.0",
+                    wasmArtifactAvailable: false,
+                    wasmCommands: [],
+                    wasmDeclared: false,
+                    wasmEnabled: false,
+                },
+            ];
+        },
+        async pluginGetConfig(pluginId, scope, key = null) {
+            if (scope?.kind === "module" && scope?.name === "logging") {
+                const section = { enabled: loggingEnabled, include_plugins: true, level: "info" };
+                return typeof key === "string" && key.length > 0 ? (section[key] ?? null) : section;
+            }
+            return baseTransport.pluginGetConfig(pluginId, scope, key);
+        },
+        async pluginGetLogs() {
+            return {
+                activeFileName: "2026-12-24.log",
+                activeFilePath: "/tmp/logs/2026-12-24.log",
+                enabled: loggingEnabled,
+                errorCount: 0,
+                headerSummary: "Diagnostic log session",
+                includePlugins: true,
+                lines: [
+                    {
+                        isHeader: false,
+                        level: "info",
+                        sourceLabel: "CORE",
+                        text: "2026-12-24T10:00:00Z INFO [CORE] Tile shell ready.",
+                    },
+                ],
+                metadata: {
+                    appVersion: "0.1.0",
+                    includePlugins: true,
+                    minimumLevel: "info",
+                    platform: "linux",
+                    sessionStartUtc: "2026-12-24T10:00:00Z",
+                    vaultId: "vault-1",
+                },
+                minimumLevel: "info",
+                pluginSources: [],
+                revision: 1,
+                totalEntries: 1,
+                warningCount: 0,
+            };
+        },
+        async queryLogs() {
+            return {
+                entries: [
+                    {
+                        level: "info",
+                        message: "Tile shell ready.",
+                        tag: "CORE",
+                        timestampUtc: "2026-12-24T10:00:00Z",
+                    },
+                ],
+                hasMore: false,
+                totalMatched: 1,
+            };
+        },
+        async setConfigOption(scope, key, value) {
+            configWrites.push({ key, scope, value });
+            if (scope?.kind === "module" && scope?.name === "app" && key === "window_header_mode") {
+                appHeaderMode = value;
+            }
+            if (scope?.kind === "module" && scope?.name === "logging" && key === "enabled") {
+                loggingEnabled = Boolean(value);
+            }
+            return baseTransport.setConfigOption(scope, key, value);
+        },
+    };
+
+    const app = mountApp({
+        documentObject,
+        fetchPluginAssetText: async (assetUrl) => {
+            const match = String(assetUrl ?? "").match(/^mock-plugin:\/\/mock-external\/(.+)$/);
+            if (match) {
+                return fs.readFileSync(path.join(MOCK_EXTERNAL_DIR, match[1]), "utf8");
+            }
+            return sandboxBridge.fetchPluginAssetText(assetUrl);
+        },
+        globalObject,
+        onSandboxIframeMounted: sandboxBridge.onSandboxIframeMounted,
+        pluginModules: {
+            "mock-plugin://app-log/ui/app-log.js": appLogPluginModule,
+            "mock-plugin://test-probe/ui/probe.js": {
+                activate(context) {
+                    siblingShell = context.shell;
+                    return { dispose() {} };
+                },
+            },
+        },
+        transport,
+    });
+    await app.ready;
+    await flushMicrotasks();
+
+    const setViewportSize = (nextInnerWidth, nextInnerHeight) => {
+        globalObject.innerWidth = nextInnerWidth;
+        globalObject.innerHeight = nextInnerHeight;
+        stageWidth = nextInnerWidth < 640 ? nextInnerWidth : nextInnerWidth - 44;
+        stageHeight = nextInnerHeight - 36;
+        globalObject.dispatchEvent({ type: "resize" });
+    };
+
+    return {
+        app,
+        appShell: documentObject.getElementById("app-shell"),
+        configWrites,
+        documentObject,
+        globalObject,
+        setViewportSize,
+        siblingShell,
+        stage,
+        transport,
+    };
+}
+
+test("production 3-region Tile Shell boots with fixed workspaces 1..5, multi/single-window cardinality, and flat zero-reparent sandboxed iframes", async () => {
+    const { app, appShell, documentObject, stage } = await createProductionTileShellHarness();
+    try {
+        const wsPills = documentObject.querySelectorAll(".tile-ws-pill");
+        assert.equal(wsPills.length, 5, "Top Bar starts with 5 fixed workspace slots");
+        assert.equal(appShell.dataset.effectiveMode, "tiled");
+        assert.equal(appShell.dataset.ribbonPlacement, "left");
+
+        // Primary default app-base window is already mounted in Workspace 1.
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]').length,
+            1
+        );
+
+        // Launch a second app-base window (multi-window plugin) from the Ribbon.
+        const appBaseRibbonBtn = documentObject.querySelector(
+            '.tile-ribbon-btn[data-type-id="app-base:nom-workspace"]'
+        );
+        assert.ok(appBaseRibbonBtn);
+        appBaseRibbonBtn.click();
+        await flushMicrotasks();
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]').length,
+            2,
+            "Multi-window app-base plugin spawns a second tiled window"
+        );
+
+        // Launch sandboxed external plugin from Ribbon; verify strict iframe sandbox attributes.
+        const mockExtRibbonBtn = documentObject.querySelector(
+            '.tile-ribbon-btn[data-type-id="mock-external:mock-panel"]'
+        );
+        assert.ok(mockExtRibbonBtn);
+        mockExtRibbonBtn.click();
+        await settleSandboxMessages();
+        await flushMicrotasks();
+
+        const iframeBefore = stage.querySelector("iframe");
+        assert.ok(iframeBefore, "External JS plugin mounts inside a sandboxed iframe");
+        assert.equal(iframeBefore.getAttribute("sandbox"), "allow-scripts");
+        assert.equal(iframeBefore.getAttribute("referrerpolicy"), "no-referrer");
+
+        // Launch single-window app-log in Workspace 1, switch to Workspace 2, and relaunch.
+        const appLogRibbonBtn = documentObject.querySelector(
+            '.tile-ribbon-btn[data-type-id="app-log:log-viewer"]'
+        );
+        assert.ok(appLogRibbonBtn, "app-log bottom ribbon launcher is visible when logging enabled");
+        appLogRibbonBtn.click();
+        await flushMicrotasks();
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-log:log-viewer"]').length,
+            1
+        );
+
+        // Switch to Workspace 2 via Alt+2, then click app-log ribbon launcher -> must jump back to WS 1 without spawning a 2nd window.
+        documentObject.dispatchEvent({ altKey: true, code: "Digit2", key: "2", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.querySelectorAll(".tile-ws-pill")[1].getAttribute("aria-selected"),
+            "true"
+        );
+
+        const appLogRibbonBtnWs2 = documentObject.querySelector(
+            '.tile-ribbon-btn[data-type-id="app-log:log-viewer"]'
+        );
+        appLogRibbonBtnWs2.click();
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.querySelectorAll(".tile-ws-pill")[0].getAttribute("aria-selected"),
+            "true",
+            "Single-window app-log focuses its existing instance on Workspace 1"
+        );
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-log:log-viewer"]').length,
+            1,
+            "Single-window app-log never spawns a second instance"
+        );
+
+        // Toggle Maximum Mode (Alt+M), flip axis (Alt+R), balance splits (Alt+B): iframe node must never reparent!
+        documentObject.dispatchEvent({ altKey: true, key: "m", type: "keydown" });
+        assert.equal(appShell.dataset.effectiveMode, "maximized-user");
+        documentObject.dispatchEvent({ altKey: true, key: "m", type: "keydown" });
+        assert.equal(appShell.dataset.effectiveMode, "tiled");
+        documentObject.dispatchEvent({ altKey: true, key: "r", type: "keydown" });
+        documentObject.dispatchEvent({ altKey: true, key: "b", type: "keydown" });
+
+        assert.equal(
+            stage.querySelector("iframe"),
+            iframeBefore,
+            "Sandboxed plugin iframe DOM node must never be recreated or reparented"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("header pin persistence, fast switcher, entity-blind openEntity routing, undo toast, and mobile auto-max work end to end", async () => {
+    const { app, appShell, configWrites, documentObject, setViewportSize, siblingShell, stage } =
+        await createProductionTileShellHarness();
+    try {
+        // Alt+H toggles hover-reveal <-> pinned headers and persists app.window_header_mode.
+        documentObject.dispatchEvent({ altKey: true, key: "h", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(
+            configWrites.some(
+                (write) =>
+                    write.scope?.name === "app" &&
+                    write.key === "window_header_mode" &&
+                    write.value === "pinned"
+            ),
+            true,
+            "Alt+H persists app.window_header_mode = pinned"
+        );
+
+        // Alt+P opens Fast Switcher and Escape closes it.
+        documentObject.dispatchEvent({ altKey: true, key: "p", type: "keydown" });
+        const switcherBackdrop = documentObject.querySelector(".tile-fast-switcher-backdrop");
+        assert.ok(switcherBackdrop);
+        assert.equal(switcherBackdrop.hidden, false);
+        documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(switcherBackdrop.hidden, true);
+
+        // Entity-blind shell.openEntity from a sibling plugin routes to app-base via nom_entity_host capability.
+        assert.ok(siblingShell);
+        await siblingShell.openEntity(CORE_DESIGN_ENTITY_ID);
+        await flushMicrotasks();
+        const activeTitle = documentObject.querySelector(".tile-active-window-title")?.textContent ?? "";
+        assert.ok(
+            activeTitle.includes("Core architecture"),
+            `Expected Core architecture window title, got: ${activeTitle}`
+        );
+
+        // Closing focused window (Alt+Q) displays bottom-right floating Undo toast; Undo restores it.
+        const countBeforeClose = stage.querySelectorAll(".tile-window").length;
+        documentObject.dispatchEvent({ altKey: true, key: "q", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(stage.querySelectorAll(".tile-window").length, countBeforeClose - 1);
+
+        const undoBtn = documentObject.querySelector(".tile-toast-undo");
+        assert.ok(undoBtn, "Floating toast offers Undo after closing a window");
+        undoBtn.click();
+        await flushMicrotasks();
+        assert.equal(stage.querySelectorAll(".tile-window").length, countBeforeClose);
+
+        // Narrow mobile viewport switches Ribbon to bottom and activates single-window auto-max.
+        setViewportSize(390, 780);
+        await flushMicrotasks();
+        assert.equal(appShell.dataset.breakpoint, "mobile");
+        assert.equal(appShell.dataset.ribbonPlacement, "bottom");
+        assert.equal(appShell.dataset.effectiveMode, "maximized-auto");
+    } finally {
+        app.dispose();
+    }
+});

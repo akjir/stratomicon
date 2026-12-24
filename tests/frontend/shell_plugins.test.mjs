@@ -13,222 +13,111 @@ import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
-test("side panels and titlebar items are scoped per active viewport plugin while open/closed preference stays cross-plugin", async () => {
+test("per-window drawers and headers stay strictly isolated per tiled window without global panel leakage", async () => {
     const doc = createMockDocumentFromIndexHtml();
-    let pluginAShellApi = null;
     const pluginModules = new Map();
+    const windowShells = new Map();
 
     pluginModules.set("mock-plugin://plugin-a/ui/a.js", {
         activate(context) {
-            pluginAShellApi = context.shell;
-            const disposers = [
-                context.shell.registerPanelView("left", {
-                    default: true,
-                    icon: "folder",
-                    id: "a-files",
-                    mount(container) {
-                        const node = container.ownerDocument.createElement("div");
-                        node.textContent = "Plugin A files";
-                        container.replaceChildren(node);
-                    },
-                    order: 10,
-                    title: "A files",
-                }),
-                context.shell.registerPanelView("left", {
-                    icon: "search",
-                    id: "a-search",
-                    mount(container) {
-                        const node = container.ownerDocument.createElement("div");
-                        node.textContent = "Plugin A search";
-                        container.replaceChildren(node);
-                    },
-                    order: 20,
-                    title: "A search",
-                }),
-                context.shell.registerPanelView("right", {
-                    default: true,
-                    icon: "outline",
-                    id: "a-outline",
-                    mount(container) {
-                        const node = container.ownerDocument.createElement("div");
-                        node.textContent = "Plugin A outline";
-                        container.replaceChildren(node);
-                    },
-                    order: 10,
-                    title: "A outline",
-                }),
-                context.shell.registerTitlebarItem({
-                    id: "a-badge",
-                    mount(container) {
-                        const span = container.ownerDocument.createElement("span");
-                        span.textContent = "Badge A";
-                        container.replaceChildren(span);
-                    },
-                    order: 10,
-                }),
-                context.shell.registerRibbonAction({
-                    icon: "workspace",
-                    id: "open-a",
-                    isActive: () => context.shell.getActiveViewportId() === "vp-a",
-                    onClick: () => context.shell.activateViewport("vp-a"),
-                    order: 10,
-                    title: "Plugin A",
-                }),
-                context.shell.registerViewport({
-                    default: true,
-                    id: "vp-a",
-                    mount({ container }) {
-                        const node = container.ownerDocument.createElement("div");
-                        node.textContent = "Viewport A";
-                        container.replaceChildren(node);
-                        context.shell.setTabsState({
-                            onActivate() {},
-                            onClose() {},
-                            onNewTab() {},
-                            panes: {
-                                left: {
-                                    activeTabId: "a-tab",
-                                    tabs: [{ id: "a-tab", title: "Alpha doc" }],
-                                },
+            const dispose = context.shell.registerWindowType({
+                default: true,
+                id: "plugin-a:win-a",
+                mount({ container, windowId, windowShell }) {
+                    windowShells.set(windowId, windowShell);
+                    const node = container.ownerDocument.createElement("div");
+                    node.textContent = "Window A surface";
+                    container.replaceChildren(node);
+                    const disposers = [
+                        windowShell.registerDrawerView("left", {
+                            icon: "folder",
+                            id: "a-files",
+                            mount(drawerContainer) {
+                                const el = drawerContainer.ownerDocument.createElement("div");
+                                el.textContent = "Plugin A files";
+                                drawerContainer.replaceChildren(el);
                             },
-                        });
-                    },
-                    order: 10,
-                    splittable: false,
-                    tabs: true,
-                    title: "Plugin A",
-                }),
-            ];
-            return { dispose: () => disposers.forEach((fn) => fn()) };
+                            title: "A files",
+                        }),
+                        windowShell.registerDrawerView("left", {
+                            icon: "search",
+                            id: "a-search",
+                            mount(drawerContainer) {
+                                const el = drawerContainer.ownerDocument.createElement("div");
+                                el.textContent = "Plugin A search";
+                                drawerContainer.replaceChildren(el);
+                            },
+                            title: "A search",
+                        }),
+                        windowShell.registerDrawerView("right", {
+                            icon: "outline",
+                            id: "a-outline",
+                            mount(drawerContainer) {
+                                const el = drawerContainer.ownerDocument.createElement("div");
+                                el.textContent = "Plugin A outline";
+                                drawerContainer.replaceChildren(el);
+                            },
+                            title: "A outline",
+                        }),
+                    ];
+                    windowShell.setDrawerOpen("left", true);
+                    windowShell.setHeaderBadge("Badge A", "info");
+                    return () => disposers.forEach((fn) => fn());
+                },
+                order: 10,
+                title: "Plugin A",
+                windowMode: "multi",
+            });
+            return { dispose };
         },
     });
 
     pluginModules.set("mock-plugin://plugin-b/ui/b.js", {
         activate(context) {
-            const disposers = [
-                context.shell.registerPanelView("left", {
-                    default: true,
-                    icon: "folder",
-                    id: "b-filters",
-                    mount(container) {
-                        const node = container.ownerDocument.createElement("div");
-                        node.textContent = "Plugin B filters";
-                        container.replaceChildren(node);
-                    },
-                    order: 10,
-                    title: "B filters",
-                }),
-                context.shell.registerPanelView("right", {
-                    default: true,
-                    icon: "outline",
-                    id: "b-details",
-                    mount(container) {
-                        const node = container.ownerDocument.createElement("div");
-                        node.textContent = "Plugin B details";
-                        container.replaceChildren(node);
-                    },
-                    order: 10,
-                    title: "B details",
-                }),
-                context.shell.registerTitlebarItem({
-                    id: "b-badge",
-                    mount(container) {
-                        const span = container.ownerDocument.createElement("span");
-                        span.textContent = "Badge B";
-                        container.replaceChildren(span);
-                    },
-                    order: 10,
-                }),
-                context.shell.registerRibbonAction({
-                    icon: "template",
-                    id: "open-b",
-                    isActive: () => context.shell.getActiveViewportId() === "vp-b",
-                    onClick: () => context.shell.activateViewport("vp-b"),
-                    order: 20,
-                    title: "Plugin B",
-                }),
-                context.shell.registerViewport({
-                    id: "vp-b",
-                    mount({ container }) {
-                        const node = container.ownerDocument.createElement("div");
-                        node.textContent = "Viewport B";
-                        container.replaceChildren(node);
-                    },
-                    order: 20,
-                    splittable: false,
-                    tabs: false,
-                    title: "Plugin B",
-                }),
-            ];
-            return { dispose: () => disposers.forEach((fn) => fn()) };
+            const dispose = context.shell.registerWindowType({
+                id: "plugin-b:win-b",
+                mount({ container, windowId, windowShell }) {
+                    windowShells.set(windowId, windowShell);
+                    const node = container.ownerDocument.createElement("div");
+                    node.textContent = "Window B surface";
+                    container.replaceChildren(node);
+                    const d = windowShell.registerDrawerView("left", {
+                        icon: "folder",
+                        id: "b-filters",
+                        mount(drawerContainer) {
+                            const el = drawerContainer.ownerDocument.createElement("div");
+                            el.textContent = "Plugin B filters";
+                            drawerContainer.replaceChildren(el);
+                        },
+                        title: "B filters",
+                    });
+                    windowShell.setDrawerOpen("left", true);
+                    windowShell.setHeaderBadge("Badge B", "success");
+                    return d;
+                },
+                order: 20,
+                title: "Plugin B",
+                windowMode: "multi",
+            });
+            return { dispose };
         },
     });
 
     pluginModules.set("mock-plugin://plugin-c/ui/c.js", {
         activate(context) {
-            const disposers = [
-                context.shell.registerRibbonAction({
-                    icon: "logs",
-                    id: "open-c",
-                    isActive: () => context.shell.getActiveViewportId() === "vp-c",
-                    onClick: () => context.shell.activateViewport("vp-c"),
-                    order: 30,
-                    title: "Plugin C",
-                }),
-                context.shell.registerViewport({
-                    id: "vp-c",
-                    mount({ container }) {
-                        const node = container.ownerDocument.createElement("div");
-                        node.textContent = "Viewport C";
-                        container.replaceChildren(node);
-                    },
-                    order: 30,
-                    splittable: false,
-                    tabs: false,
-                    title: "Plugin C",
-                }),
-            ];
-            return { dispose: () => disposers.forEach((fn) => fn()) };
-        },
-    });
-
-    pluginModules.set("mock-plugin://plugin-d/ui/d.js", {
-        activate(context) {
-            const disposers = [
-                context.shell.registerPanelView("left", {
-                    default: true,
-                    icon: "folder",
-                    id: "d-tree",
-                    mount(container) {
-                        const node = container.ownerDocument.createElement("div");
-                        node.textContent = "Plugin D tree";
-                        container.replaceChildren(node);
-                    },
-                    order: 10,
-                    title: "D tree",
-                }),
-                context.shell.registerRibbonAction({
-                    icon: "search",
-                    id: "open-d",
-                    isActive: () => context.shell.getActiveViewportId() === "vp-d",
-                    onClick: () => context.shell.activateViewport("vp-d"),
-                    order: 40,
-                    title: "Plugin D",
-                }),
-                context.shell.registerViewport({
-                    id: "vp-d",
-                    mount({ container }) {
-                        const node = container.ownerDocument.createElement("div");
-                        node.textContent = "Viewport D";
-                        container.replaceChildren(node);
-                    },
-                    order: 40,
-                    splittable: false,
-                    tabs: false,
-                    title: "Plugin D",
-                }),
-            ];
-            return { dispose: () => disposers.forEach((fn) => fn()) };
+            const dispose = context.shell.registerWindowType({
+                id: "plugin-c:win-c",
+                mount({ container, windowId, windowShell }) {
+                    windowShells.set(windowId, windowShell);
+                    const node = container.ownerDocument.createElement("div");
+                    node.textContent = "Window C minimal surface";
+                    container.replaceChildren(node);
+                },
+                order: 30,
+                title: "Plugin C",
+                windowMode: "multi",
+            });
+            return { dispose };
         },
     });
 
@@ -243,7 +132,16 @@ test("side panels and titlebar items are scoped per active viewport plugin while
                     riskLevel: "medium",
                     status: "active",
                     ui: { entry: "ui/a.js", styles: null, tagName: null },
-                    uiSlots: [{ default: true, id: "vp-a", region: "viewport", tabs: true, title: "Plugin A" }],
+                    uiSlots: [
+                        {
+                            default: true,
+                            id: "win-a",
+                            placement: "top",
+                            region: "window",
+                            title: "Plugin A",
+                            windowMode: "multi",
+                        },
+                    ],
                 },
                 {
                     id: "plugin-b",
@@ -253,7 +151,16 @@ test("side panels and titlebar items are scoped per active viewport plugin while
                     riskLevel: "medium",
                     status: "active",
                     ui: { entry: "ui/b.js", styles: null, tagName: null },
-                    uiSlots: [{ default: false, id: "vp-b", region: "viewport", tabs: false, title: "Plugin B" }],
+                    uiSlots: [
+                        {
+                            default: false,
+                            id: "win-b",
+                            placement: "top",
+                            region: "window",
+                            title: "Plugin B",
+                            windowMode: "multi",
+                        },
+                    ],
                 },
                 {
                     id: "plugin-c",
@@ -263,17 +170,16 @@ test("side panels and titlebar items are scoped per active viewport plugin while
                     riskLevel: "medium",
                     status: "active",
                     ui: { entry: "ui/c.js", styles: null, tagName: null },
-                    uiSlots: [{ default: false, id: "vp-c", region: "viewport", tabs: false, title: "Plugin C" }],
-                },
-                {
-                    id: "plugin-d",
-                    name: "Plugin D",
-                    origin: "core",
-                    required: false,
-                    riskLevel: "medium",
-                    status: "active",
-                    ui: { entry: "ui/d.js", styles: null, tagName: null },
-                    uiSlots: [{ default: false, id: "vp-d", region: "viewport", tabs: false, title: "Plugin D" }],
+                    uiSlots: [
+                        {
+                            default: false,
+                            id: "win-c",
+                            placement: "top",
+                            region: "window",
+                            title: "Plugin C",
+                            windowMode: "multi",
+                        },
+                    ],
                 },
             ];
         },
@@ -288,115 +194,37 @@ test("side panels and titlebar items are scoped per active viewport plugin while
 
     try {
         await app.ready;
-        const appShell = doc.getElementById("app-shell");
-        const leftBody = doc.getElementById("left-panel-body");
-        const rightBody = doc.getElementById("right-panel-body");
-        const leftToggle = doc.getElementById("left-panel-toggle-button");
-        const rightToggle = doc.getElementById("right-panel-toggle-button");
-        const titlebarPluginSlot = doc.getElementById("titlebar-plugin-slot");
 
-        // Plugin A active: both panels open, showing only A's views.
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), false);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), false);
-        assert.equal(leftToggle.disabled, false);
-        assert.equal(rightToggle.disabled, false);
-        assert.ok(leftBody.textContent.includes("Plugin A files"));
-        assert.equal(leftBody.textContent.includes("Plugin B filters"), false);
-        assert.ok(rightBody.textContent.includes("Plugin A outline"));
-        assert.ok(titlebarPluginSlot.textContent.includes("Badge A"));
-
-        // Switch active left tab on A to a-search to verify per-plugin active view memory.
-        doc.querySelector('[data-panel-view-id="a-search"]').dispatchEvent({ type: "click" });
-        assert.equal(pluginAShellApi.getActivePanelViewId("left"), "a-search");
-
-        // Switch A -> B: both panels stay open and swap to B's views and titlebar slot.
-        doc.querySelector('[data-ribbon-action-id="open-b"]').dispatchEvent({ type: "click" });
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), false);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), false);
-        assert.equal(leftToggle.disabled, false);
-        assert.equal(rightToggle.disabled, false);
-        assert.ok(leftBody.textContent.includes("Plugin B filters"));
-        assert.equal(leftBody.textContent.includes("Plugin A files"), false);
-        assert.ok(rightBody.textContent.includes("Plugin B details"));
-        assert.equal(rightBody.textContent.includes("Plugin A outline"), false);
-        assert.equal(titlebarPluginSlot.textContent, "Badge B");
-        assert.equal(doc.getElementById("titlebar-surface-title").textContent, "Plugin B");
-
-        // Inactive plugin A calling setTitlebarTitle / setTabsState must not clobber active plugin B.
-        pluginAShellApi.setTitlebarTitle("Hijacked by A");
-        pluginAShellApi.setTabsState({
-            panes: {
-                left: { activeTabId: "rogue", tabs: [{ id: "rogue", title: "Rogue" }] },
-            },
-        });
-        assert.equal(doc.getElementById("titlebar-surface-title").textContent, "Plugin B");
-        assert.equal(doc.getElementById("titlebar-tabs-group").hidden, true);
-
-        // Switch B -> C (no panels): panels hide, bodies clear, buttons gray out/disable without mutating config.
-        doc.querySelector('[data-ribbon-action-id="open-c"]').dispatchEvent({ type: "click" });
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), true);
-        assert.equal(doc.getElementById("left-panel-tabs").childNodes.length, 0);
-        assert.equal(doc.getElementById("right-panel-tabs").childNodes.length, 0);
-        assert.equal(leftBody.childNodes.length, 0);
-        assert.equal(rightBody.childNodes.length, 0);
-        assert.equal(leftToggle.disabled, true);
-        assert.equal(rightToggle.disabled, true);
-        assert.equal(leftToggle.getAttribute("aria-pressed"), "false");
-        assert.equal(rightToggle.getAttribute("aria-pressed"), "false");
-        leftToggle.dispatchEvent({ type: "click" });
-        rightToggle.dispatchEvent({ type: "click" });
-        assert.equal(transport.configWrites.length, 0);
-
-        // Switch C -> B: panels re-appear automatically because cross-plugin preference stayed open.
-        doc.querySelector('[data-ribbon-action-id="open-b"]').dispatchEvent({ type: "click" });
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), false);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), false);
-        assert.equal(leftToggle.disabled, false);
-        assert.equal(rightToggle.disabled, false);
-        assert.equal(leftToggle.getAttribute("aria-pressed"), "true");
-        assert.equal(rightToggle.getAttribute("aria-pressed"), "true");
-        assert.ok(leftBody.textContent.includes("Plugin B filters"));
-        assert.ok(rightBody.textContent.includes("Plugin B details"));
-
-        // Switch B -> D (left only, no right): left stays open with D's tree, right hides & disables.
-        doc.querySelector('[data-ribbon-action-id="open-d"]').dispatchEvent({ type: "click" });
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), false);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), true);
-        assert.equal(leftToggle.disabled, false);
-        assert.equal(rightToggle.disabled, true);
-        assert.ok(leftBody.textContent.includes("Plugin D tree"));
-        assert.equal(rightBody.childNodes.length, 0);
-
-        // Switch D -> A: both panels open again and A remembers its selected a-search left view.
-        doc.querySelector('[data-ribbon-action-id="open-a"]').dispatchEvent({ type: "click" });
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), false);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), false);
-        assert.equal(pluginAShellApi.getActivePanelViewId("left"), "a-search");
-        assert.equal(
-            doc.querySelector('[data-panel-view-id="a-search"]').getAttribute("aria-selected"),
-            "true"
-        );
-
-        // Close left panel on A -> switch A -> C -> B -> left panel must remain closed on B!
-        leftToggle.dispatchEvent({ type: "click" });
+        // Spawn Plugin B and Plugin C side-by-side with default Plugin A.
+        doc.querySelector('.tile-ribbon-btn[data-type-id="plugin-b:win-b"]').click();
+        doc.querySelector('.tile-ribbon-btn[data-type-id="plugin-c:win-c"]').click();
         await flushMicrotasks();
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), false);
 
-        doc.querySelector('[data-ribbon-action-id="open-c"]').dispatchEvent({ type: "click" });
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), true);
-        assert.equal(leftToggle.disabled, true);
-        assert.equal(rightToggle.disabled, true);
+        const winA = doc.querySelector('.tile-window[data-type-id="plugin-a:win-a"]');
+        const winB = doc.querySelector('.tile-window[data-type-id="plugin-b:win-b"]');
+        const winC = doc.querySelector('.tile-window[data-type-id="plugin-c:win-c"]');
+        assert.ok(winA && winB && winC);
 
-        doc.querySelector('[data-ribbon-action-id="open-b"]').dispatchEvent({ type: "click" });
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), false);
-        assert.equal(leftToggle.disabled, false);
-        assert.equal(leftToggle.getAttribute("aria-pressed"), "false");
-        assert.equal(rightToggle.disabled, false);
-        assert.equal(rightToggle.getAttribute("aria-pressed"), "true");
+        // Plugin A owns both Left (2 tabs) and Right drawers; Plugin B owns Left only; Plugin C owns zero drawers.
+        assert.equal(winA.querySelector(".tile-window-left-toggle").hidden, false);
+        assert.equal(winA.querySelector(".tile-window-right-toggle").hidden, false);
+        assert.ok(winA.querySelector(".tile-drawer-left").textContent.includes("Plugin A files"));
+        assert.equal(winA.querySelector(".tile-drawer-left").textContent.includes("Plugin B filters"), false);
+        assert.equal(winA.querySelector(".tile-window-header-badge").textContent, "Badge A");
+
+        assert.equal(winB.querySelector(".tile-window-left-toggle").hidden, false);
+        assert.equal(winB.querySelector(".tile-window-right-toggle").hidden, true);
+        assert.ok(winB.querySelector(".tile-drawer-left").textContent.includes("Plugin B filters"));
+        assert.equal(winB.querySelector(".tile-window-header-badge").textContent, "Badge B");
+
+        assert.equal(winC.querySelector(".tile-window-left-toggle").hidden, true);
+        assert.equal(winC.querySelector(".tile-window-right-toggle").hidden, true);
+        assert.equal(winC.querySelector(".tile-window-bottom-toggle").hidden, true);
+
+        // Switching Plugin A's Left drawer tab to a-search updates only Window A.
+        winA.querySelector('.tile-drawer-tab[data-drawer-view-id="a-search"]').click();
+        assert.ok(winA.querySelector(".tile-drawer-left").textContent.includes("Plugin A search"));
+        assert.ok(winB.querySelector(".tile-drawer-left").textContent.includes("Plugin B filters"));
     } finally {
         app.dispose();
     }
@@ -615,9 +443,9 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
     }
 });
 
-test("plugins use side panels, titlebar tabs, and settings implicitly without explicit uiSlots or tabs flags", async () => {
+test("plugins add and remove per-window drawers and header chrome dynamically without explicit uiSlots", async () => {
     const doc = createMockDocumentFromIndexHtml();
-    let pluginShell = null;
+    let activeWindowShell = null;
     let disposeDynamicLeft = null;
 
     const pluginModules = new Map([
@@ -625,21 +453,22 @@ test("plugins use side panels, titlebar tabs, and settings implicitly without ex
             "mock-plugin://implicit-plugin/ui/implicit.js",
             {
                 activate(context) {
-                    pluginShell = context.shell;
-                    const disposeViewport = context.shell.registerViewport({
-                        id: "implicit-stage",
-                        mount({ container }) {
+                    const disposeWindow = context.shell.registerWindowType({
+                        default: true,
+                        id: "implicit-plugin:stage",
+                        mount({ container, windowShell }) {
+                            activeWindowShell = windowShell;
                             const node = container.ownerDocument.createElement("div");
                             node.textContent = "Implicit plugin stage";
                             container.replaceChildren(node);
                         },
-                        splittable: false,
                         title: "Implicit tool",
+                        windowMode: "multi",
                     });
                     return {
                         dispose() {
                             disposeDynamicLeft?.();
-                            disposeViewport();
+                            disposeWindow();
                         },
                     };
                 },
@@ -674,20 +503,18 @@ test("plugins use side panels, titlebar tabs, and settings implicitly without ex
 
     try {
         await app.ready;
-        const appShell = doc.getElementById("app-shell");
-        const leftToggle = doc.getElementById("left-panel-toggle-button");
-        const rightToggle = doc.getElementById("right-panel-toggle-button");
+        const winEl = doc.querySelector('.tile-window[data-type-id="implicit-plugin:stage"]');
+        assert.ok(winEl);
+        const leftToggle = winEl.querySelector(".tile-window-left-toggle");
+        const rightToggle = winEl.querySelector(".tile-window-right-toggle");
 
-        // Plugin activated with uiSlots: [] and starts with no panels and no tabs.
-        assert.ok(doc.getElementById("viewport-host").textContent.includes("Implicit plugin stage"));
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), true);
-        assert.equal(leftToggle.disabled, true);
-        assert.equal(rightToggle.disabled, true);
-        assert.equal(doc.getElementById("titlebar-tabs-group").hidden, true);
+        // Plugin activated with uiSlots: [] and starts with zero drawers.
+        assert.ok(winEl.textContent.includes("Implicit plugin stage"));
+        assert.equal(leftToggle.hidden, true);
+        assert.equal(rightToggle.hidden, true);
 
-        // Adding content to the left panel dynamically enables and opens it automatically.
-        disposeDynamicLeft = pluginShell.registerPanelView("left", {
+        // Adding a drawer dynamically reveals its toggle and mounts content when opened.
+        disposeDynamicLeft = activeWindowShell.registerDrawerView("left", {
             icon: "folder",
             id: "dynamic-left",
             mount(container) {
@@ -697,37 +524,16 @@ test("plugins use side panels, titlebar tabs, and settings implicitly without ex
             },
             title: "Dynamic left",
         });
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), false);
-        assert.equal(leftToggle.disabled, false);
-        assert.ok(doc.getElementById("left-panel-body").textContent.includes("Dynamic left content"));
-        assert.equal(rightToggle.disabled, true);
+        assert.equal(leftToggle.hidden, false);
+        activeWindowShell.setDrawerOpen("left", true);
+        assert.ok(winEl.querySelector(".tile-drawer-left").textContent.includes("Dynamic left content"));
+        assert.equal(rightToggle.hidden, true);
 
-        // Supplying tabs via setTabsState enables Titlebar tabs without declaring tabs: true.
-        pluginShell.setTabsState({
-            onActivate() {},
-            onClose() {},
-            onNewTab() {},
-            panes: {
-                left: {
-                    activeTabId: "t1",
-                    tabs: [{ id: "t1", title: "Implicit tab" }],
-                },
-            },
-        });
-        assert.equal(doc.getElementById("titlebar-tabs-group").hidden, false);
-        assert.equal(doc.getElementById("tab-list-button").hidden, false);
-        assert.ok(doc.getElementById("tab-strip").textContent.includes("Implicit tab"));
-
-        // Clearing tabs hides Titlebar tabs again without requiring explicit flags.
-        pluginShell.setTabsState(null);
-        assert.equal(doc.getElementById("titlebar-tabs-group").hidden, true);
-        assert.equal(doc.getElementById("titlebar-surface-title").hidden, false);
-
-        // Removing the dynamic left view disables and hides the left panel without mutating config.nom.
+        // Removing the dynamic left drawer hides its toggle again without mutating config.nom.
         disposeDynamicLeft();
         disposeDynamicLeft = null;
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
-        assert.equal(leftToggle.disabled, true);
+        assert.equal(leftToggle.hidden, true);
+        assert.equal(winEl.querySelector(".tile-drawer-left").hidden, true);
         assert.equal(transport.configWrites.length, 0);
     } finally {
         app.dispose();

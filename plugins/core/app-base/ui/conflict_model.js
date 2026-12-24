@@ -98,7 +98,7 @@ const BLOCK_DIFF_STATUS_LABELS = Object.freeze({
  *   kindBadge: string,
  *   kindTone: "danger" | "info" | "warn",
  *   mode: "occ" | "sync",
- *   paneId: ViewportPaneId | null,
+ *   paneId: string | null,
  *   relativePath: string,
  * }} UnifiedConflictListItem
  */
@@ -113,7 +113,7 @@ const BLOCK_DIFF_STATUS_LABELS = Object.freeze({
  *   expectedRevision: string | null,
  *   isNom: boolean,
  *   localText: string | null,
- *   paneId: ViewportPaneId,
+ *   paneId: string,
  *   relativePath: string,
  * }} OccConflictComparisonModel
  */

@@ -26,7 +26,7 @@ import {
  * @param {string} extension File extension identifier.
  * @param {boolean} enabled Desired preference flag.
  * @param {HTMLInputElement | null | undefined} checkboxElement Optional checkbox to revert on failure.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function handleToggleAlwaysOpenExternally(
@@ -99,11 +99,14 @@ export async function openExternalVaultFile(runtime, controllers, relativePath) 
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {boolean} nextEditMode Target editing flag (`false` for Display, `true` for Edit).
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function setEditMode(runtime, controllers, nextEditMode, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     const { autocomplete, state } = runtime;
     if (
         typeof nextEditMode !== "boolean" ||
@@ -147,11 +150,14 @@ export async function setEditMode(runtime, controllers, nextEditMode, paneId) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {boolean} nextRawMode Target raw source flag.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function setRawMode(runtime, controllers, nextRawMode, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     const { autocomplete, state } = runtime;
     if (
         typeof nextRawMode !== "boolean" ||

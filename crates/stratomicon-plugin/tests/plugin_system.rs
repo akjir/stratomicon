@@ -173,7 +173,7 @@ fn file_classifier_routes_all_four_dispatch_paths_accurately() {
 const TIERTASK_EXTERNAL_MANIFEST: &str = r#"NOM 1.0.0
 
 plugin 1tIeRtAsK1 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id tiertask
     name "TierTask sync"
     version 0.2.0
@@ -319,7 +319,7 @@ fn sync_rule_resolution_returns_pdf_binary_atomic_keep_both_and_handler_preceden
         r#"NOM 1.0.0
 
 plugin 2eXtPdF001 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id aaa-external-pdf
     name "External PDF"
     version 1.0.0
@@ -351,7 +351,7 @@ plugin 2eXtPdF001 2026-12-06T00:00:00Z {
         r#"NOM 1.0.0
 
 plugin 3pRoPdF001 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id pro-pdf
     name "Pro PDF"
     version 1.0.0
@@ -494,7 +494,7 @@ fn external_plugin_cannot_spoof_core_origin() {
         r#"NOM 1.0.0
 
 plugin 4sPoOfEd01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id spoofed
     name "Spoofed"
     version 0.1.0
@@ -518,7 +518,7 @@ fn registry_enforces_config_read_and_write_permissions() {
         r#"NOM 1.0.0
 
 plugin 5rEaDeR001 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id reader-only
     name "Reader only"
     version 0.1.0
@@ -553,12 +553,12 @@ plugin 5rEaDeR001 2026-12-06T00:00:00Z {
 
 const ALL_UI_SLOT_REGIONS_MANIFEST: &str = r#"NOM 1.0.0
 
-plugin 6aPpBaSe01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+plugin 6aPpBaSe01 2026-12-24T00:00:00Z {
+    plugin_spec 0.4.0
     id app-base
     name "Workspace"
     version 0.1.0
-    description "Default visual workspace plugin."
+    description "Default multi-window visual workspace plugin."
     origin core
     required true
     permissions config:read config:write file:read file:write
@@ -568,112 +568,76 @@ plugin 6aPpBaSe01 2026-12-06T00:00:00Z {
         styles "ui/app-base.css"
     }
 
-    ui_slot slot-viewport 2026-12-06T00:00:00Z {
+    ui_slot slot-window 2026-12-24T00:00:00Z {
         id nom-workspace
-        region viewport
+        region window
         title "Workspace"
-        tabs true
+        icon workspace
+        window_mode multi
+        capabilities nom_entity_host
+        min_width 300
+        min_height 200
         default true
         order 10
     }
 
-    ui_slot slot-left 2026-12-06T00:00:00Z {
-        id files
-        region left_panel
-        title "Files"
-        icon folder
-        default true
-        order 10
-    }
-
-    ui_slot slot-left-footer 2026-12-06T00:00:00Z {
-        id left-footer-info
-        region left_panel_footer
-        title "Left footer"
-        align left
-        order 10
-    }
-
-    ui_slot slot-right 2026-12-06T00:00:00Z {
-        id backlinks
-        region right_panel
-        title "Backlinks"
-        icon links-in
-        default true
-        order 10
-    }
-
-    ui_slot slot-right-footer 2026-12-06T00:00:00Z {
-        id right-footer-info
-        region right_panel_footer
-        title "Right footer"
-        align right
-        order 10
-    }
-
-    ui_slot slot-bottom 2026-12-06T00:00:00Z {
-        id bottom-drawer
-        region bottom_panel
-        title "Bottom drawer"
-        default true
-        order 10
-    }
-
-    ui_slot slot-ribbon 2026-12-06T00:00:00Z {
+    ui_slot slot-ribbon-action 2026-12-24T00:00:00Z {
         id new-note
-        region ribbon
+        region ribbon_action
         title "New note"
         icon file-plus
-        order 10
+        placement top
+        order 20
     }
 
-    ui_slot slot-titlebar 2026-12-06T00:00:00Z {
-        id header-badge
-        region titlebar
-        title "Workspace badge"
-        order 10
-    }
-
-    ui_slot slot-status 2026-12-06T00:00:00Z {
+    ui_slot slot-top-bar 2026-12-24T00:00:00Z {
         id vault-stats
-        region status_bar
+        region top_bar
         title "Vault stats"
-        align right
         tag_name stratomicon-vault-stats
         order 10
+    }
+
+    ui_slot slot-settings 2026-12-24T00:00:00Z {
+        id editor-settings
+        region settings
+        title "Editor"
+        order 20
     }
 }
 "#;
 
 #[test]
-fn manifest_parses_required_flag_and_all_ui_slot_regions() {
-    use stratomicon_plugin::{classify_risk, UiRegion, UiSlotAlignment};
+fn manifest_parses_required_flag_and_all_tile_ui_slot_regions() {
+    use stratomicon_plugin::{
+        classify_risk, SlotPlacement, UiRegion, WindowCapability, WindowMode,
+    };
 
     let manifest = parse_plugin_manifest(ALL_UI_SLOT_REGIONS_MANIFEST)
         .expect("app-base UI slot manifest must parse");
 
     assert!(manifest.required);
-    assert_eq!(manifest.ui_slots.len(), 9);
+    assert_eq!(manifest.ui_slots.len(), 4);
     assert_eq!(manifest.ui_slots[0].id, "nom-workspace");
-    assert_eq!(manifest.ui_slots[0].region, UiRegion::Viewport);
-    assert!(manifest.ui_slots[0].tabs);
-    assert!(manifest.ui_slots[0].default);
-    assert_eq!(manifest.ui_slots[1].region, UiRegion::LeftPanel);
-    assert_eq!(manifest.ui_slots[1].icon.as_deref(), Some("folder"));
-    assert_eq!(manifest.ui_slots[2].region, UiRegion::LeftPanelFooter);
-    assert_eq!(manifest.ui_slots[2].align, Some(UiSlotAlignment::Left));
-    assert_eq!(manifest.ui_slots[3].region, UiRegion::RightPanel);
-    assert_eq!(manifest.ui_slots[4].region, UiRegion::RightPanelFooter);
-    assert_eq!(manifest.ui_slots[4].align, Some(UiSlotAlignment::Right));
-    assert_eq!(manifest.ui_slots[5].region, UiRegion::BottomPanel);
-    assert_eq!(manifest.ui_slots[5].region.as_str(), "bottom_panel");
-    assert_eq!(manifest.ui_slots[6].region, UiRegion::Ribbon);
-    assert_eq!(manifest.ui_slots[7].region, UiRegion::Titlebar);
-    assert_eq!(manifest.ui_slots[8].region, UiRegion::StatusBar);
+    assert_eq!(manifest.ui_slots[0].region, UiRegion::Window);
+    assert_eq!(manifest.ui_slots[0].window_mode, Some(WindowMode::Multi));
+    assert_eq!(manifest.ui_slots[0].placement, Some(SlotPlacement::Top));
     assert_eq!(
-        manifest.ui_slots[8].tag_name.as_deref(),
+        manifest.ui_slots[0].capabilities,
+        vec![WindowCapability::NomEntityHost]
+    );
+    assert_eq!(manifest.ui_slots[0].min_width, Some(300));
+    assert_eq!(manifest.ui_slots[0].min_height, Some(200));
+    assert!(manifest.ui_slots[0].default);
+    assert_eq!(manifest.ui_slots[1].region, UiRegion::RibbonAction);
+    assert_eq!(manifest.ui_slots[1].placement, Some(SlotPlacement::Top));
+    assert_eq!(manifest.ui_slots[2].region, UiRegion::TopBar);
+    assert_eq!(manifest.ui_slots[2].placement, None);
+    assert_eq!(
+        manifest.ui_slots[2].tag_name.as_deref(),
         Some("stratomicon-vault-stats")
     );
+    assert_eq!(manifest.ui_slots[3].region, UiRegion::Settings);
     assert_eq!(classify_risk(&manifest), RiskLevel::Medium);
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
@@ -683,7 +647,7 @@ fn manifest_parses_required_flag_and_all_ui_slot_regions() {
     let listed = registry.list_plugins();
     assert_eq!(listed.len(), 1);
     assert!(listed[0].required);
-    assert_eq!(listed[0].ui_slots.len(), 9);
+    assert_eq!(listed[0].ui_slots.len(), 4);
     assert_eq!(listed[0].risk_level, RiskLevel::Medium);
 }
 
@@ -697,22 +661,22 @@ fn manifest_enforces_ui_slot_uniqueness_and_exact_capacity_bounds() {
         r#"NOM 1.0.0
 
 plugin 7dUpSlOt01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id dup-slots
     name "Dup"
     version 0.1.0
     origin external
 
     ui_slot slot-a 2026-12-06T00:00:00Z {
-        id files
-        region left_panel
-        title "Files"
+        id panel-a
+        region window
+        title "Panel A"
     }
 
     ui_slot slot-b 2026-12-06T00:00:00Z {
-        id files
-        region right_panel
-        title "Files duplicate"
+        id panel-a
+        region settings
+        title "Panel duplicate"
     }
 }
 "#,
@@ -723,12 +687,12 @@ plugin 7dUpSlOt01 2026-12-06T00:00:00Z {
     ));
 
     let mut at_limit = String::from(
-        "NOM 1.0.0\n\nplugin 7lImIt0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id limit\n    name \"Limit\"\n    version 0.1.0\n    origin external\n",
+        "NOM 1.0.0\n\nplugin 7lImIt0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id limit\n    name \"Limit\"\n    version 0.1.0\n    origin external\n",
     );
     for index in 0..MAX_MANIFEST_UI_SLOTS {
         let _ = writeln!(
             at_limit,
-            "    ui_slot b-{index} 2026-12-06T00:00:00Z {{\n        id slot-{index}\n        region ribbon\n        title \"Slot {index}\"\n    }}"
+            "    ui_slot b-{index} 2026-12-06T00:00:00Z {{\n        id slot-{index}\n        region ribbon_action\n        title \"Slot {index}\"\n    }}"
         );
     }
     at_limit.push_str("}\n");
@@ -741,12 +705,12 @@ plugin 7dUpSlOt01 2026-12-06T00:00:00Z {
     );
 
     let mut over_limit = String::from(
-        "NOM 1.0.0\n\nplugin 7oVeRlIm01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id over\n    name \"Over\"\n    version 0.1.0\n    origin external\n",
+        "NOM 1.0.0\n\nplugin 7oVeRlIm01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id over\n    name \"Over\"\n    version 0.1.0\n    origin external\n",
     );
     for index in 0..=MAX_MANIFEST_UI_SLOTS {
         let _ = writeln!(
             over_limit,
-            "    ui_slot b-{index} 2026-12-06T00:00:00Z {{\n        id slot-{index}\n        region ribbon\n        title \"Slot {index}\"\n    }}"
+            "    ui_slot b-{index} 2026-12-06T00:00:00Z {{\n        id slot-{index}\n        region ribbon_action\n        title \"Slot {index}\"\n    }}"
         );
     }
     over_limit.push_str("}\n");
@@ -764,7 +728,7 @@ fn external_plugin_cannot_declare_required_true() {
         r#"NOM 1.0.0
 
 plugin 8eXtReQ001 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id ext-required
     name "External required"
     version 0.1.0
@@ -778,7 +742,7 @@ plugin 8eXtReQ001 2026-12-06T00:00:00Z {
 
 #[test]
 fn bundled_core_app_base_plugin_loads_with_required_ui_slots_and_zero_wasm() {
-    use stratomicon_plugin::UiRegion;
+    use stratomicon_plugin::{SlotPlacement, UiRegion, WindowCapability, WindowMode};
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     let loaded = registry
@@ -811,40 +775,33 @@ fn bundled_core_app_base_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         app_base.ui.as_ref().and_then(|ui| ui.styles.as_deref()),
         Some("ui/app-base.css")
     );
-    assert!(app_base
+    let window_slots: Vec<_> = app_base
         .ui_slots
         .iter()
-        .any(|slot| slot.region == UiRegion::Viewport && slot.tabs && slot.default));
-    assert!(app_base
-        .ui_slots
-        .iter()
-        .any(|slot| slot.region == UiRegion::LeftPanel && slot.id == "files"));
-    assert!(app_base
-        .ui_slots
-        .iter()
-        .any(|slot| slot.region == UiRegion::RightPanel && slot.id == "backlinks"));
-    assert!(app_base
-        .ui_slots
-        .iter()
-        .any(|slot| slot.region == UiRegion::RightPanel && slot.id == "outgoing-links"));
-    assert!(app_base
-        .ui_slots
-        .iter()
-        .any(|slot| slot.region == UiRegion::RightPanel && slot.id == "blocks-outline"));
-    let ribbon_slots: Vec<_> = app_base
-        .ui_slots
-        .iter()
-        .filter(|slot| slot.region == UiRegion::Ribbon)
+        .filter(|slot| slot.region == UiRegion::Window)
         .collect();
+    assert_eq!(window_slots.len(), 1);
+    assert_eq!(window_slots[0].id, "nom-workspace");
+    assert_eq!(window_slots[0].icon.as_deref(), Some("workspace"));
+    assert_eq!(window_slots[0].window_mode, Some(WindowMode::Multi));
+    assert_eq!(window_slots[0].placement, Some(SlotPlacement::Top));
     assert_eq!(
-        ribbon_slots.len(),
-        1,
-        "app-base must declare exactly one ribbon app slot for itself"
+        window_slots[0].capabilities,
+        vec![WindowCapability::NomEntityHost]
     );
-    assert_eq!(ribbon_slots[0].id, "workspace");
-    assert_eq!(ribbon_slots[0].title, "Workspace");
-    assert_eq!(ribbon_slots[0].icon.as_deref(), Some("workspace"));
-    assert!(ribbon_slots[0].default);
+    assert!(window_slots[0].default);
+    assert!(app_base
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::TopBar && slot.id == "sync-conflicts"));
+    assert!(app_base
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::TopBar && slot.id == "vault-stats"));
+    assert!(app_base
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::Settings && slot.id == "editor-settings"));
     assert!(registry
         .read_plugin_asset("app-base", "ui/app-base.js", 4 * 1024 * 1024)
         .is_ok());
@@ -933,12 +890,12 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
     fs::create_dir_all(&utility_dir).expect("create utility dir");
     fs::write(
         future_app_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 9fUtUrE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id app-future\n    name \"Future app\"\n    version 0.1.0\n    origin core\n}\n",
+        "NOM 1.0.0\n\nplugin 9fUtUrE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-future\n    name \"Future app\"\n    version 0.1.0\n    origin core\n}\n",
     )
     .expect("write future app manifest");
     fs::write(
         utility_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 9tOoLhElP1 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id tool-helper\n    name \"Tool helper\"\n    version 0.1.0\n    origin core\n}\n",
+        "NOM 1.0.0\n\nplugin 9tOoLhElP1 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id tool-helper\n    name \"Tool helper\"\n    version 0.1.0\n    origin core\n}\n",
     )
     .expect("write tool manifest");
 
@@ -974,7 +931,7 @@ fn settings_ui_slot_region_parses_for_core_and_external_plugins() {
         r#"NOM 1.0.0
 
 plugin 1sEtTiNgS1 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id custom-settings
     name "Custom settings"
     version 0.1.0
@@ -1012,7 +969,7 @@ fn ui_plugin_manifest_parses_without_explicit_ui_slots_or_tag_name() {
         r#"NOM 1.0.0
 
 plugin 2iMpLiCiT1 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id implicit-tool
     name "Implicit tool"
     version 0.1.0
@@ -1037,7 +994,7 @@ plugin 2iMpLiCiT1 2026-12-06T00:00:00Z {
         r#"NOM 1.0.0
 
 plugin 3bAdHaNdL1 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id bad-handler
     name "Bad handler"
     version 0.1.0
@@ -1063,14 +1020,14 @@ plugin 3bAdHaNdL1 2026-12-06T00:00:00Z {
 }
 
 #[test]
-fn core_plugin_declares_ribbon_bottom_and_log_permissions() {
-    use stratomicon_plugin::{PluginPermission, UiRegion};
+fn core_plugin_declares_bottom_placement_single_window_and_log_permissions() {
+    use stratomicon_plugin::{PluginPermission, SlotPlacement, UiRegion, WindowMode};
 
     let core_log_manifest = parse_plugin_manifest(
         r#"NOM 1.0.0
 
-plugin 4aPpLoG001 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+plugin 4aPpLoG001 2026-12-24T00:00:00Z {
+    plugin_spec 0.4.0
     id app-log
     name "Diagnostic logs"
     version 0.1.0
@@ -1082,47 +1039,43 @@ plugin 4aPpLoG001 2026-12-06T00:00:00Z {
         styles "ui/app-log.css"
     }
 
-    ui_slot slot-ribbon 2026-12-06T00:00:00Z {
-        id log-ribbon
-        region ribbon_bottom
+    ui_slot slot-viewer 2026-12-24T00:00:00Z {
+        id log-viewer
+        region window
         title "Diagnostic logs"
         icon logs
-        order 10
-    }
-
-    ui_slot slot-viewer 2026-12-06T00:00:00Z {
-        id log-viewer
-        region viewport
-        title "Diagnostic logs"
-        tabs false
+        window_mode single
+        placement bottom
         order 90
     }
 }
 "#,
     )
-    .expect("core manifest with ribbon_bottom and log permissions must parse");
+    .expect("core manifest with bottom placement and log permissions must parse");
     assert!(core_log_manifest.has_permission(PluginPermission::LogRead));
     assert!(core_log_manifest.has_permission(PluginPermission::LogManage));
-    assert!(core_log_manifest
-        .ui_slots
-        .iter()
-        .any(|slot| slot.region == UiRegion::RibbonBottom && slot.id == "log-ribbon"));
+    assert!(core_log_manifest.ui_slots.iter().any(|slot| {
+        slot.region == UiRegion::Window
+            && slot.id == "log-viewer"
+            && slot.window_mode == Some(WindowMode::Single)
+            && slot.placement == Some(SlotPlacement::Bottom)
+    }));
 
     let mut core_registry = PluginRegistry::new(PluginTrustPolicy::new());
     core_registry
         .register_plugin(core_log_manifest, PluginOrigin::Core, None, None)
-        .expect("core plugin with ribbon_bottom and log permissions must register");
+        .expect("core plugin with bottom placement and log permissions must register");
 }
 
 #[test]
-fn external_plugins_cannot_declare_ribbon_bottom_or_log_permissions() {
+fn external_plugins_cannot_declare_bottom_placement_or_log_permissions() {
     let cases = [
         (
-            "ribbon_bottom",
+            "placement bottom",
             r#"NOM 1.0.0
 
-plugin 5sNeAkYb01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+plugin 5sNeAkYb01 2026-12-24T00:00:00Z {
+    plugin_spec 0.4.0
     id sneaky-bottom
     name "Sneaky bottom"
     version 0.1.0
@@ -1132,10 +1085,11 @@ plugin 5sNeAkYb01 2026-12-06T00:00:00Z {
         entry "ui/main.js"
     }
 
-    ui_slot slot-bottom 2026-12-06T00:00:00Z {
+    ui_slot slot-bottom 2026-12-24T00:00:00Z {
         id bottom-btn
-        region ribbon_bottom
+        region window
         title "Sneaky"
+        placement bottom
     }
 }
 "#,
@@ -1145,7 +1099,7 @@ plugin 5sNeAkYb01 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 5sNeAkYr01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id sneaky-log-reader
     name "Sneaky reader"
     version 0.1.0
@@ -1159,7 +1113,7 @@ plugin 5sNeAkYr01 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 5sNeAkYm01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id sneaky-log-manager
     name "Sneaky manager"
     version 0.1.0
@@ -1184,7 +1138,7 @@ plugin 5sNeAkYm01 2026-12-06T00:00:00Z {
 fn wasm_mode_manifest(id: &str, origin: &str, required: bool, mode_line: &str) -> String {
     let required_line = if required { "    required true\n" } else { "" };
     format!(
-        "NOM 1.0.0\n\nplugin 6wAsMmOdE1 2026-12-06T00:00:00Z {{\n    plugin_spec 0.3.0\n    id {id}\n    name \"WASM mode test\"\n    version 0.1.0\n    origin {origin}\n{required_line}    permissions wasm:execute\n\n    wasm wasm-main 2026-12-06T00:00:00Z {{\n        path \"mod.wasm\"\n{mode_line}    }}\n}}\n"
+        "NOM 1.0.0\n\nplugin 6wAsMmOdE1 2026-12-06T00:00:00Z {{\n    plugin_spec 0.4.0\n    id {id}\n    name \"WASM mode test\"\n    version 0.1.0\n    origin {origin}\n{required_line}    permissions wasm:execute\n\n    wasm wasm-main 2026-12-06T00:00:00Z {{\n        path \"mod.wasm\"\n{mode_line}    }}\n}}\n"
     )
 }
 
@@ -1327,7 +1281,7 @@ fn external_policy_and_required_wasm_auto_disable_enforce_clean_activation_bound
         r#"NOM 1.0.0
 
 plugin 7wAsMcOrE1 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id wasm-core-tool
     name "WASM core tool"
     version 0.1.0
@@ -1354,7 +1308,7 @@ plugin 7wAsMcOrE1 2026-12-06T00:00:00Z {
         r#"NOM 1.0.0
 
 plugin 7eXtScRp01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id ext-script
     name "External script"
     version 0.1.0
@@ -1535,7 +1489,7 @@ fn registry_matches_active_handlers_and_resolves_explicit_plugin_overrides() {
         r#"NOM 1.0.0
 
 plugin 8aLtPdF001 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id alt-pdf
     name "Alt PDF Viewer"
     version 0.1.0
@@ -1629,7 +1583,7 @@ fn sync_rules_require_sync_rules_permission() {
         r#"NOM 1.0.0
 
 plugin 9sIlEnTs01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id silent-sync
     name "Silent sync"
     version 0.1.0
@@ -1673,7 +1627,7 @@ fn external_wasm_approval_rejects_core_plugins_and_tracks_explicit_approval() {
         r#"NOM 1.0.0
 
 plugin 1cOrEpDf01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id core-pdf
     name "Core PDF"
     version 0.1.0
@@ -1694,7 +1648,7 @@ plugin 1cOrEpDf01 2026-12-06T00:00:00Z {
         r#"NOM 1.0.0
 
 plugin 1eXtWaSm02 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id ext-wasm
     name "External WASM"
     version 0.1.0
@@ -1773,7 +1727,7 @@ fn config_section_tier_policy_and_active_rulesets_respect_activation_lifecycle()
         r#"NOM 1.0.0
 
 plugin 2bOaRdVw01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id board-view
     name "Board view"
     version 0.1.0
@@ -1906,7 +1860,7 @@ fn strat_plugin_0_3_0_resolves_entity_and_block_handlers_and_core_seeds_determin
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     registry
         .load_core_plugins_dir(&core_plugins_dir())
-        .expect("bundled core plugins must load under plugin_spec 0.3.0");
+        .expect("bundled core plugins must load under plugin_spec 0.4.0");
 
     assert_app_base_default_handlers(&registry);
 
@@ -1926,7 +1880,7 @@ fn strat_plugin_0_3_0_resolves_entity_and_block_handlers_and_core_seeds_determin
         r#"NOM 1.0.0
 
 plugin 9eXtWlD001 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id acme
     name "Acme"
     version 0.1.0
@@ -1951,7 +1905,7 @@ plugin 9eXtWlD001 2026-12-06T00:00:00Z {
         r#"NOM 1.0.0
 
 plugin 9cOrOvR002 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id core-override
     name "Core override"
     version 0.1.0
@@ -2072,7 +2026,7 @@ fn manifest_validate_rejects_malformed_and_duplicate_mime_types() {
         r#"NOM 1.0.0
 
 plugin 9mImEvAl01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id mime-check
     name "MIME check"
     version 0.1.0
@@ -2120,7 +2074,7 @@ fn excluded_plugins_skip_ruleset_and_seed_verification_during_discovery() {
         r#"NOM 1.0.0
 
 plugin 9sKiPpEd01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id app-skipped
     name "Skipped app"
     version 0.1.0
@@ -2138,7 +2092,7 @@ plugin 9sKiPpEd01 2026-12-06T00:00:00Z {
         r#"NOM 1.0.0
 
 plugin 9kEpTtOl01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id tool-kept
     name "Kept tool"
     version 0.1.0
@@ -2166,7 +2120,7 @@ fn valid_manifest_extensions_with_plus_or_leading_underscore_hyphen_route_withou
         r#"NOM 1.0.0
 
 plugin 9cPpExT001 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id cpp-viewer
     name "C++ viewer"
     version 0.1.0
@@ -2231,7 +2185,7 @@ fn approving_system_fs_write_implies_system_fs_read_only_when_declared_in_manife
         r#"NOM 1.0.0
 
 plugin 9wRtOnLy01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id write-only-host
     name "Write only host"
     version 0.1.0
@@ -2246,7 +2200,7 @@ plugin 9wRtOnLy01 2026-12-06T00:00:00Z {
         r#"NOM 1.0.0
 
 plugin 9rDwRt0001 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id read-write-host
     name "Read write host"
     version 0.1.0

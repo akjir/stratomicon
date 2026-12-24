@@ -5,7 +5,7 @@
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
 **Entity Directive:** `plugin`
 
-This specification defines **Stratomicon Plugin (`STRAT-PLUGIN 0.4.0-draft`)**, building on `0.3.0` (`plugin_spec 0.3.0`) with **Host-Guest WASM ABI v2** (`WASM_ABI_VERSION = 2`) providing read-only streaming file host imports (`stratomicon_host::file_size` and `stratomicon_host::read_file_slice`), bounded LRU compiled-module caching and explicit cache eviction, zero-read `304 Not Modified` / HTTP `Range` (`206`/`416`) plugin asset delivery, removal of Base64 `"fileBytesBase64"` WASM payload injection, hash-pinned per-plugin desktop host-permission approvals (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`), isolated `<iframe sandbox="allow-scripts">` execution and the typed `plugin-bridge/1` `MessageChannel` RPC protocol for all external JavaScript UI plugins, zero-code declarative `.nom` views (`STRAT-PLUGIN-021`), an explicit trust profile separating execution model (`executionModel`), technical runtime isolation (`isolationLevel`), code auditability (`codeAuditability`), and trust requirements (`trustRequirement`), updated `Medium (Sandboxed UI)`, `High (Sandboxed UI + WASM)`, `High (Host access)`, and `High (WASM + host)` risk classifications, `vendor/` offline third-party asset governance, and built-in `context.ui` injection. It retains the `NOM Base 1.0.0` `plugin` manifest entity (`plugin.nom`), equal unpacked directory and `.nomp` ZIP package formats, `SemVer 2.0.0` discovery and precedence, canonical `stratomicon-plugin-sha256-v1` integrity hashing and Core whitelist verification, trust policy and hash-pinned external WASM approval, `STRAT-RULESET 0.5.0` schema delivery and active-plugin-only recompilation, `STRAT-CONFIG 0.9.0-draft` section tier declarations, seven-region App Shell slot integration, `.nom` entity/block Web Component handler dispatch, four-stage non-`.nom` file routing, and declarative/programmatic sync contracts.
+This specification defines **Stratomicon Plugin (`STRAT-PLUGIN 0.4.0-draft`)**, advancing the manifest wire version to `plugin_spec 0.4.0` for the **Fractal Tile Window Shell** (`window`, `top_bar`, `ribbon_action`, and `settings` regions; single-window vs multi-window `window_mode`; Core-only `placement bottom`; capability-based `capabilities nom_entity_host` routing; `min_width`/`min_height` constraints), **Host-Guest WASM ABI v2** (`WASM_ABI_VERSION = 2`) providing read-only streaming file host imports (`stratomicon_host::file_size` and `stratomicon_host::read_file_slice`), bounded LRU compiled-module caching and explicit cache eviction, zero-read `304 Not Modified` / HTTP `Range` (`206`/`416`) plugin asset delivery, removal of Base64 `"fileBytesBase64"` WASM payload injection, hash-pinned per-plugin desktop host-permission approvals (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`), isolated `<iframe sandbox="allow-scripts">` per-window execution with `plugin-bridge/1` `MessageChannel` RPC (including `windowShell.*` drawer/header coordination, `sandbox:focus` tracking, and sandboxed `context.ui`), zero-code declarative `.nom` views (`STRAT-PLUGIN-021`), an explicit trust profile separating execution model (`executionModel`), technical runtime isolation (`isolationLevel`), code auditability (`codeAuditability`), and trust requirements (`trustRequirement`), updated `Medium (Sandboxed UI)`, `High (Sandboxed UI + WASM)`, `High (Host access)`, and `High (WASM + host)` risk classifications, `vendor/` offline third-party asset governance, and built-in `context.ui` injection. It retains the `NOM Base 1.0.0` `plugin` manifest entity (`plugin.nom`), equal unpacked directory and `.nomp` ZIP package formats, `SemVer 2.0.0` discovery and precedence, canonical `stratomicon-plugin-sha256-v1` integrity hashing and Core whitelist verification, trust policy and hash-pinned external WASM approval, `STRAT-RULESET 0.5.0` schema delivery and active-plugin-only recompilation, `STRAT-CONFIG 0.9.0-draft` section tier declarations, `.nom` entity/block Web Component handler dispatch, four-stage non-`.nom` file routing, and declarative/programmatic sync contracts.
 
 Base lexical syntax, four-level structural framing, Base62 IDs, UTC timestamps, and canonical serialization are defined in [NOM Base 1.0.0](nom-base-spec-1.0.0.md). Declarative meta-schema compilation and read-only validation are defined in [STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md). Three-tier configuration persistence and least-privilege mediation are defined in [STRAT-CONFIG 0.9.0-draft](strat-config-spec-0.9.0-draft.md). App Shell chrome, layout, and frontend sandbox mechanics are defined in [UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md). Future `crates/stratomicon-sync` WebDAV transport internals and extended host capabilities beyond UI Framework and WASM ABI v2 remain outside this specification.
 
@@ -45,12 +45,12 @@ Base lexical syntax, four-level structural framing, Base62 IDs, UTC timestamps, 
 - [Appendix B: Canonical Worked Examples and Core `plugin` Ruleset *(Informative)*](#appendix-b-canonical-worked-examples-and-core-plugin-ruleset-informative)
   - [B.1 Mandatory Core Shell UI Plugin (`app-base`)](#b1-mandatory-core-shell-ui-plugin-app-base)
   - [B.2 Optional Core File-Handler and WASM Plugin (`pdf`)](#b2-optional-core-file-handler-and-wasm-plugin-pdf)
-  - [B.3 External Plugin With Ruleset and Config Section Policy (`board-view`)](#b3-external-plugin-with-ruleset-and-config-section-policy-board-view)
+  - [B.3 External Multi-Window Plugin With Ruleset and Config Section Policy (`board-view`)](#b3-external-multi-window-plugin-with-ruleset-and-config-section-policy-board-view)
   - [B.4 Core `plugin` Manifest Ruleset (`STRAT-RULESET 0.5.0`)](#b4-core-plugin-manifest-ruleset-strat-ruleset-050)
 
 ## 1. Scope, Conformance, and Runtime-Only Plugin Model
 
-`STRAT-PLUGIN 0.4.0-draft` (preserving manifest wire version `plugin_spec 0.3.0`) defines how Stratomicon plugins are authored, packaged, verified, enabled, isolated, and integrated with `NOM Base 1.0.0`, `STRAT-RULESET 0.5.0`, `STRAT-CONFIG 0.9.0-draft`, the seven-region App Shell, `.nom` entity and block UI dispatch, non-`.nom` file dispatch, desktop host capabilities, sync contracts, and sandboxed WebAssembly ABI v2.
+`STRAT-PLUGIN 0.4.0-draft` (manifest wire version `plugin_spec 0.4.0`) defines how Stratomicon plugins are authored, packaged, verified, enabled, isolated, and integrated with `NOM Base 1.0.0`, `STRAT-RULESET 0.5.0`, `STRAT-CONFIG 0.9.0-draft`, the three-region Fractal Tile Window Shell, `.nom` entity and block UI dispatch, non-`.nom` file dispatch, desktop host capabilities, sync contracts, and sandboxed WebAssembly ABI v2.
 
 ### 1.1 Design Principles
 
@@ -70,7 +70,7 @@ This specification depends normatively on:
 - **[NOM Base 1.0.0](nom-base-spec-1.0.0.md):** `NOM-COMPAT-001`, `NOM-MODEL-001` to `NOM-MODEL-003`, `NOM-LEX-001` to `NOM-LEX-003`, `NOM-GRAM-001`, `NOM-GRAM-002`, `NOM-ID-001`, `NOM-ID-002`, `NOM-TYPE-001`, `NOM-VAL-001`, `NOM-VAL-002`, and `NOM-ERR-001`.
 - **[STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md):** `STRAT-RULESET-003`, `STRAT-RULESET-008`, `STRAT-RULESET-010`, `STRAT-RULESET-011`, and `STRAT-RULESET-016` (for active-plugin-only ruleset compilation, token-form-aware primitive types, and namespace prefix isolation).
 - **[STRAT-CONFIG 0.9.0-draft](strat-config-spec-0.9.0-draft.md):** `STRAT-CONFIG-005`, `STRAT-CONFIG-007` to `STRAT-CONFIG-010`, and `STRAT-CONFIG-012` (for `plugins` trust policy storage, hash-pinned `wasm_sha256`, plugin config scope naming, tier policies, least-privilege reads, and anti-DoS byte quotas).
-- **[UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md):** Seven-region App Shell slots (`status_bar`, `left_panel`, `left_panel_footer`, `right_panel`, `right_panel_footer`, `bottom_panel`, `ribbon`, `ribbon_bottom`, `settings`, `viewport`, `titlebar`), Core-only `ribbon_bottom`, `context.ui`, `context.systemFs`, `context.signal`, hash-scoped `?v=<sha12>` asset URLs, lazy handler teardown, and frontend sandbox enforcement.
+- **[UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md):** Three-region Fractal Tile Window Shell (`window`, `top_bar`, `ribbon_action`, `settings`), single-window vs multi-window lifecycle, per-window `WindowShell` drawers, Core-only `placement bottom`, entity-blind `capabilities nom_entity_host` routing, `context.ui`, `context.systemFs`, `context.signal`, hash-scoped `?v=<sha12>` asset URLs, lazy handler teardown, and frontend sandbox enforcement.
 - **[Diagnostic Logging 0.2.0-draft](strat-logging-spec-0.2.0-draft.md):** Core-only `log:read`/`log:manage`, verified `PLUGIN:<id>` attribution, per-plugin rate limiting, and secret redaction.
 
 Cohesive normative rules carry chapter-independent identifiers of the form `STRAT-PLUGIN-*`, indexed in [Appendix A.2](#a2-normative-rule-id-index-strat-plugin-trace-001). Moving or renumbering sections MUST NOT alter locked Rule IDs, and Rule IDs MUST NOT be reassigned to unrelated semantics.
@@ -81,7 +81,7 @@ An implementation conforms to one or more roles below and MUST satisfy every nor
 
 | Role | Responsibility | Required Normative Sections |
 | :--- | :--- | :--- |
-| **Manifest Reader** | Decode a `plugin.nom` `NOM 1.0.0` `FileNode`, verify `plugin_spec 0.3.0`, `<plugin_id>`, direct fields, closed Top-Level Blocks, path rules, namespace prefixes, and semantic cross-field invariants without disk side effects. | `NOM Base` **Base Reader** (`NOM-CONF-001`); Sections 1.2 to 1.4, 2, 3.1; Appendix A.1 |
+| **Manifest Reader** | Decode a `plugin.nom` `NOM 1.0.0` `FileNode`, verify `plugin_spec 0.4.0`, `<plugin_id>`, direct fields, closed Top-Level Blocks, path rules, namespace prefixes, and semantic cross-field invariants without disk side effects. | `NOM Base` **Base Reader** (`NOM-CONF-001`); Sections 1.2 to 1.4, 2, 3.1; Appendix A.1 |
 | **Package Loader** | Discover unpacked directories and `.nomp` ZIP archives, enforce ZIP security bounds, resolve `SemVer 2.0.0` and format precedence, compute `stratomicon-plugin-sha256-v1` digests, verify Core whitelists, and read bounded assets and rulesets without temporary extraction. | **Manifest Reader**; Section 3; Appendix A.1 |
 | **Trust and Policy Engine** | Classify plugin risk (`Low`/`Medium`/`High`), evaluate `PluginTrustPolicy` with hash-pinned external WASM approval, lock `required` Core plugins, enforce capability permissions, and apply atomic reloads. | **Package Loader**; Section 4; Appendix A.1 |
 | **Ecosystem Integrator** | Compile active-plugin-only `STRAT-RULESET 0.5.0` registries, enforce `STRAT-CONFIG 0.9.0-draft` tier policies and mediation, route non-`.nom` vault files, dispatch `.nom` entity/block handlers and Core vault seeds, serve contained UI assets, and bridge sync contracts. | **Trust and Policy Engine**; `STRAT-RULESET` **Ruleset Compiler** (`STRAT-RULESET-002`); `STRAT-CONFIG` **Plugin Config Mediator** (`STRAT-CONFIG-002`); Sections 5.1 to 5.4, 5.6; Appendix A.1 |
@@ -121,18 +121,18 @@ A conforming `plugin.nom` file MUST satisfy all `NOM Base 1.0.0` rules (`NOM-COM
 
 | Field Name | Cardinality | Argument Form | Normative Rule |
 | :--- | :--- | :--- | :--- |
-| `plugin_spec` | `1..=1` (Required) | 1 `BareWord` | MUST equal exact `0.3.0`. Missing field, wrong arity, wrong token form, or any other value MUST fail with `UnsupportedPluginSpec`. |
+| `plugin_spec` | `1..=1` (Required) | 1 `BareWord` | MUST equal exact `0.4.0`. Missing field, wrong arity, wrong token form, or any other value (including legacy `0.3.0`) MUST fail with `UnsupportedPluginSpec`. |
 | `id` | `1..=1` (Required) | 1 `BareWord` | Canonical `<plugin_id>` matching `[a-z][a-z0-9-]{0,31}` and `!= "core"`. Missing field fails with `ManifestMissingField("id")`; wrong arity, wrong token form, or invalid syntax fails with `InvalidIdentifier`. |
 | `name` | `1..=1` (Required) | 1 `QuotedString` | Human-readable Sentence-case display name (`1..=128` Unicode scalars, non-blank after trimming). Missing field fails with `ManifestMissingField("name")`; empty/blank or wrong form fails with `ManifestInvalidValue`; `> 128` scalars fails with `ManifestLimitExceeded`. |
 | `version` | `1..=1` (Required) | 1 `BareWord` | Strict `SemVer 2.0.0` (`1..=128` ASCII bytes, `STRAT-RULESET-008`). Missing field fails with `ManifestMissingField("version")`; wrong arity, wrong token form, or invalid `SemVer 2.0.0` syntax fails with `InvalidVersion`. |
 | `origin` | `1..=1` (Required) | 1 `BareWord` | Exact `core` or `external`. Missing field fails with `ManifestMissingField("origin")`; wrong arity, wrong token form, or other value fails with `ManifestInvalidValue`. Verified against loader provenance (`STRAT-PLUGIN-009`). |
 | `description` | `0..=1` (Optional) | 1 `QuotedString` | Concise factual English description (`1..=512` Unicode scalars when present; empty `""` or wrong form fails with `ManifestInvalidValue`; `> 512` scalars fails with `ManifestLimitExceeded`). Defaults to empty string in descriptors when omitted. |
-| `required` | `0..=1` (Optional) | 1 `BareWord` (`bool`) | Exact `true` or `false` (default `false`). Marks a bundled Core plugin as mandatory and always active. Declaring `required true` (or any other Core-only feature: `ui_slot.region == ribbon_bottom`, `vault_seed`, `log:read`, `log:manage`) with `origin external` MUST fail immediately with `OriginMismatch`; declaring `required true` with `wasm { mode required }` MUST fail with `ManifestInvalidValue`. |
+| `required` | `0..=1` (Optional) | 1 `BareWord` (`bool`) | Exact `true` or `false` (default `false`). Marks a bundled Core plugin as mandatory and always active. Declaring `required true` (or any other Core-only feature: `ui_slot.placement == bottom`, `vault_seed`, `log:read`, `log:manage`) with `origin external` MUST fail immediately with `OriginMismatch`; declaring `required true` with `wasm { mode required }` MUST fail with `ManifestInvalidValue`. |
 | `permissions` | `0..=1` (Optional) | `1..=16` unique `BareWord`s | Capability tokens drawn strictly from `config:read`, `config:write`, `file:read`, `file:write`, `log:manage`, `log:read`, `os:launch`, `sync:rules`, `system_fs:read`, `system_fs:trash`, `system_fs:write`, `wasm:execute`. Omit field when requesting zero permissions (`NOM-GRAM-001`). Enforce `len <= MAX_MANIFEST_PERMISSIONS` (`16`, `ManifestLimitExceeded`) before validating tokens; duplicate or unknown tokens or quoted forms fail with `ManifestInvalidValue`. |
 
 ### 2.2 Top-Level Manifest Blocks (`STRAT-PLUGIN-005`)
 
-Inside `plugin <entity_id> <modified_utc> { ... }`, every Top-Level Block (`depth == 2` body, carrying unique sibling `<block_id>` and `<modified_utc>` per `NOM-MODEL-002` and `NOM-ID-002`) MUST use one of exactly ten closed directives: `ui`, `ui_slot`, `file_handler`, `entity_handler`, `block_handler`, `wasm`, `sync`, `ruleset_file`, `config_section`, or `vault_seed`.
+Inside `plugin <entity_id> <modified_utc> { ... }`, every Top-Level Block (`depth == 2` body, carrying unique sibling `<block_id>` and `<modified_utc>` per `NOM-MODEL-002` and `NOM-ID-002`) MUST use one of exactly eleven closed directives: `ui`, `ui_slot`, `file_handler`, `entity_handler`, `block_handler`, `wasm`, `sync`, `ruleset_file`, `config_section`, `vault_seed`, or `view_file`.
 
 - Any unrecognized Top-Level Block directive MUST fail with `ManifestUnexpectedDirective`.
 - Any Nested Sub-Block inside any Top-Level Block (`depth == 3 > MAX_MANIFEST_DEPTH`) MUST fail with `ManifestMaxDepthExceeded`.
@@ -149,17 +149,24 @@ Declares the plugin's vanilla ES-module JavaScript UI entry point. A second `ui`
 
 #### 2. `ui_slot <block_id> <modified_utc> { ... }` *(Optional Repeatable, `0..=32`)*
 
-Declares a contribution to one of Stratomicon's App Shell regions (`MAX_MANIFEST_UI_SLOTS = 32`, `ManifestLimitExceeded` if exceeded):
+Declares a contribution to Stratomicon's Fractal Tile Window Shell (`MAX_MANIFEST_UI_SLOTS = 32`, `ManifestLimitExceeded` if exceeded):
 
 - `id <slot_id>` *(Required, `1..=1`, 1 `BareWord`)*: Valid lowercase slot identifier matching `[a-z][a-z0-9_-]{0,63}`, unique across all `ui_slot` blocks in the same manifest (`ManifestInvalidValue` on syntax failure or duplicate `id`).
-- `region <region>` *(Required, `1..=1`, 1 `BareWord`)*: One of `status_bar`, `left_panel`, `left_panel_footer`, `right_panel`, `right_panel_footer`, `bottom_panel`, `ribbon`, `ribbon_bottom` *(Core-only; declaring `ribbon_bottom` with `origin external` fails with `OriginMismatch`)*, `settings`, `viewport`, or `titlebar`.
+- `region <region>` *(Required, `1..=1`, 1 `BareWord`)*: One of exactly four Tile Shell regions:
+  - `window`: A spawnable Tile Window Type mounted inside its own `WindowShell` on the Tiling Stage (`Region C`), with an optional Ribbon launcher (`Region A`) and opt-in per-window Left/Right/Bottom drawers registered dynamically through `windowContext.windowShell.registerDrawerView(...)`.
+  - `top_bar`: A compact status, sync, or conflict pill mounted in the Top Bar right cluster (`Region B`).
+  - `ribbon_action`: A standalone Ribbon launcher action not backed by a dedicated window type.
+  - `settings`: A section panel inside the Shell Settings modal.
 - `title "<label>"` *(Required, `1..=1`, 1 `QuotedString`)*: Non-blank Sentence-case display label or tooltip (`1..=128` Unicode scalars).
-- `icon <icon_token>` *(Optional, `0..=1`, 1 `BareWord`)*: Validated lowercase icon token matching `[a-z][a-z0-9_-]{0,63}`.
+- `icon <icon_token>` *(Optional, `0..=1`, 1 `BareWord`)*: Validated lowercase icon token matching `[a-z][a-z0-9_-]{0,63}` (used in Ribbon, Window Header, and Fast Switcher).
 - `tag_name <custom_element_tag>` *(Optional, `0..=1`, 1 `BareWord`)*: Valid lowercase custom HTML element tag (`3..=64` bytes).
-- `tabs <bool>` *(Optional, `0..=1`, 1 `BareWord`: `true` | `false`; default `false`)*: Requests shell-managed Titlebar tabs when `region == viewport` is active.
-- `default <bool>` *(Optional, `0..=1`, 1 `BareWord`: `true` | `false`; default `false`)*: Marks the preferred initial contribution for its region.
-- `order <int>` *(Optional, `0..=1`, 1 `BareWord` `int`, `0..=4_294_967_295`; default `100`)*: Deterministic sort weight (ascending).
-- `align <alignment>` *(Optional, `0..=1`, 1 `BareWord`: `left` | `right`)*: Horizontal alignment inside bar-style regions (`status_bar`, panel footers).
+- `window_mode <mode>` *(Optional, `0..=1`, 1 `BareWord`: `single` | `multi`; default `multi`)*: Permitted only when `region == window` (`ManifestInvalidValue` on other regions). `multi` allows unlimited independent tiled instances of this window type across workspaces; `single` enforces a hard cap of at most one live instance across all workspaces (`1..9`), focusing the existing instance on relaunch.
+- `placement <placement>` *(Optional, `0..=1`, 1 `BareWord`: `top` | `bottom` | `none`; default `top`)*: Permitted only when `region` is `window` or `ribbon_action` (`ManifestInvalidValue` on `top_bar` or `settings`). Controls Ribbon launcher placement (`top` in primary plugin rail, `none` for command-only windows without a Ribbon button, or **Core-only** `bottom` directly above Vault/Settings; declaring `placement bottom` with `origin external` MUST fail immediately with `OriginMismatch`).
+- `capabilities <cap1> [<cap2> ...]` *(Optional, `0..=1`, `1..=8` unique `BareWord`s)*: Permitted only when `region == window` (`ManifestInvalidValue` on other regions or duplicate/unknown tokens). Declares entity-blind Shell routing capabilities drawn from the closed allowlist (`nom_entity_host`: capable of opening `.nom` entities via `shell.openEntity(entityId, blockId)`).
+- `min_width <int>` *(Optional, `0..=1`, 1 `BareWord` `int`, `180..=1600`; default `280`)*: Minimum preferred tile width in pixels for `region == window` (`ManifestInvalidValue` outside bounds or on non-`window` regions).
+- `min_height <int>` *(Optional, `0..=1`, 1 `BareWord` `int`, `140..=1200`; default `180`)*: Minimum preferred tile height in pixels for `region == window` (`ManifestInvalidValue` outside bounds or on non-`window` regions).
+- `default <bool>` *(Optional, `0..=1`, 1 `BareWord`: `true` | `false`; default `false`)*: Marks the preferred initial `window` type spawned when opening a vault with no saved session layout (or preferred entity host among equal-priority `nom_entity_host` windows).
+- `order <int>` *(Optional, `0..=1`, 1 `BareWord` `int`, `0..=4_294_967_295`; default `100`)*: Deterministic sort weight (ascending, tie-broken by `id`).
 
 #### 3. `file_handler <block_id> <modified_utc> { ... }` *(Optional Repeatable, `0..=32`)*
 
@@ -241,7 +248,7 @@ The table below summarizes the legal containment tree of `plugin.nom` (maximum `
 | :--- | :--- | :--- | :--- | :--- |
 | `1` | `plugin` *(Entity)* | `1..=1` | `plugin_spec`, `id`, `name`, `version`, `origin` | `description`, `required`, `permissions` |
 | `2` | `ui` | `0..=1` | `entry` (plus `tag_name` if file-handler-only) | `styles`, `tag_name` |
-| `2` | `ui_slot` | `0..=32` | `id`, `region`, `title` | `icon`, `tag_name`, `tabs`, `default`, `order`, `align` |
+| `2` | `ui_slot` | `0..=32` | `id`, `region`, `title` | `icon`, `tag_name`, `window_mode`, `placement`, `capabilities`, `min_width`, `min_height`, `default`, `order` |
 | `2` | `file_handler` | `0..=32` | At least one of `extensions`, `mime_types` | `extensions`, `mime_types`, `priority`, `mode` |
 | `2` | `entity_handler` | `0..=32` | `directive`, `tag_name` | `priority` |
 | `2` | `block_handler` | `0..=64` | `directive`, `tag_name` | `applies_to`, `priority` |
@@ -288,7 +295,7 @@ Both unpacked directories and `.nomp` archive roots share one canonical runtime 
 
 ```text
 <package-root>/
-├── plugin.nom              # Required: NOM Base 1.0.0 `plugin` entity (`plugin_spec 0.3.0`) at exact root
+├── plugin.nom              # Required: NOM Base 1.0.0 `plugin` entity (`plugin_spec 0.4.0`) at exact root
 ├── rulesets/               # Optional: STRAT-RULESET 0.5.0 `.nom` files declared by `ruleset_file` blocks
 │   └── <name>.nom
 ├── views/                  # Optional: zero-code declarative `.nom` views declared by `view_file` blocks
@@ -350,7 +357,7 @@ Scanning a plugin directory (bundled Core directory or `<vault>/.stratomicon/plu
    - **Directory overrides `.nomp` on equal `SemVer 2.0.0`** (for example unpacked `pdf/` at `0.1.0` overrides `pdf-0.1.0.nomp` at `0.1.0`).
    - **Ambiguous Winning Tie Rejection:** If two or more candidates tie for the highest `(version, format)` pair, loading MUST fail deterministically with `DuplicatePluginId`.
 5. **Strict Origin Isolation Across Scan Tiers:**
-   - **External Tier (`PluginOrigin::External`):** Any candidate declaring `origin core`, `required true`, `ui_slot.region == ribbon_bottom`, `vault_seed`, `log:read`, or `log:manage` MUST be rejected with `OriginMismatch`. An external plugin MUST NOT override any previously loaded Core plugin ID (`DuplicatePluginId`), regardless of version number.
+   - **External Tier (`PluginOrigin::External`):** Any candidate declaring `origin core`, `required true`, `ui_slot.placement == bottom`, `vault_seed`, `log:read`, or `log:manage` MUST be rejected with `OriginMismatch`. An external plugin MUST NOT override any previously loaded Core plugin ID (`DuplicatePluginId`), regardless of version number.
    - **Core Tier (`PluginOrigin::Core`):** In unverified Core loads, any candidate declaring `origin external` MUST be rejected with `OriginMismatch`. In whitelist-verified Core loads (`STRAT-PLUGIN-010`), whitelist membership and SHA-256 verification run first so an untrusted external package dropped into the Core directory is cleanly recorded as rejected (`core_plugin_not_whitelisted`) without aborting verified Core siblings; any whitelisted Core candidate declaring `origin external` MUST be rejected (`plugin_origin_mismatch`).
 
 ### 3.4 Canonical SHA-256 Digest and Core Plugin Whitelist (`STRAT-PLUGIN-010`)
@@ -474,7 +481,7 @@ Every plugin integrates with `STRAT-CONFIG 0.9.0-draft` through its verified `<p
 ### 5.3 App Shell UI, Asset Delivery, and Four-Stage File Routing (`STRAT-PLUGIN-016`)
 
 1. **Asset Delivery Containment, Custom-Protocol CORS, CSP Parity, and Conditional Caching:** Both `stratomicon-plugin://plugins/<plugin_id>/<asset_path>` (Tauri IPC) and `GET /api/plugins/<plugin_id>/assets/<asset_path>` (`stratomicon-server`) MUST validate `<plugin_id>` (`STRAT-PLUGIN-004`) and `<asset_path>` (`STRAT-PLUGIN-007`), reject excluded unhashed runtime paths (`node_modules`, `target`, `tests`, `wasm`, `*.nomp`) in both unpacked directories and `.nomp` archives, reject inactive or disabled plugins with `HTTP 403` (`plugin_disabled`), reject missing plugins or assets with `HTTP 404`, and cap responses at `MAX_PLUGIN_ASSET_BYTES` (`4 MiB`, `HTTP 413`). Handlers resolve asset metadata (`ResolvedPluginAsset`) before reading asset bytes so `ETag` (`If-None-Match`, RFC 9110 weak comparison) revalidations return `304 Not Modified` with zero file-body reads, and single-range `Range: bytes=...` requests return `206 Partial Content` (or `416 Range Not Satisfiable`) with `Accept-Ranges: bytes`. On Tauri desktop and Android, `stratomicon-plugin://` handles `OPTIONS` CORS preflights (`204 No Content`, `Access-Control-Allow-Methods: GET, HEAD, OPTIONS`, `Access-Control-Allow-Headers: Range, If-None-Match`), exposes `Access-Control-Expose-Headers: ETag, Accept-Ranges, Content-Range, Content-Length`, and allows CORS (`Access-Control-Allow-Origin` + `Vary: Origin`) strictly for the three Tauri WebView origins (`tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost`) and the three plugin-protocol self-origins (`stratomicon-plugin://localhost`, `http://stratomicon-plugin.localhost`, `https://stratomicon-plugin.localhost`) so sandboxed plugin iframes can import ES modules cross-origin from the App Shell while rejecting opaque `"null"`, `"*"`, external web origins, and loopback HTTP ports. Tauri's application CSP (`tauri.conf.json`) MUST symmetrically permit all three plugin-protocol origins (`stratomicon-plugin:`, `http://stratomicon-plugin.localhost`, `https://stratomicon-plugin.localhost`) across `script-src`, `style-src`, `img-src`, `connect-src`, `frame-src`, and `object-src`.
-2. **Seven-Region UI Slot Coverage:** Manifests declare optional `ui_slot` blocks targeting any of the 11 canonical regions (`status_bar`, `left_panel`, `left_panel_footer`, `right_panel`, `right_panel_footer`, `bottom_panel`, `ribbon`, Core-only `ribbon_bottom`, `settings`, `viewport`, `titlebar`). Runtime registration, active-Viewport scoping, `bottom_panel` plugin-controlled visibility and sizing, and teardown follow [UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md).
+2. **Fractal Tile Window Shell Slot Coverage:** Manifests declare optional `ui_slot` blocks targeting any of the four canonical Tile Shell regions (`window`, `top_bar`, `ribbon_action`, `settings`), with explicit `window_mode` (`single` | `multi`), `placement` (`top` | Core-only `bottom` | `none`), `capabilities` (`nom_entity_host`), and minimum tile dimensions (`min_width`, `min_height`). Runtime window mounting, flat zero-reparent BSP projection, per-window opt-in Left/Right/Bottom drawers (`windowShell.registerDrawerView`), single-window enforcement, and deterministic teardown follow [UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md).
 3. **Four-Stage Non-`.nom` File Routing:**
    1. Native `.nom` files ALWAYS resolve to `FileDispatchResult::NativeNom` and never route to plugins.
    2. Local per-device `file-handling` overrides in `config.nom` (`STRAT-CONFIG-008`: `external`, `none`, or `plugin` targeting a matching active plugin) take precedence over automatic plugin routing.
@@ -542,7 +549,7 @@ Active UI plugins MAY persist disposable, non-synced per-vault UI session state 
 
 1. **Active-Plugin Gate (`PluginRegistry::require_active`):** Every `CoreApi::plugin_{get,save,clear}_workspace_state` call verifies that `<plugin_id>` is currently registered and active (`PluginError::PluginNotFound` / `PluginError::PluginDisabled` otherwise), while `frontend/plugin_sandbox.js` pins `<plugin_id>` to the verified caller and blocks host-only batch/clear routes.
 2. **Quota Isolation and Payload Bounds:** Each plugin owns exclusively its own `plugins.<plugin_id>` JSON slice (`version >= 1`, JSON nesting depth `<= 16`, zero NUL bytes). Per-entry serialized UTF-8 byte caps are `MAX_CORE_PLUGIN_STATE_BYTES` (`256 KiB`) for verified Core plugins and `MAX_EXTERNAL_PLUGIN_STATE_BYTES` (`64 KiB`) for External plugins, within `MAX_WORKSPACE_STATE_PLUGINS` (`128`) entries and `MAX_WORKSPACE_STATE_FILE_BYTES` (`1 MiB`) total per vault. Oversized writes fail with `CoreError::WorkspaceStateTooLarge`; malformed payloads fail with `CoreError::WorkspaceStateInvalidPayload`.
-3. **Non-Destructive Lifecycle and Fault Tolerance:** Disabling or uninstalling a plugin MUST NOT erase its saved slice on disk so re-enabling the plugin can restore state cleanly, while the App Shell falls back deterministically when that plugin's viewport is unavailable. If a plugin's `restore()` handler throws, rejects, returns `false`, or encounters an unsupported schema version, the Shell invokes its `resetToDefault()` hook, clears only that plugin's broken slice, and isolates sibling plugins. Plugins MUST NEVER store secrets, tokens, passwords, or unsaved document contents in disposable session state (`STRAT-CONFIG-013`).
+3. **Non-Destructive Lifecycle and Fault Tolerance:** Disabling or uninstalling a plugin MUST NOT erase its saved slice on disk so re-enabling the plugin can restore state cleanly, while the App Shell falls back deterministically when that plugin's window type is unavailable. If a plugin's `restore()` handler throws, rejects, returns `false`, or encounters an unsupported schema version, the Shell invokes its `resetToDefault()` hook, clears only that plugin's broken slice, and isolates sibling plugins. Plugins MUST NEVER store secrets, tokens, passwords, or unsaved document contents in disposable session state (`STRAT-CONFIG-013`).
 
 ### 5.8 Zero-Code Declarative `.nom` Views (`STRAT-PLUGIN-021`)
 
@@ -558,26 +565,28 @@ Plugins MAY bundle pure declarative `.nom` view files via `view_file` blocks wit
 
 ### 5.9 Isolated External UI `<iframe>` Sandbox and `plugin-bridge/1` RPC Protocol (`STRAT-PLUGIN-022`)
 
-Every external JavaScript UI plugin (`origin == External`) across Shell UI slots (`frontend/shell_plugins.js`), `.nom` entity and block handlers (`frontend/nom_plugin_views.js`), and non-`.nom` file handlers (`frontend/file_views.js`) MUST execute inside a dedicated isolated `<iframe>` managed by `frontend/plugin_iframe_host.js`. Verified Core plugins (`origin == Core`) remain directly integrated into the App Shell, and declarative-only plugins (`DeclarativeOnly`) execute zero JavaScript.
+Every external JavaScript UI plugin (`origin == External`) across Tile Shell windows, Top Bar status pills, Settings panes (`frontend/shell_plugins.js`), `.nom` entity and block handlers (`frontend/nom_plugin_views.js`), and non-`.nom` file handlers (`frontend/file_views.js`) MUST execute inside a dedicated isolated `<iframe>` managed by `frontend/plugin_iframe_host.js`. Verified Core plugins (`origin == Core`) execute directly in the App Shell realm (`CoreIntegrated`) using the exact same public Shell and UI Kit abstractions, and declarative-only plugins (`DeclarativeOnly`) execute zero JavaScript.
 
 1. **Zero Main-Realm Execution for External UI Scripts:** The App Shell MUST NEVER invoke dynamic ES-module `import()` on an external plugin script in the main frontend realm and MUST NEVER attach external plugin `<link data-plugin-style>` tags to the host `document.head`. Host asset loading (`frontend/transport_plugin_assets.js`) fetches verified external JS and CSS text on the host side within `MAX_PLUGIN_SANDBOX_ASSET_BYTES` (`4 MiB`), enforcing scheme allowlists (`http:`, `https:`, `stratomicon-plugin:`) and rejecting embedded URL credentials and protocol-relative URLs, and transfers the source to the isolated frame solely after channel authentication.
-2. **Mandatory `<iframe>` Sandbox Attributes and Restrictive CSP:**
+2. **Mandatory `<iframe>` Sandbox Attributes, Restrictive CSP, and Zero-Reparent Tiling:**
    - Every mounted external plugin `<iframe>` MUST carry `sandbox="allow-scripts"` and `referrerpolicy="no-referrer"`, and MUST NOT include `allow-same-origin`, `allow-top-navigation`, `allow-popups`, `allow-forms`, `allow-modals`, or `allow-pointer-lock`. Hosts MUST NOT populate the frame via `iframe.srcdoc`.
    - The host loads a static, host-owned HTML bootstrap document (`frontend/plugin_sandbox_bootstrap.js`) via a host `blob:` URL (revoked immediately upon handshake completion or teardown) carrying an embedded `<meta http-equiv="Content-Security-Policy">` header:
      `default-src 'none'; script-src 'self' 'sha256-<bootstrap_digest>' blob:; style-src 'unsafe-inline' blob:; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'`
    - The inline bootstrap script is static (zero untrusted interpolation) and pinned by its exact FIPS 180-4 SHA-256 Base64 digest (forbidding `'unsafe-inline'` scripts and `'unsafe-eval'`). Because `sandbox="allow-scripts"` assigns an opaque origin (`"null"`) and `connect-src 'none'` forbids network fetches, the plugin cannot access `window.__TAURI__`, host DOM, `localStorage`, cookies, session tokens, or external network endpoints.
-3. **Authenticated `MessageChannel` Handshake:**
+   - Because the Fractal Tile Stage projects every live `WindowShell` as a flat sibling under `.tile-stage-windows` (hiding background workspaces and non-focused Maximum Mode windows with `visibility: hidden; inert = true`), splitting, swapping, moving across workspaces, or maximizing a window MUST NEVER reparent or reload the sandboxed `<iframe>`.
+3. **Authenticated `MessageChannel` Handshake and Sandboxed UI Kit Injection:**
    - The host generates a fresh 128-bit random hexadecimal `nonce`, passes it via `#nonce=<hex>` on the frame `blob:` URL, and accepts `sandbox:ready` ONLY when `event.source === iframe.contentWindow`, `event.origin === "null"`, `event.data.protocol === "plugin-bridge/1"`, and `event.data.nonce === nonce`.
-   - Upon verification, the host creates a dedicated `MessageChannel`, keeps `port1`, transfers `port2` inside `host:init` (carrying `entrySource`, optional `stylesSource`, initial theme tokens, viewport size, sanitized `.nom` or file context, and plugin descriptor snapshot), detaches the global `window` `"message"` listener immediately, and revokes the frame `blob:` URL.
-   - Inside the opaque iframe, the bootstrap loads `entrySource` via an iframe-local `blob:` URL (`import(localBlobUrl)`, revoked in `finally`) and injects a frozen capability context backed exclusively by `plugin-bridge/1` RPC.
+   - Upon verification, the host creates a dedicated `MessageChannel`, keeps `port1`, transfers `port2` inside `host:init` (carrying `entrySource`, optional `stylesSource`, host-read `uiKitStylesSource` (`stratomicon-ui.css` + sandbox window-drawer rules), initial theme tokens, `windowId`, window tile metrics, sanitized `.nom` or file context, and plugin descriptor snapshot), detaches the global `window` `"message"` listener immediately, and revokes the frame `blob:` URL.
+   - Inside the opaque iframe, the bootstrap injects the themed CSS, loads `entrySource` via an iframe-local `blob:` URL (`import(localBlobUrl)`, revoked in `finally`), and injects a frozen capability context exposing `context.ui` (safe-DOM `components`, `dom`, `overlays`, `selection`, `shortcuts`, `theme`), `context.shell`, `windowContext.windowShell` (for `window` surfaces), `context.config`, `context.files`, `context.log`, `context.state`, `context.systemFs`, `context.transport`, and `context.signal`, all backed exclusively by `plugin-bridge/1` RPC.
+   - **Coordinated In-Iframe Per-Window Drawers:** When an external `window` plugin calls `windowContext.windowShell.registerDrawerView("left" | "right" | "bottom", spec)`, the sandbox bootstrap renders the drawer panes inside the window's single sandboxed iframe (sharing in-memory JS state with its central canvas and applying the identical docked vs overlay container-width rules) while registering drawer descriptors over `plugin-bridge/1` (`windowShell.syncDrawers`) so the host `WindowShell` header renders native Left/Right/Bottom drawer toggle buttons and overflow `⋮` menu actions that dispatch `host:event` `"window:drawer-command"` back into the iframe.
 4. **Versioned `plugin-bridge/1` Message Protocol (`frontend/plugin_iframe_rpc.js`):**
-   - **Plugin -> Host (`rpc:request`):** `{ protocol: "plugin-bridge/1", type: "rpc:request", id, method, params }` where `id` is a safe positive integer or non-empty string (`<= 64` chars), `method` is a declared allowlisted method (`<= 96` chars), and `params` is a plain JSON-compatible object validated against prototype-pollution keys (`__proto__`, `constructor`, `prototype`), nesting depth `<= MAX_RPC_DEPTH` (`16`), and serialized size `<= MAX_RPC_PAYLOAD_BYTES` (`1 MiB`).
-   - **Host Enforcement & Rate/Timeout Guards:** The host enforces per-frame sliding-window rate limits (`MAX_RPC_REQUESTS_PER_SECOND = 120`), concurrency caps (`MAX_INFLIGHT_RPC_REQUESTS = 32`), per-call timeouts (`DEFAULT_RPC_TIMEOUT_MS = 15_000`), active-plugin checks (`plugin_disabled`), `vault_epoch` checks (`stale_vault_epoch`), and disposal checks (`plugin_unloaded`), routing every allowlisted method (`config.*`, `log.event`, `state.*`, `files.*`, `transport.*`, `systemFs.*`, `shell.*`, and surface-scoped `nom.*` / `file.openExternally`) strictly through that plugin's bound `ScopedPluginTransport`, `ScopedPluginSystemFsApi`, and guarded `ShellPluginApi`. Shell-admin and Core-only operations are absent from the allowlist and return `unknown_method`; missing permissions return `permission_denied`; cross-scope config writes return `config_scope_forbidden`; OCC conflicts preserve `expectedRevision` and `currentRevision` inside `revision_conflict`.
-   - **Host -> Plugin (`rpc:response` & `host:event`):** Responses carry `{ protocol: "plugin-bridge/1", type: "rpc:response", id, ok: true, result }` or `{ protocol: "plugin-bridge/1", type: "rpc:response", id, ok: false, error: { code, message, expectedRevision?, currentRevision? } }`. Host push events (`{ protocol: "plugin-bridge/1", type: "host:event", event, payload }`) deliver `theme:changed` (polarity + Tier 2 CSS token snapshot), `resize` (`ResizeObserver`), `slot:activate`, `slot:action`, `nom:update`, `unmount`, and strictly permission-filtered `core:event` deltas (`file:read` for entity/file/folder events, `config:read` limited to own plugin or public `global`/`editor` scopes, declared+approved `system_fs:read` for `system_fs_changed`, never forwarding `logs_*` or `vault_registry_changed`).
+   - **Plugin -> Host (`rpc:request` & `sandbox:focus`):** Requests carry `{ protocol: "plugin-bridge/1", type: "rpc:request", id, method, params }` where `id` is a safe positive integer or non-empty string (`<= 64` chars), `method` is a declared allowlisted method (`<= 96` chars), and `params` is a plain JSON-compatible object validated against prototype-pollution keys (`__proto__`, `constructor`, `prototype`), nesting depth `<= MAX_RPC_DEPTH` (`16`), and serialized size `<= MAX_RPC_PAYLOAD_BYTES` (`1 MiB`). Interaction inside the iframe (`pointerdown` / `focusin`) emits `{ protocol: "plugin-bridge/1", type: "sandbox:focus" }` over `port2` so the host Tile Stage focuses the enclosing window immediately without requiring cross-origin DOM reads.
+   - **Host Enforcement & Rate/Timeout Guards:** The host enforces per-frame sliding-window rate limits (`MAX_RPC_REQUESTS_PER_SECOND = 120`), concurrency caps (`MAX_INFLIGHT_RPC_REQUESTS = 32`), per-call timeouts (`DEFAULT_RPC_TIMEOUT_MS = 15_000`), active-plugin checks (`plugin_disabled`), `vault_epoch` checks (`stale_vault_epoch`), and disposal checks (`plugin_unloaded`), routing every allowlisted method (`config.*`, `log.event`, `state.*`, `files.*`, `transport.*`, `systemFs.*`, `shell.*`, `windowShell.*`, and surface-scoped `nom.*` / `file.openExternally`) strictly through that plugin's bound `ScopedPluginTransport`, `ScopedPluginSystemFsApi`, `WindowShellApi`, and guarded `ShellPluginApi`. Allowlisted `windowShell.*` methods cover `setTitle`, `setDirty`, `setHeaderBadge`, `syncDrawers`, `focus`, `close`, and `getMetrics` (while `setDrawerOpen` and `activateDrawerView` execute locally inside the iframe controller and synchronize state to the host header via `windowShell.syncDrawers`); allowlisted `shell.*` methods cover `spawnWindow` (own window types), `focusWindow` (own windows), `closeWindow` (own windows), `getFocusedWindowId` (own windows), `getOpenWindows` (own windows), `openEntity`, `notify`, `openSettings` (own sections), `closeSettings`, `copyText`, `emit`, `getPlatformCapabilities`, `getTheme`, `getVaultEpoch`, `showConfirm`, and `showPrompt`. Shell-admin and Core-only operations are absent from the allowlist and return `unknown_method`; missing permissions return `permission_denied`; cross-scope config writes return `config_scope_forbidden`; OCC conflicts preserve `expectedRevision` and `currentRevision` inside `revision_conflict`.
+   - **Host -> Plugin (`rpc:response` & `host:event`):** Responses carry `{ protocol: "plugin-bridge/1", type: "rpc:response", id, ok: true, result }` or `{ protocol: "plugin-bridge/1", type: "rpc:response", id, ok: false, error: { code, message, expectedRevision?, currentRevision? } }`. Host push events (`{ protocol: "plugin-bridge/1", type: "host:event", event, payload }`) deliver `theme:changed` (polarity + Tier 2 CSS token snapshot), `resize` (`ResizeObserver`), `window:focus`, `window:blur`, `window:drawer-command`, `window:workspace-changed`, `slot:action`, `nom:update`, `unmount`, and strictly permission-filtered `core:event` deltas (`file:read` for entity/file/folder events, `config:read` limited to own plugin or public `global`/`editor` scopes, declared+approved `system_fs:read` for `system_fs_changed`, never forwarding `logs_*` or `vault_registry_changed`).
 5. **Crash Isolation and Leak-Free Teardown:**
-   - Unhandled `error` and `unhandledrejection` events and fatal initialization failures inside the sandbox send `{ protocol: "plugin-bridge/1", type: "plugin:error", fatal, message }`. Fatal crashes or handshake timeouts stop the RPC channel, close the port, detach the iframe, and render a local safe-DOM error notice (`.plugin-sandbox-error-card`) inside the plugin's slot container without affecting the host Shell or sibling plugins.
-   - On tab close, view switch, vault close, plugin disablement, or host disposal, the host sends `unmount` over `port1`, waits up to `DEFAULT_UNMOUNT_TIMEOUT_MS` (`120 ms`) for `sandbox:unmounted` (or notifies immediately on synchronous teardown), closes `port1`, navigates the iframe to `"about:blank"`, removes the `<iframe>` from the DOM, and disconnects all host listeners and observers.
-6. **Remaining Trust Boundaries:** Browser `<iframe>` isolation prevents direct host DOM access, token theft, and direct Tauri IPC access, but does not prevent a trusted external plugin from misusing permissions explicitly granted by the user (such as `file:write` or approved `system_fs:*`) or presenting misleading UI inside its own sandboxed panel.
+   - Unhandled `error` and `unhandledrejection` events and fatal initialization failures inside the sandbox send `{ protocol: "plugin-bridge/1", type: "plugin:error", fatal, message }`. Fatal crashes or handshake timeouts stop the RPC channel, close the port, detach the iframe, and render a local safe-DOM error notice (`.plugin-sandbox-error-card`) inside the plugin's window or slot container without affecting the host Shell or sibling windows.
+   - On window close, vault close, plugin disablement, or host disposal, the host sends `unmount` over `port1`, waits up to `DEFAULT_UNMOUNT_TIMEOUT_MS` (`120 ms`) for `sandbox:unmounted` (or notifies immediately on synchronous teardown), closes `port1`, navigates the iframe to `"about:blank"`, removes the `<iframe>` from the DOM, and disconnects all host listeners and observers.
+6. **Remaining Trust Boundaries:** Browser `<iframe>` isolation prevents direct host DOM access, token theft, and direct Tauri IPC access, but does not prevent a trusted external plugin from misusing permissions explicitly granted by the user (such as `file:write` or approved `system_fs:*`) or presenting misleading UI inside its own sandboxed window.
 
 ## Appendix A: Error Codes and Normative Rule ID Index
 
@@ -623,7 +632,7 @@ Layer 1 `plugin.nom` decoding errors preserve underlying [NOM Base Appendix A.1 
 | `SeedFileNotFound` | `plugin_seed_not_found` | Declared `vault_seed.source` is missing from the Core plugin package. | `STRAT-PLUGIN-009`, `STRAT-PLUGIN-019` |
 | `SeedFileTooLarge` | `plugin_seed_too_large` | Declared `vault_seed` exceeds `MAX_SEED_FILE_BYTES` (`256 KiB`). | `STRAT-PLUGIN-006`, `STRAT-PLUGIN-009`, `STRAT-PLUGIN-019` |
 | `SeedInvalidUtf8` | `plugin_seed_invalid_utf8` | Declared `vault_seed` does not decode as valid UTF-8. | `STRAT-PLUGIN-009`, `STRAT-PLUGIN-019` |
-| `UnsupportedPluginSpec` | `unsupported_plugin_spec` | Missing, wrong-form, or non-`0.3.0` `plugin_spec` Field in `plugin.nom`. | `STRAT-PLUGIN-004` |
+| `UnsupportedPluginSpec` | `unsupported_plugin_spec` | Missing, wrong-form, or non-`0.4.0` `plugin_spec` Field in `plugin.nom`. | `STRAT-PLUGIN-004` |
 | `UnsupportedViewSpec` | `unsupported_view_spec` | Missing, wrong-form, or non-`0.1.0` `view_spec` Field in a declarative view `.nom` file. | `STRAT-PLUGIN-021` |
 | `ViewDuplicateBlock` | `view_duplicate_block` | Duplicate singleton `source` block inside a declarative view `.nom` file. | `STRAT-PLUGIN-021` |
 | `ViewDuplicateField` | `view_duplicate_field` | Duplicate direct field inside a declarative view entity or block. | `STRAT-PLUGIN-021` |
@@ -685,11 +694,11 @@ All examples below conform byte-for-byte to `NOM Base 1.0.0` Canonical Serializa
 NOM 1.0.0
 
 plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id app-base
     name "Workspace"
     version 0.1.0
-    description "Mandatory core visual workspace providing file explorer, search, tabbed .nom block and raw editing, and Obsidian-style backlinks, outgoing links, and blocks outline."
+    description "Mandatory core multi-window visual workspace providing per-window file explorer, search, internal document tabs, .nom block and raw editing, backlinks, outgoing links, and blocks outline."
     origin core
     required true
     permissions config:read config:write file:read file:write
@@ -701,20 +710,34 @@ plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
 
     ui_slot slot-workspace 2026-12-06T00:00:00Z {
         id nom-workspace
-        region viewport
+        region window
         title "Workspace"
-        tabs true
+        icon workspace
+        window_mode multi
+        capabilities nom_entity_host
         default true
         order 10
     }
 
-    ui_slot slot-files 2026-12-06T00:00:00Z {
-        id files
-        region left_panel
-        title "Files"
-        icon folder
-        default true
+    ui_slot slot-sync-conflicts 2026-12-06T00:00:00Z {
+        id sync-conflicts
+        region top_bar
+        title "Sync conflicts"
         order 10
+    }
+
+    ui_slot slot-vault-stats 2026-12-06T00:00:00Z {
+        id vault-stats
+        region top_bar
+        title "Vault statistics"
+        order 20
+    }
+
+    ui_slot slot-editor-settings 2026-12-06T00:00:00Z {
+        id editor-settings
+        region settings
+        title "Editor"
+        order 20
     }
 
     ruleset_file rs-document 2026-12-06T00:00:00Z {
@@ -747,7 +770,7 @@ plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
 NOM 1.0.0
 
 plugin 7pDfV1eW2x 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id pdf
     name "PDF viewer"
     version 0.1.0
@@ -783,17 +806,17 @@ plugin 7pDfV1eW2x 2026-12-06T00:00:00Z {
 }
 ```
 
-### B.3 External Plugin With Ruleset and Config Section Policy (`board-view`)
+### B.3 External Multi-Window Plugin With Ruleset and Config Section Policy (`board-view`)
 
 ```text
 NOM 1.0.0
 
 plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id board-view
     name "Board view"
     version 0.1.0
-    description "Displays structured cards with a bottom quick-entry panel, declarative ruleset, and device-local UI state."
+    description "Displays structured cards in multi-window tiles with opt-in per-window drawers, declarative ruleset, and device-local UI state."
     origin external
     permissions config:read config:write file:read
 
@@ -802,28 +825,22 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
         styles "ui/board-view.css"
     }
 
-    ui_slot slot-ribbon 2026-12-06T00:00:00Z {
-        id board-ribbon
-        region ribbon
-        title "Board view"
-        icon outline
-        order 40
-    }
-
-    ui_slot slot-viewport 2026-12-06T00:00:00Z {
+    ui_slot slot-window 2026-12-06T00:00:00Z {
         id board-main
-        region viewport
+        region window
         title "Board view"
-        tabs false
+        icon columns
+        window_mode multi
+        min_width 320
+        min_height 220
         order 40
     }
 
-    ui_slot slot-bottom 2026-12-06T00:00:00Z {
-        id board-quick-add
-        region bottom_panel
-        title "Quick add"
-        default true
-        order 10
+    ui_slot slot-settings 2026-12-06T00:00:00Z {
+        id board-settings
+        region settings
+        title "Board view"
+        order 50
     }
 
     ruleset_file rs-board 2026-12-06T00:00:00Z {
@@ -833,7 +850,7 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
     config_section cfg-ui 2026-12-06T00:00:00Z {
         section ui
         tier_policy device_only
-        description "Device-local bottom panel visibility and compact layout toggles."
+        description "Device-local board view default drawer and compact layout preferences."
     }
 }
 ```
@@ -843,13 +860,13 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
 ```text
 NOM 1.0.0
 
-ruleset 5pLgNmRs03 2026-12-06T00:00:00Z {
+ruleset 5pLgNmRs04 2026-12-24T00:00:00Z {
     ruleset_spec 0.5.0
-    version 0.3.0
+    version 0.4.0
     namespace core
-    description "Core STRAT-PLUGIN 0.4.0-draft (plugin_spec 0.3.0) manifest schema for plugin.nom."
+    description "Core STRAT-PLUGIN 0.4.0-draft (plugin_spec 0.4.0) manifest schema for plugin.nom."
 
-    entity_rule ent-plugin 2026-12-06T00:00:00Z {
+    entity_rule ent-plugin 2026-12-24T00:00:00Z {
         directive plugin
         description "Stratomicon runtime plugin manifest entity."
         blocks closed
@@ -872,7 +889,7 @@ ruleset 5pLgNmRs03 2026-12-06T00:00:00Z {
             cardinality 1 1
             arg 1 {
                 type enum
-                values 0.3.0
+                values 0.4.0
             }
         }
         field id {
@@ -934,7 +951,7 @@ ruleset 5pLgNmRs03 2026-12-06T00:00:00Z {
         }
     }
 
-    block_rule blk-ui 2026-12-06T00:00:00Z {
+    block_rule blk-ui 2026-12-24T00:00:00Z {
         directive ui
         applies_to plugin
         sub_blocks closed
@@ -966,7 +983,7 @@ ruleset 5pLgNmRs03 2026-12-06T00:00:00Z {
         }
     }
 
-    block_rule blk-ui-slot 2026-12-06T00:00:00Z {
+    block_rule blk-ui-slot 2026-12-24T00:00:00Z {
         directive ui_slot
         applies_to plugin
         sub_blocks closed
@@ -985,7 +1002,7 @@ ruleset 5pLgNmRs03 2026-12-06T00:00:00Z {
             cardinality 1 1
             arg 1 {
                 type enum
-                values bottom_panel left_panel left_panel_footer ribbon ribbon_bottom right_panel right_panel_footer settings status_bar titlebar viewport
+                values ribbon_action settings top_bar window
             }
         }
         field title {
@@ -1012,12 +1029,50 @@ ruleset 5pLgNmRs03 2026-12-06T00:00:00Z {
                 length 3 64
             }
         }
-        field tabs {
-            name tabs
+        field window_mode {
+            name window_mode
             cardinality 0 1
             arg 1 {
-                type bool
-                default false
+                type enum
+                values multi single
+                default multi
+            }
+        }
+        field placement {
+            name placement
+            cardinality 0 1
+            arg 1 {
+                type enum
+                values bottom none top
+                default top
+            }
+        }
+        field capabilities {
+            name capabilities
+            cardinality 0 1
+            arg rest {
+                type enum
+                values nom_entity_host
+                min_args 1
+                max_args 8
+            }
+        }
+        field min_width {
+            name min_width
+            cardinality 0 1
+            arg 1 {
+                type int
+                range 180 1600
+                default 280
+            }
+        }
+        field min_height {
+            name min_height
+            cardinality 0 1
+            arg 1 {
+                type int
+                range 140 1200
+                default 180
             }
         }
         field default {
@@ -1035,14 +1090,6 @@ ruleset 5pLgNmRs03 2026-12-06T00:00:00Z {
                 type int
                 range 0 4294967295
                 default 100
-            }
-        }
-        field align {
-            name align
-            cardinality 0 1
-            arg 1 {
-                type enum
-                values left right
             }
         }
     }
@@ -1321,6 +1368,22 @@ ruleset 5pLgNmRs03 2026-12-06T00:00:00Z {
         }
         field target {
             name target
+            cardinality 1 1
+            arg 1 {
+                type string
+                length 5 256
+            }
+        }
+    }
+
+    block_rule blk-view-file 2026-12-24T00:00:00Z {
+        directive view_file
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 4
+        field path {
+            name path
             cardinality 1 1
             arg 1 {
                 type string

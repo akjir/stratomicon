@@ -55,11 +55,14 @@ const TEXT_ENCODER = new TextEncoder();
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {{ fromAutoSave?: boolean }} [saveOptions] Save invocation metadata.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<boolean>}
  */
 export async function saveActiveRawTextFile(runtime, controllers, saveOptions = {}, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return false;
+    }
     const { state, transport } = runtime;
     const fromAutoSave = Boolean(saveOptions.fromAutoSave);
     clearAutoSaveTimer(runtime, pane.paneId);
@@ -90,11 +93,14 @@ export async function saveActiveRawTextFile(runtime, controllers, saveOptions = 
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {{ fromAutoSave?: boolean }} [saveOptions] Save invocation metadata.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<boolean>}
  */
 export async function saveRawEntity(runtime, controllers, saveOptions = {}, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return false;
+    }
     const fromAutoSave = Boolean(saveOptions.fromAutoSave);
     clearAutoSaveTimer(runtime, pane.paneId);
     clearRawValidationTimer(runtime, pane.paneId);

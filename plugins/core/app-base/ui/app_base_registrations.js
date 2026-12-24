@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * App Shell UI region registrations (Left/Right panels, Ribbon, Status Bar, Editor Settings,
- * splittable Viewport), context-menu action map, and global keyboard/overlay listeners for `app-base`.
+ * Fractal Tile Shell registrations (`app-base:nom-workspace` multi-window type with per-window
+ * Left/Right drawers, Top Bar status items, Editor settings section), context-menu action map,
+ * and global keyboard/overlay listeners for `app-base`.
  */
 
 import { createBlockDragController } from "./block_drag.js";
@@ -23,13 +24,26 @@ import {
     buildSearchPaneDom,
     buildViewportDom,
 } from "./workspace_dom.js";
-import { focusAndPlaceCaret, formatErrorMessage, readSelectedText } from "./workspace_helpers.js";
-import { getActiveTab, getPaneTabs } from "./workspace_model.js";
-import { syncPaneHeaderSplitButtons } from "./workspace_pane_state.js";
+import {
+    focusAndPlaceCaret,
+    formatErrorMessage,
+    populateEntityCreateSelect,
+    readSelectedText,
+} from "./workspace_helpers.js";
+import {
+    ensureWindowPane,
+    getActiveTab,
+    removeWindowPane,
+} from "./workspace_model.js";
+import {
+    createWorkspacePaneRuntime,
+    resetPaneRuntimeState,
+} from "./workspace_pane_state.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseContextMenuActions} AppBaseContextMenuActions
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  */
 
@@ -70,15 +84,17 @@ export function bindGlobalWorkspaceListeners(runtime, controllers, contextMenuAc
         (event) => {
             const targetNode = event.target ?? null;
             if (
-                shell.getActiveViewportId() !== "nom-workspace" ||
                 shell.isModalOpen?.() ||
                 !isTargetInsideContainers(runtime.ownedContainers, targetNode)
             ) {
                 return;
             }
+            const targetPane = runtime.resolvePaneForNode(targetNode);
+            if (targetPane === null) {
+                return;
+            }
             event.preventDefault();
             autocomplete.close();
-            const targetPane = runtime.resolvePaneForNode(targetNode);
             const selectedText = readSelectedText(documentObject, globalObject, targetNode);
             const items = resolveContextMenuItems(targetNode, {
                 actions: contextMenuActions,
@@ -158,13 +174,12 @@ export function buildContextMenuActions(runtime, controllers) {
             runtime.autocomplete.applyFormatToField(inputElement, formatKind),
         closeOtherTabs: (paneId, keepTabId) =>
             void controllers.navigation.handleCloseOtherTabs(paneId, keepTabId),
-        closeSplitPane: (paneId) =>
-            void controllers.navigation.handleCloseSplitPane(paneId),
         closeTab: (paneId, tabId) => void controllers.navigation.handleCloseTab(paneId, tabId),
+        closeWindow: (paneId) => void runtime.shell.closeWindow(paneId),
         copyInterlink: (token) => void controllers.explorer.copyInterlinkToken(token),
         copyText: (text, label) => void controllers.explorer.copyPlainText(text, label),
-        createEmptyFile: (folderPath) =>
-            void controllers.explorer.createEmptyFileInFolder(folderPath),
+        createEmptyFile: (folderPath, paneId) =>
+            void controllers.explorer.createEmptyFileInFolder(folderPath, paneId),
         deleteEntity: (entityId) => void controllers.navigation.deleteEntityById(entityId),
         duplicateBlock: (blockIndex, paneId) =>
             void controllers.inline.handleQuickDuplicateBlock(blockIndex, paneId),
@@ -176,18 +191,11 @@ export function buildContextMenuActions(runtime, controllers) {
         },
         moveBlock: (blockIndex, delta, paneId) =>
             void controllers.inline.handleQuickMoveBlock(blockIndex, delta, paneId),
-        moveTabToPane: (sourcePaneId, tabId, targetPaneId) =>
-            void controllers.navigation.handleMoveTab({
-                sourcePaneId,
-                tabId,
-                targetIndex: getPaneTabs(runtime.state.workspace, targetPaneId).length,
-                targetPaneId,
-            }),
         navigateLink: (targetId, blockId, paneId) =>
             controllers.navigation.handleNavigateLink(targetId, blockId, paneId),
         newTab: (paneId) => void controllers.navigation.handleNewEmptyTab(paneId),
-        openCreateDrawer: (preset, folderPath) =>
-            controllers.explorer.openCreateDrawer(preset, folderPath),
+        openCreateDrawer: (preset, folderPath, paneId) =>
+            controllers.explorer.openCreateDrawer(preset, folderPath, paneId),
         openEditorSettings: () => {
             if (typeof runtime.shell.openSettings === "function") {
                 runtime.shell.openSettings("editor");
@@ -195,10 +203,15 @@ export function buildContextMenuActions(runtime, controllers) {
         },
         openEntity: (entityId, inNewTab, paneId) =>
             void controllers.navigation.openEntityById(entityId, null, { inNewTab, paneId }),
-        openFolderDrawer: (folderPath) => controllers.explorer.openFolderDrawer(folderPath),
+        openEntityToSide: (entityId, placement = "right", sourcePaneId) =>
+            controllers.navigation.openEntityToSide(entityId, placement, sourcePaneId),
+        openFolderDrawer: (folderPath, paneId) =>
+            controllers.explorer.openFolderDrawer(folderPath, paneId),
         openQuickSwitcher: () => controllers.explorer.openQuickSwitcher(),
         openVaultFile: (relativePath, inNewTab, paneId) =>
             void controllers.navigation.openVaultFileByPath(relativePath, { inNewTab, paneId }),
+        openVaultFileToSide: (relativePath, placement = "right", sourcePaneId) =>
+            controllers.navigation.openVaultFileToSide(relativePath, placement, sourcePaneId),
         rebuildIndex: () => {
             void (async () => {
                 for (const pane of runtime.getVisiblePanes()) {
@@ -222,17 +235,17 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.navigation.setEditMode(nextEditMode, paneId),
         setRawMode: (nextRawMode, paneId) =>
             void controllers.navigation.setRawMode(nextRawMode, paneId),
-        splitPane: (sourcePaneId, tabId = null) =>
-            void controllers.navigation.handleSplitPane(sourcePaneId, tabId),
+        splitPane: (sourcePaneId, tabId = null, placement = "right") =>
+            void controllers.navigation.handleSplitPane(sourcePaneId, tabId, placement),
         startInlineBlock: (blockId, paneId) =>
             void controllers.inline.startInlineEdit(
                 { blockId, focusHint: null, kind: "block" },
                 paneId
             ),
-        startInlineFileRename: (relativePath) =>
-            controllers.explorer.startInlineFileRename(relativePath),
-        startInlineFolderRename: (folderPath) =>
-            controllers.explorer.startInlineFolderRename(folderPath),
+        startInlineFileRename: (relativePath, paneId) =>
+            controllers.explorer.startInlineFileRename(relativePath, paneId),
+        startInlineFolderRename: (folderPath, paneId) =>
+            controllers.explorer.startInlineFolderRename(folderPath, paneId),
         toggleCollapseAllFolders: () => controllers.explorer.toggleCollapseAllFolders(),
         toggleColorTheme: () => runtime.shell.toggleTheme(),
         toggleFolder: (folderPath) => controllers.explorer.toggleFolderCollapsed(folderPath),
@@ -264,170 +277,21 @@ export function registerEditorSettings(runtime, controllers, disposers) {
                 void controllers.save.refreshEditorConfig();
             },
             order: 20,
-            paneElementId: "settings-pane-editor",
-            tabElementId: "settings-tab-editor",
             title: "Editor",
         })
     );
 }
 
 /**
- * Registers the Left Panel `files` and `search` views in the App Shell (Region 2).
+ * Registers the compact Top Bar conflict indicator and vault statistics items (Region A).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {Array<() => void>} disposers Disposer bucket.
  */
-export function registerLeftPanelViews(runtime, controllers, disposers) {
+export function registerTopBarStatusItems(runtime, controllers, disposers) {
     const { documentObject, elements, shell } = runtime;
     disposers.push(
-        shell.registerPanelView("left", {
-            default: true,
-            icon: "folder",
-            id: "files",
-            mount(container) {
-                runtime.ownedContainers.add(container);
-                elements.files = buildFilesPaneDom(documentObject, container, shell.createIcon);
-                runtime.fileDragController = createFileTreeDragController({
-                    documentObject,
-                    globalObject: runtime.globalObject,
-                    scrollContainer: elements.files.treeScroll,
-                    treeContainer: elements.files.documentList,
-                });
-                bindFilesPaneListeners(runtime, controllers, disposers);
-                controllers.conflict?.syncIndicators();
-                return () => {
-                    runtime.ownedContainers.delete(container);
-                    runtime.fileDragController?.dispose();
-                    runtime.fileDragController = null;
-                };
-            },
-            order: 10,
-            paneElementId: "sidebar-files-pane",
-            tabElementId: "sidebar-tab-files",
-            title: "Files",
-        }),
-        shell.registerPanelView("left", {
-            icon: "search",
-            id: "search",
-            mount(container) {
-                runtime.ownedContainers.add(container);
-                elements.search = buildSearchPaneDom(documentObject, container);
-                bindSearchPaneListeners(runtime, controllers, disposers);
-                controllers.explorer.syncSearchFilters();
-                return () => {
-                    runtime.ownedContainers.delete(container);
-                };
-            },
-            onActivate() {
-                void controllers.explorer.applySearchAndFilter();
-                if (elements.search) {
-                    focusAndPlaceCaret(elements.search.searchInput);
-                }
-            },
-            order: 20,
-            paneClassName: "sidebar-search-pane",
-            paneElementId: "sidebar-search-pane",
-            tabElementId: "sidebar-tab-search",
-            title: "Search",
-        })
-    );
-}
-
-/**
- * Registers the Ribbon app entry for the base workspace (Region 4).
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {Array<() => void>} disposers Disposer bucket.
- */
-export function registerRibbonActions(runtime, disposers) {
-    const { shell } = runtime;
-    disposers.push(
-        shell.registerRibbonAction({
-            elementId: "ribbon-workspace-button",
-            icon: "workspace",
-            id: "workspace",
-            isActive: () => shell.getActiveViewportId() === "nom-workspace",
-            onClick: () => shell.activateViewport("nom-workspace"),
-            order: 10,
-            title: "Workspace",
-            tooltip: "Workspace",
-        })
-    );
-}
-
-/**
- * Registers the Right Panel `backlinks`, `outgoing-links`, and `blocks-outline` views (Region 3).
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {Array<() => void>} disposers Disposer bucket.
- */
-export function registerRightPanelViews(runtime, controllers, disposers) {
-    registerRightListPanelView(runtime, controllers, disposers, {
-        default: true,
-        domConfig: {
-            countId: "backlinks-count",
-            filterPlaceholder: "Filter backlinks...",
-            heading: "Incoming backlinks",
-            listClassName: "link-list",
-            listId: "backlinks-list",
-        },
-        elementKey: "backlinks",
-        filterStateKey: "backlinksFilter",
-        icon: "links-in",
-        id: "backlinks",
-        order: 10,
-        paneElementId: "right-pane-backlinks",
-        tabElementId: "right-tab-backlinks",
-        title: "Backlinks",
-    });
-    registerRightListPanelView(runtime, controllers, disposers, {
-        default: false,
-        domConfig: {
-            countId: "outgoing-count",
-            filterPlaceholder: "Filter outgoing links...",
-            heading: "Outgoing interlinks",
-            listClassName: "link-list",
-            listId: "outgoing-list",
-        },
-        elementKey: "outgoing",
-        filterStateKey: "outgoingFilter",
-        icon: "links-out",
-        id: "outgoing-links",
-        order: 20,
-        paneElementId: "right-pane-outgoing",
-        tabElementId: "right-tab-outgoing",
-        title: "Outgoing links",
-    });
-    registerRightListPanelView(runtime, controllers, disposers, {
-        default: false,
-        domConfig: {
-            countId: "outline-count",
-            filterPlaceholder: "Filter blocks...",
-            heading: "Blocks outline",
-            listClassName: "outline-list",
-            listId: "block-outline-list",
-        },
-        elementKey: "outline",
-        filterStateKey: "outlineFilter",
-        icon: "outline",
-        id: "blocks-outline",
-        order: 30,
-        paneElementId: "right-pane-outline",
-        tabElementId: "right-tab-outline",
-        title: "Blocks outline",
-    });
-}
-
-/**
- * Registers the Status Bar vault statistics item (Region 1).
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {Array<() => void>} disposers Disposer bucket.
- */
-export function registerStatusItems(runtime, controllers, disposers) {
-    const { documentObject, elements, shell } = runtime;
-    disposers.push(
-        shell.registerStatusItem({
-            align: "right",
+        shell.registerTopBarStatusItem({
             id: "sync-conflicts",
             mount(container) {
                 const button = buildStatusConflictIndicator(documentObject, () => {
@@ -440,10 +304,9 @@ export function registerStatusItems(runtime, controllers, disposers) {
                     elements.syncConflictsStatusButton = null;
                 };
             },
-            order: 5,
+            order: 10,
         }),
-        shell.registerStatusItem({
-            align: "right",
+        shell.registerTopBarStatusItem({
             id: "vault-stats",
             mount(container) {
                 const span = documentObject.createElement("span");
@@ -457,33 +320,47 @@ export function registerStatusItems(runtime, controllers, disposers) {
                     elements.statsNode = null;
                 };
             },
-            order: 10,
+            order: 20,
         })
     );
 }
 
 /**
- * Registers the splittable central tabbed `nom-workspace` Viewport (Region 5, tabs opt-in in Region 6).
+ * Registers the multi-window `app-base:nom-workspace` Tile Window type (`window_mode multi`,
+ * `capabilities ["nom_entity_host"]`) with per-window Left (`files`, `search`) and Right
+ * (`backlinks`, `outgoing-links`, `blocks-outline`) drawers.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {Array<() => void>} disposers Plugin-level disposer bucket.
  */
-export function registerViewport(runtime, controllers, disposers) {
-    const { autocomplete, documentObject, globalObject, shell, state } = runtime;
+export function registerWorkspaceWindowType(runtime, controllers, disposers) {
+    const { documentObject, globalObject, shell, state } = runtime;
     disposers.push(
-        shell.registerViewport({
+        shell.registerWindowType({
+            capabilities: ["nom_entity_host"],
             default: true,
-            id: "nom-workspace",
-            mount({ container, paneId }) {
-                const resolvedPaneId = paneId === "right" ? "right" : "left";
-                const pane = runtime.getPane(resolvedPaneId);
-                runtime.ownedContainers.add(container);
+            description: "Edit .nom documents, vault files, interlinks, and outlines.",
+            icon: "workspace",
+            id: "app-base:nom-workspace",
+            mount({ container, windowId, windowShell }) {
+                const isPrimaryDom = ![...runtime.windows.values()].some(
+                    (existing) => existing.isPrimaryDom
+                );
+                const idPrefix = isPrimaryDom ? "" : `${windowId}-`;
+
+                const pane = createWorkspacePaneRuntime(windowId, windowShell);
+                pane.isPrimaryDom = isPrimaryDom;
                 pane.container = container;
+                runtime.windows.set(windowId, pane);
+                ensureWindowPane(state.workspace, windowId);
+                runtime.ownedContainers.add(container);
+
                 pane.viewport = buildViewportDom(
                     documentObject,
                     container,
                     shell.createIcon,
-                    resolvedPaneId
+                    windowId,
+                    idPrefix
                 );
                 pane.blockDragController = createBlockDragController({
                     documentObject,
@@ -491,17 +368,29 @@ export function registerViewport(runtime, controllers, disposers) {
                     scrollContainer: pane.viewport.workspaceScroll,
                 });
                 bindViewportListeners(runtime, controllers, pane);
-                syncPaneHeaderSplitButtons(runtime);
+                registerWindowDrawers(runtime, controllers, pane, idPrefix);
 
-                if (pane.activeVaultFile !== null) {
-                    controllers.navigation.pushTabsToShell();
-                    controllers.renderer.renderActiveVaultFilePane(resolvedPaneId);
+                pane.disposers.push(
+                    windowShell.onBeforeClose(() =>
+                        controllers.save.ensureActiveChangesSaved(windowId)
+                    )
+                );
+
+                const seed = runtime.pendingWindowSeed;
+                if (seed !== null) {
+                    runtime.pendingWindowSeed = null;
+                    applyWindowSeed(runtime, controllers, pane, seed);
+                } else if (state.pendingDefaultOpen) {
+                    state.pendingDefaultOpen = false;
+                    void controllers.reactive.openDefaultInitialTab();
+                } else if (pane.activeVaultFile !== null) {
+                    controllers.navigation.pushTabsToShell(windowId);
+                    controllers.renderer.renderActiveVaultFilePane(windowId);
                 } else {
-                    controllers.renderer.renderActiveWorkspace(resolvedPaneId, {
-                        syncRawText: true,
-                    });
+                    controllers.renderer.renderActiveWorkspace(windowId, { syncRawText: true });
                 }
-                const mountedActiveTab = getActiveTab(state.workspace, resolvedPaneId);
+
+                const mountedActiveTab = getActiveTab(state.workspace, windowId);
                 if (
                     mountedActiveTab !== null &&
                     mountedActiveTab.highlightedBlockId === null &&
@@ -512,19 +401,8 @@ export function registerViewport(runtime, controllers, disposers) {
                     pane.viewport.workspaceScroll.scrollTop = mountedActiveTab.scrollTop;
                 }
 
-                if (
-                    resolvedPaneId === "left" &&
-                    state.workspace.split &&
-                    !shell.isViewportSplit?.()
-                ) {
-                    shell.setViewportSplit(true, {
-                        focusPane: state.workspace.focusedPaneId,
-                        ratio: state.splitRatio,
-                    });
-                }
-
                 return () => {
-                    const activeTabOnUnmount = getActiveTab(state.workspace, resolvedPaneId);
+                    const activeTabOnUnmount = getActiveTab(state.workspace, windowId);
                     if (
                         activeTabOnUnmount !== null &&
                         Number.isFinite(pane.viewport?.workspaceScroll?.scrollTop)
@@ -535,36 +413,267 @@ export function registerViewport(runtime, controllers, disposers) {
                         );
                     }
                     runtime.ownedContainers.delete(container);
-                    controllers.renderer.disposeActiveDisplayView(resolvedPaneId);
-                    controllers.renderer.disposeActivePluginHost(resolvedPaneId);
+                    for (const drawerContainer of Object.values(pane.drawerContainers)) {
+                        if (drawerContainer) {
+                            runtime.ownedContainers.delete(drawerContainer);
+                        }
+                    }
+                    resetPaneRuntimeState(pane);
                     pane.blockDragController?.dispose();
                     pane.blockDragController = null;
+                    pane.fileDragController?.dispose();
+                    pane.fileDragController = null;
                     for (const disposeListener of pane.disposers) {
                         disposeListener();
                     }
                     pane.disposers.length = 0;
                     pane.viewport = null;
                     pane.container = null;
+                    runtime.windows.delete(windowId);
+                    removeWindowPane(state.workspace, windowId);
+                    controllers.conflict?.syncIndicators();
                 };
             },
-            onFocusPane(paneId) {
-                const resolvedPaneId = paneId === "right" ? "right" : "left";
-                state.workspace.focusedPaneId = resolvedPaneId;
-                autocomplete.close();
-                controllers.explorer.syncRightPanelViews();
-                controllers.explorer.renderFileTree();
-                runtime.markSessionStateDirty();
+            onOpenEntity({ blockId, entityId, windowId }) {
+                if (typeof entityId === "string" && entityId.length > 0) {
+                    void controllers.navigation.openEntityById(
+                        entityId,
+                        typeof blockId === "string" ? blockId : null,
+                        { paneId: windowId }
+                    );
+                }
             },
             order: 10,
-            splittable: true,
-            tabs: true,
+            placement: "top",
             title: "Workspace",
+            windowMode: "multi",
         })
     );
 }
 
 /**
- * Handles global workspace keyboard shortcuts (`Escape`, `Ctrl/Cmd + O/T/W/N/S/\`) scoped to the focused pane.
+ * Seeds a freshly spawned tiled `app-base` window from a split or "Open to the right" request.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Newly mounted window runtime.
+ * @param {import("./workspace_types.js").AppBaseWindowSeed} seed Seeded document or file descriptor.
+ */
+function applyWindowSeed(runtime, controllers, pane, seed) {
+    const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
+    if (activeTab === null) {
+        return;
+    }
+    activeTab.entityId = seed.entityId ?? null;
+    activeTab.vaultFilePath = seed.vaultFilePath ?? null;
+    activeTab.highlightedBlockId = seed.highlightedBlockId ?? null;
+    activeTab.editMode = Boolean(seed.editMode);
+    activeTab.rawMode = Boolean(seed.rawMode);
+    activeTab.history = seed.entityId ? [seed.entityId] : [];
+    activeTab.historyIndex = seed.entityId ? 0 : -1;
+    void controllers.navigation.loadActiveTabFromBackend(pane.paneId, false);
+}
+
+/**
+ * Registers per-window Left (`files`, `search`) and Right (`backlinks`, `outgoing-links`,
+ * `blocks-outline`) drawers on `pane.windowShell`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Mounted window runtime.
+ * @param {string} idPrefix Window-scoped element ID prefix.
+ */
+function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
+    const { documentObject, shell, state } = runtime;
+    const windowShell = pane.windowShell;
+    if (!windowShell) {
+        return;
+    }
+
+    pane.disposers.push(
+        windowShell.registerDrawerView("left", {
+            default: true,
+            icon: "folder",
+            id: "files",
+            mount(drawerContainer) {
+                /** @type {Array<() => void>} */
+                const drawerDisposers = [];
+                runtime.ownedContainers.add(drawerContainer);
+                pane.drawerContainers.files = drawerContainer;
+                pane.drawers.files = buildFilesPaneDom(
+                    documentObject,
+                    drawerContainer,
+                    shell.createIcon,
+                    idPrefix
+                );
+                pane.fileDragController = createFileTreeDragController({
+                    documentObject,
+                    globalObject: runtime.globalObject,
+                    scrollContainer: pane.drawers.files.treeScroll,
+                    treeContainer: pane.drawers.files.documentList,
+                });
+                bindFilesPaneListeners(controllers, pane, drawerDisposers);
+                populateEntityCreateSelect(
+                    documentObject,
+                    pane.drawers.files.createTemplateSelect,
+                    state.activeSchema,
+                    state.allEntities
+                );
+                controllers.explorer.renderFileTree(pane.paneId);
+                controllers.conflict?.syncIndicators();
+                return () => {
+                    for (const disposeFn of drawerDisposers) {
+                        disposeFn();
+                    }
+                    drawerDisposers.length = 0;
+                    pane.fileDragController?.dispose();
+                    pane.fileDragController = null;
+                    pane.drawers.files = null;
+                    pane.drawerContainers.files = null;
+                    runtime.ownedContainers.delete(drawerContainer);
+                };
+            },
+            order: 10,
+            title: "Files",
+        }),
+        windowShell.registerDrawerView("left", {
+            icon: "search",
+            id: "search",
+            mount(drawerContainer) {
+                /** @type {Array<() => void>} */
+                const drawerDisposers = [];
+                runtime.ownedContainers.add(drawerContainer);
+                pane.drawerContainers.search = drawerContainer;
+                pane.drawers.search = buildSearchPaneDom(documentObject, drawerContainer, idPrefix);
+                pane.drawers.search.searchInput.value = state.searchQuery ?? "";
+                bindSearchPaneListeners(runtime, controllers, pane, drawerDisposers);
+                controllers.explorer.syncSearchFilters(pane.paneId);
+                return () => {
+                    for (const disposeFn of drawerDisposers) {
+                        disposeFn();
+                    }
+                    drawerDisposers.length = 0;
+                    pane.drawers.search = null;
+                    pane.drawerContainers.search = null;
+                    runtime.ownedContainers.delete(drawerContainer);
+                };
+            },
+            onActivate() {
+                void controllers.explorer.applySearchAndFilter();
+                if (pane.drawers.search) {
+                    focusAndPlaceCaret(pane.drawers.search.searchInput);
+                }
+            },
+            order: 20,
+            title: "Search",
+        })
+    );
+
+    registerWindowRightDrawer(runtime, controllers, pane, idPrefix, {
+        default: true,
+        domConfig: {
+            countId: "backlinks-count",
+            filterPlaceholder: "Filter backlinks...",
+            heading: "Incoming backlinks",
+            listClassName: "link-list",
+            listId: "backlinks-list",
+        },
+        drawerKey: "backlinks",
+        filterKey: "backlinksFilter",
+        icon: "links-in",
+        id: "backlinks",
+        order: 10,
+        title: "Backlinks",
+    });
+    registerWindowRightDrawer(runtime, controllers, pane, idPrefix, {
+        default: false,
+        domConfig: {
+            countId: "outgoing-count",
+            filterPlaceholder: "Filter outgoing links...",
+            heading: "Outgoing interlinks",
+            listClassName: "link-list",
+            listId: "outgoing-list",
+        },
+        drawerKey: "outgoing",
+        filterKey: "outgoingFilter",
+        icon: "links-out",
+        id: "outgoing-links",
+        order: 20,
+        title: "Outgoing links",
+    });
+    registerWindowRightDrawer(runtime, controllers, pane, idPrefix, {
+        default: false,
+        domConfig: {
+            countId: "outline-count",
+            filterPlaceholder: "Filter blocks...",
+            heading: "Blocks outline",
+            listClassName: "outline-list",
+            listId: "block-outline-list",
+        },
+        drawerKey: "outline",
+        filterKey: "outlineFilter",
+        icon: "outline",
+        id: "blocks-outline",
+        order: 30,
+        title: "Blocks outline",
+    });
+}
+
+/**
+ * Registers one filterable Right-drawer view on `pane.windowShell`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @param {string} idPrefix Window-scoped element ID prefix.
+ * @param {{ default: boolean, domConfig: { countId: string, filterPlaceholder: string, heading: string, listClassName: string, listId: string }, drawerKey: "backlinks" | "outgoing" | "outline", filterKey: "backlinksFilter" | "outgoingFilter" | "outlineFilter", icon: string, id: string, order: number, title: string }} descriptor Drawer view descriptor.
+ */
+function registerWindowRightDrawer(runtime, controllers, pane, idPrefix, descriptor) {
+    const { documentObject } = runtime;
+    pane.disposers.push(
+        pane.windowShell.registerDrawerView("right", {
+            default: descriptor.default,
+            icon: descriptor.icon,
+            id: descriptor.id,
+            mount(drawerContainer) {
+                /** @type {Array<() => void>} */
+                const drawerDisposers = [];
+                runtime.ownedContainers.add(drawerContainer);
+                pane.drawerContainers[descriptor.drawerKey] = drawerContainer;
+                const paneElements = buildRightListPaneDom(
+                    documentObject,
+                    drawerContainer,
+                    descriptor.domConfig,
+                    idPrefix
+                );
+                paneElements.filterInput.value = pane[descriptor.filterKey] ?? "";
+                pane.drawers[descriptor.drawerKey] = paneElements;
+                addListener(
+                    paneElements.filterInput,
+                    "input",
+                    () => {
+                        pane[descriptor.filterKey] = paneElements.filterInput.value ?? "";
+                        controllers.explorer.syncRightPanelViews(pane.paneId);
+                        runtime.markSessionStateDirty();
+                    },
+                    drawerDisposers
+                );
+                controllers.explorer.syncRightPanelViews(pane.paneId);
+                return () => {
+                    for (const disposeFn of drawerDisposers) {
+                        disposeFn();
+                    }
+                    drawerDisposers.length = 0;
+                    pane.drawers[descriptor.drawerKey] = null;
+                    pane.drawerContainers[descriptor.drawerKey] = null;
+                    runtime.ownedContainers.delete(drawerContainer);
+                };
+            },
+            order: descriptor.order,
+            title: descriptor.title,
+        })
+    );
+}
+
+/**
+ * Handles global workspace keyboard shortcuts (`Escape`, `Ctrl/Cmd + O/T/W/N/S/\`) when an `app-base` window is focused.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {KeyboardEvent} event Keydown event.
@@ -577,13 +686,18 @@ function handleGlobalKeydown(runtime, controllers, event) {
         controllers.explorer.closeQuickSwitcher();
         return;
     }
-    if (shell.getActiveViewportId() !== "nom-workspace" || shell.isModalOpen?.()) {
+    if (shell.isModalOpen?.()) {
         return;
     }
-    if (!(event.ctrlKey || event.metaKey) || event.altKey) {
+    const focusedWindowId = shell.getFocusedWindowId?.() ?? null;
+    const focusedPane =
+        focusedWindowId !== null ? (runtime.windows.get(focusedWindowId) ?? null) : null;
+    if (focusedPane === null) {
         return;
     }
-    const focusedPane = runtime.getFocusedPane();
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) {
+        return;
+    }
     if (key === "o") {
         event.preventDefault();
         controllers.explorer.openQuickSwitcher();
@@ -598,10 +712,10 @@ function handleGlobalKeydown(runtime, controllers, event) {
         }
     } else if (key === "\\") {
         event.preventDefault();
-        void controllers.navigation.handleSplitPane(focusedPane.paneId);
+        void controllers.navigation.handleSplitPane(focusedPane.paneId, null, "right");
     } else if (key === "n") {
         event.preventDefault();
-        controllers.explorer.openCreateDrawer("entity:document");
+        controllers.explorer.openCreateDrawer("entity:document", "", focusedPane.paneId);
     } else if (key === "s") {
         if (
             focusedPane.editMode &&
@@ -683,57 +797,12 @@ function isTargetInsideContainers(containers, targetNode) {
 }
 
 /**
- * Registers one filterable right-panel list view and binds its filter input to `stateKey`.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {Array<() => void>} disposers Disposer bucket.
- * @param {{ default: boolean, domConfig: { countId: string, filterPlaceholder: string, heading: string, listClassName: string, listId: string }, elementKey: string, filterStateKey: "backlinksFilter" | "outgoingFilter" | "outlineFilter", icon: string, id: string, order: number, paneElementId: string, tabElementId: string, title: string }} descriptor Right-panel view registration descriptor.
- */
-function registerRightListPanelView(runtime, controllers, disposers, descriptor) {
-    const { documentObject, elements, shell, state } = runtime;
-    disposers.push(
-        shell.registerPanelView("right", {
-            default: descriptor.default,
-            icon: descriptor.icon,
-            id: descriptor.id,
-            mount(container) {
-                runtime.ownedContainers.add(container);
-                const paneElements = buildRightListPaneDom(
-                    documentObject,
-                    container,
-                    descriptor.domConfig
-                );
-                elements[descriptor.elementKey] = paneElements;
-                addListener(
-                    paneElements.filterInput,
-                    "input",
-                    () => {
-                        state[descriptor.filterStateKey] = paneElements.filterInput.value ?? "";
-                        controllers.explorer.syncRightPanelViews();
-                        runtime.markSessionStateDirty();
-                    },
-                    disposers
-                );
-                return () => {
-                    runtime.ownedContainers.delete(container);
-                };
-            },
-            order: descriptor.order,
-            paneClassName: "right-view-pane",
-            paneElementId: descriptor.paneElementId,
-            tabElementId: descriptor.tabElementId,
-            title: descriptor.title,
-        })
-    );
-}
-
-/**
  * Persists one `section "editor"` setting in `config.nom` and notifies listeners.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} key Option key (`tab_width`, `auto_format`, or `auto_indent`).
  * @param {boolean | number} value Normalized option value.
- * @param {string} successMessage Status notice shown on success.
+ * @param {string} successMessage Toast notice shown on success.
  * @returns {Promise<void>}
  */
 async function updateEditorConfigOption(runtime, controllers, key, value, successMessage) {

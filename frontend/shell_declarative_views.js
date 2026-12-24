@@ -2,17 +2,14 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Host-owned lifecycle manager registering Ribbon actions and Viewports for zero-code
+ * Host-owned lifecycle manager registering multi-window Tile Window types for zero-code
  * declarative `.nom` views exposed by active plugins without importing or running plugin JS.
  */
 
 import { mountDeclarativeView } from "./declarative_view_controller.js";
 import { defaultIconForViewType } from "./declarative_view_query.js";
 import { isPluginActive, runCleanup } from "./shell_dom.js";
-import {
-    createRibbonActionRegistrar,
-    createViewportRegistrar,
-} from "./shell_plugin_registrars.js";
+import { createWindowTypeRegistrar } from "./shell_plugin_registrars.js";
 
 /**
  * Creates the host-managed declarative views registrar integrated with `shell_plugins.js`.
@@ -20,7 +17,7 @@ import {
  * @returns {{ reconcile: (plugins: Array<PluginDescriptor>) => boolean, unloadAll: () => boolean, unloadExternal: () => boolean, unloadPluginById: (pluginId: string) => boolean }}
  */
 export function createShellDeclarativeViewsManager(context) {
-    const { activateViewport, documentObject, emit, globalObject, on, setStatus, state } = context;
+    const { documentObject, globalObject, notify, on, openEntity, state } = context;
 
     /** @type {Map<string, { disposers: Array<() => void>, origin: string, signature: string }>} */
     const registeredByPlugin = new Map();
@@ -38,58 +35,41 @@ export function createShellDeclarativeViewsManager(context) {
     };
 
     const mountViewsForPlugin = (plugin, views, signature) => {
-        const registerRibbonAction = createRibbonActionRegistrar(context, plugin);
-        const registerViewport = createViewportRegistrar(context, plugin);
+        const registerWindowType = createWindowTypeRegistrar(context, plugin);
         /** @type {Array<() => void>} */
         const disposers = [];
 
         for (const viewSpec of views) {
-            const viewportId = `declarative-view:${plugin.id}:${viewSpec.id}`;
-            const disposeViewport = registerViewport({
+            const typeId = `declarative-view:${plugin.id}:${viewSpec.id}`;
+            const disposeType = registerWindowType({
                 default: false,
-                id: viewportId,
-                mount: (paneContext) => {
+                description: viewSpec.description || `${viewSpec.title} (${plugin.name || plugin.id})`,
+                icon: viewSpec.icon ?? defaultIconForViewType(viewSpec.viewType),
+                id: typeId,
+                mount: (windowContext) => {
                     const transport = state.transport;
-                    if (!transport || !paneContext?.container) {
+                    if (!transport || !windowContext?.container) {
                         return () => {};
                     }
-                    const handle = mountDeclarativeView(paneContext.container, viewSpec, {
+                    const handle = mountDeclarativeView(windowContext.container, viewSpec, {
                         documentObject,
                         getVaultEpoch: () => state.activeVaultEpoch ?? 0,
                         globalObject,
                         onEvent: on,
-                        onNotify: (message, tone) => setStatus(message, tone ?? "info"),
+                        onNotify: (message, tone) => notify(message, tone ?? "info"),
                         onOpenEntity: (entityId, blockId) => {
-                            activateViewport("nom-workspace");
-                            emit("shell:open-entity", {
-                                blockId: blockId ?? null,
-                                entityId,
-                            });
+                            openEntity(entityId, blockId ?? null);
                         },
                         transport,
                     });
                     return () => handle.dispose();
                 },
                 order: Number.isFinite(viewSpec.order) ? viewSpec.order : 100,
-                splittable: false,
-                tabs: false,
-                title: viewSpec.title,
-            });
-            disposers.push(disposeViewport);
-
-            const disposeRibbon = registerRibbonAction({
-                icon: viewSpec.icon ?? defaultIconForViewType(viewSpec.viewType),
-                id: viewportId,
-                isActive: () => state.activeViewportId === viewportId,
-                onClick: () => {
-                    activateViewport(viewportId);
-                },
-                order: Number.isFinite(viewSpec.order) ? viewSpec.order : 100,
                 placement: "top",
                 title: viewSpec.title,
-                tooltip: `${viewSpec.title} (${plugin.name || plugin.id})`,
+                windowMode: "multi",
             });
-            disposers.push(disposeRibbon);
+            disposers.push(disposeType);
         }
 
         registeredByPlugin.set(plugin.id, {
@@ -160,12 +140,6 @@ export function createShellDeclarativeViewsManager(context) {
     };
 }
 
-/**
- * Computes a deterministic structural signature for a plugin's active declarative views.
- * @param {PluginDescriptor} plugin Active plugin descriptor.
- * @param {Array<DeclarativeViewSpec>} views Validated declarative view definitions.
- * @returns {string}
- */
 function buildViewsSignature(plugin, views) {
     return `${plugin.packageSha256 ?? ""}::${JSON.stringify(views)}`;
 }

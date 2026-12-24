@@ -38,7 +38,7 @@ fn write_external_ui_plugin(vault_dir: &Path, plugin_id: &str) -> std::io::Resul
         format!(
             "NOM 1.0.0\n\n\
              plugin 1sTaTeEv01 2026-12-06T00:00:00Z {{\n\
-             \tplugin_spec 0.3.0\n\
+             \tplugin_spec 0.4.0\n\
              \tid {plugin_id}\n\
              \tname \"External {plugin_id}\"\n\
              \tversion 1.0.0\n\

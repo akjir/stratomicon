@@ -12,12 +12,12 @@ import {
     canNavigateBack,
     canNavigateForward,
     closeOtherTabs,
-    closeSplitPane,
     closeTab,
     collectAncestorFolders,
     collectFolderPaths,
     countTotalOpenTabs,
     createTabWorkspace,
+    ensureWindowPane,
     getActiveTab,
     getPaneTabs,
     moveTabBetweenPanes,
@@ -27,10 +27,10 @@ import {
     parentFolderPath,
     removeEntityFromWorkspace,
     removeVaultFileFromWorkspace,
+    removeWindowPane,
     setActiveTabEditMode,
     setActiveTabRawMode,
     setFocusedPane,
-    splitPaneWithTab,
 } from "../../plugins/core/app-base/ui/workspace_model.js";
 import {
     normalizeVaultRelativePath,
@@ -46,19 +46,19 @@ import {
 
 test("tab workspace opens, switches, closes tabs, preserves per-tab edit and raw modes, and enforces MAX_OPEN_TABS", () => {
     const workspace = createTabWorkspace();
+    ensureWindowPane(workspace, "win-1");
     const initialTab = getActiveTab(workspace);
     assert.ok(initialTab !== null);
     assert.equal(initialTab.entityId, null);
     assert.equal(initialTab.editMode, false);
     assert.equal(initialTab.rawMode, false);
-    assert.equal(workspace.split, false);
-    assert.equal(workspace.focusedPaneId, "left");
-    assert.equal(getPaneTabs(workspace, "left").length, 1);
+    assert.equal(workspace.focusedPaneId, "win-1");
+    assert.equal(getPaneTabs(workspace, "win-1").length, 1);
 
     // Opening first entity populates the initial empty tab without creating a duplicate tab
     const firstOpen = openEntityInWorkspace(workspace, WELCOME_ENTITY_ID);
     assert.equal(firstOpen.opened, true);
-    assert.equal(getPaneTabs(workspace, "left").length, 1);
+    assert.equal(getPaneTabs(workspace, "win-1").length, 1);
     assert.equal(getActiveTab(workspace).entityId, WELCOME_ENTITY_ID);
 
     // Per-tab editMode and rawMode stick independently to tab 1 and ignore non-boolean values
@@ -77,7 +77,7 @@ test("tab workspace opens, switches, closes tabs, preserves per-tab edit and raw
         inNewTab: true,
     });
     assert.equal(secondOpen.opened, true);
-    assert.equal(getPaneTabs(workspace, "left").length, 2);
+    assert.equal(getPaneTabs(workspace, "win-1").length, 2);
     assert.equal(getActiveTab(workspace).entityId, CORE_DESIGN_ENTITY_ID);
     assert.equal(getActiveTab(workspace).highlightedBlockId, "dEs1");
     assert.equal(getActiveTab(workspace).editMode, false);
@@ -99,113 +99,70 @@ test("tab workspace opens, switches, closes tabs, preserves per-tab edit and raw
     assert.equal(openNewEmptyTab(workspace), null, "tab N+1 must be rejected");
     assert.deepEqual(
         openEntityInWorkspace(workspace, "9oVeRfLoW1", { inNewTab: true }),
-        { opened: false, paneId: "left", splitChanged: false, tab: null }
+        { opened: false, paneId: "win-1", tab: null }
     );
 
     // Closing tabs collapses down to a fresh empty tab when the final tab closes
-    while (getPaneTabs(workspace, "left").length > 1) {
-        const tabs = getPaneTabs(workspace, "left");
+    while (getPaneTabs(workspace, "win-1").length > 1) {
+        const tabs = getPaneTabs(workspace, "win-1");
         closeTab(workspace, tabs[tabs.length - 1].id);
     }
-    assert.equal(getPaneTabs(workspace, "left").length, 1);
-    const afterFinalClose = closeTab(workspace, getPaneTabs(workspace, "left")[0].id);
+    assert.equal(getPaneTabs(workspace, "win-1").length, 1);
+    const afterFinalClose = closeTab(workspace, getPaneTabs(workspace, "win-1")[0].id);
     assert.equal(afterFinalClose.closedActive, true);
-    assert.equal(getPaneTabs(workspace, "left").length, 1);
+    assert.equal(getPaneTabs(workspace, "win-1").length, 1);
     assert.equal(getActiveTab(workspace).entityId, null);
 });
 
-test("dual-pane workspace splits, focuses panes, moves/reorders tabs, and collapses cleanly when a pane empties", () => {
+test("multi-window workspace tracks independent dynamic windows, moves/reorders tabs, and removes closed windows cleanly", () => {
     const workspace = createTabWorkspace();
-    openEntityInWorkspace(workspace, "1eNtItYa01");
-    const firstTabId = getActiveTab(workspace, "left").id;
+    ensureWindowPane(workspace, "win-1");
+    ensureWindowPane(workspace, "win-2");
+    setFocusedPane(workspace, "win-1");
 
-    // Cannot move sole tab of unsplit workspace to right pane.
-    const blockedSoleMove = moveTabBetweenPanes(workspace, firstTabId, "right", 0);
-    assert.equal(blockedSoleMove.moved, false);
-    assert.equal(workspace.split, false);
+    openEntityInWorkspace(workspace, "1eNtItYa01", { paneId: "win-1" });
+    const firstTabId = getActiveTab(workspace, "win-1").id;
+    openEntityInWorkspace(workspace, "2eNtItYb02", { paneId: "win-2" });
+    assert.equal(getActiveTab(workspace, "win-2").entityId, "2eNtItYb02");
 
-    // Split right duplicates current tab into right pane and focuses right.
-    const splitResult = splitPaneWithTab(workspace, "left", firstTabId);
-    assert.equal(splitResult.opened, true);
-    assert.equal(splitResult.splitChanged, true);
-    assert.equal(workspace.split, true);
-    assert.equal(workspace.focusedPaneId, "right");
-    assert.equal(getActiveTab(workspace, "right").entityId, "1eNtItYa01");
-    assert.notEqual(getActiveTab(workspace, "right").id, firstTabId);
+    const tabC = openEntityInWorkspace(workspace, "3eNtItYc03", {
+        inNewTab: true,
+        paneId: "win-1",
+    }).tab;
+    assert.equal(getPaneTabs(workspace, "win-1").length, 2);
 
-    // Open entity B in focused right pane, then focus left and open entity C in a new tab on left.
-    openEntityInWorkspace(workspace, "2eNtItYb02");
-    assert.equal(getActiveTab(workspace, "right").entityId, "2eNtItYb02");
-    assert.equal(setFocusedPane(workspace, "left"), true);
-    assert.equal(workspace.focusedPaneId, "left");
-    const tabC = openEntityInWorkspace(workspace, "3eNtItYc03", { inNewTab: true }).tab;
-    assert.equal(getPaneTabs(workspace, "left").length, 2);
-
-    // Reorder within left pane: move tabC (index 1) to index 0.
-    const reordered = moveTabBetweenPanes(workspace, tabC.id, "left", 0);
+    // Reorder within win-1: move tabC (index 1) to index 0.
+    const reordered = moveTabBetweenPanes(workspace, tabC.id, "win-1", 0);
     assert.equal(reordered.moved, true);
-    assert.equal(reordered.collapsed, false);
     assert.deepEqual(
-        getPaneTabs(workspace, "left").map((tab) => tab.entityId),
+        getPaneTabs(workspace, "win-1").map((tab) => tab.entityId),
         ["3eNtItYc03", "1eNtItYa01"]
     );
 
-    // Move tabC from left to right at index 0 -> both panes remain populated, right gains focus.
-    const movedToRight = moveTabBetweenPanes(workspace, tabC.id, "right", 0);
-    assert.equal(movedToRight.moved, true);
-    assert.equal(movedToRight.collapsed, false);
-    assert.equal(workspace.focusedPaneId, "right");
+    // Move tabC from win-1 to win-2 at index 0 -> both windows stay populated, win-2 gains focus.
+    const movedToWin2 = moveTabBetweenPanes(workspace, tabC.id, "win-2", 0);
+    assert.equal(movedToWin2.moved, true);
+    assert.equal(workspace.focusedPaneId, "win-2");
     assert.deepEqual(
-        getPaneTabs(workspace, "left").map((tab) => tab.entityId),
+        getPaneTabs(workspace, "win-1").map((tab) => tab.entityId),
         ["1eNtItYa01"]
     );
     assert.deepEqual(
-        getPaneTabs(workspace, "right").map((tab) => tab.entityId),
+        getPaneTabs(workspace, "win-2").map((tab) => tab.entityId),
         ["3eNtItYc03", "2eNtItYb02"]
     );
-    assert.equal(getActiveTab(workspace, "right").id, tabC.id);
+    assert.equal(getActiveTab(workspace, "win-2").id, tabC.id);
 
-    // Move the ONLY remaining tab in left (firstTabId) into right -> collapses split and promotes right -> left.
-    const movedLastLeft = moveTabBetweenPanes(workspace, firstTabId, "right", 2);
-    assert.equal(movedLastLeft.moved, true);
-    assert.equal(movedLastLeft.collapsed, true);
-    assert.equal(movedLastLeft.promotedRightToLeft, true);
-    assert.equal(workspace.split, false);
-    assert.equal(workspace.focusedPaneId, "left");
-    assert.deepEqual(
-        getPaneTabs(workspace, "left").map((tab) => tab.entityId),
-        ["3eNtItYc03", "2eNtItYb02", "1eNtItYa01"]
-    );
-    assert.equal(getActiveTab(workspace, "left").id, firstTabId);
-
-    // Move tab from unsplit workspace with 3 tabs into right -> opens split cleanly.
-    const splitMove = moveTabBetweenPanes(workspace, tabC.id, "right", 0);
-    assert.equal(splitMove.moved, true);
-    assert.equal(splitMove.openedSplit, true);
-    assert.equal(workspace.split, true);
-    assert.equal(workspace.focusedPaneId, "right");
-    assert.deepEqual(
-        getPaneTabs(workspace, "left").map((tab) => tab.entityId),
-        ["2eNtItYb02", "1eNtItYa01"]
-    );
-    assert.deepEqual(
-        getPaneTabs(workspace, "right").map((tab) => tab.entityId),
-        ["3eNtItYc03"]
-    );
-
-    // closeSplitPane("left") promotes right into left and collapses split.
-    const closedLeft = closeSplitPane(workspace, "left");
-    assert.equal(closedLeft.closed, true);
-    assert.equal(closedLeft.promotedRightToLeft, true);
-    assert.equal(workspace.split, false);
-    assert.deepEqual(
-        getPaneTabs(workspace, "left").map((tab) => tab.entityId),
-        ["3eNtItYc03"]
-    );
+    // Removing win-1 cleans up its tabs and shifts focus to win-2.
+    removeWindowPane(workspace, "win-1");
+    assert.equal(workspace.panes["win-1"], undefined);
+    assert.equal(workspace.focusedPaneId, "win-2");
+    assert.equal(firstTabId.length > 0, true);
 });
 
-test("tab history supports back/forward navigation, branch truncation, and clean deletion cleanup across panes", () => {
+test("tab history supports back/forward navigation, branch truncation, and clean deletion cleanup across windows", () => {
     const workspace = createTabWorkspace();
+    ensureWindowPane(workspace, "win-1");
     assert.equal(canNavigateBack(getActiveTab(workspace)), false);
     assert.equal(canNavigateForward(getActiveTab(workspace)), false);
 
@@ -232,17 +189,17 @@ test("tab history supports back/forward navigation, branch truncation, and clean
     assert.equal(canNavigateForward(active), false);
     assert.deepEqual(active.history, [WELCOME_ENTITY_ID, CORE_DESIGN_ENTITY_ID, "8bRaNcHeNt"]);
 
-    // Open another tab showing CORE_DESIGN_ENTITY_ID in a split right pane, then delete it
-    openEntityInWorkspace(workspace, CORE_DESIGN_ENTITY_ID, { inNewTab: true, paneId: "right" });
-    assert.equal(workspace.split, true);
-    assert.equal(getPaneTabs(workspace, "right").length, 1);
+    // Open another tab showing CORE_DESIGN_ENTITY_ID in win-2, then delete it
+    ensureWindowPane(workspace, "win-2");
+    openEntityInWorkspace(workspace, CORE_DESIGN_ENTITY_ID, { paneId: "win-2" });
+    assert.equal(getPaneTabs(workspace, "win-2").length, 1);
 
     const removed = removeEntityFromWorkspace(workspace, CORE_DESIGN_ENTITY_ID);
-    assert.equal(removed.collapsedSplit, true);
-    assert.equal(workspace.split, false);
-    assert.equal(getPaneTabs(workspace, "left").length, 1);
-    assert.equal(getActiveTab(workspace, "left").entityId, "8bRaNcHeNt");
-    assert.deepEqual(getActiveTab(workspace, "left").history, [WELCOME_ENTITY_ID, "8bRaNcHeNt"]);
+    assert.equal(removed.touchedPanes.includes("win-2"), true);
+    assert.equal(getPaneTabs(workspace, "win-1").length, 1);
+    assert.equal(getActiveTab(workspace, "win-1").entityId, "8bRaNcHeNt");
+    assert.deepEqual(getActiveTab(workspace, "win-1").history, [WELCOME_ENTITY_ID, "8bRaNcHeNt"]);
+    assert.equal(getActiveTab(workspace, "win-2").entityId, null);
 });
 
 test("buildVaultFileTree groups nested folders alphabetically before files and extracts ancestor paths", () => {
@@ -356,44 +313,49 @@ test("allocateUntitledEntityPath, parentFolderPath, and closeOtherTabs handle si
     assert.equal(parentFolderPath("welcome.nom"), "");
 
     const workspace = createTabWorkspace();
-    openEntityInWorkspace(workspace, "1eNtItYa01");
-    openEntityInWorkspace(workspace, "2eNtItYb02", { inNewTab: true });
-    openEntityInWorkspace(workspace, "3eNtItYc03", { inNewTab: true });
-    openEntityInWorkspace(workspace, "4eNtItYd04", { inNewTab: true, paneId: "right" });
+    ensureWindowPane(workspace, "win-1");
+    ensureWindowPane(workspace, "win-2");
+    setFocusedPane(workspace, "win-1");
+    openEntityInWorkspace(workspace, "1eNtItYa01", { paneId: "win-1" });
+    openEntityInWorkspace(workspace, "2eNtItYb02", { inNewTab: true, paneId: "win-1" });
+    openEntityInWorkspace(workspace, "3eNtItYc03", { inNewTab: true, paneId: "win-1" });
+    openEntityInWorkspace(workspace, "4eNtItYd04", { paneId: "win-2" });
 
-    const keepId = getPaneTabs(workspace, "left")[1].id;
-    assert.equal(closeOtherTabs(workspace, keepId, "left"), true);
-    assert.equal(getPaneTabs(workspace, "left").length, 1);
-    assert.equal(getActiveTab(workspace, "left").id, keepId);
-    assert.equal(getActiveTab(workspace, "left").entityId, "2eNtItYb02");
+    const keepId = getPaneTabs(workspace, "win-1")[1].id;
+    assert.equal(closeOtherTabs(workspace, keepId, "win-1"), true);
+    assert.equal(getPaneTabs(workspace, "win-1").length, 1);
+    assert.equal(getActiveTab(workspace, "win-1").id, keepId);
+    assert.equal(getActiveTab(workspace, "win-1").entityId, "2eNtItYb02");
     assert.equal(
-        getPaneTabs(workspace, "right").length,
+        getPaneTabs(workspace, "win-2").length,
         1,
-        "closeOtherTabs on left pane must preserve right split pane tabs"
+        "closeOtherTabs on win-1 must preserve win-2 tabs"
     );
     assert.equal(closeOtherTabs(workspace, "missing-tab"), false);
 });
 
-test("removeVaultFileFromWorkspace closes matching vault file tabs across panes and shared path helpers normalize cleanly", () => {
+test("removeVaultFileFromWorkspace closes matching vault file tabs across windows and shared path helpers normalize cleanly", () => {
     const workspace = createTabWorkspace();
-    openEntityInWorkspace(workspace, WELCOME_ENTITY_ID);
-    const leftTabsBefore = getPaneTabs(workspace, "left");
+    ensureWindowPane(workspace, "win-1");
+    ensureWindowPane(workspace, "win-2");
+    setFocusedPane(workspace, "win-1");
+    openEntityInWorkspace(workspace, WELCOME_ENTITY_ID, { paneId: "win-1" });
+    const leftTabsBefore = getPaneTabs(workspace, "win-1");
     assert.equal(leftTabsBefore.length, 1);
 
-    // Open a vault file in tab 2 on left and in a split right pane.
-    const openedLeft = openNewEmptyTab(workspace, "left");
-    assert.ok(openedLeft);
-    openedLeft.vaultFilePath = "scratch/notes.txt";
-    const split = splitPaneWithTab(workspace, "left", openedLeft.id);
-    assert.equal(split.opened, true);
-    assert.equal(workspace.split, true);
+    // Open a vault file in tab 2 on win-1 and in win-2.
+    const openedWin1 = openNewEmptyTab(workspace, "win-1");
+    assert.ok(openedWin1);
+    openedWin1.vaultFilePath = "scratch/notes.txt";
+    const openedWin2 = getActiveTab(workspace, "win-2");
+    assert.ok(openedWin2);
+    openedWin2.vaultFilePath = "scratch/notes.txt";
 
     const removed = removeVaultFileFromWorkspace(workspace, "/scratch\\notes.txt/");
     assert.equal(removed.removedAny, true);
-    assert.equal(removed.collapsedSplit, true);
-    assert.equal(workspace.split, false);
-    assert.equal(getPaneTabs(workspace, "left").length, 1);
-    assert.equal(getActiveTab(workspace, "left").entityId, WELCOME_ENTITY_ID);
+    assert.equal(getPaneTabs(workspace, "win-1").length, 1);
+    assert.equal(getActiveTab(workspace, "win-1").entityId, WELCOME_ENTITY_ID);
+    assert.equal(getActiveTab(workspace, "win-2").vaultFilePath, null);
 
     // Shared path normalization, ancestor uncollapsing, and stem/folder validation helpers.
     assert.equal(normalizeVaultRelativePath(" /projects\\\\sub/doc.nom/ "), "projects/sub/doc.nom");

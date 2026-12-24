@@ -36,7 +36,8 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
         await app.ready;
 
         // 1. Initial tab shows Welcome document and hierarchical tree shows folders + root file
-        const initialTabs = documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab");
+        const tabBar = () => documentObject.querySelector(".app-base-tabbar");
+        const initialTabs = tabBar().querySelectorAll(".app-base-tab");
         assert.equal(initialTabs.length, 1);
         assert.ok(initialTabs[0].textContent.includes("Welcome to Stratomicon"));
 
@@ -46,9 +47,9 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
         assert.ok(folderButtons.length >= 2, "Sidebar file tree must render folders for nested paths");
 
         // 2. Clicking '+' opens an Obsidian-style empty New tab with quick actions
-        documentObject.getElementById("new-tab-button").dispatchEvent({ type: "click" });
+        tabBar().querySelector(".app-base-tab-add").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length, 2);
+        assert.equal(tabBar().querySelectorAll(".app-base-tab").length, 2);
         assert.equal(documentObject.getElementById("empty-state").hidden, false);
         assert.equal(documentObject.getElementById("workspace-body").hidden, true);
         assert.ok(documentObject.getElementById("new-tab-note-button"));
@@ -92,13 +93,12 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, TASK_TEMPLATE_ENTITY_ID);
 
         // 5. Closing active tab returns to tab 1 (WELCOME_ENTITY_ID)
-        const activeCloseButton = documentObject
-            .getElementById("tab-strip")
-            .querySelector(".workspace-tab-active")
-            .querySelector(".workspace-tab-close");
+        const activeCloseButton = tabBar()
+            .querySelector('.app-base-tab[aria-selected="true"]')
+            .querySelector(".app-base-tab-close");
         activeCloseButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length, 1);
+        assert.equal(tabBar().querySelectorAll(".app-base-tab").length, 1);
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
         // 6. Ctrl+Click on a file in the tree opens it in a new tab while preserving tab 1's view mode
@@ -112,12 +112,12 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
             .find((button) => button.textContent.includes("Core architecture"));
         ctrlClickTarget.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length, 2);
+        assert.equal(tabBar().querySelectorAll(".app-base-tab").length, 2);
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
         assert.equal(documentObject.getElementById("display-pane").hidden, false);
 
-        const firstTabElement = documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab")[0];
-        const firstTabTitle = firstTabElement.querySelector(".workspace-tab-title");
+        const firstTabElement = tabBar().querySelectorAll(".app-base-tab")[0];
+        const firstTabTitle = firstTabElement.querySelector(".app-base-tab-title");
         firstTabTitle.dispatchEvent({
             bubbles: true,
             button: 0,
@@ -135,8 +135,8 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
 
         // Switching back to Tab 2 via full pointer sequence also succeeds.
-        const secondTabElement = documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab")[1];
-        const secondTabTitle = secondTabElement.querySelector(".workspace-tab-title");
+        const secondTabElement = tabBar().querySelectorAll(".app-base-tab")[1];
+        const secondTabTitle = secondTabElement.querySelector(".app-base-tab-title");
         secondTabTitle.dispatchEvent({
             bubbles: true,
             button: 0,
@@ -154,7 +154,7 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
         assert.equal(documentObject.getElementById("display-pane").hidden, false);
 
         // Return to Tab 1 to keep subsequent assertions aligned.
-        documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab-button")[0].dispatchEvent({ type: "click" });
+        tabBar().querySelectorAll(".app-base-tab")[0].dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
@@ -172,10 +172,12 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
             3
         );
 
-        // 8. Switching sidebar tab to Search shows search pane cleanly
-        documentObject.getElementById("sidebar-tab-search").dispatchEvent({ type: "click" });
-        assert.equal(documentObject.getElementById("sidebar-search-pane").hidden, false);
-        assert.equal(documentObject.getElementById("sidebar-files-pane").hidden, true);
+        // 8. Switching window Left drawer tab to Search mounts search pane cleanly
+        documentObject
+            .querySelector('.tile-drawer-tab[data-drawer-view-id="search"]')
+            .dispatchEvent({ type: "click" });
+        assert.ok(documentObject.getElementById("search-input"));
+        assert.equal(documentObject.getElementById("document-list"), null);
     } finally {
         app.dispose();
     }
@@ -291,15 +293,15 @@ test("sidepanel creates empty folders and new empty files and custom context men
         await flushMicrotasks();
 
         assert.equal(
-            documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length,
+            documentObject.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab").length,
             2
         );
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
         // 5. Right-click on active workspace tab -> "Close other tabs"
         const activeTab = documentObject
-            .getElementById("tab-strip")
-            .querySelector(".workspace-tab-active");
+            .querySelector(".app-base-tabbar")
+            .querySelector('.app-base-tab[aria-selected="true"]');
         const tabContextEvent = activeTab.dispatchEvent({
             clientX: 340,
             clientY: 20,
@@ -313,7 +315,7 @@ test("sidepanel creates empty folders and new empty files and custom context men
         await flushMicrotasks();
 
         assert.equal(
-            documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length,
+            documentObject.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab").length,
             1
         );
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
@@ -375,8 +377,8 @@ test("sidepanel creates empty folders and new empty files and custom context men
         );
         documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
 
-        // 8. Right-click on empty sidepanel space exposes New empty file and New folder actions
-        const sidebarFilesPane = documentObject.getElementById("sidebar-files-pane");
+        // 8. Right-click on empty Files drawer space exposes New empty file and New folder actions
+        const sidebarFilesPane = documentObject.getElementById("document-list").parentElement;
         const emptyPaneEvent = sidebarFilesPane.dispatchEvent({
             clientX: 120,
             clientY: 500,
@@ -518,7 +520,7 @@ test("embedded desktop server controls support manual start/stop and auto_start 
     }
 });
 
-test("app-base provides Obsidian-style Right panel icon tabs for Backlinks, Outgoing links, and Blocks outline", async () => {
+test("app-base provides per-window Right drawer tabs for Backlinks, Outgoing links, and Blocks outline", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport();
     const app = mountApp({
@@ -528,66 +530,51 @@ test("app-base provides Obsidian-style Right panel icon tabs for Backlinks, Outg
     });
     try {
         await app.ready;
-        const backlinksTab = doc.getElementById("right-tab-backlinks");
-        const outgoingTab = doc.getElementById("right-tab-outgoing");
-        const outlineTab = doc.getElementById("right-tab-outline");
-        const backlinksPane = doc.getElementById("right-pane-backlinks");
-        const outgoingPane = doc.getElementById("right-pane-outgoing");
-        const outlinePane = doc.getElementById("right-pane-outline");
+        doc.querySelector(".tile-window-right-toggle").click();
+        await flushMicrotasks();
 
-        assert.ok(backlinksTab && outgoingTab && outlineTab, "all 3 right-panel icon tabs must mount");
-        assert.equal(backlinksPane.hidden, false);
-        assert.equal(outgoingPane.hidden, true);
-        assert.equal(outlinePane.hidden, true);
+        const backlinksTab = doc.querySelector('.tile-drawer-tab[data-drawer-view-id="backlinks"]');
+        const outgoingTab = doc.querySelector('.tile-drawer-tab[data-drawer-view-id="outgoing-links"]');
+        const outlineTab = doc.querySelector('.tile-drawer-tab[data-drawer-view-id="blocks-outline"]');
+
+        assert.ok(backlinksTab && outgoingTab && outlineTab, "all 3 right-drawer tabs must mount");
+        assert.equal(backlinksTab.getAttribute("aria-selected"), "true");
+        assert.ok(doc.getElementById("backlinks-list"));
 
         outgoingTab.dispatchEvent({ type: "click" });
-        assert.equal(backlinksPane.hidden, true);
-        assert.equal(outgoingPane.hidden, false);
-        assert.equal(outlinePane.hidden, true);
+        await flushMicrotasks();
+        assert.ok(doc.getElementById("outgoing-list"));
+        assert.equal(doc.getElementById("backlinks-list"), null);
 
-        outlineTab.dispatchEvent({ type: "click" });
-        assert.equal(backlinksPane.hidden, true);
-        assert.equal(outgoingPane.hidden, true);
-        assert.equal(outlinePane.hidden, false);
+        doc.querySelector('.tile-drawer-tab[data-drawer-view-id="blocks-outline"]').dispatchEvent({
+            type: "click",
+        });
+        await flushMicrotasks();
         assert.ok(doc.getElementById("block-outline-list").querySelectorAll(".outline-item").length >= 1);
     } finally {
         app.dispose();
     }
 });
 
-test("app-base places exactly one app icon in the ribbon while keeping system ribbon buttons and left panel controls", async () => {
+test("app-base places exactly one window launcher in the ribbon while keeping system ribbon buttons and left drawer controls", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const baseTransport = createFakeTransport();
     const otherAppModule = {
         activate(context) {
-            const disposeViewport = context.shell.registerViewport({
-                id: "tasks-app",
+            const disposeWindow = context.shell.registerWindowType({
+                icon: "template",
+                id: "tasks-app-plugin:tasks-app",
                 mount({ container }) {
                     const node = container.ownerDocument.createElement("div");
-                    node.textContent = "External tasks app viewport";
+                    node.textContent = "External tasks app window";
                     container.replaceChildren(node);
                 },
                 order: 20,
-                splittable: false,
-                tabs: false,
+                placement: "top",
                 title: "Tasks",
+                windowMode: "multi",
             });
-            const disposeRibbon = context.shell.registerRibbonAction({
-                icon: "template",
-                id: "tasks",
-                isActive: () => context.shell.getActiveViewportId() === "tasks-app",
-                onClick: () => {
-                    context.shell.activateViewport("tasks-app");
-                },
-                order: 20,
-                title: "Tasks",
-            });
-            return {
-                dispose() {
-                    disposeRibbon();
-                    disposeViewport();
-                },
-            };
+            return { dispose: disposeWindow };
         },
     };
     const transport = {
@@ -618,20 +605,13 @@ test("app-base places exactly one app icon in the ribbon while keeping system ri
                     uiSlots: [
                         {
                             default: false,
+                            icon: "template",
                             id: "tasks-app",
                             order: 20,
-                            region: "viewport",
-                            tabs: false,
+                            placement: "top",
+                            region: "window",
                             title: "Tasks",
-                        },
-                        {
-                            default: false,
-                            icon: "template",
-                            id: "tasks",
-                            order: 20,
-                            region: "ribbon",
-                            tabs: false,
-                            title: "Tasks",
+                            windowMode: "multi",
                         },
                     ],
                     version: "0.1.0",
@@ -668,21 +648,15 @@ test("app-base places exactly one app icon in the ribbon while keeping system ri
     try {
         await app.ready;
 
-        const ribbonActions = doc.getElementById("ribbon-actions");
+        const ribbonActions = doc.getElementById("tile-ribbon-actions");
         const appBaseButtons = ribbonActions.querySelectorAll('[data-plugin-id="app-base"]');
         assert.equal(
             appBaseButtons.length,
             1,
-            "app-base must mount exactly one app icon in #ribbon-actions"
+            "app-base must mount exactly one launcher icon in #tile-ribbon-actions"
         );
-        const workspaceButton = doc.getElementById("ribbon-workspace-button");
-        assert.ok(workspaceButton, "app-base must expose #ribbon-workspace-button");
-        assert.equal(workspaceButton.getAttribute("data-ribbon-action-id"), "workspace");
-        assert.equal(
-            workspaceButton.title,
-            "Workspace",
-            "app-base ribbon button tooltip must be Workspace"
-        );
+        const workspaceButton = ribbonActions.querySelector('[data-type-id="app-base:nom-workspace"]');
+        assert.ok(workspaceButton, "app-base must expose app-base:nom-workspace ribbon launcher");
         assert.equal(workspaceButton.getAttribute("aria-pressed"), "true");
 
         for (const removedRibbonId of [
@@ -699,14 +673,14 @@ test("app-base places exactly one app icon in the ribbon while keeping system ri
             );
         }
 
-        // System ribbon buttons remain anchored in ribbon-bottom.
+        // System ribbon buttons remain anchored in tile-ribbon-bottom.
         assert.ok(doc.getElementById("ribbon-vault-button"), "Switch vault button must remain");
         assert.ok(doc.getElementById("ribbon-settings-button"), "Settings button must remain");
 
-        // Needed workspace controls remain available in the left panel.
+        // Needed workspace controls remain available in the window's Left drawer.
+        assert.ok(doc.querySelector('.tile-drawer-tab[data-drawer-view-id="files"]'));
+        assert.ok(doc.querySelector('.tile-drawer-tab[data-drawer-view-id="search"]'));
         for (const leftPanelControlId of [
-            "sidebar-tab-files",
-            "sidebar-tab-search",
             "explorer-new-empty-file-button",
             "explorer-new-folder-button",
             "toggle-create-drawer-button",
@@ -714,34 +688,27 @@ test("app-base places exactly one app icon in the ribbon while keeping system ri
         ]) {
             assert.ok(
                 doc.getElementById(leftPanelControlId),
-                `left panel must keep ${leftPanelControlId}`
+                `left drawer must keep ${leftPanelControlId}`
             );
         }
 
-        // Another plugin can place itself in the ribbon as an app and switch viewports back and forth.
-        const tasksButton = ribbonActions.querySelector('[data-ribbon-action-id="tasks"]');
-        assert.ok(tasksButton, "other app plugin must mount alongside app-base in #ribbon-actions");
+        // Another plugin mounts alongside app-base in #tile-ribbon-actions and tiles in the stage.
+        const tasksButton = ribbonActions.querySelector('[data-type-id="tasks-app-plugin:tasks-app"]');
+        assert.ok(tasksButton, "other app plugin must mount alongside app-base in #tile-ribbon-actions");
         assert.equal(tasksButton.getAttribute("data-plugin-id"), "tasks-app-plugin");
         assert.equal(tasksButton.getAttribute("aria-pressed"), "false");
 
         tasksButton.dispatchEvent({ type: "click" });
-        assert.equal(doc.getElementById("titlebar-tabs-group").hidden, true);
-        assert.ok(doc.getElementById("viewport-host").textContent.includes("External tasks app viewport"));
-        assert.equal(doc.getElementById("ribbon-workspace-button").getAttribute("aria-pressed"), "false");
+        await flushMicrotasks();
+        assert.ok(doc.getElementById("tile-stage").textContent.includes("External tasks app window"));
         assert.equal(
-            doc.getElementById("ribbon-actions").querySelector('[data-ribbon-action-id="tasks"]').getAttribute("aria-pressed"),
+            doc
+                .getElementById("tile-ribbon-actions")
+                .querySelector('[data-type-id="tasks-app-plugin:tasks-app"]')
+                .getAttribute("aria-pressed"),
             "true"
         );
-
-        // Clicking app-base's ribbon icon returns to the tabbed Workspace viewport.
-        doc.getElementById("ribbon-workspace-button").dispatchEvent({ type: "click" });
-        assert.equal(doc.getElementById("titlebar-tabs-group").hidden, false);
         assert.equal(doc.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
-        assert.equal(doc.getElementById("ribbon-workspace-button").getAttribute("aria-pressed"), "true");
-        assert.equal(
-            doc.getElementById("ribbon-actions").querySelector('[data-ribbon-action-id="tasks"]').getAttribute("aria-pressed"),
-            "false"
-        );
     } finally {
         app.dispose();
     }
@@ -757,7 +724,11 @@ test("clicking an already-highlighted block in Blocks outline toggles the viewpo
     });
     try {
         await app.ready;
-        doc.getElementById("right-tab-outline").dispatchEvent({ type: "click" });
+        doc.querySelector(".tile-window-right-toggle").click();
+        doc.querySelector('.tile-drawer-tab[data-drawer-view-id="blocks-outline"]').dispatchEvent({
+            type: "click",
+        });
+        await flushMicrotasks();
 
         const outlineList = doc.getElementById("block-outline-list");
         const displayBlocks = doc.getElementById("display-blocks");
@@ -816,26 +787,26 @@ test("clicking an already-highlighted block in Blocks outline toggles the viewpo
         assert.equal(displayBlocks.querySelector(".block-card-highlighted"), null);
 
         // 4. Switching tabs and returning preserves the cleared highlight state.
-        doc.getElementById("new-tab-button").dispatchEvent({ type: "click" });
+        doc.querySelector(".app-base-tab-add").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(doc.getElementById("empty-state").hidden, false);
-        const firstTab = doc.getElementById("tab-strip").querySelectorAll(".workspace-tab")[0];
+        const firstTab = doc.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab")[0];
         firstTab.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(
             doc.getElementById("empty-state").hidden,
             true,
-            "clicking first .workspace-tab must hide empty-state and restore the initial document tab"
+            "clicking first .app-base-tab must hide empty-state and restore the initial document tab"
         );
         assert.equal(
             doc.getElementById("workspace-body").hidden,
             false,
-            "clicking first .workspace-tab must show workspace-body for the initial document tab"
+            "clicking first .app-base-tab must show workspace-body for the initial document tab"
         );
         assert.equal(
             doc.getElementById("doc-id-badge").textContent,
             WELCOME_ENTITY_ID,
-            "clicking first .workspace-tab must switch back to the initial document tab"
+            "clicking first .app-base-tab must switch back to the initial document tab"
         );
         assert.equal(
             displayBlocks.querySelector(".block-card-highlighted"),
@@ -942,7 +913,7 @@ test("external deletion of a non-.nom file closes matching tabs and updates shel
         rawTextItem.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
 
-        assert.equal(doc.getElementById("tab-strip").querySelectorAll(".workspace-tab").length, 2);
+        assert.equal(doc.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab").length, 2);
         assert.equal(doc.getElementById("vault-file-pane").hidden, false);
 
         // Emit external deletion event for scratch/notes.txt.
@@ -954,7 +925,7 @@ test("external deletion of a non-.nom file closes matching tabs and updates shel
         });
         await flushMicrotasks();
 
-        const remainingTabs = doc.getElementById("tab-strip").querySelectorAll(".workspace-tab");
+        const remainingTabs = doc.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab");
         assert.equal(
             remainingTabs.length,
             1,
@@ -998,17 +969,16 @@ test("app-base activate honors pre-aborted and live context.signal disposal", ()
                 plugin: { id: "app-base" },
                 shell: {
                     createIcon: () => doc.createElement("span"),
-                    getActivePanelViewId: () => "files",
-                    getActiveViewportId: () => "nom-workspace",
+                    getFocusedWindowId: () => null,
+                    getOpenWindows: () => [],
                     getVaultSnapshot: () => null,
                     isContextMenuOpen: () => false,
+                    notify() {},
                     on: track,
-                    registerPanelView: track,
                     registerRibbonAction: track,
                     registerSettingsSection: track,
-                    registerStatusItem: track,
-                    registerViewport: track,
-                    setStatus() {},
+                    registerTopBarStatusItem: track,
+                    registerWindowType: track,
                 },
                 signal,
                 state: null,

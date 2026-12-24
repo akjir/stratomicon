@@ -21,7 +21,7 @@ use stratomicon_core::{
 const STRICT_BOARD_MANIFEST: &str = r#"NOM 1.0.0
 
 plugin 9pIpElIn01 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id pipe-board
     name "Pipeline board"
     version 0.1.0

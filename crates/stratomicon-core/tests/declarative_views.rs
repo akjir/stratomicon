@@ -347,7 +347,7 @@ view 7vIwCor002 2026-12-23T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 7pLgExt001 2026-12-23T00:00:00Z {
-    plugin_spec 0.3.0
+    plugin_spec 0.4.0
     id task-views
     name "Task views"
     version 1.0.0

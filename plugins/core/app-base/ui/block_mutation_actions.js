@@ -33,7 +33,7 @@ import { getEntityTags, setEntityTags } from "./nom_ast_helpers.js";
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} blockDirective Block directive identifier.
  * @param {number | null} insertAfterIndex Optional index after which to insert.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function handleDisplayAddBlock(
@@ -44,7 +44,7 @@ export async function handleDisplayAddBlock(
     paneId
 ) {
     const pane = runtime.getPane(paneId);
-    if (pane.activeDetail === null || !pane.editMode) {
+    if (pane === null || pane.activeDetail === null || !pane.editMode) {
         return;
     }
     const capturedGeneration = runtime.state.vaultGeneration;
@@ -94,12 +94,12 @@ export async function handleDisplayAddBlock(
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {number} blockIndex Zero-based block index.
  * @param {NomBlock} updatedBlock Updated block AST node.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function handleMutateBlock(runtime, controllers, blockIndex, updatedBlock, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane.activeDetail === null) {
+    if (pane === null || pane.activeDetail === null) {
         return;
     }
     const capturedGeneration = runtime.state.vaultGeneration;
@@ -128,12 +128,12 @@ export async function handleMutateBlock(runtime, controllers, blockIndex, update
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {NomFile} updatedFile Updated `NomFile` AST.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function handleMutateFile(runtime, controllers, updatedFile, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane.activeDetail === null) {
+    if (pane === null || pane.activeDetail === null) {
         return;
     }
     const capturedGeneration = runtime.state.vaultGeneration;
@@ -157,12 +157,12 @@ export async function handleMutateFile(runtime, controllers, updatedFile, paneId
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {number} blockIndex Zero-based block index to duplicate.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function handleQuickDuplicateBlock(runtime, controllers, blockIndex, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane.activeDetail === null || !pane.editMode) {
+    if (pane === null || pane.activeDetail === null || !pane.editMode) {
         return;
     }
     const capturedGeneration = runtime.state.vaultGeneration;
@@ -194,12 +194,12 @@ export async function handleQuickDuplicateBlock(runtime, controllers, blockIndex
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {number} blockIndex Zero-based source block index.
  * @param {number} delta Signed index offset.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function handleQuickMoveBlock(runtime, controllers, blockIndex, delta, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane.activeDetail === null || !pane.editMode) {
+    if (pane === null || pane.activeDetail === null || !pane.editMode) {
         return;
     }
     const capturedGeneration = runtime.state.vaultGeneration;
@@ -245,12 +245,12 @@ export async function handleQuickMoveBlock(runtime, controllers, blockIndex, del
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {number} blockIndex Zero-based block index to remove.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function handleQuickRemoveBlock(runtime, controllers, blockIndex, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane.activeDetail === null || !pane.editMode) {
+    if (pane === null || pane.activeDetail === null || !pane.editMode) {
         return;
     }
     const capturedGeneration = runtime.state.vaultGeneration;
@@ -307,12 +307,12 @@ export async function handleQuickRemoveBlock(runtime, controllers, blockIndex, p
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} tagToRemove Tag identifier without leading `#`.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {Promise<void>}
  */
 export async function handleQuickRemoveTag(runtime, controllers, tagToRemove, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane.activeDetail === null || !pane.editMode) {
+    if (pane === null || pane.activeDetail === null || !pane.editMode) {
         return;
     }
     const capturedGeneration = runtime.state.vaultGeneration;

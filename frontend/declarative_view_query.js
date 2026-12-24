@@ -123,7 +123,8 @@ export function extractViewHitFieldValue(hit, fieldName) {
 }
 
 /**
- * Returns the canonical entity ID and optional block ID for opening `hit` in `app-base`.
+ * Returns the canonical entity ID and optional block ID for opening `hit` via `shell.openEntity`
+ * in any active `nom_entity_host` window.
  * @param {QueryResultItem} hit Entity or block query hit.
  * @returns {{ blockId: string | null, entityId: string } | null}
  */

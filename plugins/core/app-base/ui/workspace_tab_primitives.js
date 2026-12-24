@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Core dual-pane workspace tab creation, lookup, activation, history stepping, and mode setters.
+ * Multi-window workspace tab creation, dynamic window-slot lifecycle, lookup, activation,
+ * history stepping, and mode setters for `app-base`.
  */
 
-export const MAX_OPEN_TABS = 24;
+export const MAX_OPEN_TABS = 48;
 
 /**
  * @typedef {import("./workspace_types.js").WorkspaceTab} WorkspaceTab
@@ -14,10 +15,10 @@ export const MAX_OPEN_TABS = 24;
  */
 
 /**
- * Activates an existing workspace tab by ID within `paneId` (or whichever pane holds `tabId`) and focuses that pane.
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * Activates an existing workspace tab by ID within `paneId` (or whichever window holds `tabId`) and focuses it.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
  * @param {string} tabId Target tab ID.
- * @param {ViewportPaneId | null} [paneId] Optional constraining pane ID.
+ * @param {string | null} [paneId] Optional constraining window ID.
  * @returns {boolean}
  */
 export function activateTab(workspace, tabId, paneId = null) {
@@ -57,12 +58,16 @@ export function canNavigateForward(tab) {
 }
 
 /**
- * Returns the total count of open tabs across both `"left"` and `"right"` panes.
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * Returns the total count of open tabs across all mounted `app-base` windows.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
  * @returns {number}
  */
 export function countTotalOpenTabs(workspace) {
-    return workspace.panes.left.tabs.length + workspace.panes.right.tabs.length;
+    let total = 0;
+    for (const pane of Object.values(workspace.panes)) {
+        total += pane.tabs.length;
+    }
+    return total;
 }
 
 /**
@@ -104,55 +109,71 @@ export function createEntityTab(workspace, entityId, blockId) {
 }
 
 /**
- * Initializes an unsplit workspace containing one fresh empty `New tab` in the left pane.
+ * Initializes a multi-window tab workspace state, optionally seeding `initialPaneId` with one empty tab.
+ * @param {string | null} [initialPaneId] Optional initial window ID.
  * @returns {WorkspaceTabState}
  */
-export function createTabWorkspace() {
+export function createTabWorkspace(initialPaneId = null) {
     /** @type {WorkspaceTabState} */
     const workspace = {
-        focusedPaneId: "left",
+        focusedPaneId: null,
         nextTabNumber: 1,
-        panes: {
-            left: { activeTabId: "", tabs: [] },
-            right: { activeTabId: "", tabs: [] },
-        },
-        split: false,
+        panes: Object.create(null),
     };
-    const initialTab = createEmptyTab(workspace);
-    workspace.panes.left.tabs.push(initialTab);
-    workspace.panes.left.activeTabId = initialTab.id;
+    if (typeof initialPaneId === "string" && initialPaneId.length > 0) {
+        ensureWindowPane(workspace, initialPaneId);
+    }
     return workspace;
 }
 
 /**
- * Ensures the primary left pane always contains at least one tab and a valid `activeTabId`.
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * Ensures `paneId` exists in `workspace.panes` with at least one tab and a valid `activeTabId`.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
+ * @param {string} paneId Target window ID.
+ * @returns {WorkspaceTabPane}
  */
-export function ensurePrimaryPaneNonEmpty(workspace) {
-    const leftPane = workspace.panes.left;
-    if (leftPane.tabs.length === 0) {
-        const replacement = createEmptyTab(workspace);
-        leftPane.tabs.push(replacement);
-        leftPane.activeTabId = replacement.id;
-        return;
+export function ensureWindowPane(workspace, paneId) {
+    let pane = Object.hasOwn(workspace.panes, paneId) ? workspace.panes[paneId] : null;
+    if (pane === null) {
+        pane = { activeTabId: "", tabs: [] };
+        workspace.panes[paneId] = pane;
     }
-    if (!leftPane.tabs.some((tab) => tab.id === leftPane.activeTabId)) {
-        leftPane.activeTabId = leftPane.tabs[0].id;
+    if (pane.tabs.length === 0) {
+        const replacement = createEmptyTab(workspace);
+        pane.tabs.push(replacement);
+        pane.activeTabId = replacement.id;
+    } else if (!pane.tabs.some((tab) => tab.id === pane.activeTabId)) {
+        pane.activeTabId = pane.tabs[0].id;
+    }
+    if (workspace.focusedPaneId === null || !Object.hasOwn(workspace.panes, workspace.focusedPaneId)) {
+        workspace.focusedPaneId = paneId;
+    }
+    return pane;
+}
+
+/**
+ * Removes `paneId` from `workspace.panes` when its Tile Window closes and updates `focusedPaneId`.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
+ * @param {string} paneId Closed window ID.
+ */
+export function removeWindowPane(workspace, paneId) {
+    if (Object.hasOwn(workspace.panes, paneId)) {
+        delete workspace.panes[paneId];
+    }
+    if (workspace.focusedPaneId === paneId) {
+        const remainingIds = Object.keys(workspace.panes);
+        workspace.focusedPaneId = remainingIds.length > 0 ? remainingIds[0] : null;
     }
 }
 
 /**
- * Locates `tabId` across visible workspace panes, returning its pane ID, pane record, index, and tab object.
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * Locates `tabId` across all windows in `workspace`, returning its window ID, pane record, index, and tab object.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
  * @param {string} tabId Target tab ID.
- * @returns {{ index: number, pane: WorkspaceTabPane, paneId: ViewportPaneId, tab: WorkspaceTab } | null}
+ * @returns {{ index: number, pane: WorkspaceTabPane, paneId: string, tab: WorkspaceTab } | null}
  */
 export function findTabLocation(workspace, tabId) {
-    const paneIds = workspace.split
-        ? /** @type {const} */ (["left", "right"])
-        : /** @type {const} */ (["left"]);
-    for (const paneId of paneIds) {
-        const pane = workspace.panes[paneId];
+    for (const [paneId, pane] of Object.entries(workspace.panes)) {
         const index = pane.tabs.findIndex((tab) => tab.id === tabId);
         if (index !== -1) {
             return { index, pane, paneId, tab: pane.tabs[index] };
@@ -163,24 +184,27 @@ export function findTabLocation(workspace, tabId) {
 
 /**
  * Returns the active tab in `paneId` (defaulting to `workspace.focusedPaneId`), or `null` when unavailable.
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
- * @param {ViewportPaneId | null} [paneId] Optional target pane ID.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
+ * @param {string | null} [paneId] Optional target window ID.
  * @returns {WorkspaceTab | null}
  */
 export function getActiveTab(workspace, paneId = null) {
     const resolvedPaneId = resolveReadablePaneId(workspace, paneId);
+    if (resolvedPaneId === null) {
+        return null;
+    }
     const pane = workspace.panes[resolvedPaneId];
     return pane.tabs.find((tab) => tab.id === pane.activeTabId) ?? null;
 }
 
 /**
  * Returns the ordered tab array belonging to `paneId`.
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
- * @param {ViewportPaneId} paneId Target pane ID.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
+ * @param {string} paneId Target window ID.
  * @returns {Array<WorkspaceTab>}
  */
 export function getPaneTabs(workspace, paneId) {
-    if (paneId !== "left" && paneId !== "right") {
+    if (typeof paneId !== "string" || !Object.hasOwn(workspace.panes, paneId)) {
         return [];
     }
     return workspace.panes[paneId].tabs;
@@ -188,9 +212,9 @@ export function getPaneTabs(workspace, paneId) {
 
 /**
  * Steps backward (`-1`) or forward (`1`) through the active tab's navigation history in `paneId`.
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
  * @param {number} delta History offset (`-1` or `1`).
- * @param {ViewportPaneId | null} [paneId] Optional target pane ID.
+ * @param {string | null} [paneId] Optional target window ID.
  * @returns {string | null}
  */
 export function navigateTabHistory(workspace, delta, paneId = null) {
@@ -211,37 +235,43 @@ export function navigateTabHistory(workspace, delta, paneId = null) {
 }
 
 /**
- * Resolves a readable pane ID constrained to active panes (`"right"` falls back to `"left"` when unsplit).
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
- * @param {ViewportPaneId | null} paneId Candidate pane ID.
- * @returns {ViewportPaneId}
+ * Resolves a readable window ID from an explicit candidate, `focusedPaneId`, or first registered window.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
+ * @param {string | null} paneId Candidate window ID.
+ * @returns {string | null}
  */
 export function resolveReadablePaneId(workspace, paneId) {
-    const candidate = paneId === "left" || paneId === "right" ? paneId : workspace.focusedPaneId;
-    if (candidate === "right" && !workspace.split) {
-        return "left";
+    if (typeof paneId === "string" && Object.hasOwn(workspace.panes, paneId)) {
+        return paneId;
     }
-    return candidate === "right" ? "right" : "left";
+    if (
+        typeof workspace.focusedPaneId === "string" &&
+        Object.hasOwn(workspace.panes, workspace.focusedPaneId)
+    ) {
+        return workspace.focusedPaneId;
+    }
+    const keys = Object.keys(workspace.panes);
+    return keys.length > 0 ? keys[0] : null;
 }
 
 /**
- * Resolves a destination pane ID where explicit `"right"` is allowed even before split opens.
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
- * @param {ViewportPaneId | null} paneId Candidate pane ID.
- * @returns {ViewportPaneId}
+ * Resolves a writable window ID, preserving an explicit non-empty `paneId` even if not yet initialized.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
+ * @param {string | null} paneId Candidate window ID.
+ * @returns {string | null}
  */
 export function resolveWritablePaneId(workspace, paneId) {
-    if (paneId === "left" || paneId === "right") {
+    if (typeof paneId === "string" && paneId.length > 0) {
         return paneId;
     }
-    return workspace.split && workspace.focusedPaneId === "right" ? "right" : "left";
+    return resolveReadablePaneId(workspace, null);
 }
 
 /**
  * Updates the active tab's persisted editing mode (`false` for Display, `true` for Edit) in `paneId`.
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
  * @param {boolean} editMode Target editing flag.
- * @param {ViewportPaneId | null} [paneId] Optional target pane ID.
+ * @param {string | null} [paneId] Optional target window ID.
  */
 export function setActiveTabEditMode(workspace, editMode, paneId = null) {
     if (typeof editMode !== "boolean") {
@@ -255,9 +285,9 @@ export function setActiveTabEditMode(workspace, editMode, paneId = null) {
 
 /**
  * Updates the active tab's persisted raw source mode (`false` for rendered view, `true` for Raw `.nom`) in `paneId`.
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
  * @param {boolean} rawMode Target raw source flag.
- * @param {ViewportPaneId | null} [paneId] Optional target pane ID.
+ * @param {string | null} [paneId] Optional target window ID.
  */
 export function setActiveTabRawMode(workspace, rawMode, paneId = null) {
     if (typeof rawMode !== "boolean") {
@@ -270,16 +300,13 @@ export function setActiveTabRawMode(workspace, rawMode, paneId = null) {
 }
 
 /**
- * Sets the focused pane ID when valid (`"right"` requires an active split).
- * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
- * @param {ViewportPaneId} paneId Target pane ID.
+ * Sets `workspace.focusedPaneId` when `paneId` exists in `workspace.panes`.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
+ * @param {string} paneId Target window ID.
  * @returns {boolean}
  */
 export function setFocusedPane(workspace, paneId) {
-    if (paneId !== "left" && paneId !== "right") {
-        return false;
-    }
-    if (paneId === "right" && !workspace.split) {
+    if (typeof paneId !== "string" || !Object.hasOwn(workspace.panes, paneId)) {
         return false;
     }
     workspace.focusedPaneId = paneId;

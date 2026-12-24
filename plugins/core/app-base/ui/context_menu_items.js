@@ -30,7 +30,7 @@ export { buildTabMenuItems } from "./context_menu_tree.js";
 /**
  * Resolves context-sensitive menu items for a right-clicked DOM node inside `app-base`.
  * @param {EventTarget | Node | null} targetNode Event target node.
- * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: ViewportPaneId, selectedText?: string, state: AppBaseState }} context Active workspace state and action callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Active workspace state and action callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function resolveContextMenuItems(targetNode, context) {
@@ -89,7 +89,7 @@ export function resolveContextMenuItems(targetNode, context) {
 
     const sidebarFilesElement = findClosestAncestor(
         startNode,
-        (node) => node.id === "sidebar-files-pane"
+        (node) => node.dataset?.appBaseDrawer === "files" || node.id === "sidebar-files-pane"
     );
     if (sidebarFilesElement !== null) {
         return buildSidebarEmptyMenuItems(context);

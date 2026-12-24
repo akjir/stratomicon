@@ -2,24 +2,22 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Per-pane runtime state factory, reset, folder-rename path rewrite, and right-to-left promotion
- * transfer helpers for `app-base`.
+ * Per-window runtime state factory, reset, and folder-rename path rewrite helpers for `app-base`.
  */
 
 import { parentFolderPath, rewriteFolderPrefix } from "./workspace_helpers.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
- * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
- * @typedef {import("./workspace_types.js").AppBaseTransferredPaneState} AppBaseTransferredPaneState
  */
 
 /**
- * Creates a fresh monomorphic runtime state record for one viewport pane (`"left"` or `"right"`).
- * @param {ViewportPaneId} paneId Pane slot identifier.
+ * Creates a fresh monomorphic runtime state record for one mounted `app-base` Tile Window.
+ * @param {string} paneId Shell-assigned window ID.
+ * @param {WindowShellApi | null} [windowShell] Frozen Window Shell capability handle.
  * @returns {AppBasePaneRuntime}
  */
-export function createWorkspacePaneRuntime(paneId) {
+export function createWorkspacePaneRuntime(paneId, windowShell = null) {
     return {
         activeDetail: null,
         activeDisplayView: null,
@@ -30,6 +28,7 @@ export function createWorkspacePaneRuntime(paneId) {
         activeRulesetErrors: [],
         activeVaultFile: null,
         autoSaveTimerId: null,
+        backlinksFilter: "",
         blockDragController: null,
         container: null,
         displayRenderPromise: null,
@@ -40,8 +39,23 @@ export function createWorkspacePaneRuntime(paneId) {
         documentUnsubscribe: null,
         draftFile: null,
         draftTitle: null,
+        drawerContainers: {
+            backlinks: null,
+            files: null,
+            outgoing: null,
+            outline: null,
+            search: null,
+        },
+        drawers: {
+            backlinks: null,
+            files: null,
+            outgoing: null,
+            outline: null,
+            search: null,
+        },
         editMode: false,
         externalChangeConflict: null,
+        fileDragController: null,
         highlightedBlockId: null,
         inlineAutoSaved: false,
         inlineBlurState: {
@@ -51,8 +65,11 @@ export function createWorkspacePaneRuntime(paneId) {
         inlineOriginFile: null,
         inlineTarget: null,
         isCommittingInline: false,
+        isPrimaryDom: false,
         lastSavedRawSource: "",
         loadSequence: 0,
+        outgoingFilter: "",
+        outlineFilter: "",
         paneId,
         rawLineNumbersCache: {
             activeLine: 0,
@@ -64,14 +81,15 @@ export function createWorkspacePaneRuntime(paneId) {
         rawTextEditor: null,
         rawValidationSeq: 0,
         rawValidationTimerId: null,
-        viewId: `pane:${paneId}`,
+        viewId: `win:${paneId}`,
         viewport: null,
+        windowShell,
     };
 }
 
 /**
  * Returns true when `pane` holds no open `.nom` entity, invalid `.nom`, or non-`.nom` vault file.
- * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
  * @returns {boolean}
  */
 export function isPaneRuntimeEmpty(pane) {
@@ -83,8 +101,8 @@ export function isPaneRuntimeEmpty(pane) {
 }
 
 /**
- * Clears timers, plugin hosts, and document/file state on one viewport pane without detaching its DOM container.
- * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * Clears timers, plugin hosts, and document/file state on one window without detaching its DOM container.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
  */
 export function resetPaneRuntimeState(pane) {
     if (pane.documentUnsubscribe !== null) {
@@ -153,7 +171,7 @@ export function resetPaneRuntimeState(pane) {
 
 /**
  * Rewrites `pane`'s active vault file, invalid `.nom`, and `.nom` detail paths when inside a renamed folder.
- * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
  * @param {string} oldFolderPath Previous normalized relative folder path.
  * @param {string} newFolderPath Updated normalized relative folder path.
  * @param {{ hideMoveForm?: boolean }} [options] Optional UI behavior flags.
@@ -236,93 +254,4 @@ export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPa
     }
 
     return { docChanged, fileChanged, invalidNomChanged };
-}
-
-/**
- * Updates visibility of Split right and Close pane header buttons across all mounted panes.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- */
-export function syncPaneHeaderSplitButtons(runtime) {
-    const isSplit = Boolean(runtime.state.workspace.split);
-    for (const pane of runtime.getMountedPanes()) {
-        const viewport = pane.viewport;
-        if (!viewport) {
-            continue;
-        }
-        if (viewport.splitViewportButton) {
-            viewport.splitViewportButton.hidden = isSplit;
-        }
-        if (viewport.closeSplitPaneButton) {
-            viewport.closeSplitPaneButton.hidden = !isSplit;
-        }
-    }
-}
-
-/**
- * Copies loaded document, raw buffer, mode, and conflict state from `sourcePane` to `targetPane`
- * when collapsing a split promotes the right pane into the primary left pane.
- * Returns any preserved unsaved buffers and conflict text so the caller can restore them cleanly.
- * @param {AppBasePaneRuntime} sourcePane Pane being promoted (typically `"right"`).
- * @param {AppBasePaneRuntime} targetPane Destination pane (typically `"left"`).
- * @returns {AppBaseTransferredPaneState}
- */
-export function transferPaneRuntimeState(sourcePane, targetPane) {
-    const sourceRawText =
-        sourcePane.viewport?.rawNomEditor &&
-        (sourcePane.activeDetail !== null || sourcePane.activeInvalidNom !== null)
-            ? sourcePane.viewport.rawNomEditor.value
-            : null;
-    const sourceRawTextFileContent =
-        sourcePane.activeVaultFile?.kind === "raw_text" && sourcePane.rawTextEditor !== null
-            ? sourcePane.rawTextEditor.getContent()
-            : null;
-    const sourceRawTextDirty = Boolean(
-        sourcePane.activeVaultFile?.kind === "raw_text" && sourcePane.rawTextEditor?.isDirty()
-    );
-    const sourceExternalChangeMessage =
-        sourcePane.externalChangeConflict !== null
-            ? (sourcePane.externalChangeConflict.message ??
-              sourcePane.viewport?.externalChangeMessage?.textContent ??
-              "This file changed outside the editor. Unsaved local edits are preserved.")
-            : null;
-
-    const sourceDocument = sourcePane.document;
-    // Retain on target BEFORE resetting either pane so shared DocumentInstance refCount never hits zero.
-    if (sourceDocument !== null) {
-        sourceDocument.retain(targetPane.viewId);
-    }
-
-    resetPaneRuntimeState(targetPane);
-    targetPane.document = sourceDocument;
-    targetPane.documentKey = sourceDocument?.key ?? null;
-    targetPane.activeDetail = sourcePane.activeDetail;
-    targetPane.activeInvalidNom = sourcePane.activeInvalidNom;
-    targetPane.activeLayer2Validation = sourcePane.activeLayer2Validation;
-    targetPane.activeNomDiagnostic = sourcePane.activeNomDiagnostic;
-    targetPane.activeRulesetErrors = sourcePane.activeRulesetErrors;
-    targetPane.activeVaultFile = sourcePane.activeVaultFile;
-    targetPane.draftFile = sourcePane.draftFile;
-    targetPane.draftTitle = sourcePane.draftTitle;
-    targetPane.editMode = sourcePane.editMode;
-    targetPane.externalChangeConflict =
-        sourcePane.externalChangeConflict !== null
-            ? {
-                  ...sourcePane.externalChangeConflict,
-                  message: sourceExternalChangeMessage ?? undefined,
-              }
-            : null;
-    targetPane.highlightedBlockId = sourcePane.highlightedBlockId;
-    targetPane.inlineAutoSaved = false;
-    targetPane.inlineOriginFile = null;
-    targetPane.inlineTarget = null;
-    targetPane.lastSavedRawSource = sourcePane.lastSavedRawSource;
-    targetPane.rawMode = sourcePane.rawMode;
-
-    resetPaneRuntimeState(sourcePane);
-    return {
-        preservedExternalChangeMessage: sourceExternalChangeMessage,
-        preservedRawText: sourceRawText,
-        preservedRawTextDirty: sourceRawTextDirty,
-        preservedRawTextFileContent: sourceRawTextFileContent,
-    };
 }

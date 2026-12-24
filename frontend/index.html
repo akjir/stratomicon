@@ -6,7 +6,8 @@
     <title>Stratomicon</title>
     <link rel="icon" type="image/svg+xml" href="favicon.svg">
     <link rel="stylesheet" href="styles/tokens.css">
-    <link rel="stylesheet" href="styles/chrome.css">
+    <link rel="stylesheet" href="styles/tile_shell.css">
+    <link rel="stylesheet" href="styles/window_shell.css">
     <link rel="stylesheet" href="styles/primitives.css">
     <link rel="stylesheet" href="styles/overlays.css">
     <link rel="stylesheet" href="styles/modals.css">
@@ -17,328 +18,184 @@
     <div id="startup-splash" role="status" aria-label="Loading Stratomicon">
         <img src="favicon.svg" width="112" height="112" alt="Stratomicon" fetchpriority="high" />
     </div>
-    <div class="app-shell" id="app-shell">
-        <!-- Region 6: Unified Obsidian-aligned Titlebar band -->
-        <header class="titlebar" id="titlebar" aria-label="Window titlebar">
-            <div class="titlebar-ribbon-cell">
-                <button
-                    class="icon-btn"
-                    id="left-panel-toggle-button"
-                    type="button"
-                    aria-pressed="true"
-                    aria-label="Toggle left panel"
-                    title="Toggle left panel"
-                >
-                    <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
-                        <rect x="3" y="4" width="18" height="16" rx="2" />
-                        <line x1="9" y1="4" x2="9" y2="20" />
-                    </svg>
-                </button>
-            </div>
 
-            <div class="titlebar-left-header" id="left-panel-header">
-                <div class="panel-header-tabs" id="left-panel-tabs" role="tablist" aria-label="Left panel views"></div>
-                <div class="titlebar-drag-spacer"></div>
-            </div>
-
-            <div class="titlebar-center" id="titlebar-center">
-                <div
-                    class="titlebar-pane titlebar-pane-left titlebar-pane-focused"
-                    id="titlebar-pane-left"
-                    data-viewport-pane="left"
-                    data-focused="true"
-                >
-                    <div class="titlebar-tabs-group" id="titlebar-tabs-group" hidden>
-                        <div class="tab-strip-container">
-                            <div class="tab-strip" id="tab-strip" data-tab-strip-pane="left" role="tablist" aria-label="Open tabs"></div>
-                            <button
-                                class="tab-add-button"
-                                id="new-tab-button"
-                                data-new-tab-pane="left"
-                                type="button"
-                                aria-label="New tab"
-                                title="New tab (Ctrl+T)"
-                            >+</button>
-                        </div>
-                    </div>
-
-                    <div class="titlebar-surface-header" id="titlebar-surface-header">
-                        <span class="titlebar-surface-title" id="titlebar-surface-title">Stratomicon</span>
-                        <div class="titlebar-plugin-slot" id="titlebar-plugin-slot"></div>
-                    </div>
-
-                    <div class="titlebar-drag-spacer"></div>
-
-                    <div class="titlebar-pane-controls">
-                        <button
-                            class="icon-btn icon-btn-sm"
-                            id="tab-list-button"
-                            data-tab-list-pane="left"
-                            type="button"
-                            aria-expanded="false"
-                            aria-haspopup="menu"
-                            aria-label="Open tabs list"
-                            title="Open tabs list"
-                            hidden
-                        >
-                            <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
-                                <polyline points="6 9 12 15 18 9" />
-                            </svg>
-                        </button>
-                    </div>
-                </div>
-
-                <div
-                    class="titlebar-pane titlebar-pane-right"
-                    id="titlebar-pane-right"
-                    data-viewport-pane="right"
-                    data-focused="false"
-                    hidden
-                >
-                    <div class="titlebar-tabs-group" id="titlebar-tabs-group-right" hidden>
-                        <div class="tab-strip-container">
-                            <div class="tab-strip" id="tab-strip-right" data-tab-strip-pane="right" role="tablist" aria-label="Right pane tabs"></div>
-                            <button
-                                class="tab-add-button"
-                                id="new-tab-button-right"
-                                data-new-tab-pane="right"
-                                type="button"
-                                aria-label="New tab in right pane"
-                                title="New tab in right pane"
-                            >+</button>
-                        </div>
-                    </div>
-
-                    <div class="titlebar-surface-header" id="titlebar-surface-header-right">
-                        <span class="titlebar-surface-title" id="titlebar-surface-title-right">Stratomicon</span>
-                        <div class="titlebar-plugin-slot" id="titlebar-plugin-slot-right"></div>
-                    </div>
-
-                    <div class="titlebar-drag-spacer"></div>
-
-                    <div class="titlebar-pane-controls">
-                        <button
-                            class="icon-btn icon-btn-sm"
-                            id="tab-list-button-right"
-                            data-tab-list-pane="right"
-                            type="button"
-                            aria-expanded="false"
-                            aria-haspopup="menu"
-                            aria-label="Right pane open tabs list"
-                            title="Open tabs list"
-                            hidden
-                        >
-                            <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
-                                <polyline points="6 9 12 15 18 9" />
-                            </svg>
-                        </button>
-                    </div>
-                </div>
-
-                <div class="titlebar-controls" id="titlebar-controls">
-                    <button
-                        class="icon-btn"
-                        id="right-panel-toggle-button"
-                        type="button"
-                        aria-pressed="true"
-                        aria-label="Toggle right panel"
-                        title="Toggle right panel"
-                    >
-                        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
-                            <rect x="3" y="4" width="18" height="16" rx="2" />
-                            <line x1="15" y1="4" x2="15" y2="20" />
-                        </svg>
-                    </button>
-                </div>
-            </div>
-
-            <div class="titlebar-right-header" id="right-panel-header">
-                <div class="panel-header-tabs" id="right-panel-tabs" role="tablist" aria-label="Right panel views"></div>
-                <div class="titlebar-drag-spacer"></div>
-            </div>
-
-            <div class="titlebar-window-controls" id="window-controls" aria-label="Window controls" hidden>
-                <button
-                    class="window-control-btn"
-                    id="window-minimize-button"
-                    type="button"
-                    aria-label="Minimize window"
-                    title="Minimize"
-                >
-                    <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
-                        <line x1="5" y1="12" x2="19" y2="12" />
-                    </svg>
-                </button>
-                <button
-                    class="window-control-btn"
-                    id="window-maximize-button"
-                    type="button"
-                    aria-label="Maximize window"
-                    title="Maximize"
-                >
-                    <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
-                        <rect x="6" y="6" width="12" height="12" rx="1" />
-                    </svg>
-                </button>
-                <button
-                    class="window-control-btn window-control-close"
-                    id="window-close-button"
-                    type="button"
-                    aria-label="Close window"
-                    title="Close"
-                >
-                    <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
-                        <line x1="6" y1="6" x2="18" y2="18" />
-                        <line x1="18" y1="6" x2="6" y2="18" />
-                    </svg>
-                </button>
-            </div>
-        </header>
-
-        <div class="layout-grid" id="layout-grid">
-            <!-- Region 4: Far-left Ribbon -->
-            <nav class="ribbon" id="ribbon" aria-label="Application ribbon">
-                <div class="ribbon-actions" id="ribbon-actions"></div>
-
-                <div class="ribbon-bottom" id="ribbon-bottom">
-                    <div class="ribbon-bottom-actions" id="ribbon-bottom-actions" hidden></div>
-                    <button
-                        class="icon-btn"
-                        id="ribbon-vault-button"
-                        type="button"
-                        aria-expanded="false"
-                        aria-haspopup="menu"
-                        aria-label="Switch vault"
-                        title="Switch vault"
-                    >
-                        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
-                            <rect x="3" y="4" width="18" height="16" rx="2" />
-                            <circle cx="12" cy="12" r="3" />
-                            <line x1="12" y1="7" x2="12" y2="9" />
-                            <line x1="12" y1="15" x2="12" y2="17" />
-                            <line x1="7" y1="12" x2="9" y2="12" />
-                            <line x1="15" y1="12" x2="17" y2="12" />
-                        </svg>
-                    </button>
-                    <button
-                        class="icon-btn"
-                        id="ribbon-settings-button"
-                        type="button"
-                        aria-haspopup="dialog"
-                        aria-label="Settings"
-                        title="Settings"
-                    >
-                        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
-                            <circle cx="12" cy="12" r="3" />
-                            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .66.39 1.26 1 1.51H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-                        </svg>
-                    </button>
-                </div>
-            </nav>
-
-            <!-- Region 2: Symmetric Left Panel -->
-            <aside class="side-panel left-panel" id="left-panel" aria-label="Left panel">
-                <div class="side-panel-body" id="left-panel-body"></div>
-                <div class="side-panel-footer" id="left-panel-footer" hidden></div>
-            </aside>
-            <div
-                class="panel-resize-handle panel-resize-handle-left"
-                id="left-panel-resize-handle"
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="Resize left panel"
-                aria-controls="left-panel"
-                aria-valuemin="180"
-                aria-valuemax="640"
-                aria-valuenow="260"
-                tabindex="0"
-            ></div>
-
-            <!-- Region 5: Plugin-replaceable Central Viewport (single or vertical left/right split) -->
-            <main class="viewport" id="viewport" aria-label="Main viewport">
-                <div class="viewport-host" id="viewport-host">
-                    <section
-                        class="viewport-pane viewport-pane-left viewport-pane-focused"
-                        id="viewport-pane-left"
-                        data-viewport-pane="left"
-                        data-focused="true"
-                        aria-label="Primary viewport pane"
-                    >
-                        <div class="viewport-pane-host" id="viewport-pane-left-host"></div>
-                    </section>
+    <div class="tile-shell-frame">
+        <div
+            class="tile-app-shell"
+            id="app-shell"
+            data-breakpoint="desktop"
+            data-effective-mode="tiled"
+            data-ribbon-placement="left"
+        >
+            <!-- Region B: Top Bar -->
+            <header class="tile-topbar" id="tile-topbar" aria-label="Top bar">
+                <div class="tile-topbar-group tile-topbar-left">
                     <div
-                        class="panel-resize-handle viewport-split-resize-handle"
-                        id="viewport-split-resize-handle"
-                        role="separator"
-                        aria-orientation="vertical"
-                        aria-label="Resize split viewports"
-                        aria-controls="viewport-pane-left viewport-pane-right"
-                        aria-valuemin="20"
-                        aria-valuemax="80"
-                        aria-valuenow="50"
-                        tabindex="0"
-                        hidden
+                        class="tile-workspace-strip"
+                        id="tile-workspace-strip"
+                        role="tablist"
+                        aria-label="Workspaces"
                     ></div>
-                    <section
-                        class="viewport-pane viewport-pane-right"
-                        id="viewport-pane-right"
-                        data-viewport-pane="right"
-                        data-focused="false"
-                        aria-label="Secondary viewport pane"
+                    <button
+                        type="button"
+                        class="tile-ws-add-btn"
+                        id="tile-ws-add-btn"
+                        title="Add workspace slot (up to 9)"
+                        aria-label="Add workspace slot"
+                    ></button>
+                </div>
+
+                <div class="tile-topbar-group tile-topbar-center">
+                    <button
+                        type="button"
+                        class="tile-active-window-pill"
+                        id="tile-active-window-pill"
+                        title="Open fast window switcher (Ctrl+Tab / Alt+P)"
+                    ></button>
+                    <button
+                        type="button"
+                        class="tile-topbar-pill-btn"
+                        id="tile-mode-toggle-btn"
+                        title="Toggle tiled / maximum mode (Ctrl+M / Alt+M)"
+                        aria-pressed="false"
+                    ></button>
+                    <button
+                        type="button"
+                        class="tile-topbar-pill-btn tile-topbar-desktop-only"
+                        id="tile-header-mode-btn"
+                        title="Toggle hover-reveal vs pinned window headers (Alt+H)"
+                        aria-pressed="false"
+                    ></button>
+                </div>
+
+                <div class="tile-topbar-group tile-topbar-right">
+                    <div class="tile-topbar-status-slot" id="topbar-status-slot" hidden></div>
+                    <span class="tile-status-pill tile-topbar-desktop-only" id="transport-badge">Connecting...</span>
+                    <button
+                        type="button"
+                        class="tile-topbar-icon-btn"
+                        id="tile-shortcuts-btn"
+                        title="Keyboard shortcuts (?)"
+                        aria-label="Keyboard shortcuts"
+                    ></button>
+                    <button
+                        type="button"
+                        class="tile-topbar-icon-btn"
+                        id="tile-theme-btn"
+                        title="Toggle dark / light theme"
+                        aria-label="Toggle color theme"
+                    ></button>
+                    <div
+                        class="tile-os-window-controls tile-topbar-desktop-only"
+                        id="window-controls"
+                        aria-label="Window controls"
                         hidden
                     >
-                        <div class="viewport-pane-host" id="viewport-pane-right-host"></div>
-                    </section>
+                        <button
+                            class="tile-os-ctrl-btn"
+                            id="window-minimize-button"
+                            type="button"
+                            aria-label="Minimize window"
+                            title="Minimize"
+                        >
+                            <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
+                                <line x1="5" y1="12" x2="19" y2="12" />
+                            </svg>
+                        </button>
+                        <button
+                            class="tile-os-ctrl-btn"
+                            id="window-maximize-button"
+                            type="button"
+                            aria-label="Maximize window"
+                            title="Maximize"
+                        >
+                            <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
+                                <rect x="6" y="6" width="12" height="12" rx="1" />
+                            </svg>
+                        </button>
+                        <button
+                            class="tile-os-ctrl-btn tile-os-ctrl-close"
+                            id="window-close-button"
+                            type="button"
+                            aria-label="Close window"
+                            title="Close"
+                        >
+                            <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
+                                <line x1="6" y1="6" x2="18" y2="18" />
+                                <line x1="18" y1="6" x2="6" y2="18" />
+                            </svg>
+                        </button>
+                    </div>
                 </div>
-                <div
-                    class="viewport-split-drop-overlay"
-                    id="viewport-split-drop-overlay"
-                    aria-hidden="true"
-                    hidden
-                ></div>
-            </main>
+            </header>
 
-            <!-- Region 3: Symmetric Right Panel -->
-            <div
-                class="panel-resize-handle panel-resize-handle-right"
-                id="right-panel-resize-handle"
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="Resize right panel"
-                aria-controls="right-panel"
-                aria-valuemin="180"
-                aria-valuemax="640"
-                aria-valuenow="264"
-                tabindex="0"
-            ></div>
-            <aside class="side-panel right-panel" id="right-panel" aria-label="Right panel">
-                <div class="side-panel-body" id="right-panel-body"></div>
-                <div class="side-panel-footer" id="right-panel-footer" hidden></div>
-            </aside>
+            <div class="tile-main-frame">
+                <!-- Region A: Left Ribbon / Mobile Bottom Navigation Bar -->
+                <nav class="tile-ribbon" id="tile-ribbon" aria-label="Application ribbon">
+                    <div class="tile-ribbon-actions" id="tile-ribbon-actions"></div>
+                    <div class="tile-ribbon-bottom" id="tile-ribbon-bottom">
+                        <div class="tile-ribbon-bottom-plugins" id="tile-ribbon-bottom-plugins" hidden></div>
+                        <button
+                            type="button"
+                            class="tile-ribbon-btn tile-ribbon-desktop-only"
+                            id="tile-ribbon-balance-btn"
+                            title="Balance split ratios (Ctrl+Shift+B / Alt+B)"
+                            aria-label="Balance split ratios"
+                        ></button>
+                        <button
+                            type="button"
+                            class="tile-ribbon-btn tile-ribbon-mobile-only"
+                            id="tile-ribbon-switcher-btn"
+                            title="Fast window switcher"
+                            aria-label="Fast window switcher"
+                        ></button>
+                        <button
+                            type="button"
+                            class="tile-ribbon-btn"
+                            id="ribbon-vault-button"
+                            aria-expanded="false"
+                            aria-haspopup="menu"
+                            aria-label="Switch vault"
+                            title="Switch vault"
+                        >
+                            <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                                <rect x="3" y="4" width="18" height="16" rx="2" />
+                                <circle cx="12" cy="12" r="3" />
+                                <line x1="12" y1="7" x2="12" y2="9" />
+                                <line x1="12" y1="15" x2="12" y2="17" />
+                                <line x1="7" y1="12" x2="9" y2="12" />
+                                <line x1="15" y1="12" x2="17" y2="12" />
+                            </svg>
+                        </button>
+                        <button
+                            type="button"
+                            class="tile-ribbon-btn"
+                            id="ribbon-settings-button"
+                            aria-haspopup="dialog"
+                            aria-label="Settings"
+                            title="Settings"
+                        >
+                            <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                                <circle cx="12" cy="12" r="3" />
+                                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .66.39 1.26 1 1.51H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                            </svg>
+                        </button>
+                    </div>
+                </nav>
+
+                <!-- Region C: Fractal Tiling Stage -->
+                <main class="tile-stage" id="tile-stage" aria-label="Workspace tiling stage"></main>
+            </div>
         </div>
-
-        <!-- Region 1: Full-width Status Bar -->
-        <footer class="status-bar" id="status-bar" data-tone="info" role="status" aria-live="polite">
-            <div class="status-bar-left">
-                <span id="status-message">Initializing Stratomicon shell...</span>
-                <button class="btn btn-xs btn-subtle" id="undo-action-button" type="button" hidden>Undo</button>
-                <div class="status-bar-slot" id="status-bar-left-slot"></div>
-            </div>
-            <div class="status-bar-right">
-                <div class="status-bar-slot" id="status-bar-right-slot"></div>
-                <span class="status-separator" id="status-plugin-separator" aria-hidden="true" hidden>|</span>
-                <span class="status-meta" id="transport-badge">Connecting...</span>
-            </div>
-        </footer>
     </div>
 
-    <!-- Titlebar Tab List Dropdown -->
-    <div class="tab-list-popover" id="tab-list-popover" role="menu" aria-label="Open tabs" hidden></div>
+    <!-- Bottom-Right Floating Toast Notices (Decision 8A) -->
+    <div class="tile-toast-host" id="tile-toast-host" role="status" aria-live="polite"></div>
 
     <!-- Ribbon Quick Vault Switcher Popover -->
     <div class="vault-switcher-popover" id="vault-switcher-popover" role="menu" aria-label="Switch vault" hidden></div>
 
-    <!-- Shell-Owned Manage Vaults Modal (dismissed via backdrop click, Escape, or selecting a vault) -->
+    <!-- Shell-Owned Manage Vaults Modal -->
     <div class="vault-modal-overlay" id="vault-modal" role="dialog" aria-modal="true" aria-label="Manage vaults" hidden>
         <div class="vault-modal-dialog">
             <aside class="vault-manager-sidebar" aria-label="Known vaults">
@@ -473,10 +330,21 @@
                             </select>
                         </div>
 
+                        <div class="settings-row" id="settings-window-header-mode-row">
+                            <div class="settings-row-info">
+                                <label class="settings-label" for="settings-window-header-mode-select">Window headers</label>
+                                <p class="muted-note">Auto hides desktop tile headers until hovered near the top edge (touch devices keep a persistent bar); Pinned keeps headers always visible.</p>
+                            </div>
+                            <select id="settings-window-header-mode-select" class="select-input settings-select" aria-label="Window headers">
+                                <option value="auto">Auto (hover-reveal)</option>
+                                <option value="pinned">Pinned</option>
+                            </select>
+                        </div>
+
                         <div class="settings-row" id="settings-window-frame-row">
                             <div class="settings-row-info">
                                 <label class="settings-label" for="settings-window-frame-select">Desktop window frame</label>
-                                <p class="muted-note">Use custom frameless titlebar with integrated controls or native OS frame (saved in config.nom).</p>
+                                <p class="muted-note">Use custom frameless top bar with integrated controls or native OS frame (saved in config.nom).</p>
                             </div>
                             <select id="settings-window-frame-select" class="select-input settings-select" aria-label="Desktop window frame">
                                 <option value="custom">Custom titlebar</option>
@@ -487,7 +355,7 @@
                         <div class="settings-row" id="settings-restore-workspace-state-row">
                             <div class="settings-row-info">
                                 <label class="settings-label" for="settings-restore-workspace-state-checkbox">Restore workspace state</label>
-                                <p class="muted-note">Reopen tabs, split panes, side panels, and plugin views for the active vault on launch. Disabling clears saved state for this vault.</p>
+                                <p class="muted-note">Reopen workspaces, tiled windows, per-window drawers, and plugin state for the active vault on launch. Disabling clears saved state for this vault.</p>
                             </div>
                             <label class="settings-checkbox-toggle" for="settings-restore-workspace-state-checkbox">
                                 <input
@@ -502,7 +370,7 @@
                         <div class="settings-row" id="settings-reset-workspace-state-row">
                             <div class="settings-row-info">
                                 <span class="settings-label">Reset saved workspace state</span>
-                                <p class="muted-note">Delete saved tabs, panel widths, and plugin UI state for the active vault without changing notes.</p>
+                                <p class="muted-note">Delete saved workspaces, tiled layouts, and plugin UI state for the active vault without changing notes.</p>
                             </div>
                             <button
                                 class="btn btn-subtle btn-xs"
@@ -579,7 +447,7 @@
                 </p>
                 <ul class="confirm-modal-list">
                     <li><strong>Declarative-only plugins:</strong> Contain only schemas, rulesets, or metadata with no executable code.</li>
-                    <li><strong>External JavaScript UI plugins:</strong> Run inside a sandboxed iframe (without host DOM, session token, or direct Tauri IPC access) communicating only over permission-checked plugin-bridge/1 RPC. Remaining risks include misuse of explicitly granted permissions and UI phishing inside the plugin's own panel.</li>
+                    <li><strong>External JavaScript UI plugins:</strong> Run inside a sandboxed iframe (without host DOM, session token, or direct Tauri IPC access) communicating only over permission-checked plugin-bridge/1 RPC. Remaining risks include misuse of explicitly granted permissions and UI phishing inside the plugin's own tile window.</li>
                     <li><strong>External WebAssembly (WASM) plugins:</strong> Run inside an isolated WASM sandbox with controlled host functions, but compiled binaries are not plain-text inspectable and still require individual hash-pinned approval.</li>
                 </ul>
                 <div class="external-warning-path-box">

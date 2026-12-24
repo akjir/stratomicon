@@ -342,8 +342,17 @@ test("shell_icons renders distinct non-fallback monochrome SVGs for all 29 expan
     }
 });
 
-test("desktop external file drag-and-drop bridge dispatches pane-aware drops to active viewport and suppresses during modals", async () => {
+test("desktop external file drag-and-drop bridge dispatches window-aware drops to hovered tile window and suppresses during modals", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
+    const stage = documentObject.getElementById("tile-stage");
+    stage.getBoundingClientRect = () => ({
+        bottom: 800,
+        height: 764,
+        left: 44,
+        right: 1280,
+        top: 36,
+        width: 1236,
+    });
     let emitDropEvent = null;
     const receivedDrops = [];
     let filesShellApi = null;
@@ -353,20 +362,20 @@ test("desktop external file drag-and-drop bridge dispatches pane-aware drops to 
         activate(context) {
             filesShellApi = context.shell;
             const disposers = [
-                context.shell.registerViewport({
+                context.shell.registerWindowType({
                     default: true,
-                    id: "files-vp",
-                    mount({ container, paneId }) {
+                    id: "files-ext:files-vp",
+                    mount({ container, windowId, windowShell }) {
                         const marker = container.ownerDocument.createElement("div");
-                        marker.textContent = `Pane ${paneId}`;
+                        marker.textContent = `Window ${windowId}`;
                         container.replaceChildren(marker);
-                    },
-                    onExternalFileDrop(event) {
-                        receivedDrops.push(event);
+                        return windowShell.onExternalFileDrop((event) => {
+                            receivedDrops.push({ ...event, windowId });
+                        });
                     },
                     order: 10,
-                    splittable: true,
                     title: "Files",
+                    windowMode: "multi",
                 }),
             ];
             return { dispose: () => disposers.forEach((fn) => fn()) };
@@ -409,33 +418,31 @@ test("desktop external file drag-and-drop bridge dispatches pane-aware drops to 
     await flushMicrotasks();
 
     assert.equal(typeof emitDropEvent, "function");
-    filesShellApi.setViewportSplit(true);
-    await flushMicrotasks();
-
-    const rightPane = documentObject.getElementById("viewport-pane-right");
-    rightPane.getBoundingClientRect = () => ({
-        bottom: 700,
-        height: 600,
-        left: 640,
-        right: 1200,
-        top: 100,
-        width: 560,
+    const secondWindowId = filesShellApi.spawnWindow("files-ext:files-vp", {
+        placement: "right",
     });
+    await flushMicrotasks();
+    assert.ok(secondWindowId);
 
-    // Drag enter highlights target pane; drop removes highlight and dispatches payload.
-    emitDropEvent({ clientX: 700, clientY: 200, paths: ["/tmp/a.txt"], type: "enter" });
-    assert.equal(rightPane.classList.contains("is-external-drag-over"), true);
+    const secondWindowRoot = documentObject.querySelector(
+        `.tile-window[data-window-id="${secondWindowId}"]`
+    );
+    assert.ok(secondWindowRoot);
 
-    emitDropEvent({ clientX: 700, clientY: 200, paths: ["/tmp/a.txt"], type: "drop" });
-    assert.equal(rightPane.classList.contains("is-external-drag-over"), false);
+    // Drag enter highlights target tile window; drop removes highlight and dispatches payload.
+    emitDropEvent({ clientX: 900, clientY: 200, paths: ["/tmp/a.txt"], type: "enter" });
+    assert.equal(secondWindowRoot.classList.contains("is-external-drag-over"), true);
+
+    emitDropEvent({ clientX: 900, clientY: 200, paths: ["/tmp/a.txt"], type: "drop" });
+    assert.equal(secondWindowRoot.classList.contains("is-external-drag-over"), false);
     assert.deepEqual(receivedDrops, [
-        { clientX: 700, clientY: 200, paneId: "right", paths: ["/tmp/a.txt"] },
+        { clientX: 900, clientY: 200, paths: ["/tmp/a.txt"], windowId: secondWindowId },
     ]);
 
     // While a shell modal dialog is open, external drops are suppressed.
     const confirmPromise = filesShellApi.showConfirm({ title: "Busy" });
     assert.equal(filesShellApi.isModalOpen(), true);
-    emitDropEvent({ clientX: 700, clientY: 200, paths: ["/tmp/blocked.txt"], type: "drop" });
+    emitDropEvent({ clientX: 900, clientY: 200, paths: ["/tmp/blocked.txt"], type: "drop" });
     assert.equal(receivedDrops.length, 1);
 
     // Reserved shell:external-file-drop topic cannot be forged by external plugins via shell.emit.
@@ -1157,18 +1164,17 @@ test("App Shell injects deeply frozen context.ui (stratomicon-ui) into UI plugin
         importPluginModule: async () => ({
             async activate(context) {
                 capturedContexts.uiPlugin = context;
-                const disposeViewport = context.shell.registerViewport({
+                const disposeWindow = context.shell.registerWindowType({
                     default: true,
-                    id: "demo-vp",
+                    id: "demo-ui-plugin:demo-vp",
                     mount({ container }) {
                         const label = context.ui.dom.createElement(documentObject, "div", {
                             textContent: `UI ${context.ui.version}`,
                         });
                         container.replaceChildren(label);
                     },
-                    splittable: true,
-                    tabs: true,
                     title: "Demo",
+                    windowMode: "multi",
                 });
                 const nomHost = documentObject.createElement("div");
                 const fileHost = documentObject.createElement("div");
@@ -1192,7 +1198,7 @@ test("App Shell injects deeply frozen context.ui (stratomicon-ui) into UI plugin
                     },
                     { transport: context.transport }
                 );
-                return { dispose: disposeViewport };
+                return { dispose: disposeWindow };
             },
         }),
         transport,

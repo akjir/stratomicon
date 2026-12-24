@@ -323,7 +323,9 @@ export function normalizePluginDescriptor(payload, transportKind) {
         isolationLevel: trustProfile.isolationLevel,
         required: Boolean(record.required),
         trustRequirement: trustProfile.trustRequirement,
-        uiSlots: Array.isArray(record.uiSlots) ? record.uiSlots : [],
+        uiSlots: Array.isArray(record.uiSlots)
+            ? record.uiSlots.map((slot) => normalizeUiSlotSpec(slot)).filter(Boolean)
+            : [],
         vaultSeeds: Array.isArray(record.vaultSeeds) ? record.vaultSeeds : [],
         views: Array.isArray(record.views) ? record.views : [],
         wasmApproved,
@@ -715,4 +717,53 @@ function resolveNormalizedWasmMode(record) {
         return record.wasmMode;
     }
     return record.wasmDeclared ? "optional" : "none";
+}
+
+/**
+ * Normalizes one `STRAT-PLUGIN 0.4.0` declarative `ui_slot` descriptor.
+ * @param {unknown} rawSlot Raw slot payload.
+ * @returns {UiSlotSpec | null}
+ */
+function normalizeUiSlotSpec(rawSlot) {
+    if (!rawSlot || typeof rawSlot !== "object" || Array.isArray(rawSlot)) {
+        return null;
+    }
+    const slot = /** @type {Record<string, unknown>} */ (rawSlot);
+    if (typeof slot.id !== "string" || typeof slot.region !== "string") {
+        return null;
+    }
+    const placement =
+        slot.placement === "bottom" || slot.placement === "none" || slot.placement === "top"
+            ? slot.placement
+            : slot.region === "window" || slot.region === "ribbon_action"
+              ? "top"
+              : null;
+    const windowMode =
+        slot.windowMode === "single" || slot.windowMode === "multi"
+            ? slot.windowMode
+            : slot.region === "window"
+              ? "multi"
+              : null;
+    return {
+        capabilities: Array.isArray(slot.capabilities)
+            ? slot.capabilities.filter((entry) => typeof entry === "string")
+            : [],
+        default: Boolean(slot.default),
+        icon: typeof slot.icon === "string" && slot.icon.length > 0 ? slot.icon : null,
+        id: slot.id,
+        minHeight:
+            typeof slot.minHeight === "number" && Number.isFinite(slot.minHeight)
+                ? slot.minHeight
+                : null,
+        minWidth:
+            typeof slot.minWidth === "number" && Number.isFinite(slot.minWidth)
+                ? slot.minWidth
+                : null,
+        order: typeof slot.order === "number" && Number.isFinite(slot.order) ? slot.order : 100,
+        placement,
+        region: slot.region,
+        tagName: typeof slot.tagName === "string" && slot.tagName.length > 0 ? slot.tagName : null,
+        title: typeof slot.title === "string" && slot.title.length > 0 ? slot.title : slot.id,
+        windowMode,
+    };
 }

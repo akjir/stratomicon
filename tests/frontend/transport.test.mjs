@@ -1468,7 +1468,11 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
     assert.ok(javascriptFiles.includes("transport.js"));
     assert.ok(javascriptFiles.includes("shell_host.js"));
     assert.ok(javascriptFiles.includes("shell_icons.js"));
-    assert.ok(javascriptFiles.includes("panel_resize.js"));
+    assert.ok(javascriptFiles.includes("bsp_tree.js"));
+    assert.ok(javascriptFiles.includes("layout_solver.js"));
+    assert.ok(javascriptFiles.includes("tiling_stage.js"));
+    assert.ok(javascriptFiles.includes("window_shell.js"));
+    assert.ok(javascriptFiles.includes("tile_drag_controller.js"));
     assert.ok(javascriptFiles.includes("settings_view.js"));
     assert.ok(javascriptFiles.includes("context_menu.js"));
     assert.ok(javascriptFiles.includes("file_views.js"));

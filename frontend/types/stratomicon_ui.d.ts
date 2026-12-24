@@ -567,6 +567,50 @@ interface UiSplitWorkspaceOptions {
     tabIdPrefix?: string;
 }
 
+/** Dual-pane slot identifier used by `context.ui.splitWorkspace`. */
+type ViewportPaneId = "left" | "right";
+
+/** Single tab descriptor produced by `context.ui.splitWorkspace.buildShellTabsPayload`. */
+interface ShellTabEntry {
+    closable?: boolean;
+    dirty?: boolean;
+    icon?: string;
+    id: string;
+    kind?: string;
+    title: string;
+    tooltip?: string;
+}
+
+/** Alias for a tab descriptor used inside tabbed workspace plugins. */
+type ShellTabDescriptor = ShellTabEntry;
+
+/** Single pane tab list and active tab ID inside `ShellTabsState.panes`. */
+interface ShellTabPaneState {
+    activeTabId: string | null;
+    tabs: ShellTabEntry[];
+}
+
+/** Tab move or reorder request payload for `context.ui.splitWorkspace`. */
+interface ShellTabMoveRequest {
+    sourcePaneId: ViewportPaneId;
+    tabId: string;
+    targetIndex: number;
+    targetPaneId: ViewportPaneId;
+}
+
+/** Pane-aware tab bar projection returned by `context.ui.splitWorkspace.buildShellTabsPayload`. */
+interface ShellTabsState {
+    onActivate?: (paneId: ViewportPaneId, tabId: string) => void;
+    onClose?: (paneId: ViewportPaneId, tabId: string) => void;
+    onContextMenu?: (paneId: ViewportPaneId, tabId: string, event: MouseEvent) => void;
+    onMoveTab?: (moveRequest: ShellTabMoveRequest) => void;
+    onNewTab?: (paneId: ViewportPaneId) => void;
+    panes: {
+        left: ShellTabPaneState;
+        right?: ShellTabPaneState | null;
+    };
+}
+
 /** Callbacks and optional tab mapper passed to `buildShellTabsPayload`. */
 interface UiSplitWorkspaceTabCallbacks {
     defaultTitle?: string;

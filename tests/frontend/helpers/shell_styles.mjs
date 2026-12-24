@@ -13,7 +13,8 @@ const STYLESHEET_LINK_PATTERN = /<link\s+rel="stylesheet"\s+href="([^"]+)">/g;
 
 export const EXPECTED_SHELL_STYLESHEETS = Object.freeze([
     "styles/tokens.css",
-    "styles/chrome.css",
+    "styles/tile_shell.css",
+    "styles/window_shell.css",
     "styles/primitives.css",
     "styles/overlays.css",
     "styles/modals.css",

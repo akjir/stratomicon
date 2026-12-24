@@ -1,17 +1,26 @@
 NOM 1.0.0
 
-plugin 8mCkExT4rN 2026-12-06T00:00:00Z {
-    plugin_spec 0.3.0
+plugin 8mCkExT4rN 2026-12-24T00:00:00Z {
+    plugin_spec 0.4.0
     id mock-external
     name "Mock external plugin"
     version 0.1.0
-    description "Minimal external test plugin for verifying external plugin discovery, warning gating, and activation."
+    description "Minimal external test plugin demonstrating sandboxed iframe Tile Windows, opt-in drawers, settings, config persistence, and plugin logging."
     origin external
     permissions config:read config:write
 
     ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/mock-external.js"
         styles "ui/mock-external.css"
+    }
+
+    ui_slot slot-window 2026-12-24T00:00:00Z {
+        id mock-panel
+        region window
+        title "Mock sandbox"
+        icon plug
+        window_mode multi
+        order 60
     }
 
     ui_slot slot-settings 2026-12-06T00:00:00Z {

@@ -38,6 +38,14 @@ const ICON_DEFINITIONS = new Map([
         ],
     ],
     [
+        "balance",
+        [
+            ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
+            ["line", { x1: "12", x2: "12", y1: "4", y2: "20" }],
+            ["line", { x1: "3", x2: "21", y1: "12", y2: "12" }],
+        ],
+    ],
+    [
         "check",
         [["polyline", { points: "20 6 9 17 4 12" }]],
     ],
@@ -209,6 +217,17 @@ const ICON_DEFINITIONS = new Map([
         ],
     ],
     [
+        "grip",
+        [
+            ["circle", { cx: "9", cy: "7", r: "1" }],
+            ["circle", { cx: "15", cy: "7", r: "1" }],
+            ["circle", { cx: "9", cy: "12", r: "1" }],
+            ["circle", { cx: "15", cy: "12", r: "1" }],
+            ["circle", { cx: "9", cy: "17", r: "1" }],
+            ["circle", { cx: "15", cy: "17", r: "1" }],
+        ],
+    ],
+    [
         "hard-drive",
         [
             ["line", { x1: "22", x2: "2", y1: "12", y2: "12" }],
@@ -288,6 +307,27 @@ const ICON_DEFINITIONS = new Map([
         ],
     ],
     [
+        "maximize",
+        [
+            ["polyline", { points: "15 3 21 3 21 9" }],
+            ["polyline", { points: "9 21 3 21 3 15" }],
+            ["line", { x1: "21", x2: "14", y1: "3", y2: "10" }],
+            ["line", { x1: "3", x2: "10", y1: "21", y2: "14" }],
+        ],
+    ],
+    [
+        "monitor",
+        [
+            ["rect", { height: "12", rx: "2", width: "18", x: "3", y: "4" }],
+            ["line", { x1: "8", x2: "16", y1: "20", y2: "20" }],
+            ["line", { x1: "12", x2: "12", y1: "16", y2: "20" }],
+        ],
+    ],
+    [
+        "moon",
+        [["path", { d: "M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z" }]],
+    ],
+    [
         "more-vertical",
         [
             ["circle", { cx: "12", cy: "5", r: "1.2" }],
@@ -312,6 +352,13 @@ const ICON_DEFINITIONS = new Map([
             ["circle", { cx: "4.5", cy: "6", r: "1" }],
             ["circle", { cx: "4.5", cy: "12", r: "1" }],
             ["circle", { cx: "4.5", cy: "18", r: "1" }],
+        ],
+    ],
+    [
+        "panel-bottom",
+        [
+            ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
+            ["line", { x1: "3", x2: "21", y1: "15", y2: "15" }],
         ],
     ],
     [
@@ -352,6 +399,13 @@ const ICON_DEFINITIONS = new Map([
         ],
     ],
     [
+        "plus",
+        [
+            ["line", { x1: "12", x2: "12", y1: "5", y2: "19" }],
+            ["line", { x1: "5", x2: "19", y1: "12", y2: "12" }],
+        ],
+    ],
+    [
         "redo",
         [
             ["polyline", { points: "15 14 20 9 15 4" }],
@@ -365,6 +419,15 @@ const ICON_DEFINITIONS = new Map([
             ["polyline", { points: "1 20 1 14 7 14" }],
             ["path", { d: "M3.5 9a9 9 0 0 1 14.8-3.4L23 10" }],
             ["path", { d: "M20.5 15a9 9 0 0 1-14.8 3.4L1 14" }],
+        ],
+    ],
+    [
+        "restore",
+        [
+            ["polyline", { points: "4 14 10 14 10 20" }],
+            ["polyline", { points: "20 10 14 10 14 4" }],
+            ["line", { x1: "14", x2: "21", y1: "10", y2: "3" }],
+            ["line", { x1: "3", x2: "10", y1: "21", y2: "14" }],
         ],
     ],
     [
@@ -397,6 +460,13 @@ const ICON_DEFINITIONS = new Map([
         ],
     ],
     [
+        "smartphone",
+        [
+            ["rect", { height: "18", rx: "2", width: "12", x: "6", y: "3" }],
+            ["line", { x1: "12", x2: "12.01", y1: "17", y2: "17" }],
+        ],
+    ],
+    [
         "sort",
         [
             ["polyline", { points: "7 15 10 18 13 15" }],
@@ -406,10 +476,54 @@ const ICON_DEFINITIONS = new Map([
         ],
     ],
     [
+        "split-column",
+        [
+            ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
+            ["line", { x1: "3", x2: "21", y1: "12", y2: "12" }],
+        ],
+    ],
+    [
+        "split-row",
+        [
+            ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
+            ["line", { x1: "12", x2: "12", y1: "4", y2: "20" }],
+        ],
+    ],
+    [
         "split-vertical",
         [
             ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
             ["line", { x1: "12", x2: "12", y1: "4", y2: "20" }],
+        ],
+    ],
+    [
+        "sun",
+        [
+            ["circle", { cx: "12", cy: "12", r: "4" }],
+            ["line", { x1: "12", x2: "12", y1: "2", y2: "4" }],
+            ["line", { x1: "12", x2: "12", y1: "20", y2: "22" }],
+            ["line", { x1: "4.9", x2: "6.3", y1: "4.9", y2: "6.3" }],
+            ["line", { x1: "17.7", x2: "19.1", y1: "17.7", y2: "19.1" }],
+            ["line", { x1: "2", x2: "4", y1: "12", y2: "12" }],
+            ["line", { x1: "20", x2: "22", y1: "12", y2: "12" }],
+            ["line", { x1: "4.9", x2: "6.3", y1: "19.1", y2: "17.7" }],
+            ["line", { x1: "17.7", x2: "19.1", y1: "6.3", y2: "4.9" }],
+        ],
+    ],
+    [
+        "swap",
+        [
+            ["polyline", { points: "17 2 21 6 17 10" }],
+            ["line", { x1: "3", x2: "21", y1: "6", y2: "6" }],
+            ["polyline", { points: "7 22 3 18 7 14" }],
+            ["line", { x1: "21", x2: "3", y1: "18", y2: "18" }],
+        ],
+    ],
+    [
+        "tablet",
+        [
+            ["rect", { height: "18", rx: "2", width: "16", x: "4", y: "3" }],
+            ["line", { x1: "12", x2: "12.01", y1: "17", y2: "17" }],
         ],
     ],
     [

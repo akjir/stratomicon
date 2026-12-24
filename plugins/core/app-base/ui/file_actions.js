@@ -374,48 +374,56 @@ export async function revealFileInExplorer(runtime, controllers, relativePath) {
 }
 
 /**
- * Enters sidepanel inline rename mode for `relativePath`, showing only the extension-free stem.
+ * Enters Left-drawer inline rename mode for `relativePath`, showing only the extension-free stem.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} relativePath Vault-relative file path to rename.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
-export function startInlineFileRename(runtime, controllers, relativePath) {
+export function startInlineFileRename(runtime, controllers, relativePath, paneId) {
     if (typeof relativePath !== "string" || relativePath.trim().length === 0) {
         return;
     }
-    runtime.fileDragController?.cancel();
-    runtime.shell.setPanelOpen("left", true);
-    runtime.shell.activatePanelView("left", "files");
+    for (const candidate of runtime.getVisiblePanes()) {
+        candidate.fileDragController?.cancel();
+    }
+    const targetPane = runtime.getPane(paneId);
+    targetPane?.windowShell?.setDrawerOpen("left", true);
+    targetPane?.windowShell?.activateDrawerView("left", "files");
     uncollapseAncestorFolders(runtime.state.collapsedFolders, relativePath);
     runtime.state.renamingFolderPath = null;
     runtime.state.renamingFilePath = relativePath;
     controllers.explorer.renderFileTree();
     const renameInput =
-        runtime.elements.files?.documentList?.querySelector?.(".tree-rename-input") ?? null;
+        targetPane?.drawers.files?.documentList?.querySelector?.(".tree-rename-input") ?? null;
     if (renameInput !== null) {
         focusAndSelectText(renameInput);
     }
 }
 
 /**
- * Enters sidepanel inline rename mode for `folderPath`, showing its current folder name segment.
+ * Enters Left-drawer inline rename mode for `folderPath`, showing its current folder name segment.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} folderPath Normalized relative folder path to rename.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
-export function startInlineFolderRename(runtime, controllers, folderPath) {
+export function startInlineFolderRename(runtime, controllers, folderPath, paneId) {
     if (typeof folderPath !== "string" || folderPath.trim().length === 0) {
         return;
     }
-    runtime.fileDragController?.cancel();
-    runtime.shell.setPanelOpen("left", true);
-    runtime.shell.activatePanelView("left", "files");
+    for (const candidate of runtime.getVisiblePanes()) {
+        candidate.fileDragController?.cancel();
+    }
+    const targetPane = runtime.getPane(paneId);
+    targetPane?.windowShell?.setDrawerOpen("left", true);
+    targetPane?.windowShell?.activateDrawerView("left", "files");
     uncollapseAncestorFolders(runtime.state.collapsedFolders, folderPath);
     runtime.state.renamingFilePath = null;
     runtime.state.renamingFolderPath = folderPath;
     controllers.explorer.renderFileTree();
     const renameInput =
-        runtime.elements.files?.documentList?.querySelector?.(".tree-rename-input") ?? null;
+        targetPane?.drawers.files?.documentList?.querySelector?.(".tree-rename-input") ?? null;
     if (renameInput !== null) {
         focusAndSelectText(renameInput);
     }

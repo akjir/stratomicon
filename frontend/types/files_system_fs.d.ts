@@ -215,12 +215,12 @@ interface ExternalFileDropTransportEvent {
     type: "drop" | "enter" | "leave" | "over";
 }
 
-/** Normalized desktop external drop payload delivered to active Viewport plugins. */
+/** Normalized desktop external drop payload delivered to Tile Window plugins. */
 interface ExternalFileDropEvent {
     clientX: number;
     clientY: number;
-    paneId: ViewportPaneId;
     paths: string[];
+    windowId: string | null;
 }
 
 /** Declarative synchronization rules declared in `plugin.nom`. */

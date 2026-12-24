@@ -86,25 +86,6 @@ export function getPanesForDocument(runtime, doc) {
 }
 
 /**
- * Transfers retention of `sourcePane.document` onto `targetPane` without letting `refCount` hit zero
- * when collapsing a vertical split promotes the right pane into the left pane.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} sourcePane Pane being collapsed (`"right"`).
- * @param {AppBasePaneRuntime} targetPane Pane receiving the promoted document (`"left"`).
- */
-export function promotePaneDocument(runtime, controllers, sourcePane, targetPane) {
-    const doc = sourcePane.document;
-    if (doc === null) {
-        detachPaneFromDocument(runtime, targetPane);
-        return;
-    }
-    // Retain on target BEFORE detaching source so refCount never drops to 0.
-    attachPaneToDocument(runtime, controllers, targetPane, doc);
-    detachPaneFromDocument(runtime, sourcePane);
-}
-
-/**
  * Projects shared document fields from `doc.state` onto `pane`'s read-only view fields.
  * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @param {DocumentInstance} doc Shared document instance.

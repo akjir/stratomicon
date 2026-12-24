@@ -40,10 +40,13 @@ const RAW_VALIDATION_DEBOUNCE_MS = 80;
 /**
  * Hides and clears the Raw `.nom` syntax error banner and error highlight on `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 export function clearRawError(runtime, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     pane.activeNomDiagnostic = null;
     const viewport = pane.viewport;
     if (!viewport) {
@@ -57,13 +60,14 @@ export function clearRawError(runtime, paneId) {
  * Formats and indents the Raw `.nom` editor buffer in `paneId` using the configured tab width.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {boolean}
  */
 export function formatRawBuffer(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
-    const viewport = pane.viewport;
+    const viewport = pane?.viewport;
     if (
+        !pane ||
         !viewport ||
         !pane.editMode ||
         !pane.rawMode ||
@@ -104,11 +108,14 @@ export function formatRawBuffer(runtime, controllers, paneId) {
 /**
  * Focuses the Raw `.nom` textarea in `paneId` and selects the current diagnostic range, if any.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {boolean}
  */
 export function jumpToRawError(runtime, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return false;
+    }
     const jumped = jumpToRawDiagnostic(pane.viewport, pane.activeNomDiagnostic);
     if (jumped) {
         refreshRawMetrics(runtime, pane.paneId);
@@ -119,12 +126,12 @@ export function jumpToRawError(runtime, paneId) {
 /**
  * Updates cursor line/column, selection count, byte count, and active line gutter highlight for `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 export function refreshRawMetrics(runtime, paneId) {
     const pane = runtime.getPane(paneId);
-    const viewport = pane.viewport;
-    if (!viewport) {
+    const viewport = pane?.viewport;
+    if (!pane || !viewport) {
         return;
     }
     const textarea = viewport.rawNomEditor;
@@ -152,13 +159,14 @@ export function refreshRawMetrics(runtime, paneId) {
  * Discards unsaved Raw `.nom` edits in `paneId`, restoring `lastSavedRawSource` and its saved diagnostic state.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {boolean}
  */
 export function revertRawEntity(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
-    const viewport = pane.viewport;
+    const viewport = pane?.viewport;
     if (
+        !pane ||
         !viewport ||
         !pane.editMode ||
         !pane.rawMode ||
@@ -222,10 +230,13 @@ export function revertRawEntity(runtime, controllers, paneId) {
  * Schedules a fast debounced live validation check for the Raw `.nom` editor buffer in `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 export function scheduleRawValidation(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     clearRawValidationTimer(runtime, pane.paneId);
     if (
         typeof runtime.transport.validateRawNom !== "function" ||
@@ -259,13 +270,13 @@ export function showRawError(pane, message) {
  * Synchronizes line numbers, error highlights, zero-shift error overlay, toolbar state, and Raw lock state for `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {{ scrollToError?: boolean }} [options] Optional scroll behavior.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 export function syncRawEditorVisuals(runtime, options = {}, paneId) {
     const pane = runtime.getPane(paneId);
     const { documentObject, state } = runtime;
-    const viewport = pane.viewport;
-    if (!viewport) {
+    const viewport = pane?.viewport;
+    if (!pane || !viewport) {
         return;
     }
     const text = viewport.rawNomEditor.value ?? "";

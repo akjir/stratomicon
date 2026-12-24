@@ -389,7 +389,7 @@ mod tests {
             concat!(
                 "NOM 1.0.0\n\n",
                 "plugin 7rAnGe0001 2026-12-06T00:00:00Z {\n",
-                "    plugin_spec 0.3.0\n",
+                "    plugin_spec 0.4.0\n",
                 "    id range-core\n",
                 "    name \"Range core\"\n",
                 "    version 0.1.0\n",

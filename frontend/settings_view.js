@@ -21,7 +21,7 @@ const SETTINGS_TAB_TITLES = new Map([
 
 /**
  * Creates the Shell Settings controller bound to skeleton DOM elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onWindowFrameChange: (frameMode: string) => Promise<void> }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void }} options Controller dependencies.
  * @returns {ShellSettingsController}
  */
 export function createShellSettingsController(options) {
@@ -38,6 +38,7 @@ export function createShellSettingsController(options) {
         onRestoreWorkspaceStateChange,
         onThemeChange,
         onWindowFrameChange,
+        onWindowHeaderModeChange,
     } = options;
 
     /** @type {Array<() => void>} */
@@ -194,6 +195,7 @@ export function createShellSettingsController(options) {
         onRestoreWorkspaceStateChange,
         onThemeChange,
         onWindowFrameChange,
+        onWindowHeaderModeChange,
         openSettings,
         pluginsActions,
         serverPane,
@@ -221,6 +223,13 @@ export function createShellSettingsController(options) {
                 runSectionCleanup(section.cleanup);
             }
             state.pluginSections.length = 0;
+        },
+        getActiveSectionPluginId() {
+            if (state.disposed || !elements.settingsModal || elements.settingsModal.hidden) {
+                return null;
+            }
+            const activeSection = state.pluginSections.find((entry) => entry.id === state.activeTab);
+            return activeSection?.pluginId ?? null;
         },
         openSettings,
         refreshFileHandlers: fileHandlingPane.refreshFileHandlers,
@@ -273,6 +282,12 @@ export function createShellSettingsController(options) {
         },
         setTransport(transport) {
             state.transport = state.disposed ? null : transport;
+        },
+        setWindowHeaderMode(mode) {
+            if (!state.disposed && elements.settingsWindowHeaderModeSelect) {
+                elements.settingsWindowHeaderModeSelect.value =
+                    mode === "pinned" ? "pinned" : "auto";
+            }
         },
         setWindowState(windowState) {
             if (!state.disposed) {
@@ -339,6 +354,7 @@ function bindSettingsModalListeners(context) {
         onRestoreWorkspaceStateChange,
         onThemeChange,
         onWindowFrameChange,
+        onWindowHeaderModeChange,
         openSettings,
         pluginsActions,
         serverPane,
@@ -366,6 +382,11 @@ function bindSettingsModalListeners(context) {
         void onWindowFrameChange(
             elements.settingsWindowFrameSelect.value === "native" ? "native" : "custom"
         );
+    });
+    bindListener(elements.settingsWindowHeaderModeSelect, "change", () => {
+        const nextMode =
+            elements.settingsWindowHeaderModeSelect?.value === "pinned" ? "pinned" : "auto";
+        void onWindowHeaderModeChange?.(nextMode);
     });
     bindListener(elements.settingsRestoreWorkspaceStateCheckbox, "change", () => {
         const nextEnabled = Boolean(elements.settingsRestoreWorkspaceStateCheckbox?.checked);
@@ -434,15 +455,15 @@ function bindSettingsModalListeners(context) {
  */
 function buildPluginNavButton(documentObject, section, activeTab, onSelect) {
     const button = documentObject.createElement("button");
+    if (section.isCore) {
+        button.id = `settings-tab-${section.id}`;
+    }
     button.type = "button";
     button.className = "settings-nav-item";
     button.setAttribute("role", "tab");
     button.setAttribute("data-settings-tab", section.id);
     button.setAttribute("data-plugin-id", section.pluginId);
     button.setAttribute("aria-selected", String(section.id === activeTab));
-    if (section.tabElementId) {
-        button.id = section.tabElementId;
-    }
     button.textContent = section.title;
     button.addEventListener("click", () => onSelect(section.id));
     return button;
@@ -485,13 +506,13 @@ function createPluginSettingsSectionEntry(documentObject, state, pluginId, spec,
         throw new Error(`Plugin settings section ID ${sectionId} is already registered.`);
     }
     const container = documentObject.createElement("div");
+    if (isCore) {
+        container.id = `settings-pane-${sectionId}`;
+    }
     container.className = "settings-pane";
     container.hidden = true;
     container.setAttribute("data-plugin-id", pluginId);
     container.setAttribute("data-settings-tab", sectionId);
-    if (isCore && typeof spec?.paneElementId === "string" && spec.paneElementId.length > 0) {
-        container.id = spec.paneElementId;
-    }
     const cleanup = typeof spec?.mount === "function" ? spec.mount(container) : null;
     return {
         cleanup,
@@ -500,10 +521,6 @@ function createPluginSettingsSectionEntry(documentObject, state, pluginId, spec,
         isCore,
         onActivate: typeof spec?.onActivate === "function" ? spec.onActivate : null,
         pluginId,
-        tabElementId:
-            isCore && typeof spec?.tabElementId === "string" && spec.tabElementId.length > 0
-                ? spec.tabElementId
-                : null,
         title:
             typeof spec?.title === "string" && spec.title.trim().length > 0
                 ? spec.title.trim()

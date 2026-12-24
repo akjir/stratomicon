@@ -5,7 +5,7 @@
 **Normative Rule Prefix:** `STRAT-UIKIT-*`
 **Runtime Namespace:** `context.ui` (`STRATOMICON_UI`, runtime version `1.0.0`)
 
-This specification defines **Stratomicon UI Kit (`stratomicon-ui`)**, the built-in, zero-dependency, domain-agnostic vanilla ES-module UI library (`frontend/stratomicon-ui/`) injected as a deeply frozen `context.ui` namespace into all Stratomicon UI plugins, `.nom` entity and block handler Web Components, and file-handler Web Components. It guarantees security, lifecycle safety, visual conformance with `STRAT-UI-*`, and effortless custom extension without coupling plugins to domain-specific assumptions.
+This specification defines **Stratomicon UI Kit (`stratomicon-ui`)**, the built-in, zero-dependency, domain-agnostic vanilla ES-module UI library (`frontend/stratomicon-ui/`) injected as a deeply frozen `context.ui` namespace into all Stratomicon UI plugins (both verified Core plugins in the App Shell realm and external JavaScript UI plugins inside isolated `<iframe sandbox="allow-scripts">` realms), `.nom` entity and block handler Web Components, and file-handler Web Components. It guarantees security, lifecycle safety, visual conformance with `STRAT-UI-*`, and effortless custom extension without coupling plugins to domain-specific assumptions.
 
 ## Table of Contents
 
@@ -22,7 +22,7 @@ This specification defines **Stratomicon UI Kit (`stratomicon-ui`)**, the built-
   - [3.3 Composable UI Components (`context.ui.components`, `STRAT-UIKIT-007`)](#33-composable-ui-components-contextuicomponents-strat-uikit-007)
   - [3.4 Overlays (`context.ui.overlays`, `STRAT-UIKIT-008`)](#34-overlays-contextuioverlays-strat-uikit-008)
   - [3.5 Selection, Pointer Drag, and Shortcuts (`STRAT-UIKIT-009`)](#35-selection-pointer-drag-and-shortcuts-strat-uikit-009)
-  - [3.6 Domain-Agnostic Split Workspace (`context.ui.splitWorkspace`, `STRAT-UIKIT-010`)](#36-domain-agnostic-split-workspace-contextuisplitworkspace-strat-uikit-010)
+  - [3.6 Domain-Agnostic Tabbed & Split Workspace State (`context.ui.splitWorkspace`, `STRAT-UIKIT-010`)](#36-domain-agnostic-tabbed--split-workspace-state-contextuisplitworkspace-strat-uikit-010)
 - [Appendix A: Normative Rule ID Index (`STRAT-UIKIT-TRACE-001`)](#appendix-a-normative-rule-id-index-strat-uikit-trace-001)
 
 ## 1. Scope, Principles, and Conformance
@@ -45,7 +45,7 @@ Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOUL
 
 This specification depends normatively on:
 
-- **[UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md):** Plugin context injection (`ShellPluginContext`, `NomPluginContext`, `PluginFileHostContext`), `ShellTabsState`, `ShellOverlayController`, and CSS ownership boundaries.
+- **[UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md):** Fractal Tile App Shell plugin context injection (`ShellPluginContext`, `WindowMountContext`, `NomPluginContext`, `PluginFileHostContext`), `WindowShellApi`, `ShellOverlayController`, and CSS ownership boundaries.
 - **[UI Design Language 0.1.0-draft](strat-ui-design-spec-0.1.0-draft.md):** `STRAT-UI-003` through `STRAT-UI-016` (Tier 2 tokens, surface planes, WCAG AA contrast, typography, concentric radii, z-index tiers, deterministic states, utilitarian motion, `24x24` `1.8`-stroke iconography, shared primitives, and Archetype 5 Canonical Framed Block Card).
 - **[STRAT-PLUGIN 0.4.0-draft](strat-plugin-spec-0.4.0-draft.md):** `<plugin_id>` syntax (`[a-z][a-z0-9-]{0,31}`), plugin stylesheet isolation, and handler lifecycle teardown.
 
@@ -55,8 +55,9 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 
 1. **Strict Subtree Isolation:** Every module under `frontend/stratomicon-ui/` MUST import ONLY sibling modules inside `frontend/stratomicon-ui/` with zero circular ES-module imports, zero direct Tauri IPC calls, zero `fetch()` calls, and zero imports from `frontend/shell_*.js`, `frontend/transport*.js`, or `plugins/`.
 2. **Deep Immutability:** `STRATOMICON_UI` (`createStratomiconUiApi()`) MUST be frozen (`Object.freeze`) at the top level and across every sub-namespace (`components`, `dom`, `overlays`, `pointerDrag`, `selection`, `shortcuts`, `splitWorkspace`, `theme`), plus static token/tier tables (`UI_TOKENS`, `UI_Z_INDEX`), preventing cross-plugin prototype or property tampering.
-3. **Universal Context Delivery:** The App Shell MUST attach the exact same frozen `STRATOMICON_UI` instance as `context.ui` across:
-   - `ShellPluginContext` (`frontend/shell_plugins.js`),
+3. **Universal Context Delivery:** The App Shell MUST attach the frozen `STRATOMICON_UI` API as `context.ui` across:
+   - `ShellPluginContext` (`frontend/shell_plugins.js`, direct frozen host instance for Core plugins),
+   - Sandboxed external `<iframe>` plugin contexts (`frontend/plugin_sandbox_bootstrap.js`, receiving host-injected `stratomicon-ui.css` plus frozen sandbox-local `components`, `dom`, `overlays` [delegating confirm/prompt to host RPC], `selection`, `shortcuts`, and `theme` namespaces over `plugin-bridge/1`),
    - `NomPluginContext` (`frontend/nom_plugin_views.js`), and
    - `PluginFileHostContext` (`frontend/file_views.js`).
 4. **Runtime Version:** `context.ui.version` (`STRATOMICON_UI_VERSION`) MUST report a SemVer string (`"1.0.0"`).
@@ -167,9 +168,9 @@ Built-in host surfaces, including the zero-code declarative `.nom` view renderer
    - `createShortcutManager({ bindings, isActive?, isSuspended? })` defaults `isActive` to `() => true` and `isSuspended` to `() => false`, buckets bindings in `O(1)` by normalized key, ignores IME composition (`isComposing`, `"Process"`) and already-prevented events, guards editable targets unless `allowInInput: true`, and supports layout-shifted non-letter punctuation (`+`, `/`, `?`) both with and without `Ctrl`/`Alt` modifiers whenever `shift` is not explicitly required.
    - `buildShortcutSections(bindings)` and `manager.getSections()` derive grouped `UiOverlayShortcutSection[]` directly from bindings declaring `section` and `description` (plus optional `note`), feeding `overlays.showShortcutsModal` without duplicating shortcut tables; `formatShortcutKey(keyName)` maps canonical DOM key identifiers to compact keycap labels (`"ArrowLeft"` -> `"←"`, `"Enter"` -> `"↵"`, `"plus"` -> `"+"`).
 
-### 3.6 Domain-Agnostic Split Workspace (`context.ui.splitWorkspace`, `STRAT-UIKIT-010`)
+### 3.6 Domain-Agnostic Tabbed & Split Workspace State (`context.ui.splitWorkspace`, `STRAT-UIKIT-010`)
 
-`context.ui.splitWorkspace` provides a pure dual-pane (`"left"` / `"right"`) tab and navigation-history state machine compatible with `shell.setTabsState(...)`:
+`context.ui.splitWorkspace` provides a pure, domain-agnostic tab and navigation-history state machine usable inside any plugin's Tile Window central surface (for single-pane internal document tabs or optional in-window dual-pane layouts, independent of outer Shell fractal tiling):
 
 1. **Zero Domain Leakage:** Locations use `{ key, kind?, title?, tooltip?, icon?, data? }` (defaulting `kind` to `"default"` and `title` to `defaultTitle` / `"Tab"`, preserving cloned object, array, or `null` `data`). Tabs store `{ id, location, history, historyIndex, historyStates, state }` with zero hardcoded file-manager or document fields. No-op same-pane `moveTab` calls (`clampedIndex === sourceIndex`) return `{ moved: false, splitChanged: false }` without mutating active tab or focus state.
 2. **Plugin Hooks & Bounds:** `createSplitWorkspace(initialLocation, options?)` accepts optional `tabIdPrefix` (default `"skit-tab"`), `defaultTitle` (default `"Tab"`), `maxTabsPerPane` (clamped `1..=64`, default `32`), `maxHistoryEntries` (clamped `1..=256`, default `64`), `createTabState`, `cloneTabState`, `cloneLocationData`, `isSameLocation`, and `onNavigateTab(tab, location, reason)` (`"navigate" | "back" | "forward" | "reuse"`), stored out-of-band in a `WeakMap` to keep state objects monomorphic and serializable.
@@ -193,5 +194,5 @@ Built-in host surfaces, including the zero-code declarative `.nom` view renderer
 | `STRAT-UIKIT-007` | [3.3](#33-composable-ui-components-contextuicomponents-strat-uikit-007) | 16 composable safe-DOM component builders including `AbortSignal` teardown and Archetype 5 `createFramedCard`. |
 | `STRAT-UIKIT-008` | [3.4](#34-overlays-contextuioverlays-strat-uikit-008) | Optional-shell overlay controller, `{ actionId, applyToAll }` choices, `"bottom"` popover default, width allowlist, and disposal. |
 | `STRAT-UIKIT-009` | [3.5](#35-selection-pointer-drag-and-shortcuts-strat-uikit-009) | Selection engine, generalized pointer drag (opt-in copy mode, 2D auto-scroll), and layout-safe shortcuts with section export. |
-| `STRAT-UIKIT-010` | [3.6](#36-domain-agnostic-split-workspace-contextuisplitworkspace-strat-uikit-010) | Domain-agnostic dual-pane split workspace, opaque plugin tab/history state, configurable bounds, and `mapTab` shell projection. |
+| `STRAT-UIKIT-010` | [3.6](#36-domain-agnostic-tabbed--split-workspace-state-contextuisplitworkspace-strat-uikit-010) | Domain-agnostic tabbed & split workspace state, opaque plugin tab/history state, configurable bounds, and `mapTab` shell projection. |
 | `STRAT-UIKIT-TRACE-001` | [Appendix A](#appendix-a-normative-rule-id-index-strat-uikit-trace-001) | Normative Rule ID Index. |

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Per-pane viewport rendering for `.nom` Display/Raw views, document header chrome, and vault file panes.
+ * Per-window viewport rendering for `.nom` Display/Raw views, document header chrome, and vault file panes.
  */
 
 import { renderDisplayWorkspace } from "./display_view.js";
@@ -15,7 +15,6 @@ import {
     syncWorkspaceScrollFill,
     updateModeButtons,
 } from "./workspace_helpers.js";
-import { syncPaneHeaderSplitButtons } from "./workspace_pane_state.js";
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
@@ -49,7 +48,7 @@ export function createWorkspaceRenderer(runtime, controllers) {
  * Builds the callback bag passed to `renderDisplayWorkspace` bound to `pane`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
  * @param {EntityDetail} detail Active entity detail record.
  * @returns {AppBaseDisplayCallbacks}
  */
@@ -163,13 +162,13 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
 }
 
 /**
- * Disposes any mounted `STRAT-PLUGIN 0.3.0` Display Web Component tree for `paneId` (or `"all"`).
+ * Disposes any mounted `STRAT-PLUGIN` Display Web Component tree for `paneId` (or `"all"`).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
+ * @param {string | "all"} [paneId] Target window ID or `"all"`.
  */
 function disposeActiveDisplayView(runtime, paneId) {
     if (paneId === "all") {
-        for (const pane of [runtime.panes.left, runtime.panes.right]) {
+        for (const pane of runtime.getVisiblePanes()) {
             pane.displayRenderSeq += 1;
             pane.displayRenderPromise = null;
             if (pane.activeDisplayView !== null) {
@@ -180,6 +179,9 @@ function disposeActiveDisplayView(runtime, paneId) {
         return;
     }
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     pane.displayRenderSeq += 1;
     pane.displayRenderPromise = null;
     if (pane.activeDisplayView !== null) {
@@ -189,13 +191,13 @@ function disposeActiveDisplayView(runtime, paneId) {
 }
 
 /**
- * Disposes any mounted third-party or core file-handler plugin view host for `paneId` (or both panes when `"all"`).
+ * Disposes any mounted third-party or core file-handler plugin view host for `paneId` (or `"all"`).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
+ * @param {string | "all"} [paneId] Target window ID or `"all"`.
  */
 function disposeActivePluginHost(runtime, paneId) {
     if (paneId === "all") {
-        for (const pane of [runtime.panes.left, runtime.panes.right]) {
+        for (const pane of runtime.getVisiblePanes()) {
             if (pane.activePluginHost !== null) {
                 pane.activePluginHost.dispose();
                 pane.activePluginHost = null;
@@ -204,7 +206,7 @@ function disposeActivePluginHost(runtime, paneId) {
         return;
     }
     const pane = runtime.getPane(paneId);
-    if (pane.activePluginHost !== null) {
+    if (pane !== null && pane.activePluginHost !== null) {
         pane.activePluginHost.dispose();
         pane.activePluginHost = null;
     }
@@ -214,7 +216,7 @@ function disposeActivePluginHost(runtime, paneId) {
  * Mounts the appropriate renderer (`raw_text`, `binary_unsupported`, or `plugin_handled`) for `activeFile` inside `pane`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
  * @param {OpenedVaultFile & { alwaysOpenExternally?: boolean }} activeFile Active non-`.nom` vault file descriptor.
  */
 function mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile) {
@@ -240,6 +242,7 @@ function mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile) {
                         vaultGeneration: runtime.state.vaultGeneration,
                     });
                     controllers.save.scheduleAutoSave(paneId);
+                    controllers.navigation.pushTabsToShell(paneId);
                 },
                 onOpenExternally: (filePath) => {
                     void controllers.navigation.openExternalVaultFile(filePath);
@@ -298,10 +301,13 @@ function mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile) {
  * Renders the non-`.nom` vault file pane (raw text, binary fallback, or plugin host) in `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 function renderActiveVaultFilePane(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     const activeFile = pane.activeVaultFile;
     disposeActiveDisplayView(runtime, pane.paneId);
     disposeActivePluginHost(runtime, pane.paneId);
@@ -311,7 +317,6 @@ function renderActiveVaultFilePane(runtime, controllers, paneId) {
     if (!viewport) {
         return;
     }
-    syncPaneHeaderSplitButtons(runtime);
 
     if (activeFile === null) {
         viewport.vaultFilePane.hidden = true;
@@ -337,28 +342,31 @@ function renderActiveVaultFilePane(runtime, controllers, paneId) {
     viewport.pluginHostPane.hidden = activeFile.kind !== "plugin_handled";
 
     mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile);
-    controllers.explorer.syncRightPanelViews();
-    controllers.explorer.renderFileTree();
-    controllers.navigation.pushTabsToShell();
+    controllers.explorer.syncRightPanelViews(pane.paneId);
+    controllers.explorer.renderFileTree(pane.paneId);
+    controllers.navigation.pushTabsToShell(pane.paneId);
     controllers.navigation.refreshHistoryButtons(pane.paneId);
 }
 
 /**
- * Renders the active `.nom` workspace pane, right-panel views, explorer selection, and tab chrome for `paneId`.
+ * Renders the active `.nom` workspace pane, right-drawer views, explorer selection, and tab chrome for `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @param {{ focusInlineTarget?: boolean, scrollToError?: boolean, syncRawText?: boolean }} [optionsObject] Render options.
  */
 function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {}) {
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     const { documentObject, state } = runtime;
     pane.blockDragController?.cancel();
     disposeActiveDisplayView(runtime, pane.paneId);
     const viewport = pane.viewport;
     if (!viewport) {
-        controllers.explorer.syncRightPanelViews();
-        controllers.explorer.renderFileTree();
+        controllers.explorer.syncRightPanelViews(pane.paneId);
+        controllers.explorer.renderFileTree(pane.paneId);
         return;
     }
     const syncRawText = optionsObject.syncRawText ?? false;
@@ -367,8 +375,8 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
     const detail = pane.activeDetail;
     const invalidNom = pane.activeInvalidNom;
     if (detail === null && invalidNom === null) {
-        controllers.explorer.syncRightPanelViews();
-        controllers.explorer.renderFileTree();
+        controllers.explorer.syncRightPanelViews(pane.paneId);
+        controllers.explorer.renderFileTree(pane.paneId);
         return;
     }
 
@@ -460,21 +468,21 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
         }
     }
 
-    controllers.explorer.syncRightPanelViews();
-    controllers.explorer.renderFileTree();
-    controllers.navigation.pushTabsToShell();
+    controllers.explorer.syncRightPanelViews(pane.paneId);
+    controllers.explorer.renderFileTree(pane.paneId);
+    controllers.navigation.pushTabsToShell(pane.paneId);
 }
 
 /**
  * Propagates a color theme change in place to mounted `.nom` plugin handlers inside `paneId`
  * without tearing down the workspace DOM or disrupting active inline editors.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId | undefined} paneId Target pane ID (defaults to focused pane).
+ * @param {string | undefined} paneId Target window ID (defaults to focused window).
  * @param {string} nextTheme Resolved color theme (`"dark"` or `"light"`).
  */
 function updateActiveWorkspaceTheme(runtime, paneId, nextTheme) {
     const pane = runtime.getPane(paneId);
-    if (!pane.rawMode && pane.activeDetail !== null) {
+    if (pane !== null && !pane.rawMode && pane.activeDetail !== null) {
         pane.activeDisplayView?.updateTheme?.(nextTheme);
     }
 }
@@ -483,16 +491,15 @@ function updateActiveWorkspaceTheme(runtime, paneId, nextTheme) {
  * Synchronizes viewport header metadata, empty-state visibility, and optional raw `.nom` text buffer for `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @param {boolean} [syncRawText] Whether to overwrite the Raw `.nom` textarea with persisted source.
  */
 function syncEntityChrome(runtime, controllers, paneId, syncRawText = false) {
     const pane = runtime.getPane(paneId);
-    const viewport = pane.viewport;
-    if (!viewport) {
+    const viewport = pane?.viewport;
+    if (!pane || !viewport) {
         return;
     }
-    syncPaneHeaderSplitButtons(runtime);
 
     const detail = pane.activeDetail;
     const invalidNom = pane.activeInvalidNom;
@@ -514,7 +521,7 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false) {
 
     if (!hasEntity) {
         viewport.moveFileForm.hidden = true;
-        controllers.navigation.pushTabsToShell();
+        controllers.navigation.pushTabsToShell(pane.paneId);
         return;
     }
 
@@ -570,12 +577,12 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false) {
     const updatedLocked = isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId));
     syncRawPaneMode(viewport, pane.editMode, updatedLocked, countLayer2Diagnostics(pane));
     updateModeButtons(viewport, pane.editMode, pane.rawMode, updatedLocked);
-    controllers.navigation.pushTabsToShell();
+    controllers.navigation.pushTabsToShell(pane.paneId);
 }
 
 /**
  * Counts active Layer 2 validation diagnostics plus `ruleset` authoring compile errors on `pane`.
- * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
  * @returns {number}
  */
 function countLayer2Diagnostics(pane) {

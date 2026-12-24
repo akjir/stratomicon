@@ -2,121 +2,33 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Per-plugin App Shell UI slot registrar factories (ribbon, side panels, status bar, titlebar,
- * and viewports).
+ * Per-plugin App Shell UI slot registrar factories for the four Tile Shell extension regions
+ * (`window`, `top_bar`, `ribbon_action`; `settings` is managed by `settings_view.js`).
  */
 
-import { canUseCoreBottomRibbon, isValidSidePanel, runCleanup, runMount } from "./shell_dom.js";
+import { canUseCoreBottomPlacement, runCleanup, runMount } from "./shell_dom.js";
 
 /**
- * Creates the `registerPanelFooter` handler bound to a single plugin ID.
- * @param {ShellPluginManagerContext} context Shell plugin manager context.
- * @param {string} pluginId Verified plugin identifier.
- * @returns {ShellPluginApi["registerPanelFooter"]}
- */
-export function createPanelFooterRegistrar(context, pluginId) {
-    const { documentObject, renderSidePanelFooter, state, syncPanelLayout } = context;
-    return (side, spec) => {
-        if (!isValidSidePanel(side)) {
-            return () => {};
-        }
-        const targetList = side === "left" ? state.leftFooterItems : state.rightFooterItems;
-        const container = documentObject.createElement("div");
-        container.className = "side-panel-footer-item";
-        container.setAttribute("data-plugin-id", pluginId);
-        container.setAttribute("data-footer-item-id", spec.id);
-        const cleanup = runMount(spec.mount, container);
-        /** @type {ShellSlotItemEntry} */
-        const entry = {
-            container,
-            id: spec.id,
-            order: Number.isFinite(spec.order) ? spec.order : 100,
-            pane: spec?.pane === "right" ? "right" : "left",
-            pluginId,
-        };
-        targetList.push(entry);
-        renderSidePanelFooter(side);
-        syncPanelLayout();
-        return () => {
-            runCleanup(cleanup);
-            removeArrayEntry(targetList, entry);
-            renderSidePanelFooter(side);
-            syncPanelLayout();
-        };
-    };
-}
-
-/**
- * Creates the `registerPanelView` handler bound to a single verified plugin descriptor.
- * @param {ShellPluginManagerContext} context Shell plugin manager context.
- * @param {PluginDescriptor} plugin Verified plugin descriptor.
- * @returns {ShellPluginApi["registerPanelView"]}
- */
-export function createPanelViewRegistrar(context, plugin) {
-    const { documentObject, renderSidePanel, state, syncPanelLayout } = context;
-    const isCore = plugin.origin === "core";
-    const pluginId = plugin.id;
-    return (side, spec) => {
-        if (!isValidSidePanel(side)) {
-            return () => {};
-        }
-        const targetList = side === "left" ? state.leftViews : state.rightViews;
-        const container = documentObject.createElement("div");
-        container.className = spec.paneClassName
-            ? `side-panel-pane ${spec.paneClassName}`
-            : "side-panel-pane";
-        container.setAttribute("data-plugin-id", pluginId);
-        container.setAttribute("data-panel-view-id", spec.id);
-        if (isCore && spec.paneElementId) {
-            container.id = spec.paneElementId;
-        }
-        const cleanup = runMount(spec.mount, container);
-        const entry = {
-            container,
-            default: Boolean(spec.default),
-            icon: spec.icon ?? "plug",
-            id: spec.id,
-            onActivate: spec.onActivate ?? null,
-            order: Number.isFinite(spec.order) ? spec.order : 100,
-            pluginId,
-            tabElementId: isCore ? (spec.tabElementId ?? null) : null,
-            title: spec.title || spec.id,
-        };
-        targetList.push(entry);
-        renderSidePanel(side);
-        syncPanelLayout();
-        return () => {
-            runCleanup(cleanup);
-            removeArrayEntry(targetList, entry);
-            renderSidePanel(side);
-            syncPanelLayout();
-        };
-    };
-}
-
-/**
- * Creates the `registerRibbonAction` handler enforcing Core-only `ribbon_bottom` slot access.
+ * Creates the `registerRibbonAction` handler enforcing Core-only `placement: "bottom"` access.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @returns {ShellPluginApi["registerRibbonAction"]}
  */
 export function createRibbonActionRegistrar(context, plugin) {
-    const { renderRibbonActions, state } = context;
-    const isCore = plugin.origin === "core";
+    const { renderRibbon, state } = context;
     return (spec) => {
         /** @type {"top" | "bottom"} */
         const placement = spec?.placement === "bottom" ? "bottom" : "top";
-        if (placement === "bottom" && !canUseCoreBottomRibbon(plugin)) {
+        if (placement === "bottom" && !canUseCoreBottomPlacement(plugin)) {
             throw new Error(
-                "Only verified Core plugins declaring a ribbon_bottom slot may register bottom ribbon actions."
+                "Only verified Core plugins declaring a bottom placement slot may register bottom ribbon actions."
             );
         }
         const targetList = placement === "bottom" ? state.ribbonBottomActions : state.ribbonActions;
         const entry = {
-            elementId: isCore ? (spec.elementId ?? null) : null,
             icon: spec.icon ?? "plug",
             id: spec.id,
-            isActive: spec.isActive ?? null,
+            isActive: typeof spec.isActive === "function" ? spec.isActive : null,
             onClick: spec.onClick,
             order: Number.isFinite(spec.order) ? spec.order : 100,
             placement,
@@ -125,129 +37,106 @@ export function createRibbonActionRegistrar(context, plugin) {
             tooltip: spec.tooltip ?? spec.title ?? spec.id,
         };
         targetList.push(entry);
-        renderRibbonActions();
+        renderRibbon();
         return () => {
             removeArrayEntry(targetList, entry);
-            renderRibbonActions();
+            renderRibbon();
         };
     };
 }
 
 /**
- * Creates the `registerStatusItem` handler bound to a single plugin ID.
+ * Creates the `registerTopBarStatusItem` handler bound to a single plugin ID.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {string} pluginId Verified plugin identifier.
- * @returns {ShellPluginApi["registerStatusItem"]}
+ * @returns {ShellPluginApi["registerTopBarStatusItem"]}
  */
-export function createStatusItemRegistrar(context, pluginId) {
-    const { documentObject, renderStatusItems, state } = context;
+export function createTopBarStatusItemRegistrar(context, pluginId) {
+    const { documentObject, renderTopBar, state } = context;
     return (spec) => {
         const container = documentObject.createElement("div");
-        container.className = "status-bar-plugin-item";
+        container.className = "tile-topbar-plugin-item";
         container.setAttribute("data-plugin-id", pluginId);
-        container.setAttribute("data-status-item-id", spec.id);
+        container.setAttribute("data-topbar-item-id", spec.id);
         const cleanup = runMount(spec.mount, container);
-        /** @type {ShellStatusItemEntry} */
+        /** @type {ShellTopBarItemEntry} */
         const entry = {
-            align: spec.align === "left" ? "left" : "right",
             container,
             id: spec.id,
             order: Number.isFinite(spec.order) ? spec.order : 100,
             pluginId,
         };
-        state.statusItems.push(entry);
-        renderStatusItems();
+        state.topBarItems.push(entry);
+        renderTopBar();
         return () => {
             runCleanup(cleanup);
-            removeArrayEntry(state.statusItems, entry);
-            renderStatusItems();
+            removeArrayEntry(state.topBarItems, entry);
+            renderTopBar();
         };
     };
 }
 
 /**
- * Creates the `registerTitlebarItem` handler bound to a single plugin ID.
- * @param {ShellPluginManagerContext} context Shell plugin manager context.
- * @param {string} pluginId Verified plugin identifier.
- * @returns {ShellPluginApi["registerTitlebarItem"]}
- */
-export function createTitlebarItemRegistrar(context, pluginId) {
-    const { documentObject, renderTitlebarSlot, state } = context;
-    return (spec) => {
-        const container = documentObject.createElement("div");
-        container.className = "titlebar-plugin-item";
-        container.setAttribute("data-plugin-id", pluginId);
-        const cleanup = runMount(spec.mount, container);
-        /** @type {ShellSlotItemEntry} */
-        const entry = {
-            container,
-            id: spec.id,
-            order: Number.isFinite(spec.order) ? spec.order : 100,
-            pane: spec?.pane === "right" ? "right" : "left",
-            pluginId,
-        };
-        state.titlebarItems.push(entry);
-        renderTitlebarSlot();
-        return () => {
-            runCleanup(cleanup);
-            removeArrayEntry(state.titlebarItems, entry);
-            renderTitlebarSlot();
-        };
-    };
-}
-
-/**
- * Creates the `registerViewport` handler enforcing unique viewport IDs and Core default precedence.
+ * Creates the `registerWindowType` handler enforcing unique window type IDs, Core-only bottom
+ * placement, single vs multi window cardinality, and manifest capability verification.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {PluginDescriptor} plugin Verified plugin descriptor.
- * @returns {ShellPluginApi["registerViewport"]}
+ * @returns {ShellPluginApi["registerWindowType"]}
  */
-export function createViewportRegistrar(context, plugin) {
-    const { activateViewport, disposeViewportPanes, ensureActiveViewport, state } = context;
+export function createWindowTypeRegistrar(context, plugin) {
+    const { workspaceStore } = context;
     const isCore = plugin.origin === "core";
     const pluginId = plugin.id;
+
     return (spec) => {
-        const viewportId = typeof spec?.id === "string" ? spec.id.trim() : "";
-        if (viewportId.length === 0) {
-            throw new Error("Viewport ID must be a non-empty string.");
+        const typeId = typeof spec?.id === "string" ? spec.id.trim() : "";
+        if (typeId.length === 0) {
+            throw new Error("Window type ID must be a non-empty string.");
         }
-        if (state.viewports.some((existing) => existing.id === viewportId)) {
-            throw new Error(`Viewport ID ${viewportId} is already registered.`);
+        if (workspaceStore.getWindowType(typeId) !== null) {
+            throw new Error(`Window type ID ${typeId} is already registered.`);
         }
-        const entry = {
+        /** @type {"top" | "bottom" | "none"} */
+        const placement =
+            spec.placement === "bottom" || spec.placement === "none" ? spec.placement : "top";
+        if (placement === "bottom" && !canUseCoreBottomPlacement(plugin)) {
+            throw new Error(
+                "Only verified Core plugins declaring a bottom placement slot may register bottom ribbon windows."
+            );
+        }
+        const declaredCapabilities = collectDeclaredWindowCapabilities(plugin, typeId);
+        const requestedCapabilities = Array.isArray(spec.capabilities) ? spec.capabilities : [];
+        const verifiedCapabilities = requestedCapabilities.filter(
+            (cap) => typeof cap === "string" && (isCore || declaredCapabilities.has(cap))
+        );
+
+        const windowMode = spec.windowMode === "single" ? "single" : "multi";
+        workspaceStore.registerWindowType({
             canRestore: typeof spec.canRestore === "function" ? spec.canRestore : null,
+            capabilities: verifiedCapabilities,
             default: Boolean(spec.default),
-            id: viewportId,
+            description: typeof spec.description === "string" ? spec.description : "",
+            icon: spec.icon ?? "plug",
+            minHeightPx: spec.minHeight,
+            minWidthPx: spec.minWidth,
             mount: spec.mount,
-            onExternalFileDrop:
-                typeof spec.onExternalFileDrop === "function" ? spec.onExternalFileDrop : null,
-            onFocusPane: typeof spec.onFocusPane === "function" ? spec.onFocusPane : null,
+            onOpenEntity: typeof spec.onOpenEntity === "function" ? spec.onOpenEntity : null,
             order: Number.isFinite(spec.order) ? spec.order : 100,
             origin: plugin.origin ?? "external",
+            placement,
             pluginId,
-            splittable: Boolean(spec.splittable),
-            tabs: Boolean(spec.tabs),
-            title: spec.title || viewportId,
-        };
-        state.viewports.push(entry);
+            ribbonVisible:
+                typeof spec.ribbonVisible === "function"
+                    ? spec.ribbonVisible
+                    : spec.ribbonVisible !== false,
+            singleton: windowMode === "single",
+            title: spec.title || typeId,
+            typeId,
+            windowMode,
+        });
 
-        const activeViewport =
-            state.viewports.find((existing) => existing.id === state.activeViewportId) ?? null;
-        const canClaimDefault =
-            entry.default &&
-            (activeViewport === null ||
-                (!activeViewport.default && isCore) ||
-                (isCore && activeViewport.origin !== "core"));
-        if (state.activeViewportId === null || canClaimDefault) {
-            activateViewport(entry.id);
-        }
         return () => {
-            removeArrayEntry(state.viewports, entry);
-            if (state.activeViewportId === entry.id) {
-                disposeViewportPanes();
-                state.activeViewportId = null;
-                ensureActiveViewport();
-            }
+            workspaceStore.unregisterWindowType(typeId);
         };
     };
 }
@@ -262,4 +151,24 @@ export function removeArrayEntry(targetList, entry) {
     if (index !== -1) {
         targetList.splice(index, 1);
     }
+}
+
+function collectDeclaredWindowCapabilities(plugin, typeId) {
+    const allowed = new Set();
+    if (!Array.isArray(plugin?.uiSlots)) {
+        return allowed;
+    }
+    for (const slot of plugin.uiSlots) {
+        if (slot?.region !== "window") {
+            continue;
+        }
+        if (slot.id === typeId || `${plugin.id}:${slot.id}` === typeId) {
+            for (const cap of slot.capabilities ?? []) {
+                if (typeof cap === "string") {
+                    allowed.add(cap);
+                }
+            }
+        }
+    }
+    return allowed;
 }

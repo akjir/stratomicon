@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Minimal external mock plugin for verifying vault discovery, warning gating, activation,
- * scoped config persistence, plugin-attributed logging, and clean teardown.
+ * Minimal external mock plugin demonstrating sandboxed iframe Tile Windows (`window_mode multi`),
+ * in-iframe opt-in Window Shell drawers coordinated with the host window header, scoped config
+ * persistence, plugin-attributed logging, and clean teardown.
  */
 
 const MAX_PING_COUNT = 1_000_000;
@@ -12,10 +13,11 @@ const PLUGIN_ID = "mock-external";
 const SETTINGS_SECTION_ID = "mock-external-settings";
 const SETTINGS_SECTION_ORDER = 50;
 const SETTINGS_SECTION_TITLE = "Mock external";
+const WINDOW_SLOT_ID = "mock-panel";
 
 /**
- * Activates the minimal external mock plugin inside the Stratomicon App Shell.
- * @param {object} context Host-supplied plugin activation context.
+ * Activates the minimal external mock plugin inside the Stratomicon Tile App Shell sandbox.
+ * @param {any} context Host-supplied plugin activation context.
  * @returns {Promise<{ dispose: () => void }>}
  */
 export async function activate(context) {
@@ -23,19 +25,23 @@ export async function activate(context) {
     const shell = context.shell;
     const pluginId = typeof context.plugin?.id === "string" ? context.plugin.id : PLUGIN_ID;
     const lifecycleController = new AbortController();
+    /** @type {Array<() => void>} */
     const disposers = [];
 
     const state = {
         pingCount: 0,
         sectionRefs: null,
+        windowRefs: null,
     };
 
-    const renderSection = () => {
-        const refs = state.sectionRefs;
-        if (!refs) {
-            return;
+    const renderAllCounters = () => {
+        const text = `Recorded test pings: ${state.pingCount}`;
+        if (state.sectionRefs) {
+            state.sectionRefs.counterText.textContent = text;
         }
-        refs.counterText.textContent = `Recorded test pings: ${state.pingCount}`;
+        if (state.windowRefs) {
+            state.windowRefs.counterText.textContent = text;
+        }
     };
 
     const loadPersistedPingCount = async () => {
@@ -51,7 +57,7 @@ export async function activate(context) {
                 return;
             }
             state.pingCount = normalizePingCount(storedValue);
-            renderSection();
+            renderAllCounters();
         } catch {
             // Keep default counter when plugin configuration cannot be read yet.
         }
@@ -90,23 +96,27 @@ export async function activate(context) {
             if (lifecycleController.signal.aborted) {
                 return;
             }
-            renderSection();
-            if (typeof shell?.setStatus === "function") {
-                shell.setStatus("Recorded mock external plugin test ping.", "info");
+            renderAllCounters();
+            if (typeof shell?.notify === "function") {
+                shell.notify("Recorded mock external plugin test ping.", "info");
             }
         } catch (error) {
-            if (!lifecycleController.signal.aborted && typeof shell?.setStatus === "function") {
-                shell.setStatus(formatErrorMessage(error), "error");
+            if (!lifecycleController.signal.aborted && typeof shell?.notify === "function") {
+                shell.notify(formatErrorMessage(error), "error");
             }
         }
     };
 
     const mountSettingsSection = (container) => {
         const sectionController = new AbortController();
-        const refs = buildSettingsCardDom(documentObject);
+        const refs = buildCardDom(documentObject, {
+            description:
+                'Stores its test counter strictly in plugin "mock-external" config scope and emits PLUGIN:mock-external diagnostic events.',
+            heading: "Mock external plugin is active.",
+        });
         container.replaceChildren(refs.root);
         state.sectionRefs = refs;
-        renderSection();
+        renderAllCounters();
 
         attachAbortableListener(
             refs.pingButton,
@@ -123,6 +133,106 @@ export async function activate(context) {
             container.replaceChildren();
         };
     };
+
+    const mountSandboxWindow = (windowContext) => {
+        const { container, windowId, windowShell, workspaceId } = windowContext;
+        const winController = new AbortController();
+        const refs = buildCardDom(documentObject, {
+            description:
+                "Isolated external plugin running inside <iframe sandbox=\"allow-scripts\"> over authenticated plugin-bridge/1 RPC.",
+            heading: `Mock sandbox (${windowId ?? "window"})`,
+        });
+        const badgeRow = documentObject.createElement("div");
+        badgeRow.className = "mock-external-window-tools";
+
+        const badgeButton = documentObject.createElement("button");
+        badgeButton.type = "button";
+        badgeButton.className = "btn btn-subtle btn-xs";
+        badgeButton.textContent = "Toggle header badge";
+
+        let badgeActive = false;
+        attachAbortableListener(
+            badgeButton,
+            "click",
+            () => {
+                badgeActive = !badgeActive;
+                windowShell?.setHeaderBadge?.(badgeActive ? "Sandboxed" : null, "info");
+            },
+            winController.signal
+        );
+        badgeRow.appendChild(badgeButton);
+        refs.root.appendChild(badgeRow);
+
+        const wrap = documentObject.createElement("div");
+        wrap.className = "mock-external-window-surface";
+        wrap.appendChild(refs.root);
+        container.replaceChildren(wrap);
+        state.windowRefs = refs;
+        renderAllCounters();
+
+        attachAbortableListener(
+            refs.pingButton,
+            "click",
+            () => {
+                void handleRecordTestPing();
+            },
+            winController.signal
+        );
+
+        let disposeDrawer = () => {};
+        if (typeof windowShell?.registerDrawerView === "function") {
+            disposeDrawer = windowShell.registerDrawerView("left", {
+                icon: "plug",
+                id: "sandbox-info",
+                mount: (drawerContainer) => {
+                    const info = documentObject.createElement("div");
+                    info.className = "mock-external-drawer-info";
+
+                    const heading = documentObject.createElement("strong");
+                    heading.textContent = "Sandbox boundary";
+
+                    const lines = [
+                        `Plugin: ${pluginId}`,
+                        `Window: ${windowId ?? "unknown"}`,
+                        `Workspace: ${workspaceId ?? 1}`,
+                        "Origin: opaque null",
+                        "Transport: plugin-bridge/1",
+                    ];
+                    const list = documentObject.createElement("ul");
+                    list.className = "mock-external-drawer-list";
+                    for (const line of lines) {
+                        const item = documentObject.createElement("li");
+                        item.textContent = line;
+                        list.appendChild(item);
+                    }
+                    info.append(heading, list);
+                    drawerContainer.replaceChildren(info);
+                    return () => drawerContainer.replaceChildren();
+                },
+                title: "Sandbox info",
+            });
+        }
+
+        return () => {
+            winController.abort();
+            disposeDrawer();
+            state.windowRefs = null;
+            container.replaceChildren();
+        };
+    };
+
+    if (typeof shell?.registerWindowType === "function") {
+        disposers.push(
+            shell.registerWindowType({
+                icon: "plug",
+                id: WINDOW_SLOT_ID,
+                mount: mountSandboxWindow,
+                order: 60,
+                title: "Mock sandbox",
+                windowMode: "multi",
+            })
+        );
+    }
 
     if (typeof shell?.registerSettingsSection === "function") {
         disposers.push(
@@ -149,6 +259,7 @@ export async function activate(context) {
         dispose() {
             lifecycleController.abort();
             state.sectionRefs = null;
+            state.windowRefs = null;
             for (const disposeRegistration of disposers) {
                 if (typeof disposeRegistration === "function") {
                     disposeRegistration();
@@ -159,13 +270,6 @@ export async function activate(context) {
     };
 }
 
-/**
- * Registers a DOM listener and removes it automatically when `signal` aborts.
- * @param {EventTarget | null | undefined} target Target element.
- * @param {string} eventName DOM event name.
- * @param {EventListener} handler Callback invoked on event dispatch.
- * @param {AbortSignal} signal Cancellation signal bound to component lifetime.
- */
 function attachAbortableListener(target, eventName, handler, signal) {
     if (!target || typeof target.addEventListener !== "function" || signal.aborted) {
         return;
@@ -182,24 +286,18 @@ function attachAbortableListener(target, eventName, handler, signal) {
     );
 }
 
-/**
- * Builds the safe-DOM settings card rendered under Plugin options -> Mock external.
- * @param {Document} documentObject DOM document factory.
- * @returns {{ counterText: HTMLElement, pingButton: HTMLButtonElement, root: HTMLElement }}
- */
-function buildSettingsCardDom(documentObject) {
+function buildCardDom(documentObject, spec) {
     const root = documentObject.createElement("div");
     root.className = "mock-external-card";
     root.setAttribute("data-mock-external-panel", "true");
 
     const statusHeading = documentObject.createElement("div");
     statusHeading.className = "mock-external-status";
-    statusHeading.textContent = "Mock external plugin is active.";
+    statusHeading.textContent = spec.heading;
 
     const description = documentObject.createElement("p");
     description.className = "muted-note mock-external-description";
-    description.textContent =
-        "Stores its test counter strictly in plugin \"mock-external\" config scope and emits PLUGIN:mock-external diagnostic events.";
+    description.textContent = spec.description;
 
     const footer = documentObject.createElement("div");
     footer.className = "mock-external-actions";
@@ -218,18 +316,9 @@ function buildSettingsCardDom(documentObject) {
     footer.append(counterText, pingButton);
     root.append(statusHeading, description, footer);
 
-    return {
-        counterText,
-        pingButton,
-        root,
-    };
+    return { counterText, pingButton, root };
 }
 
-/**
- * Converts an unknown failure into a concise Sentence-case status message.
- * @param {unknown} error Caught exception.
- * @returns {string}
- */
 function formatErrorMessage(error) {
     if (error instanceof Error && error.message.length > 0) {
         return error.message;
@@ -237,11 +326,6 @@ function formatErrorMessage(error) {
     return "Mock external plugin operation failed.";
 }
 
-/**
- * Validates and clamps a persisted ping counter value into `[0, MAX_PING_COUNT]`.
- * @param {unknown} rawValue Persisted config value.
- * @returns {number}
- */
 function normalizePingCount(rawValue) {
     if (typeof rawValue !== "number" || !Number.isSafeInteger(rawValue) || rawValue < 0) {
         return 0;

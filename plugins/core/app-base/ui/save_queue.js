@@ -3,7 +3,7 @@
 
 /**
  * FIFO serialized save queue, per-pane persistence timer clearing, dirty-state predicates,
- * status-bar reporting with generation-guarded Undo, and stats bar formatting for `app-base`.
+ * toast notification reporting with generation-guarded Undo, and Top Bar stats formatting for `app-base`.
  */
 
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
@@ -18,11 +18,11 @@ import { cloneNomFile, extractTitleFromRelativePath, nomFilesEqual } from "./edi
 /**
  * Clears any pending debounced autosave timer on `paneId` (or `"all"` panes).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
+ * @param {string | "all"} [paneId] Target window ID or `"all"`.
  */
 export function clearAutoSaveTimer(runtime, paneId) {
     if (paneId === "all") {
-        for (const pane of [runtime.panes.left, runtime.panes.right]) {
+        for (const pane of runtime.getVisiblePanes()) {
             pane.document?.clearAutoSaveTimer();
             if (pane.autoSaveTimerId !== null) {
                 clearTimeout(pane.autoSaveTimerId);
@@ -32,6 +32,9 @@ export function clearAutoSaveTimer(runtime, paneId) {
         return;
     }
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     if (
         pane.document !== null &&
         (pane.document.refCount <= 1 || pane.editMode || pane.activeVaultFile?.kind === "raw_text")
@@ -47,11 +50,11 @@ export function clearAutoSaveTimer(runtime, paneId) {
 /**
  * Cancels any pending debounced Raw `.nom` live-validation timer on `paneId` (or `"all"` panes).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
+ * @param {string | "all"} [paneId] Target window ID or `"all"`.
  */
 export function clearRawValidationTimer(runtime, paneId) {
     if (paneId === "all") {
-        for (const pane of [runtime.panes.left, runtime.panes.right]) {
+        for (const pane of runtime.getVisiblePanes()) {
             if (pane.rawValidationTimerId !== null) {
                 clearTimeout(pane.rawValidationTimerId);
                 pane.rawValidationTimerId = null;
@@ -61,6 +64,9 @@ export function clearRawValidationTimer(runtime, paneId) {
         return;
     }
     const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
     if (pane.rawValidationTimerId !== null) {
         clearTimeout(pane.rawValidationTimerId);
         pane.rawValidationTimerId = null;
@@ -71,11 +77,11 @@ export function clearRawValidationTimer(runtime, paneId) {
 /**
  * Returns the resolved filename-stem title for the active `.nom` entity in `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {string}
  */
 export function getActiveEntityTitle(runtime, paneId) {
-    const detail = runtime.getPane(paneId).activeDetail;
+    const detail = runtime.getPane(paneId)?.activeDetail ?? null;
     if (detail === null) {
         return "";
     }
@@ -97,7 +103,7 @@ export function getActiveNomRelativePath(pane) {
 /**
  * Returns true when `pane` holds any unsaved `.nom` edits (Raw, structured draft, inline title, or inline tags).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBasePaneRuntime | ViewportPaneId} [paneOrId] Target pane runtime or pane ID.
+ * @param {AppBasePaneRuntime | string} [paneOrId] Target window runtime or window ID.
  * @returns {boolean}
  */
 export function isPaneNomDirty(runtime, paneOrId) {
@@ -107,7 +113,7 @@ export function isPaneNomDirty(runtime, paneOrId) {
             : paneOrId
               ? paneOrId
               : runtime.getPane(null);
-    if (!pane.editMode) {
+    if (pane === null || !pane.editMode) {
         return false;
     }
     if (pane.rawMode) {
@@ -123,12 +129,13 @@ export function isPaneNomDirty(runtime, paneOrId) {
 /**
  * Returns true when the Raw `.nom` editor in `paneId` contains text differing from the last saved source.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {boolean}
  */
 export function isRawDirty(runtime, paneId) {
     const pane = runtime.getPane(paneId);
     return (
+        pane !== null &&
         (pane.activeDetail !== null || pane.activeInvalidNom !== null) &&
         pane.viewport !== null &&
         pane.viewport.rawNomEditor.value !== pane.lastSavedRawSource
@@ -151,12 +158,13 @@ export function isRevisionConflictError(error) {
 /**
  * Returns true when the structured draft in `paneId` differs from its persisted document snapshot.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {boolean}
  */
 export function isStructuredDirty(runtime, paneId) {
     const pane = runtime.getPane(paneId);
     return (
+        pane !== null &&
         pane.activeDetail !== null &&
         pane.draftFile !== null &&
         !nomFilesEqual(pane.draftFile, pane.activeDetail.file)
@@ -166,12 +174,12 @@ export function isStructuredDirty(runtime, paneId) {
 /**
  * Returns true when the inline tag editor in `paneId` is active and contains uncommitted text.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {boolean}
  */
 export function isTagsDirty(runtime, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane.activeDetail === null || pane.inlineTarget?.kind !== "tags") {
+    if (pane === null || pane.activeDetail === null || pane.inlineTarget?.kind !== "tags") {
         return false;
     }
     const rawTags =
@@ -182,12 +190,13 @@ export function isTagsDirty(runtime, paneId) {
 /**
  * Returns true when the inline entity title input in `paneId` differs from the active entity title.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
  * @returns {boolean}
  */
 export function isTitleDirty(runtime, paneId) {
     const pane = runtime.getPane(paneId);
     return (
+        pane !== null &&
         pane.activeDetail !== null &&
         pane.inlineTarget?.kind === "title" &&
         typeof pane.draftTitle === "string" &&
@@ -377,13 +386,13 @@ export function runSerializedSave(runtime, saveTask) {
 }
 
 /**
- * Publishes a status bar notice with a vault-generation-guarded Undo callback for block removals.
+ * Publishes a shell toast notification with a vault-generation-guarded Undo callback for block removals.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} message User-facing status message.
- * @param {string} [tone] Notice tone (`info`, `success`, `error`).
+ * @param {string} [tone] Notice tone (`info`, `success`, `error`, `warn`).
  * @param {NomFile | null} [undoFile] Optional pre-mutation file AST snapshot.
- * @param {ViewportPaneId} [paneId] Optional pane ID for undo restoration.
+ * @param {string} [paneId] Optional window ID for undo restoration.
  */
 export function setNotice(runtime, controllers, message, tone = "info", undoFile = null, paneId) {
     let undoCallback = null;
@@ -397,7 +406,7 @@ export function setNotice(runtime, controllers, message, tone = "info", undoFile
                 runtime.state.vaultGeneration !== capturedGeneration ||
                 targetEntityId === null
             ) {
-                runtime.shell.setStatus("Cannot undo changes from a previous vault.", "info", null);
+                runtime.shell.notify("Cannot undo changes from a previous vault.", "info", null);
                 return;
             }
             const restored = cloneNomFile(undoSnapshot);
@@ -409,7 +418,9 @@ export function setNotice(runtime, controllers, message, tone = "info", undoFile
             );
         };
     }
-    runtime.shell.setStatus(message, tone, undoCallback);
+    const safeTone =
+        tone === "error" || tone === "success" || tone === "warn" ? tone : "info";
+    runtime.shell.notify(message, safeTone, undoCallback);
 }
 
 /**

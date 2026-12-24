@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Fault-isolated Shell layout, viewport, and plugin provider restoration and reset routines
- * for the App Shell workspace session state coordinator.
+ * Fault-isolated Fractal Tile Shell layout and plugin provider restoration and reset routines
+ * for the App Shell workspace session state coordinator (`version: 2`).
  */
 
 import {
@@ -30,8 +30,6 @@ import {
  *   enabled: boolean,
  *   inFlightFlush: Promise<boolean> | null,
  *   pendingManualPayloads: Map<string, WorkspaceStatePayload>,
- *   pendingShellViewportData: Record<string, any> | null,
- *   preservedDesktopPanelWidths: { left: number, right: number } | null,
  *   providers: Map<string, any>,
  *   queuedFlush: Promise<boolean> | null,
  *   queuedFlushKeepalive: boolean,
@@ -41,107 +39,72 @@ import {
 
 /**
  * @typedef {{
- *   activateDefaultViewport: (excludedViewportId?: string | null) => boolean,
- *   activateViewport: (viewportId: string) => boolean,
  *   clearDebounceTimer: () => void,
- *   findViewport: (viewportId: string | null) => ShellViewportEntry | null,
- *   isCompactViewport: () => boolean,
+ *   ensureDefaultWindowOpen: () => void,
  *   logPluginWarning: (pluginId: string, eventName: string, fields: Record<string, unknown>) => void,
  *   logUiWarning: (eventName: string, fields: Record<string, unknown>) => void,
- *   panelResizeController: { clampToContainer: () => void, getPanelWidth: (side: "left" | "right") => number, resetPanelWidths: () => void, setPanelWidth: (side: "left" | "right", width: number) => number },
+ *   reconcileShellView: () => void,
  *   settingsController: ShellSettingsController,
  *   state: ShellHostState,
- *   syncActivePluginSurfaces: () => void,
+ *   workspaceStore: TileWorkspaceStore,
  * }} SessionRestoreDeps
  */
 
 /**
- * Applies saved Shell panel widths and active side-panel view selections for the open vault.
+ * Applies saved flat `version: 2` Tile Shell layout (workspaces, BSP trees, window records,
+ * and drawer states) for the open vault, falling back cleanly to a default window when empty,
+ * incompatible, or disabled.
  * @param {SessionRuntimeState} runtime Mutable session coordinator state.
  * @param {SessionRestoreDeps} deps Coordinator host dependencies.
  */
 export function applyShellLayoutState(runtime, deps) {
-    const { isCompactViewport, logUiWarning, panelResizeController, state, syncActivePluginSurfaces } =
+    const { ensureDefaultWindowOpen, logUiWarning, reconcileShellView, state, workspaceStore } =
         deps;
     runtime.restoreDepth += 1;
     try {
-        runtime.preservedDesktopPanelWidths = null;
-        runtime.pendingShellViewportData = null;
-        panelResizeController.resetPanelWidths();
-        state.activeLeftViewsByPlugin.clear();
-        state.activeRightViewsByPlugin.clear();
-
+        workspaceStore.resetToEmpty();
         const entry = runtime.enabled ? (runtime.cachedSnapshot?.shell ?? null) : null;
-        if (!runtime.enabled || entry === null) {
-            syncActivePluginSurfaces();
-            return;
-        }
-        if (
-            !isValidWorkspaceStateEntry(entry) ||
-            entry.version !== SHELL_WORKSPACE_STATE_VERSION ||
-            !isPlainRecord(entry.data)
-        ) {
-            logUiWarning("shell.session_state.invalid_shell_state", {
-                version: String(entry?.version ?? ""),
-            });
-            syncActivePluginSurfaces();
-            return;
+        let restored = false;
+        let savedWindowCount = 0;
+
+        if (runtime.enabled && entry !== null) {
+            if (
+                isValidWorkspaceStateEntry(entry) &&
+                entry.version === SHELL_WORKSPACE_STATE_VERSION &&
+                isPlainRecord(entry.data)
+            ) {
+                savedWindowCount = Array.isArray(entry.data.windows) ? entry.data.windows.length : 0;
+                restored = workspaceStore.hydrateState(entry.data, {
+                    isWindowEligible: (_item, typeSpec) =>
+                        isPluginLoadedAndActive(state, typeSpec.pluginId),
+                    preserveHeaderVisibility: true,
+                });
+            } else {
+                logUiWarning("shell.session_state.invalid_shell_state", {
+                    version: String(entry?.version ?? ""),
+                });
+            }
         }
 
-        const shellData = /** @type {Record<string, any>} */ (entry.data);
-        applySavedPanelWidths(shellData.panelWidths, {
-            isCompactViewport,
-            panelResizeController,
-            setPreservedWidths: (widths) => {
-                runtime.preservedDesktopPanelWidths = widths;
-            },
-        });
-        applySavedSideViews(state, shellData.activeSideViews);
-        runtime.pendingShellViewportData = shellData;
-        syncActivePluginSurfaces();
+        if (!restored) {
+            workspaceStore.resetToEmpty();
+        }
+        if (workspaceStore.getAllWindows().length === 0) {
+            if (savedWindowCount > 0) {
+                logUiWarning("shell.session_state.window_fallback", {
+                    dropped_windows: savedWindowCount,
+                });
+            }
+            ensureDefaultWindowOpen();
+        }
+        reconcileShellView();
     } finally {
         runtime.restoreDepth = Math.max(0, runtime.restoreDepth - 1);
     }
 }
 
 /**
- * Activates the saved Shell viewport (or default fallback) after plugin providers finish restoring.
- * @param {SessionRuntimeState} runtime Mutable session coordinator state.
- * @param {SessionRestoreDeps} deps Coordinator host dependencies.
- */
-export function applySavedShellViewport(runtime, deps) {
-    const {
-        activateDefaultViewport,
-        activateViewport,
-        findViewport,
-        logUiWarning,
-        state,
-        syncActivePluginSurfaces,
-    } = deps;
-    const shellData = runtime.pendingShellViewportData;
-    runtime.pendingShellViewportData = null;
-    runtime.restoreDepth += 1;
-    try {
-        if (!runtime.enabled || shellData === null) {
-            activateDefaultViewportSafely(activateDefaultViewport, logUiWarning);
-            syncActivePluginSurfaces();
-            return;
-        }
-        applySavedViewport(shellData, {
-            activateDefaultViewport,
-            activateViewport,
-            findViewport,
-            logUiWarning,
-            state,
-        });
-        syncActivePluginSurfaces();
-    } finally {
-        runtime.restoreDepth = Math.max(0, runtime.restoreDepth - 1);
-    }
-}
-
-/**
- * Loads the active vault's workspace state snapshot and applies Shell layout before `vault:opened`.
+ * Loads the active vault's workspace state snapshot and applies Tile Shell layout before `vault:opened`.
  * @param {SessionRuntimeState} runtime Mutable session coordinator state.
  * @param {SessionRestoreDeps} deps Coordinator host dependencies.
  * @returns {Promise<void>}
@@ -152,7 +115,6 @@ export async function prepareSessionForOpenVault(runtime, deps) {
     runtime.dirtyShell = false;
     runtime.dirtyPlugins.clear();
     runtime.pendingManualPayloads.clear();
-    runtime.pendingShellViewportData = null;
     runtime.activatingVault = true;
     const targetEpoch = state.activeVaultEpoch;
 
@@ -180,20 +142,18 @@ export async function prepareSessionForOpenVault(runtime, deps) {
 }
 
 /**
- * Clears persisted workspace state for the active vault and resets UI state only if the backend
- * clear succeeds and the active vault epoch has not changed across awaits.
+ * Clears persisted workspace state for the active vault and resets Tile Shell & plugins cleanly.
  * @param {SessionRuntimeState} runtime Mutable session coordinator state.
  * @param {SessionRestoreDeps} deps Coordinator host dependencies.
  * @returns {Promise<boolean>}
  */
 export async function resetSavedSessionState(runtime, deps) {
     const {
-        activateDefaultViewport,
         clearDebounceTimer,
-        logUiWarning,
-        panelResizeController,
+        ensureDefaultWindowOpen,
+        reconcileShellView,
         state,
-        syncActivePluginSurfaces,
+        workspaceStore,
     } = deps;
     const targetEpoch = state.activeVaultEpoch;
     clearDebounceTimer();
@@ -214,8 +174,6 @@ export async function resetSavedSessionState(runtime, deps) {
     runtime.dirtyShell = false;
     runtime.dirtyPlugins.clear();
     runtime.pendingManualPayloads.clear();
-    runtime.pendingShellViewportData = null;
-    runtime.preservedDesktopPanelWidths = null;
     if (runtime.cachedSnapshot !== null) {
         runtime.cachedSnapshot = {
             ...runtime.cachedSnapshot,
@@ -226,9 +184,9 @@ export async function resetSavedSessionState(runtime, deps) {
 
     runtime.restoreDepth += 1;
     try {
-        panelResizeController.resetPanelWidths();
-        state.activeLeftViewsByPlugin.clear();
-        state.activeRightViewsByPlugin.clear();
+        workspaceStore.resetToEmpty();
+        ensureDefaultWindowOpen();
+        reconcileShellView();
         for (const [pluginId, provider] of [...runtime.providers.entries()]) {
             if (provider.isAlive()) {
                 await runProviderReset(pluginId, provider, deps.logPluginWarning);
@@ -242,8 +200,7 @@ export async function resetSavedSessionState(runtime, deps) {
                 return false;
             }
         }
-        activateDefaultViewportSafely(activateDefaultViewport, logUiWarning);
-        syncActivePluginSurfaces();
+        reconcileShellView();
     } finally {
         runtime.restoreDepth = Math.max(0, runtime.restoreDepth - 1);
     }
@@ -251,13 +208,13 @@ export async function resetSavedSessionState(runtime, deps) {
 }
 
 /**
- * Restores all registered plugin providers for the active vault and then applies the saved viewport.
+ * Restores all registered plugin providers for the active vault after `vault:opened` completes.
  * @param {SessionRuntimeState} runtime Mutable session coordinator state.
  * @param {SessionRestoreDeps} deps Coordinator host dependencies.
  * @returns {Promise<void>}
  */
 export async function restoreAllPendingSessionPlugins(runtime, deps) {
-    const { state } = deps;
+    const { ensureDefaultWindowOpen, reconcileShellView, state, workspaceStore } = deps;
     runtime.activatingVault = false;
     if (runtime.disposed || state.vaultSnapshot === null) {
         return;
@@ -270,7 +227,10 @@ export async function restoreAllPendingSessionPlugins(runtime, deps) {
     if (runtime.disposed || state.vaultSnapshot === null || state.activeVaultEpoch !== targetEpoch) {
         return;
     }
-    applySavedShellViewport(runtime, deps);
+    if (workspaceStore.getAllWindows().length === 0) {
+        ensureDefaultWindowOpen();
+    }
+    reconcileShellView();
 }
 
 /**
@@ -359,145 +319,6 @@ export async function restoreSessionPlugin(runtime, deps, pluginId) {
     }
 }
 
-/**
- * Invokes `activateDefaultViewport()` defensively so startup never fails even if a viewport throws.
- * @param {(excludedViewportId?: string | null) => boolean} activateDefaultViewport Fallback activator.
- * @param {(eventName: string, fields: Record<string, unknown>) => void} logUiWarning Diagnostic logger.
- */
-function activateDefaultViewportSafely(activateDefaultViewport, logUiWarning) {
-    try {
-        activateDefaultViewport();
-    } catch (error) {
-        logUiWarning("shell.session_state.default_viewport_failed", {
-            error: formatSessionStateError(error),
-        });
-    }
-}
-
-/**
- * Restores desktop panel widths clamped to container bounds while skipping compact/Android layouts.
- * @param {unknown} rawPanelWidths Candidate saved `{ left, right }` widths.
- * @param {{ isCompactViewport: () => boolean, panelResizeController: { clampToContainer: () => void, setPanelWidth: (side: "left" | "right", width: number) => number }, setPreservedWidths: (widths: { left: number, right: number }) => void }} context Width apply context.
- */
-function applySavedPanelWidths(rawPanelWidths, context) {
-    if (!isPlainRecord(rawPanelWidths)) {
-        return;
-    }
-    const leftWidth = rawPanelWidths.left;
-    const rightWidth = rawPanelWidths.right;
-    const hasLeft = typeof leftWidth === "number" && Number.isFinite(leftWidth);
-    const hasRight = typeof rightWidth === "number" && Number.isFinite(rightWidth);
-    if (!hasLeft && !hasRight) {
-        return;
-    }
-    if (hasLeft && hasRight) {
-        context.setPreservedWidths({
-            left: Math.round(leftWidth),
-            right: Math.round(rightWidth),
-        });
-    }
-    if (context.isCompactViewport()) {
-        return;
-    }
-    if (hasLeft) {
-        context.panelResizeController.setPanelWidth("left", leftWidth);
-    }
-    if (hasRight) {
-        context.panelResizeController.setPanelWidth("right", rightWidth);
-    }
-    context.panelResizeController.clampToContainer();
-}
-
-/**
- * Restores active left and right side-panel view IDs only for currently active plugins and registered views.
- * @param {ShellHostState} state Shared shell host state.
- * @param {unknown} rawActiveSideViews Candidate saved side-view map.
- */
-function applySavedSideViews(state, rawActiveSideViews) {
-    if (!isPlainRecord(rawActiveSideViews)) {
-        return;
-    }
-    for (const [pluginId, rawEntry] of Object.entries(rawActiveSideViews)) {
-        if (!isPlainRecord(rawEntry) || !isPluginLoadedAndActive(state, pluginId)) {
-            continue;
-        }
-        if (
-            typeof rawEntry.left === "string" &&
-            state.leftViews.some((view) => view.pluginId === pluginId && view.id === rawEntry.left)
-        ) {
-            state.activeLeftViewsByPlugin.set(pluginId, rawEntry.left);
-        }
-        if (
-            typeof rawEntry.right === "string" &&
-            state.rightViews.some(
-                (view) => view.pluginId === pluginId && view.id === rawEntry.right
-            )
-        ) {
-            state.activeRightViewsByPlugin.set(pluginId, rawEntry.right);
-        }
-    }
-}
-
-/**
- * Restores the previously active viewport or falls back deterministically to the default viewport.
- * @param {Record<string, any>} shellData Validated Shell state data object.
- * @param {{ activateDefaultViewport: (excludedViewportId?: string | null) => boolean, activateViewport: (viewportId: string) => boolean, findViewport: (viewportId: string | null) => ShellViewportEntry | null, logUiWarning: (eventName: string, fields: Record<string, unknown>) => void, state: ShellHostState }} context Viewport restore context.
- */
-function applySavedViewport(shellData, context) {
-    const { activateDefaultViewport, activateViewport, findViewport, logUiWarning, state } = context;
-    const viewportId =
-        typeof shellData.activeViewportId === "string" && shellData.activeViewportId.length > 0
-            ? shellData.activeViewportId
-            : null;
-    if (viewportId === null) {
-        activateDefaultViewportSafely(activateDefaultViewport, logUiWarning);
-        return;
-    }
-    const target = findViewport(viewportId);
-    const savedPluginId =
-        typeof shellData.activeViewportPluginId === "string" &&
-        shellData.activeViewportPluginId.length > 0
-            ? shellData.activeViewportPluginId
-            : null;
-    const fallbackReason = resolveViewportFallbackReason(target, savedPluginId, state);
-    if (fallbackReason !== null) {
-        logUiWarning("shell.session_state.viewport_fallback", {
-            reason: fallbackReason,
-            viewport_id: viewportId,
-        });
-        activateDefaultViewportSafely(activateDefaultViewport, logUiWarning);
-        return;
-    }
-    try {
-        if (activateViewport(target.id)) {
-            return;
-        }
-        logUiWarning("shell.session_state.viewport_fallback", {
-            reason: "activate_returned_false",
-            viewport_id: viewportId,
-        });
-    } catch (error) {
-        logUiWarning("shell.session_state.viewport_fallback", {
-            error: formatSessionStateError(error),
-            reason: "mount_threw",
-            viewport_id: viewportId,
-        });
-    }
-    activateDefaultViewportSafely(activateDefaultViewport, logUiWarning);
-}
-
-/**
- * Resets a faulty plugin provider and clears its broken cached and persisted entry only while the
- * same vault epoch remains active.
- * @param {SessionRuntimeState} runtime Mutable session coordinator state.
- * @param {SessionRestoreDeps} deps Coordinator host dependencies.
- * @param {string} pluginId Target plugin ID.
- * @param {any} provider Registered provider record.
- * @param {number} targetEpoch Expected vault epoch.
- * @param {string} reason Failure reason tag.
- * @param {unknown} error Optional caught error.
- * @returns {Promise<void>}
- */
 async function handleBrokenPluginState(
     runtime,
     deps,
@@ -534,42 +355,6 @@ async function handleBrokenPluginState(
     }
 }
 
-/**
- * Returns a non-null fallback reason when a saved viewport target cannot be restored safely.
- * @param {ShellViewportEntry | null} target Resolved viewport entry.
- * @param {string | null} savedPluginId Optional saved owning plugin ID.
- * @param {ShellHostState} state Shared shell host state.
- * @returns {string | null}
- */
-function resolveViewportFallbackReason(target, savedPluginId, state) {
-    if (target === null) {
-        return "viewport_not_registered";
-    }
-    if (!isPluginLoadedAndActive(state, target.pluginId)) {
-        return "plugin_inactive";
-    }
-    if (savedPluginId !== null && target.pluginId !== savedPluginId) {
-        return "plugin_mismatch";
-    }
-    if (typeof target.canRestore === "function") {
-        try {
-            if (target.canRestore() === false) {
-                return "viewport_not_restorable";
-            }
-        } catch {
-            return "can_restore_threw";
-        }
-    }
-    return null;
-}
-
-/**
- * Invokes `provider.resetToDefault()` defensively while isolating thrown exceptions.
- * @param {string} pluginId Target plugin ID.
- * @param {any} provider Registered provider record.
- * @param {(pluginId: string, eventName: string, fields: Record<string, unknown>) => void} logPluginWarning Logger callback.
- * @returns {Promise<void>}
- */
 async function runProviderReset(pluginId, provider, logPluginWarning) {
     if (typeof provider.resetToDefault !== "function") {
         return;

@@ -73,7 +73,9 @@ export function createConflictController(runtime, controllers) {
         const occCount = countUniqueOccConflicts(runtime);
         const totalCount = (runtime.state.syncConflicts?.length ?? 0) + occCount;
         syncConflictIndicatorButton(runtime.elements.syncConflictsStatusButton, totalCount);
-        syncConflictIndicatorButton(runtime.elements.files?.syncConflictsBanner, totalCount);
+        for (const pane of runtime.getVisiblePanes()) {
+            syncConflictIndicatorButton(pane.drawers.files?.syncConflictsBanner, totalCount);
+        }
     };
 
     const refreshSyncConflicts = async () => {
@@ -178,11 +180,14 @@ export function createConflictController(runtime, controllers) {
 
     /**
      * Opens the unified OCC comparison and resolution dialog for the conflicted document in `paneId`.
-     * @param {ViewportPaneId} [paneId] Target pane ID.
+     * @param {string} [paneId] Target window ID.
      * @param {{ fromOverview?: boolean }} [options] Dialog navigation options.
      */
     const openOccConflictDialog = async (paneId, options = {}) => {
         const pane = runtime.getPane(paneId);
+        if (pane === null) {
+            return;
+        }
         const doc = pane.document ?? null;
         if (pane.externalChangeConflict === null && doc?.state.conflict === null) {
             return;

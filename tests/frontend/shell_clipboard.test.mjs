@@ -166,7 +166,17 @@ test("App Shell shell.copyText routes through transport.writeClipboardText and e
                     riskLevel: "low",
                     status: "active",
                     ui: { entry: "ui/app-base.js", styles: null, tagName: null },
-                    uiSlots: [{ default: true, id: "main-vp", order: 10, region: "viewport", title: "Workspace" }],
+                    uiSlots: [
+                        {
+                            default: true,
+                            id: "main-vp",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Workspace",
+                            windowMode: "multi",
+                        },
+                    ],
                     wasmMode: "none",
                 },
                 {
@@ -181,8 +191,16 @@ test("App Shell shell.copyText routes through transport.writeClipboardText and e
                     status: "active",
                     ui: { entry: "ui/acme.js", styles: null, tagName: null },
                     uiSlots: [
-                        { default: false, id: "acme-vp", order: 20, region: "viewport", title: "Acme" },
-                        { id: "acme-status", order: 20, region: "status_bar", title: "Acme" },
+                        {
+                            default: false,
+                            id: "acme-vp",
+                            order: 20,
+                            placement: "top",
+                            region: "window",
+                            title: "Acme",
+                            windowMode: "multi",
+                        },
+                        { id: "acme-status", order: 20, region: "top_bar", title: "Acme" },
                     ],
                     wasmMode: "none",
                 },
@@ -203,12 +221,13 @@ test("App Shell shell.copyText routes through transport.writeClipboardText and e
                 return {
                     activate(context) {
                         coreShell = context.shell;
-                        context.shell.registerViewport({
+                        context.shell.registerWindowType({
                             default: true,
-                            id: "main-vp",
+                            id: "app-base:main-vp",
                             mount() {},
                             order: 10,
                             title: "Workspace",
+                            windowMode: "multi",
                         });
                     },
                 };
@@ -229,8 +248,10 @@ test("App Shell shell.copyText routes through transport.writeClipboardText and e
         assert.equal(await externalShell.copyText("from-bg-ext"), false);
         assert.deepEqual(nativeWrites, ["from-core"]);
 
-        // Once external plugin owns the active viewport, shell.copyText succeeds over plugin-bridge/1.
-        assert.equal(await externalShell.activateViewport("acme-vp"), true);
+        // Once external plugin spawns & focuses its window, shell.copyText succeeds over plugin-bridge/1.
+        const extWindowId = await externalShell.spawnWindow("acme-ext:acme-vp");
+        await settleSandboxMessages(25);
+        assert.ok(extWindowId);
         assert.equal(await externalShell.copyText("from-active-ext"), true);
         assert.deepEqual(nativeWrites, ["from-core", "from-active-ext"]);
     } finally {
@@ -475,7 +496,17 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
                     riskLevel: "low",
                     status: "active",
                     ui: { entry: "ui/app-base.js", styles: null, tagName: "stratomicon-core-viewer" },
-                    uiSlots: [{ default: true, id: "main-vp", order: 10, region: "viewport", title: "Workspace" }],
+                    uiSlots: [
+                        {
+                            default: true,
+                            id: "main-vp",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Workspace",
+                            windowMode: "multi",
+                        },
+                    ],
                     wasmMode: "none",
                 },
                 {
@@ -507,8 +538,16 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
                     status: "active",
                     ui: { entry: "ui/acme.js", styles: null, tagName: "acme-file-viewer" },
                     uiSlots: [
-                        { default: false, id: "acme-vp", order: 20, region: "viewport", title: "Acme" },
-                        { id: "acme-status", order: 20, region: "status_bar", title: "Acme" },
+                        {
+                            default: false,
+                            id: "acme-vp",
+                            order: 20,
+                            placement: "top",
+                            region: "window",
+                            title: "Acme",
+                            windowMode: "multi",
+                        },
+                        { id: "acme-status", order: 20, region: "top_bar", title: "Acme" },
                     ],
                     wasmMode: "none",
                 },
@@ -530,12 +569,13 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
                 return {
                     activate(context) {
                         coreShell = context.shell;
-                        context.shell.registerViewport({
+                        context.shell.registerWindowType({
                             default: true,
-                            id: "main-vp",
+                            id: "app-base:main-vp",
                             mount() {},
                             order: 10,
                             title: "Workspace",
+                            windowMode: "multi",
                         });
                     },
                 };
@@ -554,7 +594,11 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
         assert.equal(documentObject.getElementById("settings-modal")?.hidden, true);
 
         // External plugin cannot access nomViews or fileViews directly; Core checks container integrity.
-        assert.equal(await externalShell.activateViewport("acme-vp"), true);
+        const initialCoreWindowId = coreShell.getFocusedWindowId();
+        assert.ok(initialCoreWindowId);
+        const extWinId = await externalShell.spawnWindow("acme-ext:acme-vp");
+        await settleSandboxMessages(25);
+        assert.ok(extWinId);
         const trappedDiv = documentObject.createElement("div");
         let trapTriggered = false;
         trappedDiv.replaceChildren = () => {
@@ -599,7 +643,7 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
         assert.deepEqual(nativeWrites, ["user-click-copy"]);
 
         // Core app-base mounting an external block_handler isolates it in iframe and strips Core onCopyText on mount & update.
-        assert.equal(coreShell.activateViewport("main-vp"), true);
+        assert.equal(coreShell.focusWindow(initialCoreWindowId), true);
         const blockHost = documentObject.createElement("div");
         const mountedExtBlock = await coreShell.nomViews.mountBlockView(
             blockHost,
@@ -645,14 +689,14 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
 
     // Post-revocation Core shell register* calls must become inert no-ops without mounting UI or throwing.
     let lateMountCalled = false;
-    coreShell.registerViewport({
-        id: "late-vp",
+    coreShell.registerWindowType({
+        id: "app-base:late-vp",
         mount() {
             lateMountCalled = true;
         },
         title: "Late",
     });
-    coreShell.registerStatusItem({
+    coreShell.registerTopBarStatusItem({
         id: "late-status",
         mount() {
             lateMountCalled = true;
@@ -662,25 +706,6 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
         id: "late-ribbon",
         onClick() {},
         title: "Late",
-    });
-    coreShell.registerPanelView("left", {
-        id: "late-panel",
-        mount() {
-            lateMountCalled = true;
-        },
-        title: "Late",
-    });
-    coreShell.registerPanelFooter("left", {
-        id: "late-footer",
-        mount() {
-            lateMountCalled = true;
-        },
-    });
-    coreShell.registerTitlebarItem({
-        id: "late-titlebar",
-        mount() {
-            lateMountCalled = true;
-        },
     });
     coreShell.registerSettingsSection({
         id: "late-settings",

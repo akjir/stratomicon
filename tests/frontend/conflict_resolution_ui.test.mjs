@@ -378,13 +378,13 @@ test("OCC conflict flow resolves via Adopt disk, Save local on new base, and Man
         await app.ready;
         await flushMicrotasks();
 
-        // Open split view so View A (left) and View B (right) share the Welcome DocumentInstance.
+        // Open tiled split window so Window A and Window B share the Welcome DocumentInstance.
         documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(
-            documentObject.getElementById("right-doc-id-badge").textContent,
-            WELCOME_ENTITY_ID
-        );
+        const secondWindowId = documentObject.querySelectorAll(".tile-window")[1]?.dataset.windowId;
+        assert.ok(secondWindowId, "Splitting must spawn a second app-base tile window");
+        const secondEl = (id) => documentObject.getElementById(`${secondWindowId}-${id}`);
+        assert.equal(secondEl("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
         // Switch Left pane to Edit mode and make a dirty local edit.
         documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
@@ -421,7 +421,7 @@ test("OCC conflict flow resolves via Adopt disk, Save local on new base, and Man
 
         // Both split panes enter Conflict and status indicator reflects 1 conflict.
         assert.equal(documentObject.getElementById("external-change-banner").hidden, false);
-        assert.equal(documentObject.getElementById("right-external-change-banner").hidden, false);
+        assert.equal(secondEl("external-change-banner").hidden, false);
         assert.equal(documentObject.getElementById("sync-conflicts-status-button").hidden, false);
         assert.equal(
             documentObject.getElementById("sync-conflicts-status-button").textContent,
@@ -453,7 +453,7 @@ test("OCC conflict flow resolves via Adopt disk, Save local on new base, and Man
 
         // Both panes transition cleanly to Clean with the disk version and hide conflict indicators.
         assert.equal(documentObject.getElementById("external-change-banner").hidden, true);
-        assert.equal(documentObject.getElementById("right-external-change-banner").hidden, true);
+        assert.equal(secondEl("external-change-banner").hidden, true);
         assert.equal(documentObject.getElementById("sync-conflicts-status-button").hidden, true);
         assert.ok(
             documentObject
@@ -461,9 +461,7 @@ test("OCC conflict flow resolves via Adopt disk, Save local on new base, and Man
                 .textContent.includes("External disk edit v2")
         );
         assert.ok(
-            documentObject
-                .getElementById("right-display-blocks")
-                .textContent.includes("External disk edit v2")
+            secondEl("display-blocks").textContent.includes("External disk edit v2")
         );
 
         // 2. Trigger second OCC conflict and resolve via "Save local on new base" (Conflict -> Dirty -> Clean).
@@ -509,17 +507,15 @@ test("OCC conflict flow resolves via Adopt disk, Save local on new base, and Man
         await flushMicrotasks();
 
         assert.equal(documentObject.getElementById("external-change-banner").hidden, true);
-        assert.equal(documentObject.getElementById("right-external-change-banner").hidden, true);
+        assert.equal(secondEl("external-change-banner").hidden, true);
         const afterKeepLocal = await transport.getEntity(WELCOME_ENTITY_ID);
         assert.equal(
             afterKeepLocal.file.entity.blocks[1].children[0].arguments[0].value,
             "Authoritative local edit over v3"
         );
         assert.ok(
-            documentObject
-                .getElementById("right-display-blocks")
-                .textContent.includes("Authoritative local edit over v3"),
-            "sibling split pane must reflect kept local resolution immediately"
+            secondEl("display-blocks").textContent.includes("Authoritative local edit over v3"),
+            "sibling tiled window must reflect kept local resolution immediately"
         );
 
         // 3. Trigger third OCC conflict and resolve via Manual merge (rejecting invalid NOM first).
@@ -588,16 +584,14 @@ test("OCC conflict flow resolves via Adopt disk, Save local on new base, and Man
         await flushMicrotasks();
 
         assert.equal(documentObject.getElementById("external-change-banner").hidden, true);
-        assert.equal(documentObject.getElementById("right-external-change-banner").hidden, true);
+        assert.equal(secondEl("external-change-banner").hidden, true);
         assert.ok(
             documentObject
                 .getElementById("raw-nom-editor")
                 .value.includes("Manually merged OCC content")
         );
         assert.ok(
-            documentObject
-                .getElementById("right-raw-nom-editor")
-                .value.includes("Manually merged OCC content")
+            secondEl("raw-nom-editor").value.includes("Manually merged OCC content")
         );
     } finally {
         app.dispose();
@@ -700,9 +694,12 @@ test("multi-device Sync Conflict Center lists conflicts, resolves all strategies
         await app.ready;
         await flushMicrotasks();
 
-        // Split Welcome across View A & View B.
+        // Split Welcome across two tiled windows.
         documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
+        const secondSyncWindowId =
+            documentObject.querySelectorAll(".tile-window")[1]?.dataset.windowId;
+        assert.ok(secondSyncWindowId);
 
         // Both status bar pill and Files sidebar banner display "4 conflicts".
         const statusBtn = documentObject.getElementById("sync-conflicts-status-button");
@@ -761,7 +758,7 @@ test("multi-device Sync Conflict Center lists conflicts, resolves all strategies
         );
         assert.ok(
             documentObject
-                .getElementById("right-display-blocks")
+                .getElementById(`${secondSyncWindowId}-display-blocks`)
                 .textContent.includes("Resolved remote block b001")
         );
         assert.equal(statusBtn.textContent, "3 conflicts");

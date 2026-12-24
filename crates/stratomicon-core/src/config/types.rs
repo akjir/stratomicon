@@ -64,15 +64,17 @@ impl ConfigDocument {
         let mut sections = BTreeMap::new();
 
         let mut app = BTreeMap::new();
-        app.insert("left_panel_open".to_owned(), ConfigValue::Bool(true));
         app.insert(
             "restore_workspace_state".to_owned(),
             ConfigValue::Bool(true),
         );
-        app.insert("right_panel_open".to_owned(), ConfigValue::Bool(true));
         app.insert(
             "window_frame".to_owned(),
             ConfigValue::String("custom".to_owned()),
+        );
+        app.insert(
+            "window_header_mode".to_owned(),
+            ConfigValue::String("auto".to_owned()),
         );
         sections.insert(ConfigScope::Module("app".to_owned()), app);
 
@@ -852,8 +854,12 @@ mod tests {
             .expect("set file-handling override");
 
         assert_eq!(
-            document.get_module_bool("app", "left_panel_open"),
+            document.get_module_bool("app", "restore_workspace_state"),
             Some(true)
+        );
+        assert_eq!(
+            document.get_module_str("app", "window_header_mode"),
+            Some("auto")
         );
         assert_eq!(document.get_module_i64("editor", "tab_width"), Some(4));
         assert_eq!(document.get_module_str("global", "theme"), Some("dark"));

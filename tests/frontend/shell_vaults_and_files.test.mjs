@@ -711,8 +711,8 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
 
         // Clicking an external_open file in the explorer launches externally WITHOUT replacing the open .nom note.
         const treeButtons = doc
-            .getElementById("left-panel-body")
-            .querySelectorAll('[data-vault-file-path]');
+            .getElementById("document-list")
+            .querySelectorAll("[data-vault-file-path]");
         const pdfTreeButton = treeButtons.find(
             (button) => button.getAttribute("data-vault-file-path") === "notes/daily/spec.pdf"
         );
@@ -724,7 +724,8 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
         pdfTreeButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.deepEqual(externalOpenCalls, ["notes/daily/spec.pdf"]);
-        assert.equal(doc.getElementById("status-message").textContent, "Opened spec.pdf externally.");
+        const latestToast = doc.querySelectorAll(".tile-toast-message").at(-1);
+        assert.equal(latestToast?.textContent, "Opened spec.pdf externally.");
         assert.equal(
             doc.getElementById("vault-file-pane").hidden,
             true,

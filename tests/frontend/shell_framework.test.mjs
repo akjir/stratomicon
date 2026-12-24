@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Integration tests for the 6-region App Shell skeleton, panels, tabs, and chrome.
+ * Integration tests for the 3-Region Fractal Tile App Shell skeleton, per-window drawers,
+ * multi-window vs single-window plugins, mobile layout policy, and desktop Top Bar chrome.
  */
 
 import assert from "node:assert/strict";
@@ -19,11 +20,37 @@ import {
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 import { readShellStylesheet } from "./helpers/shell_styles.mjs";
 
+function createInteractiveGlobal(width = 1344, height = 860, overrides = {}) {
+    const listeners = new Map();
+    return {
+        addEventListener(type, handler) {
+            if (!listeners.has(type)) {
+                listeners.set(type, new Set());
+            }
+            listeners.get(type).add(handler);
+        },
+        dispatchEvent(event) {
+            for (const handler of [...(listeners.get(event.type) ?? [])]) {
+                handler(event);
+            }
+        },
+        innerHeight: height,
+        innerWidth: width,
+        removeEventListener(type, handler) {
+            listeners.get(type)?.delete(handler);
+        },
+        ...overrides,
+    };
+}
+
 test("the native window starts with the dark shell background", () => {
-    const configPath = path.resolve(path.dirname(INDEX_HTML_PATH), "../crates/stratomicon-app/tauri.conf.json");
+    const configPath = path.resolve(
+        path.dirname(INDEX_HTML_PATH),
+        "../crates/stratomicon-app/tauri.conf.json"
+    );
     const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
     const background = readShellStylesheet().match(/--bg:\s*(#[\da-f]+)/i)[1];
-    assert.equal(config.app.windows.find(window => window.label === "main").backgroundColor, background);
+    assert.equal(config.app.windows.find((window) => window.label === "main").backgroundColor, background);
 });
 
 for (const outcome of ["success", "failure", "disposal"]) {
@@ -57,25 +84,27 @@ for (const outcome of ["success", "failure", "disposal"]) {
     });
 }
 
-test("index.html defines a pure 6-region App Shell skeleton without hardcoded editor or inspector DOM", () => {
+test("index.html defines a pure 3-region Fractal Tile App Shell skeleton without legacy panels or plugin DOM", () => {
     const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
     for (const regionId of [
-        'id="status-bar"',
-        'id="left-panel"',
-        'id="right-panel"',
-        'id="ribbon"',
-        'id="viewport"',
-        'id="titlebar"',
-        'id="left-panel-header"',
-        'id="left-panel-body"',
-        'id="left-panel-footer"',
-        'id="left-panel-resize-handle"',
-        'id="right-panel-header"',
-        'id="right-panel-body"',
-        'id="right-panel-footer"',
-        'id="right-panel-resize-handle"',
+        'id="app-shell"',
+        'id="tile-topbar"',
+        'id="tile-workspace-strip"',
+        'id="tile-ws-add-btn"',
+        'id="tile-active-window-pill"',
+        'id="tile-mode-toggle-btn"',
+        'id="tile-header-mode-btn"',
+        'id="topbar-status-slot"',
+        'id="tile-ribbon"',
+        'id="tile-ribbon-actions"',
+        'id="tile-ribbon-bottom"',
+        'id="tile-ribbon-bottom-plugins"',
+        'id="tile-ribbon-balance-btn"',
+        'id="tile-ribbon-switcher-btn"',
         'id="ribbon-vault-button"',
         'id="ribbon-settings-button"',
+        'id="tile-stage"',
+        'id="tile-toast-host"',
         'id="vault-switcher-popover"',
         'id="vault-modal"',
         'id="vault-manager-list"',
@@ -93,7 +122,12 @@ test("index.html defines a pure 6-region App Shell skeleton without hardcoded ed
         assert.ok(html.includes(regionId), `index.html skeleton must declare ${regionId}`);
     }
 
-    for (const legacyWorkspaceId of [
+    for (const removedId of [
+        'id="status-bar"',
+        'id="left-panel"',
+        'id="right-panel"',
+        'id="titlebar"',
+        'id="viewport-host"',
         'id="display-blocks"',
         'id="raw-nom-editor"',
         'id="document-list"',
@@ -106,52 +140,34 @@ test("index.html defines a pure 6-region App Shell skeleton without hardcoded ed
         'id="vault-drawer"',
     ]) {
         assert.equal(
-            html.includes(legacyWorkspaceId),
+            html.includes(removedId),
             false,
-            `index.html skeleton must move ${legacyWorkspaceId} into its owning plugin`
+            `index.html skeleton must not include removed or plugin-owned ${removedId}`
         );
     }
 });
 
-test("bare App Shell skeleton operates cleanly with zero plugins, disabled side panels, no plugin settings, and Obsidian window controls", async () => {
+test("bare 3-region Tile Shell skeleton operates cleanly with zero plugins, empty launchpad, no plugin settings, and desktop window controls", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const transport = createSkeletonTransport();
     const app = mountApp({
         documentObject: doc,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: createInteractiveGlobal(1344, 860),
         transport,
     });
 
     try {
         await app.ready;
         const appShell = doc.getElementById("app-shell");
-        const leftToggle = doc.getElementById("left-panel-toggle-button");
-        const rightToggle = doc.getElementById("right-panel-toggle-button");
-
-        assert.equal(doc.getElementById("left-panel-footer").hidden, true);
-        assert.equal(doc.getElementById("right-panel-footer").hidden, true);
+        assert.equal(appShell.dataset.breakpoint, "desktop");
+        assert.equal(appShell.dataset.ribbonPlacement, "left");
         assert.equal(doc.getElementById("window-controls").hidden, false);
-        assert.ok(doc.getElementById("viewport-host").textContent.includes("No viewport plugin"));
-
-        // With zero viewport plugins providing side panels, both panels are hidden and disabled.
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), true);
-        assert.equal(doc.getElementById("left-panel-header").hidden, true);
-        assert.equal(doc.getElementById("right-panel-header").hidden, true);
-        assert.equal(doc.getElementById("left-panel-resize-handle").hidden, true);
-        assert.equal(doc.getElementById("right-panel-resize-handle").hidden, true);
-        assert.equal(leftToggle.disabled, true);
-        assert.equal(rightToggle.disabled, true);
-        assert.equal(leftToggle.getAttribute("aria-disabled"), "true");
-        assert.equal(rightToggle.getAttribute("aria-disabled"), "true");
-        assert.equal(leftToggle.getAttribute("aria-pressed"), "false");
-        assert.equal(rightToggle.getAttribute("aria-pressed"), "false");
-
-        // Clicking disabled toggle buttons must not expand panels or mutate config.nom.
-        leftToggle.dispatchEvent({ type: "click" });
-        rightToggle.dispatchEvent({ type: "click" });
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), true);
+        assert.equal(doc.getElementById("topbar-status-slot").hidden, true);
+        assert.equal(doc.getElementById("tile-ribbon-bottom-plugins").hidden, true);
+        assert.ok(
+            doc.getElementById("tile-stage").textContent.includes("Workspace 1"),
+            "empty stage must render Workspace 1 launchpad"
+        );
         assert.equal(transport.configWrites.length, 0);
 
         // Desktop window controls route through transport.
@@ -199,7 +215,7 @@ test("bare App Shell skeleton operates cleanly with zero plugins, disabled side 
     }
 });
 
-test("skeleton resizes left and right panels session-only while persisting and restoring open/closed state", async () => {
+test("Window Shell drawers resize per window session-only, persist in workspace_state.json, and reset cleanly without writing config.nom", async () => {
     const panelHostDescriptor = {
         id: "panel-host",
         name: "Panel host",
@@ -209,57 +225,63 @@ test("skeleton resizes left and right panels session-only while persisting and r
         status: "active",
         ui: { entry: "ui/panel-host.js", styles: null, tagName: null },
         uiSlots: [
-            { default: true, id: "stage", region: "viewport", tabs: false, title: "Stage" },
-            { default: true, id: "nav", region: "left_panel", title: "Navigation" },
-            { default: true, id: "info", region: "right_panel", title: "Inspector" },
+            {
+                default: true,
+                icon: "workspace",
+                id: "stage",
+                order: 10,
+                placement: "top",
+                region: "window",
+                title: "Stage",
+                windowMode: "multi",
+            },
         ],
     };
     const panelHostModule = {
         activate(context) {
-            const disposeLeft = context.shell.registerPanelView("left", {
+            const disposeWindow = context.shell.registerWindowType({
                 default: true,
-                icon: "folder",
-                id: "nav",
-                mount(container) {
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Nav";
-                    container.replaceChildren(node);
-                },
-                order: 10,
-                title: "Navigation",
-            });
-            const disposeRight = context.shell.registerPanelView("right", {
-                default: true,
-                icon: "outline",
-                id: "info",
-                mount(container) {
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Inspector";
-                    container.replaceChildren(node);
-                },
-                order: 10,
-                title: "Inspector",
-            });
-            const disposeViewport = context.shell.registerViewport({
-                default: true,
-                id: "stage",
-                mount({ container }) {
+                icon: "workspace",
+                id: "panel-host:stage",
+                mount({ container, windowShell }) {
                     const node = container.ownerDocument.createElement("div");
                     node.textContent = "Stage body";
                     container.replaceChildren(node);
+                    const disposeLeft = windowShell.registerDrawerView("left", {
+                        default: true,
+                        icon: "folder",
+                        id: "nav",
+                        mount(drawerContainer) {
+                            const div = drawerContainer.ownerDocument.createElement("div");
+                            div.textContent = "Nav";
+                            drawerContainer.replaceChildren(div);
+                        },
+                        order: 10,
+                        title: "Navigation",
+                    });
+                    const disposeRight = windowShell.registerDrawerView("right", {
+                        default: true,
+                        icon: "outline",
+                        id: "info",
+                        mount(drawerContainer) {
+                            const div = drawerContainer.ownerDocument.createElement("div");
+                            div.textContent = "Inspector";
+                            drawerContainer.replaceChildren(div);
+                        },
+                        order: 10,
+                        title: "Inspector",
+                    });
+                    return () => {
+                        disposeLeft();
+                        disposeRight();
+                    };
                 },
                 order: 10,
-                splittable: false,
-                tabs: false,
+                placement: "top",
                 title: "Stage",
+                windowMode: "multi",
             });
-            return {
-                dispose() {
-                    disposeLeft();
-                    disposeRight();
-                    disposeViewport();
-                },
-            };
+            return { dispose: disposeWindow };
         },
     };
     const transport = createSkeletonTransport({
@@ -268,21 +290,29 @@ test("skeleton resizes left and right panels session-only while persisting and r
         },
     });
 
-    // Session 1: resize both panels toward and away from center, then collapse left panel only.
+    // Session 1: open left & right drawers on the window, resize both via pointer drag.
     const docOne = createMockDocumentFromIndexHtml();
+    const globalOne = createInteractiveGlobal(1344, 860);
     const appOne = mountApp({
         documentObject: docOne,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: globalOne,
         importPluginModule: async () => panelHostModule,
+        sessionStateDebounceMs: 0,
         transport,
     });
 
     try {
         await appOne.ready;
-        const appShell = docOne.getElementById("app-shell");
-        const leftHandle = docOne.getElementById("left-panel-resize-handle");
-        const rightHandle = docOne.getElementById("right-panel-resize-handle");
+        await flushMicrotasks();
+        const tileWin = docOne.querySelector(".tile-window");
+        assert.ok(tileWin, "default window must mount");
 
+        tileWin.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        tileWin.querySelector(".tile-window-right-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const leftHandle = tileWin.querySelector(".tile-drawer-resize-left");
+        const rightHandle = tileWin.querySelector(".tile-drawer-resize-right");
         assert.equal(leftHandle.getAttribute("role"), "separator");
         assert.equal(leftHandle.getAttribute("aria-orientation"), "vertical");
         assert.equal(rightHandle.getAttribute("role"), "separator");
@@ -291,232 +321,160 @@ test("skeleton resizes left and right panels session-only while persisting and r
         assert.equal(rightHandle.hidden, false);
         assert.equal(transport.configWrites.length, 0, "bootstrap must not write redundant config");
 
-        // Drag left panel handle right (toward center) by +70px -> 330px.
-        leftHandle.dispatchEvent({ button: 0, clientX: 302, pointerId: 1, type: "pointerdown" });
-        docOne.dispatchEvent({ clientX: 372, pointerId: 1, type: "pointermove" });
-        docOne.dispatchEvent({ clientX: 372, pointerId: 1, type: "pointerup" });
-        assert.equal(appShell.style.getPropertyValue("--left-panel-width"), "330px");
+        // Drag left drawer handle right by +70px (228 -> 298px).
+        leftHandle.dispatchEvent({ button: 0, clientX: 280, clientY: 200, pointerId: 1, type: "pointerdown" });
+        globalOne.dispatchEvent({ clientX: 350, clientY: 200, pointerId: 1, type: "pointermove" });
+        globalOne.dispatchEvent({ clientX: 350, clientY: 200, pointerId: 1, type: "pointerup" });
+        assert.equal(tileWin.style.getPropertyValue("--tile-left-drawer-width"), "298px");
 
-        // Drag right panel handle left (toward center) by -86px -> 350px, then away by +30px -> 320px.
-        rightHandle.dispatchEvent({ button: 0, clientX: 1080, pointerId: 2, type: "pointerdown" });
-        docOne.dispatchEvent({ clientX: 994, pointerId: 2, type: "pointermove" });
-        assert.equal(appShell.style.getPropertyValue("--right-panel-width"), "350px");
-        docOne.dispatchEvent({ clientX: 1024, pointerId: 2, type: "pointermove" });
-        docOne.dispatchEvent({ clientX: 1024, pointerId: 2, type: "pointerup" });
-        assert.equal(appShell.style.getPropertyValue("--right-panel-width"), "320px");
+        // Drag right drawer handle left by -64px (236 -> 300px).
+        rightHandle.dispatchEvent({ button: 0, clientX: 1080, clientY: 200, pointerId: 2, type: "pointerdown" });
+        globalOne.dispatchEvent({ clientX: 1016, clientY: 200, pointerId: 2, type: "pointermove" });
+        globalOne.dispatchEvent({ clientX: 1016, clientY: 200, pointerId: 2, type: "pointerup" });
+        assert.equal(tileWin.style.getPropertyValue("--tile-right-drawer-width"), "300px");
 
-        // Resizing must NEVER write width options to config.nom (persists via workspace_state.json).
         assert.equal(
             transport.configWrites.length,
             0,
-            "resizing side panels must never write widths to config.nom"
+            "resizing window drawers must never write widths to config.nom"
         );
-
-        // Collapse left panel -> persists app.left_panel_open = false and hides handle.
-        docOne.getElementById("left-panel-toggle-button").dispatchEvent({ type: "click" });
-        await flushMicrotasks();
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
-        assert.equal(leftHandle.hidden, true);
-        assert.equal(rightHandle.hidden, false);
-        assert.deepEqual(transport.configWrites, [
-            {
-                key: "left_panel_open",
-                scope: { kind: "module", name: "app" },
-                value: false,
-            },
-        ]);
     } finally {
         appOne.dispose();
+        await flushMicrotasks();
     }
 
-    // Session 2: remount fresh App Shell with same config.nom + workspace_state store.
-    // Open/closed state restores from config.nom and desktop widths restore from workspace_state.json.
-    transport.configWrites.length = 0;
+    // Session 2: remount fresh App Shell and confirm drawer open state + widths restored from workspace_state.json.
     const docTwo = createMockDocumentFromIndexHtml();
     const appTwo = mountApp({
         documentObject: docTwo,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: createInteractiveGlobal(1344, 860),
         importPluginModule: async () => panelHostModule,
+        sessionStateDebounceMs: 0,
         transport,
     });
 
     try {
         await appTwo.ready;
-        const appShellTwo = docTwo.getElementById("app-shell");
-        const leftHandleTwo = docTwo.getElementById("left-panel-resize-handle");
-        const rightHandleTwo = docTwo.getElementById("right-panel-resize-handle");
+        await flushMicrotasks();
+        const tileWinTwo = docTwo.querySelector(".tile-window");
+        assert.equal(tileWinTwo.querySelector(".tile-drawer-left").hidden, false);
+        assert.equal(tileWinTwo.querySelector(".tile-drawer-right").hidden, false);
+        assert.equal(tileWinTwo.style.getPropertyValue("--tile-left-drawer-width"), "298px");
+        assert.equal(tileWinTwo.style.getPropertyValue("--tile-right-drawer-width"), "300px");
+        assert.equal(transport.configWrites.length, 0);
 
-        assert.equal(appShellTwo.classList.contains("left-panel-collapsed"), true);
-        assert.equal(appShellTwo.classList.contains("right-panel-collapsed"), false);
-        assert.equal(leftHandleTwo.hidden, true);
-        assert.equal(rightHandleTwo.hidden, false);
-        assert.equal(
-            docTwo.getElementById("left-panel-toggle-button").getAttribute("aria-pressed"),
-            "false"
-        );
-        assert.equal(
-            docTwo.getElementById("right-panel-toggle-button").getAttribute("aria-pressed"),
-            "true"
-        );
-        assert.equal(appShellTwo.style.getPropertyValue("--left-panel-width"), "330px");
-        assert.equal(appShellTwo.style.getPropertyValue("--right-panel-width"), "320px");
-        assert.equal(
-            transport.configWrites.length,
-            0,
-            "restoring persisted panel open/closed state and widths must not re-write config.nom"
-        );
-
-        // Clicking Reset saved state clears persisted widths and restores default widths cleanly.
+        // Clicking Reset saved state clears persisted layout and restores default widths cleanly.
         docTwo.getElementById("settings-reset-workspace-state-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(appShellTwo.style.getPropertyValue("--left-panel-width"), "260px");
-        assert.equal(appShellTwo.style.getPropertyValue("--right-panel-width"), "264px");
+        const resetWin = docTwo.querySelector(".tile-window");
+        assert.equal(resetWin.style.getPropertyValue("--tile-left-drawer-width"), "228px");
+        assert.equal(resetWin.style.getPropertyValue("--tile-right-drawer-width"), "236px");
     } finally {
         appTwo.dispose();
     }
 
-    // Session 3: remounting after reset starts with default panel widths.
+    // Session 3: remounting after reset starts with default drawer widths.
     const docThree = createMockDocumentFromIndexHtml();
     const appThree = mountApp({
         documentObject: docThree,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: createInteractiveGlobal(1344, 860),
         importPluginModule: async () => panelHostModule,
+        sessionStateDebounceMs: 0,
         transport,
     });
     try {
         await appThree.ready;
-        const appShellThree = docThree.getElementById("app-shell");
-        assert.equal(appShellThree.style.getPropertyValue("--left-panel-width"), "260px");
-        assert.equal(appShellThree.style.getPropertyValue("--right-panel-width"), "264px");
+        await flushMicrotasks();
+        const winThree = docThree.querySelector(".tile-window");
+        assert.equal(winThree.style.getPropertyValue("--tile-left-drawer-width"), "228px");
+        assert.equal(winThree.style.getPropertyValue("--tile-right-drawer-width"), "236px");
     } finally {
         appThree.dispose();
     }
 });
 
-test("GUI framework supports symmetric side panel headers/footers, full viewport replacement, and opt-in titlebar tabs", async () => {
+test("Fractal Tile Shell tiles multi-window and single-window plugins side-by-side with isolated drawers and Undo toast on close", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const pluginModules = new Map();
 
     pluginModules.set("mock-plugin://tabbed-plugin/ui/entry.js", {
         activate(context) {
-            const disposeLeft = context.shell.registerPanelView("left", {
-                icon: "folder",
-                id: "left-primary",
-                mount(container) {
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Left primary body";
-                    container.replaceChildren(node);
-                },
-                order: 10,
-                title: "Left primary",
-            });
-            const disposeLeftFooter = context.shell.registerPanelFooter("left", {
-                id: "left-status",
-                mount(container) {
-                    const span = container.ownerDocument.createElement("span");
-                    span.textContent = "Left footer widget";
-                    container.replaceChildren(span);
-                },
-                order: 10,
-            });
-            const disposeRight = context.shell.registerPanelView("right", {
-                icon: "outline",
-                id: "right-primary",
-                mount(container) {
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Right primary body";
-                    container.replaceChildren(node);
-                },
-                order: 10,
-                title: "Right primary",
-            });
-            const disposeRightFooter = context.shell.registerPanelFooter("right", {
-                id: "right-status",
-                mount(container) {
-                    const span = container.ownerDocument.createElement("span");
-                    span.textContent = "Right footer widget";
-                    container.replaceChildren(span);
-                },
-                order: 10,
-            });
-            const disposeRibbon = context.shell.registerRibbonAction({
-                icon: "workspace",
-                id: "open-tabbed",
-                isActive: () => context.shell.getActiveViewportId() === "tabbed-stage",
-                onClick() {
-                    context.shell.activateViewport("tabbed-stage");
-                },
-                order: 10,
-                title: "Tabbed stage",
-            });
-            const disposeViewport = context.shell.registerViewport({
+            const disposeWin = context.shell.registerWindowType({
                 default: true,
-                id: "tabbed-stage",
-                mount({ container }) {
+                icon: "workspace",
+                id: "tabbed-plugin:stage",
+                mount({ container, windowShell }) {
                     const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Tabbed viewport body";
+                    node.textContent = "Tabbed window body";
                     container.replaceChildren(node);
-                    context.shell.setTabsState({
-                        onActivate() {},
-                        onClose() {},
-                        onNewTab() {},
-                        panes: {
-                            left: {
-                                activeTabId: "tab-1",
-                                tabs: [{ id: "tab-1", title: "Alpha" }],
-                            },
+                    const disposeLeft = windowShell.registerDrawerView("left", {
+                        default: true,
+                        icon: "folder",
+                        id: "left-primary",
+                        mount(drawerContainer) {
+                            const div = drawerContainer.ownerDocument.createElement("div");
+                            div.textContent = "Left primary body";
+                            drawerContainer.replaceChildren(div);
                         },
+                        order: 10,
+                        title: "Left primary",
                     });
+                    const disposeRight = windowShell.registerDrawerView("right", {
+                        default: true,
+                        icon: "outline",
+                        id: "right-primary",
+                        mount(drawerContainer) {
+                            const div = drawerContainer.ownerDocument.createElement("div");
+                            div.textContent = "Right primary body";
+                            drawerContainer.replaceChildren(div);
+                        },
+                        order: 10,
+                        title: "Right primary",
+                    });
+                    windowShell.setDrawerOpen("left", true);
+                    return () => {
+                        disposeLeft();
+                        disposeRight();
+                    };
                 },
                 order: 10,
-                splittable: false,
-                tabs: true,
+                placement: "top",
                 title: "Tabbed stage",
+                windowMode: "multi",
             });
-            return {
-                dispose() {
-                    disposeLeft();
-                    disposeLeftFooter();
-                    disposeRight();
-                    disposeRightFooter();
-                    disposeRibbon();
-                    disposeViewport();
-                },
-            };
+            return { dispose: disposeWin };
         },
     });
 
     pluginModules.set("mock-plugin://board-plugin/ui/board.js", {
         activate(context) {
-            const disposeViewport = context.shell.registerViewport({
-                id: "kanban-board",
-                mount({ container }) {
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Custom Kanban board replaces viewport";
-                    container.replaceChildren(node);
-                    context.shell.setTitlebarTitle("Kanban board");
-                },
-                order: 20,
-                splittable: false,
-                tabs: false,
-                title: "Kanban board",
-            });
-            const disposeRibbon = context.shell.registerRibbonAction({
+            const disposeWin = context.shell.registerWindowType({
                 icon: "template",
-                id: "open-kanban",
-                isActive: () => context.shell.getActiveViewportId() === "kanban-board",
-                onClick() {
-                    context.shell.activateViewport("kanban-board");
+                id: "board-plugin:kanban-board",
+                mount({ container, windowShell }) {
+                    const node = container.ownerDocument.createElement("div");
+                    node.textContent = "Custom Kanban board window";
+                    container.replaceChildren(node);
+                    const disposeBottom = windowShell.registerDrawerView("bottom", {
+                        default: true,
+                        icon: "logs",
+                        id: "board-activity",
+                        mount(drawerContainer) {
+                            const div = drawerContainer.ownerDocument.createElement("div");
+                            div.textContent = "Board activity drawer";
+                            drawerContainer.replaceChildren(div);
+                        },
+                        order: 10,
+                        title: "Activity",
+                    });
+                    return disposeBottom;
                 },
                 order: 20,
-                title: "Open Kanban board",
+                placement: "top",
+                title: "Kanban board",
+                windowMode: "single",
             });
-            return {
-                dispose() {
-                    disposeRibbon();
-                    disposeViewport();
-                },
-            };
+            return { dispose: disposeWin };
         },
     });
 
@@ -531,7 +489,18 @@ test("GUI framework supports symmetric side panel headers/footers, full viewport
                     riskLevel: "medium",
                     status: "active",
                     ui: { entry: "ui/entry.js", styles: null, tagName: null },
-                    uiSlots: [{ default: true, id: "tabbed-stage", region: "viewport", tabs: true, title: "Tabbed stage" }],
+                    uiSlots: [
+                        {
+                            default: true,
+                            icon: "workspace",
+                            id: "stage",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Tabbed stage",
+                            windowMode: "multi",
+                        },
+                    ],
                 },
                 {
                     id: "board-plugin",
@@ -541,7 +510,18 @@ test("GUI framework supports symmetric side panel headers/footers, full viewport
                     riskLevel: "medium",
                     status: "active",
                     ui: { entry: "ui/board.js", styles: null, tagName: null },
-                    uiSlots: [{ default: false, id: "kanban-board", region: "viewport", tabs: false, title: "Kanban board" }],
+                    uiSlots: [
+                        {
+                            default: false,
+                            icon: "template",
+                            id: "kanban-board",
+                            order: 20,
+                            placement: "top",
+                            region: "window",
+                            title: "Kanban board",
+                            windowMode: "single",
+                        },
+                    ],
                 },
             ];
         },
@@ -549,60 +529,60 @@ test("GUI framework supports symmetric side panel headers/footers, full viewport
 
     const app = mountApp({
         documentObject: doc,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: createInteractiveGlobal(1344, 860),
         importPluginModule: async (url) => pluginModules.get(url),
         transport,
     });
 
     try {
         await app.ready;
-        assert.equal(doc.getElementById("left-panel-footer").hidden, false);
-        assert.equal(doc.getElementById("right-panel-footer").hidden, false);
-        assert.ok(doc.getElementById("left-panel-footer").textContent.includes("Left footer widget"));
-        assert.ok(doc.getElementById("right-panel-footer").textContent.includes("Right footer widget"));
-        assert.equal(doc.getElementById("titlebar-tabs-group").hidden, false);
-        assert.equal(doc.getElementById("tab-list-button").hidden, false);
-        assert.ok(doc.getElementById("viewport-host").textContent.includes("Tabbed viewport body"));
+        await flushMicrotasks();
 
-        // Switching to the non-tabbed Kanban plugin replaces Region 5 and hides Titlebar tabs.
-        const tabbedRibbonBtn = doc.querySelector('[data-ribbon-action-id="open-tabbed"]');
-        const kanbanRibbonBtn = doc.querySelector('[data-ribbon-action-id="open-kanban"]');
-        assert.ok(tabbedRibbonBtn && kanbanRibbonBtn, "both plugin ribbon app buttons must mount in region 4");
-        assert.equal(tabbedRibbonBtn.getAttribute("data-plugin-id"), "tabbed-plugin");
-        assert.equal(kanbanRibbonBtn.getAttribute("data-plugin-id"), "board-plugin");
-        assert.equal(tabbedRibbonBtn.getAttribute("aria-pressed"), "true");
-        assert.equal(kanbanRibbonBtn.getAttribute("aria-pressed"), "false");
+        const tabbedBtn = doc.querySelector('.tile-ribbon-btn[data-type-id="tabbed-plugin:stage"]');
+        const kanbanBtn = doc.querySelector('.tile-ribbon-btn[data-type-id="board-plugin:kanban-board"]');
+        assert.ok(tabbedBtn && kanbanBtn, "both plugin window launchers must mount in Ribbon");
+        assert.equal(doc.querySelectorAll(".tile-window").length, 1);
 
-        kanbanRibbonBtn.dispatchEvent({ type: "click" });
+        // Launch single-window Kanban board -> auto-tiles alongside Tabbed stage with isolated drawers.
+        kanbanBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(doc.querySelectorAll(".tile-window").length, 2);
+        assert.equal(doc.querySelectorAll(".tile-split-gutter").length, 1);
+        assert.ok(doc.getElementById("tile-stage").textContent.includes("Tabbed window body"));
+        assert.ok(doc.getElementById("tile-stage").textContent.includes("Custom Kanban board window"));
 
-        const appShell = doc.getElementById("app-shell");
-        assert.equal(doc.getElementById("titlebar-tabs-group").hidden, true);
-        assert.equal(doc.getElementById("tab-list-button").hidden, true);
-        assert.equal(doc.getElementById("titlebar-surface-title").hidden, false);
-        assert.equal(doc.getElementById("titlebar-surface-title").textContent, "Kanban board");
-        assert.ok(doc.getElementById("viewport-host").textContent.includes("Custom Kanban board replaces viewport"));
-        assert.equal(doc.querySelector('[data-ribbon-action-id="open-tabbed"]').getAttribute("aria-pressed"), "false");
-        assert.equal(doc.querySelector('[data-ribbon-action-id="open-kanban"]').getAttribute("aria-pressed"), "true");
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), true);
-        assert.equal(doc.getElementById("left-panel-toggle-button").disabled, true);
-        assert.equal(doc.getElementById("right-panel-toggle-button").disabled, true);
-        assert.equal(doc.getElementById("left-panel-footer").hidden, true);
-        assert.equal(doc.getElementById("right-panel-footer").hidden, true);
+        // Clicking single-window Kanban launcher again focuses existing window without duplicating it.
+        kanbanBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            doc.querySelectorAll('.tile-window[data-type-id="board-plugin:kanban-board"]').length,
+            1
+        );
 
-        // Clicking the tabbed plugin's ribbon icon switches Region 5 back and restores Titlebar tabs and panels.
-        doc.querySelector('[data-ribbon-action-id="open-tabbed"]').dispatchEvent({ type: "click" });
-        assert.equal(doc.getElementById("titlebar-tabs-group").hidden, false);
-        assert.equal(doc.getElementById("tab-list-button").hidden, false);
-        assert.ok(doc.getElementById("viewport-host").textContent.includes("Tabbed viewport body"));
-        assert.equal(doc.querySelector('[data-ribbon-action-id="open-tabbed"]').getAttribute("aria-pressed"), "true");
-        assert.equal(doc.querySelector('[data-ribbon-action-id="open-kanban"]').getAttribute("aria-pressed"), "false");
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), false);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), false);
-        assert.equal(doc.getElementById("left-panel-toggle-button").disabled, false);
-        assert.equal(doc.getElementById("right-panel-toggle-button").disabled, false);
-        assert.equal(doc.getElementById("left-panel-footer").hidden, false);
-        assert.equal(doc.getElementById("right-panel-footer").hidden, false);
+        // Clicking multi-window Tabbed launcher spawns a second Tabbed window.
+        tabbedBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            doc.querySelectorAll('.tile-window[data-type-id="tabbed-plugin:stage"]').length,
+            2
+        );
+
+        // Closing Kanban board shows a bottom-right Undo toast that restores it cleanly.
+        const kanbanWin = doc.querySelector('.tile-window[data-type-id="board-plugin:kanban-board"]');
+        kanbanWin.querySelector(".tile-window-close-btn").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            doc.querySelectorAll('.tile-window[data-type-id="board-plugin:kanban-board"]').length,
+            0
+        );
+        const undoBtn = doc.getElementById("tile-toast-host").querySelector(".tile-toast-undo");
+        assert.ok(undoBtn, "closing a window must offer an Undo toast button");
+        undoBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            doc.querySelectorAll('.tile-window[data-type-id="board-plugin:kanban-board"]').length,
+            1
+        );
     } finally {
         app.dispose();
     }
@@ -641,7 +621,7 @@ test("skeleton runs cleanly without app-* plugins when only non-slot core plugin
 
     const app = mountApp({
         documentObject: doc,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: createInteractiveGlobal(1344, 860),
         importPluginModule: async (url) => {
             importedUrls.push(url);
             return {};
@@ -656,25 +636,12 @@ test("skeleton runs cleanly without app-* plugins when only non-slot core plugin
             [],
             "file-handler-only plugins must not be auto-activated as shell UI plugins"
         );
-        assert.equal(doc.getElementById("titlebar-tabs-group").hidden, true);
-        assert.equal(doc.getElementById("tab-list-button").hidden, true);
-        assert.equal(doc.getElementById("titlebar-surface-header").hidden, false);
-        assert.equal(doc.getElementById("titlebar-surface-title").textContent, "Stratomicon");
-        assert.equal(doc.getElementById("ribbon-actions").childNodes.length, 0);
-        assert.equal(doc.getElementById("ribbon-bottom-actions").hidden, true);
-        assert.equal(doc.getElementById("app-shell").classList.contains("left-panel-collapsed"), true);
-        assert.equal(doc.getElementById("app-shell").classList.contains("right-panel-collapsed"), true);
-        assert.equal(doc.getElementById("left-panel-toggle-button").disabled, true);
-        assert.equal(doc.getElementById("right-panel-toggle-button").disabled, true);
-        assert.equal(doc.getElementById("left-panel-body").childNodes.length, 0);
-        assert.equal(doc.getElementById("right-panel-body").childNodes.length, 0);
-        assert.equal(doc.getElementById("left-panel-footer").hidden, true);
-        assert.equal(doc.getElementById("right-panel-footer").hidden, true);
+        assert.equal(doc.getElementById("tile-ribbon-actions").childNodes.length, 0);
+        assert.equal(doc.getElementById("tile-ribbon-bottom-plugins").hidden, true);
+        assert.equal(doc.querySelectorAll(".tile-window").length, 0);
         assert.equal(doc.getElementById("settings-tab-diagnostics"), null);
         assert.equal(doc.getElementById("settings-plugin-nav-section").hidden, true);
-        assert.ok(
-            doc.getElementById("viewport-host").textContent.includes("Stratomicon shell is running in skeleton mode")
-        );
+        assert.ok(doc.getElementById("tile-stage").textContent.includes("Workspace 1"));
 
         doc.getElementById("ribbon-settings-button").dispatchEvent({ type: "click" });
         doc.getElementById("settings-tab-plugins").dispatchEvent({ type: "click" });
@@ -696,7 +663,7 @@ test("skeleton runs cleanly without app-* plugins when only non-slot core plugin
     }
 });
 
-test("Android mobile shell starts with collapsed drawers, enforces mutually exclusive drawers, and closes on viewport tap", async () => {
+test("Android mobile shell uses bottom ribbon, auto-maximizes stage, hides OS window controls, and enforces mutually exclusive overlay drawers", async () => {
     const indexHtml = fs.readFileSync(INDEX_HTML_PATH, "utf8");
     const stylesCss = readShellStylesheet();
     assert.ok(
@@ -705,11 +672,11 @@ test("Android mobile shell starts with collapsed drawers, enforces mutually excl
     );
     assert.ok(
         stylesCss.includes("100dvh"),
-        "styles.css must use dynamic viewport height (100dvh) for mobile WebViews"
+        "styles must use dynamic viewport height (100dvh) for mobile WebViews"
     );
     assert.ok(
         stylesCss.includes("env(safe-area-inset-top"),
-        "styles.css must apply safe-area inset padding for mobile edge-to-edge displays"
+        "styles must apply safe-area inset padding for mobile edge-to-edge displays"
     );
 
     const doc = createMockDocumentFromIndexHtml();
@@ -727,14 +694,25 @@ test("Android mobile shell starts with collapsed drawers, enforces mutually excl
             return [
                 {
                     active: true,
-                    description: "Dual-panel mobile workspace test plugin",
+                    description: "Dual-drawer mobile workspace test plugin",
                     enabled: true,
                     id: "mobile-panel-host",
                     name: "Mobile panel host",
                     origin: "core",
                     required: true,
                     ui: { entry: "ui/mobile.js" },
-                    uiSlots: [],
+                    uiSlots: [
+                        {
+                            default: true,
+                            icon: "workspace",
+                            id: "mobile-window",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Mobile workspace",
+                            windowMode: "multi",
+                        },
+                    ],
                     version: "0.1.0",
                 },
             ];
@@ -743,156 +721,146 @@ test("Android mobile shell starts with collapsed drawers, enforces mutually excl
 
     const mobilePluginModule = {
         activate(context) {
-            const disposeLeft = context.shell.registerPanelView("left", {
-                icon: "folder",
-                id: "left-drawer",
-                mount(container) {
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Left drawer";
-                    container.replaceChildren(node);
-                },
-                order: 10,
-                title: "Left drawer",
-            });
-            const disposeRight = context.shell.registerPanelView("right", {
-                icon: "outline",
-                id: "right-drawer",
-                mount(container) {
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Right drawer";
-                    container.replaceChildren(node);
-                },
-                order: 10,
-                title: "Right drawer",
-            });
-            const disposeViewport = context.shell.registerViewport({
+            const disposeWin = context.shell.registerWindowType({
                 default: true,
-                id: "mobile-viewport",
-                mount({ container }) {
+                icon: "workspace",
+                id: "mobile-panel-host:mobile-window",
+                mount({ container, windowShell }) {
                     const node = container.ownerDocument.createElement("div");
                     node.textContent = "Mobile workspace";
                     container.replaceChildren(node);
+                    const disposeLeft = windowShell.registerDrawerView("left", {
+                        default: true,
+                        icon: "folder",
+                        id: "left-drawer",
+                        mount(drawerContainer) {
+                            const div = drawerContainer.ownerDocument.createElement("div");
+                            div.textContent = "Left drawer";
+                            drawerContainer.replaceChildren(div);
+                        },
+                        order: 10,
+                        title: "Left drawer",
+                    });
+                    const disposeRight = windowShell.registerDrawerView("right", {
+                        default: true,
+                        icon: "outline",
+                        id: "right-drawer",
+                        mount(drawerContainer) {
+                            const div = drawerContainer.ownerDocument.createElement("div");
+                            div.textContent = "Right drawer";
+                            drawerContainer.replaceChildren(div);
+                        },
+                        order: 10,
+                        title: "Right drawer",
+                    });
+                    return () => {
+                        disposeLeft();
+                        disposeRight();
+                    };
                 },
                 order: 10,
-                splittable: false,
-                tabs: true,
+                placement: "top",
                 title: "Mobile workspace",
+                windowMode: "multi",
             });
-            return {
-                dispose() {
-                    disposeLeft();
-                    disposeRight();
-                    disposeViewport();
-                },
-            };
+            return { dispose: disposeWin };
         },
     };
 
     const app = mountApp({
         documentObject: doc,
-        globalObject: {
-            addEventListener() {},
-            innerHeight: 844,
-            innerWidth: 390,
-            removeEventListener() {},
-        },
+        globalObject: createInteractiveGlobal(390, 844),
         importPluginModule: async () => mobilePluginModule,
         transport,
     });
 
     try {
         await app.ready;
+        await flushMicrotasks();
         const appShell = doc.getElementById("app-shell");
-        const leftToggle = doc.getElementById("left-panel-toggle-button");
-        const rightToggle = doc.getElementById("right-panel-toggle-button");
-        const viewport = doc.getElementById("viewport");
-
-        assert.equal(
-            appShell.classList.contains("left-panel-collapsed"),
-            true,
-            "Android mobile shell must start with left drawer collapsed"
-        );
-        assert.equal(
-            appShell.classList.contains("right-panel-collapsed"),
-            true,
-            "Android mobile shell must start with right drawer collapsed"
-        );
+        assert.equal(appShell.dataset.breakpoint, "mobile");
+        assert.equal(appShell.dataset.ribbonPlacement, "bottom");
+        assert.equal(appShell.dataset.effectiveMode, "maximized-auto");
         assert.equal(
             doc.getElementById("window-controls").hidden,
             true,
             "desktop window controls must remain hidden on Android"
         );
-        assert.equal(
-            transport.configWrites.length,
-            0,
-            "mobile startup drawer collapse must not overwrite persisted desktop panel config"
-        );
+        assert.equal(transport.configWrites.length, 0);
 
-        leftToggle.dispatchEvent({ type: "click" });
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), false);
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), true);
+        const win = doc.querySelector(".tile-window");
+        assert.equal(win.dataset.headerMode, "touch-bar");
+        assert.equal(win.dataset.drawerMode, "overlay");
+        assert.equal(win.querySelector(".tile-drawer-left").hidden, true);
+        assert.equal(win.querySelector(".tile-drawer-right").hidden, true);
 
-        rightToggle.dispatchEvent({ type: "click" });
+        // Opening left drawer opens left; opening right drawer closes left (mutually exclusive overlay).
+        win.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        assert.equal(win.querySelector(".tile-drawer-left").hidden, false);
+        assert.equal(win.querySelector(".tile-drawer-right").hidden, true);
+
+        win.querySelector(".tile-window-right-toggle").dispatchEvent({ type: "click" });
         assert.equal(
-            appShell.classList.contains("left-panel-collapsed"),
+            win.querySelector(".tile-drawer-left").hidden,
             true,
-            "opening right drawer on mobile must collapse left drawer to prevent overlap"
+            "opening right overlay drawer must close left overlay drawer"
         );
-        assert.equal(appShell.classList.contains("right-panel-collapsed"), false);
+        assert.equal(win.querySelector(".tile-drawer-right").hidden, false);
 
-        viewport.dispatchEvent({ target: viewport, type: "mousedown" });
+        // Clicking overlay scrim dismisses the open overlay drawer cleanly.
+        win.querySelector(".tile-drawer-scrim").dispatchEvent({ type: "click" });
         assert.equal(
-            appShell.classList.contains("right-panel-collapsed"),
+            win.querySelector(".tile-drawer-right").hidden,
             true,
-            "tapping viewport on mobile must dismiss open overlay drawer"
+            "tapping drawer scrim on mobile must dismiss open overlay drawer"
         );
     } finally {
         app.dispose();
     }
 });
 
-test("custom desktop titlebar drags on single click and toggles maximize once on double-click without data-tauri-drag-region conflict", async () => {
+test("custom desktop Top Bar drags on single click and toggles maximize once on double-click without data-tauri-drag-region conflict", async () => {
     const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
     assert.equal(
         html.includes("data-tauri-drag-region"),
         false,
-        "index.html must not declare data-tauri-drag-region alongside shell titlebar handlers (prevents double-toggle maximize on Windows)"
+        "index.html must not declare data-tauri-drag-region alongside shell top bar handlers"
     );
 
     const doc = createMockDocumentFromIndexHtml();
     const transport = createSkeletonTransport();
     const app = mountApp({
         documentObject: doc,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: createInteractiveGlobal(1344, 860),
         transport,
     });
 
     try {
         await app.ready;
         const appShell = doc.getElementById("app-shell");
-        const titlebar = doc.getElementById("titlebar");
-        const titlebarCenter = doc.getElementById("titlebar-center");
+        const topBar = doc.getElementById("tile-topbar");
+        const topBarCenter = topBar.querySelector(".tile-topbar-center");
         const maximizeButton = doc.getElementById("window-maximize-button");
 
         // Primary single-click starts OS window dragging once.
-        titlebar.dispatchEvent({ button: 0, detail: 1, target: titlebarCenter, type: "mousedown" });
+        topBar.dispatchEvent({ button: 0, detail: 1, target: topBarCenter, type: "mousedown" });
         await flushMicrotasks();
         assert.deepEqual(transport.windowCalls, ["drag"]);
 
-        // Full double-click sequence (click 1 -> click 2 mousedown -> dblclick) toggles maximize once.
+        // Full double-click sequence toggles maximize once.
         transport.windowCalls.length = 0;
         let defaultPrevented = false;
-        titlebar.dispatchEvent({ button: 0, detail: 1, target: titlebarCenter, type: "mousedown" });
-        titlebar.dispatchEvent({
+        topBar.dispatchEvent({ button: 0, detail: 1, target: topBarCenter, type: "mousedown" });
+        topBar.dispatchEvent({
             button: 0,
             detail: 2,
             preventDefault() {
                 defaultPrevented = true;
             },
-            target: titlebarCenter,
+            target: topBarCenter,
             type: "mousedown",
         });
-        titlebar.dispatchEvent({ button: 0, detail: 2, target: titlebarCenter, type: "dblclick" });
+        topBar.dispatchEvent({ button: 0, detail: 2, target: topBarCenter, type: "dblclick" });
         await flushMicrotasks();
         assert.equal(defaultPrevented, true, "second mousedown must prevent accidental text selection");
         assert.deepEqual(
@@ -900,35 +868,35 @@ test("custom desktop titlebar drags on single click and toggles maximize once on
             ["drag", "toggle_maximize"],
             "double-click must drag only on first press and toggle maximize exactly once"
         );
-        assert.equal(appShell.classList.contains("window-maximized"), true);
+        assert.equal(doc.documentElement.dataset.windowMaximized, "true");
         assert.equal(maximizeButton.getAttribute("aria-label"), "Restore window");
 
         // Second double-click restores window cleanly.
         transport.windowCalls.length = 0;
-        titlebar.dispatchEvent({ button: 0, detail: 1, target: titlebarCenter, type: "mousedown" });
-        titlebar.dispatchEvent({ button: 0, detail: 2, target: titlebarCenter, type: "mousedown" });
-        titlebar.dispatchEvent({ button: 0, detail: 2, target: titlebarCenter, type: "dblclick" });
+        topBar.dispatchEvent({ button: 0, detail: 1, target: topBarCenter, type: "mousedown" });
+        topBar.dispatchEvent({ button: 0, detail: 2, target: topBarCenter, type: "mousedown" });
+        topBar.dispatchEvent({ button: 0, detail: 2, target: topBarCenter, type: "dblclick" });
         await flushMicrotasks();
         assert.deepEqual(transport.windowCalls, ["drag", "toggle_maximize"]);
-        assert.equal(appShell.classList.contains("window-maximized"), false);
+        assert.equal(doc.documentElement.dataset.windowMaximized, "false");
         assert.equal(maximizeButton.getAttribute("aria-label"), "Maximize window");
 
-        // Triple-click, secondary buttons, and interactive buttons must not drag or maximize via titlebar.
+        // Triple-click, secondary buttons, and interactive buttons must not drag or maximize via Top Bar.
         transport.windowCalls.length = 0;
-        titlebar.dispatchEvent({ button: 0, detail: 3, target: titlebarCenter, type: "mousedown" });
-        titlebar.dispatchEvent({ button: 2, detail: 2, target: titlebarCenter, type: "mousedown" });
-        titlebar.dispatchEvent({ button: 0, detail: 2, target: maximizeButton, type: "mousedown" });
+        topBar.dispatchEvent({ button: 0, detail: 3, target: topBarCenter, type: "mousedown" });
+        topBar.dispatchEvent({ button: 2, detail: 2, target: topBarCenter, type: "mousedown" });
+        topBar.dispatchEvent({ button: 0, detail: 2, target: maximizeButton, type: "mousedown" });
         await flushMicrotasks();
         assert.deepEqual(transport.windowCalls, []);
 
-        // Native OS frame mode disables custom titlebar drag and double-click maximize.
+        // Native OS frame mode disables custom Top Bar drag and double-click maximize.
         const frameSelect = doc.getElementById("settings-window-frame-select");
         frameSelect.value = "native";
         frameSelect.dispatchEvent({ type: "change" });
         await flushMicrotasks();
         transport.windowCalls.length = 0;
-        titlebar.dispatchEvent({ button: 0, detail: 1, target: titlebarCenter, type: "mousedown" });
-        titlebar.dispatchEvent({ button: 0, detail: 2, target: titlebarCenter, type: "mousedown" });
+        topBar.dispatchEvent({ button: 0, detail: 1, target: topBarCenter, type: "mousedown" });
+        topBar.dispatchEvent({ button: 0, detail: 2, target: topBarCenter, type: "mousedown" });
         await flushMicrotasks();
         assert.deepEqual(transport.windowCalls, []);
     } finally {
@@ -936,7 +904,7 @@ test("custom desktop titlebar drags on single click and toggles maximize once on
     }
 });
 
-test("desktop startup with zero innerWidth (WebView2 early load or minimized) preserves saved left and right sidebar states despite matchMedia max-width", async () => {
+test("desktop startup with zero innerWidth (WebView2 early load or minimized) preserves saved tiled layout and drawer widths", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const transport = createSkeletonTransport({
         async getWindowState() {
@@ -952,138 +920,166 @@ test("desktop startup with zero innerWidth (WebView2 early load or minimized) pr
             return [
                 {
                     active: true,
-                    description: "Dual-panel desktop workspace test plugin",
+                    description: "Desktop workspace test plugin",
                     enabled: true,
                     id: "win-panel-host",
                     name: "Windows panel host",
                     origin: "core",
                     required: true,
                     ui: { entry: "ui/win-panel-host.js" },
-                    uiSlots: [],
+                    uiSlots: [
+                        {
+                            default: true,
+                            icon: "workspace",
+                            id: "win-viewport",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Workspace",
+                            windowMode: "multi",
+                        },
+                    ],
                     version: "0.1.0",
                 },
             ];
         },
     });
-    transport.appConfig.left_panel_open = false;
-    transport.appConfig.right_panel_open = true;
     transport.workspaceStateByVault.set("/tmp/demo-vault", {
         plugins: {},
         shell: {
             data: {
-                activeSideViews: {},
-                activeViewportId: "win-viewport",
-                panelWidths: { left: 340, right: 290 },
+                activeWorkspaceId: 1,
+                headerVisibility: "auto",
+                nextWindowSequence: 2,
+                version: 2,
+                visibleWorkspaceCount: 5,
+                windows: [
+                    {
+                        dirty: false,
+                        drawerState: {
+                            activeBottomViewId: null,
+                            activeLeftViewId: "left-view",
+                            activeRightViewId: "right-view",
+                            bottomHeightPx: 180,
+                            bottomOpen: false,
+                            leftOpen: false,
+                            leftWidthPx: 340,
+                            rightOpen: true,
+                            rightWidthPx: 290,
+                        },
+                        icon: "workspace",
+                        pluginId: "win-panel-host",
+                        title: "Workspace",
+                        typeId: "win-panel-host:win-viewport",
+                        windowId: "win-1",
+                        workspaceId: 1,
+                    },
+                ],
+                workspaces: [
+                    {
+                        focusedWindowId: "win-1",
+                        id: 1,
+                        label: null,
+                        layoutMode: "tiled",
+                        mruWindowIds: ["win-1"],
+                        nodes: [{ id: "leaf:win-1", type: "leaf", windowId: "win-1" }],
+                        rootNodeId: "leaf:win-1",
+                    },
+                ],
             },
             updatedUtc: "2026-12-22T00:00:00Z",
-            version: 1,
+            version: 2,
         },
     });
 
     const panelHostModule = {
         activate(context) {
-            const disposeLeft = context.shell.registerPanelView("left", {
-                icon: "folder",
-                id: "left-view",
-                mount(container) {
-                    container.textContent = "Left";
-                },
-                order: 10,
-                title: "Left",
-            });
-            const disposeRight = context.shell.registerPanelView("right", {
-                icon: "outline",
-                id: "right-view",
-                mount(container) {
-                    container.textContent = "Right";
-                },
-                order: 10,
-                title: "Right",
-            });
-            const disposeViewport = context.shell.registerViewport({
+            const disposeWin = context.shell.registerWindowType({
                 default: true,
-                id: "win-viewport",
-                mount({ container }) {
+                icon: "workspace",
+                id: "win-panel-host:win-viewport",
+                mount({ container, windowShell }) {
                     container.textContent = "Workspace";
+                    const disposeLeft = windowShell.registerDrawerView("left", {
+                        default: true,
+                        icon: "folder",
+                        id: "left-view",
+                        mount(drawerContainer) {
+                            drawerContainer.textContent = "Left";
+                        },
+                        order: 10,
+                        title: "Left",
+                    });
+                    const disposeRight = windowShell.registerDrawerView("right", {
+                        default: true,
+                        icon: "outline",
+                        id: "right-view",
+                        mount(drawerContainer) {
+                            drawerContainer.textContent = "Right";
+                        },
+                        order: 10,
+                        title: "Right",
+                    });
+                    return () => {
+                        disposeLeft();
+                        disposeRight();
+                    };
                 },
                 order: 10,
-                splittable: false,
-                tabs: false,
+                placement: "top",
                 title: "Workspace",
+                windowMode: "multi",
             });
-            return {
-                dispose() {
-                    disposeLeft();
-                    disposeRight();
-                    disposeViewport();
-                },
-            };
+            return { dispose: disposeWin };
         },
     };
 
     const app = mountApp({
         documentObject: doc,
-        globalObject: {
-            addEventListener() {},
-            innerHeight: 0,
-            innerWidth: 0,
+        globalObject: createInteractiveGlobal(0, 0, {
             matchMedia(query) {
                 return { matches: query.includes("max-width") };
             },
-            removeEventListener() {},
-        },
+        }),
         importPluginModule: async () => panelHostModule,
         transport,
     });
 
     try {
         await app.ready;
+        await flushMicrotasks();
         const appShell = doc.getElementById("app-shell");
+        assert.equal(appShell.dataset.breakpoint, "desktop");
+        assert.equal(appShell.dataset.effectiveMode, "tiled");
+        const tileWin = doc.querySelector(".tile-window");
         assert.equal(
-            appShell.classList.contains("left-panel-collapsed"),
+            tileWin.querySelector(".tile-drawer-left").hidden,
             true,
-            "saved left_panel_open=false must be restored even when WebView2 starts at innerWidth=0"
+            "saved leftOpen=false must be restored when WebView2 starts at innerWidth=0"
         );
         assert.equal(
-            appShell.classList.contains("right-panel-collapsed"),
+            tileWin.querySelector(".tile-drawer-right").hidden,
             false,
-            "saved right_panel_open=true must not be force-collapsed as mobile when innerWidth=0 on Windows"
+            "saved rightOpen=true must not be force-collapsed as mobile when innerWidth=0 on Windows"
         );
         assert.equal(
-            appShell.style.getPropertyValue("--left-panel-width"),
+            tileWin.style.getPropertyValue("--tile-left-drawer-width"),
             "340px",
-            "saved desktop left panel width must apply when starting minimized at innerWidth=0"
+            "saved desktop drawer width must apply when starting minimized at innerWidth=0"
         );
     } finally {
         app.dispose();
     }
 });
 
-test("left sidebar toggle awaits pending config write before window close, resists stale config_changed, and logs write errors", async () => {
+test("window header mode toggle awaits pending config write before window close, resists stale config_changed, and logs write errors", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const callOrder = [];
     const loggedEvents = [];
     let coreEventListener = null;
     let firstWriteResolver = null;
     let shouldFailNextWrite = false;
-    const baseTransport = createSkeletonTransport({
-        async listPlugins() {
-            return [
-                {
-                    active: true,
-                    description: "Panel host",
-                    enabled: true,
-                    id: "panel-host",
-                    name: "Panel host",
-                    origin: "core",
-                    required: true,
-                    ui: { entry: "ui/panel-host.js" },
-                    uiSlots: [],
-                    version: "0.1.0",
-                },
-            ];
-        },
-    });
+    const baseTransport = createSkeletonTransport();
     const transport = {
         ...baseTransport,
         async closeWindow() {
@@ -1100,7 +1096,7 @@ test("left sidebar toggle awaits pending config write before window close, resis
                 shouldFailNextWrite = false;
                 return Promise.reject(new Error("Access is denied (os error 5)"));
             }
-            if (firstWriteResolver === null && key === "left_panel_open") {
+            if (firstWriteResolver === null && key === "window_header_mode") {
                 return new Promise((resolve) => {
                     firstWriteResolver = async () => {
                         const result = await baseTransport.setConfigOption(scope, key, value);
@@ -1122,52 +1118,20 @@ test("left sidebar toggle awaits pending config write before window close, resis
         },
     };
 
-    const panelHostModule = {
-        activate(context) {
-            const disposeLeft = context.shell.registerPanelView("left", {
-                icon: "folder",
-                id: "left-view",
-                mount(container) {
-                    container.textContent = "Left";
-                },
-                order: 10,
-                title: "Left",
-            });
-            const disposeViewport = context.shell.registerViewport({
-                default: true,
-                id: "main-viewport",
-                mount({ container }) {
-                    container.textContent = "Main";
-                },
-                order: 10,
-                splittable: false,
-                tabs: false,
-                title: "Main",
-            });
-            return {
-                dispose() {
-                    disposeLeft();
-                    disposeViewport();
-                },
-            };
-        },
-    };
-
     const app = mountApp({
         documentObject: doc,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
-        importPluginModule: async () => panelHostModule,
+        globalObject: createInteractiveGlobal(1344, 860),
         transport,
     });
 
     try {
         await app.ready;
-        const appShell = doc.getElementById("app-shell");
-        const leftToggle = doc.getElementById("left-panel-toggle-button");
+        const headerModeBtn = doc.getElementById("tile-header-mode-btn");
+        assert.equal(headerModeBtn.getAttribute("aria-pressed"), "false");
 
-        // Collapse left sidebar -> starts pending config write.
-        leftToggle.dispatchEvent({ type: "click" });
-        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
+        // Toggle header visibility Auto -> Pinned (starts pending config write).
+        headerModeBtn.dispatchEvent({ type: "click" });
+        assert.equal(headerModeBtn.getAttribute("aria-pressed"), "true");
 
         // Stale config_changed arriving before write commits must not revert local toggle.
         assert.equal(typeof coreEventListener, "function");
@@ -1179,35 +1143,35 @@ test("left sidebar toggle awaits pending config write before window close, resis
         });
         await flushMicrotasks();
         assert.equal(
-            appShell.classList.contains("left-panel-collapsed"),
-            true,
-            "stale config_changed must not revert an in-flight left_panel_open toggle"
+            headerModeBtn.getAttribute("aria-pressed"),
+            "true",
+            "stale config_changed must not revert an in-flight window_header_mode toggle"
         );
 
-        // Trigger window close while left_panel_open write is still pending.
+        // Trigger window close while window_header_mode write is still pending.
         doc.getElementById("window-close-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(
             callOrder.includes("closeWindow"),
             false,
-            "closeWindow must wait for pending left_panel_open persistence"
+            "closeWindow must wait for pending window_header_mode persistence"
         );
 
         await firstWriteResolver();
         await flushMicrotasks();
         assert.deepEqual(callOrder, [
-            "setConfigOption:start:left_panel_open=false",
-            "setConfigOption:done:left_panel_open=false",
+            "setConfigOption:start:window_header_mode=pinned",
+            "setConfigOption:done:window_header_mode=pinned",
             "closeWindow",
         ]);
 
         // Write failure must be logged instead of silently swallowed.
         shouldFailNextWrite = true;
-        leftToggle.dispatchEvent({ type: "click" });
+        headerModeBtn.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.ok(
-            loggedEvents.some((entry) => entry.event === "shell.panel_config_write_failed"),
-            "failed panel config writes must be logged via transport.logEvent"
+            loggedEvents.some((entry) => entry.event === "shell.header_mode_config_write_failed"),
+            "failed header mode config writes must be logged via transport.logEvent"
         );
     } finally {
         app.dispose();
@@ -1229,7 +1193,7 @@ test("live desktop window-state-changed events synchronize custom maximize chrom
     });
     const app = mountApp({
         documentObject: doc,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: createInteractiveGlobal(1344, 860),
         transport,
     });
 
@@ -1238,7 +1202,7 @@ test("live desktop window-state-changed events synchronize custom maximize chrom
         const appShell = doc.getElementById("app-shell");
         const maximizeButton = doc.getElementById("window-maximize-button");
         assert.equal(typeof windowStateHandler, "function");
-        assert.equal(appShell.classList.contains("window-maximized"), false);
+        assert.equal(doc.documentElement.dataset.windowMaximized, "false");
 
         windowStateHandler({
             available: true,
@@ -1247,7 +1211,7 @@ test("live desktop window-state-changed events synchronize custom maximize chrom
             maximized: true,
             platform: "windows",
         });
-        assert.equal(appShell.classList.contains("window-maximized"), true);
+        assert.equal(doc.documentElement.dataset.windowMaximized, "true");
         assert.equal(maximizeButton.getAttribute("aria-label"), "Restore window");
 
         windowStateHandler({
@@ -1257,7 +1221,7 @@ test("live desktop window-state-changed events synchronize custom maximize chrom
             maximized: false,
             platform: "windows",
         });
-        assert.equal(appShell.classList.contains("window-maximized"), false);
+        assert.equal(doc.documentElement.dataset.windowMaximized, "false");
         assert.equal(maximizeButton.getAttribute("aria-label"), "Maximize window");
     } finally {
         app.dispose();

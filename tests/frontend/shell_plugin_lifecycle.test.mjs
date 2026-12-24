@@ -62,7 +62,19 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
             riskLevel: "medium",
             status: "active",
             ui: { entry: "ui/app-base.js", styles: "ui/app-base.css", tagName: null },
-            uiSlots: [{ id: "workspace", region: "viewport", title: "Workspace" }],
+            uiSlots: [
+                {
+                    capabilities: ["nom_entity_host"],
+                    default: true,
+                    icon: "workspace",
+                    id: "nom-workspace",
+                    order: 10,
+                    placement: "top",
+                    region: "window",
+                    title: "Workspace",
+                    windowMode: "multi",
+                },
+            ],
             version: "0.1.0",
             wasmDeclared: false,
             wasmEnabled: false,
@@ -81,7 +93,7 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
             riskLevel: "low",
             status: coreExtraEnabled ? "active" : "disabled",
             ui: { entry: "ui/gadget.js", styles: "ui/gadget.css", tagName: null },
-            uiSlots: [{ id: "gadget-status", region: "status_bar", title: "Gadget" }],
+            uiSlots: [{ id: "gadget-status", region: "top_bar", title: "Gadget" }],
             version: "0.1.0",
             wasmDeclared: false,
             wasmEnabled: false,
@@ -100,7 +112,7 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
             riskLevel: "medium",
             status: allowExternalPlugins ? "active" : "disabled_by_external_policy",
             ui: { entry: "ui/widget.js", styles: "ui/widget.css", tagName: null },
-            uiSlots: [{ id: "widget-status", region: "status_bar", title: "Widget" }],
+            uiSlots: [{ id: "widget-status", region: "top_bar", title: "Widget" }],
             version: "0.1.0",
             wasmDeclared: false,
             wasmEnabled: false,
@@ -139,8 +151,7 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
             {
                 activate(context) {
                     lifecycleLog.push("activate:core-gadget");
-                    const disposeSlot = context.shell.registerStatusItem({
-                        align: "right",
+                    const disposeSlot = context.shell.registerTopBarStatusItem({
                         id: "gadget-badge",
                         mount(container) {
                             container.textContent = "Gadget ON";
@@ -160,8 +171,7 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
             {
                 activate(context) {
                     lifecycleLog.push("activate:ext-widget");
-                    const disposeSlot = context.shell.registerStatusItem({
-                        align: "right",
+                    const disposeSlot = context.shell.registerTopBarStatusItem({
                         id: "widget-badge",
                         mount(container) {
                             container.textContent = "Widget ON";
@@ -183,7 +193,7 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
             return {
                 configPath: "/tmp/config.nom",
                 modules: {
-                    app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
+                    app: { window_frame: "custom", window_header_mode: "auto" },
                     global: { theme: "dark" },
                     plugins: {
                         allow_external: allowExternalPlugins,
@@ -286,8 +296,7 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
             "ext-widget": {
                 activate(context) {
                     lifecycleLog.push("activate:ext-widget");
-                    const disposeSlot = context.shell.registerStatusItem({
-                        align: "right",
+                    const disposeSlot = context.shell.registerTopBarStatusItem({
                         id: "widget-status",
                         mount(container) {
                             container.textContent = "Widget ON";
@@ -323,14 +332,12 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
         assert.equal(doc.head.querySelector('[data-plugin-style="ext-widget"]'), null);
 
         // Open manual.pdf in app-base -> PDF Web Component and pdf stylesheet mount.
-        const pdfFileButton = doc
-            .getElementById("left-panel-body")
-            .querySelector('[data-vault-file-path="manual.pdf"]');
+        const pdfFileButton = doc.querySelector('[data-vault-file-path="manual.pdf"]');
         assert.ok(pdfFileButton, "manual.pdf must appear in file tree");
         pdfFileButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.ok(
-            doc.getElementById("viewport-host").querySelector("stratomicon-pdf-viewer"),
+            doc.getElementById("tile-stage").querySelector("stratomicon-pdf-viewer"),
             "active PDF plugin must render stratomicon-pdf-viewer"
         );
         assert.ok(doc.head.querySelector('[data-plugin-style="pdf"]'));
@@ -358,12 +365,12 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
             "disabling pdf must remove its stylesheet from document.head"
         );
         assert.equal(
-            doc.getElementById("viewport-host").querySelector("stratomicon-pdf-viewer"),
+            doc.getElementById("tile-stage").querySelector("stratomicon-pdf-viewer"),
             null,
             "disabled pdf viewer element must be unmounted"
         );
         assert.ok(
-            doc.getElementById("viewport-host").textContent.includes("No plugin is installed for this binary file type."),
+            doc.getElementById("tile-stage").textContent.includes("No plugin is installed for this binary file type."),
             "disabling pdf must fall back to BinaryUnsupported view"
         );
 
@@ -374,11 +381,11 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
         pdfToggleAfter.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.ok(
-            doc.getElementById("viewport-host").querySelector("stratomicon-pdf-viewer"),
+            doc.getElementById("tile-stage").querySelector("stratomicon-pdf-viewer"),
             "re-enabling pdf must restore PDF viewer"
         );
 
-        // Disable non-required Core UI plugin -> disposes cleanly and removes stylesheet + status slot.
+        // Disable non-required Core UI plugin -> disposes cleanly and removes stylesheet + top-bar status item.
         const gadgetToggle = pluginsContainer
             .querySelector('[data-plugin-id="core-gadget"]')
             .querySelector('[data-action="toggle-plugin-enabled"]');
@@ -386,7 +393,7 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
         await flushMicrotasks();
         assert.ok(lifecycleLog.includes("dispose:core-gadget"));
         assert.equal(doc.head.querySelector('[data-plugin-style="core-gadget"]'), null);
-        assert.equal(doc.getElementById("status-bar-right-slot").textContent.includes("Gadget ON"), false);
+        assert.equal(doc.getElementById("topbar-status-slot").textContent.includes("Gadget ON"), false);
 
         // Toggle Allow external plugins ON -> warning modal gates activation; confirm -> ext-widget activates in sandboxed iframe; toggle OFF -> ext-widget disposes cleanly.
         pluginsContainer.querySelector('[data-action="toggle-allow-external"]').dispatchEvent({ type: "click" });
@@ -395,7 +402,7 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
         await settleSandboxMessages(25);
         assert.ok(lifecycleLog.includes("activate:ext-widget"));
         assert.ok(
-            doc.getElementById("status-bar-right-slot").querySelector('iframe[sandbox="allow-scripts"]'),
+            doc.getElementById("topbar-status-slot").querySelector('iframe[sandbox="allow-scripts"]'),
             "external widget must mount inside sandboxed iframe"
         );
         assert.equal(
@@ -407,7 +414,7 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
         pluginsContainer.querySelector('[data-action="toggle-allow-external"]').dispatchEvent({ type: "click" });
         await settleSandboxMessages(25);
         assert.equal(
-            doc.getElementById("status-bar-right-slot").querySelector('[data-plugin-id="ext-widget"]'),
+            doc.getElementById("topbar-status-slot").querySelector('[data-plugin-id="ext-widget"]'),
             null,
             "disabling external plugins must tear down sandboxed iframe slot"
         );
@@ -473,7 +480,7 @@ test("Allow external plugins shows path, gates enablement behind security warnin
         async getConfig() {
             return {
                 modules: {
-                    app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
+                    app: { window_frame: "custom", window_header_mode: "auto" },
                     global: { language: "en", theme: "dark" },
                     plugins: { allow_external: allowExternal, wasm_enabled: true },
                 },
@@ -697,7 +704,7 @@ test("shell host provides AbortSignal, hash-scoped plugin URLs, lazy handler-onl
             riskLevel: "low",
             status: gadgetEnabled ? "active" : "disabled",
             ui: { entry: "ui/gadget.js", styles: "ui/gadget.css", tagName: null },
-            uiSlots: [{ id: "gadget-status", region: "status_bar", title: "Gadget" }],
+            uiSlots: [{ id: "gadget-status", region: "top_bar", title: "Gadget" }],
             version: "0.1.0",
             wasmDeclared: false,
             wasmEnabled: false,
@@ -889,7 +896,19 @@ test("lazy block-handler plugins invoke disposePluginRuntime on disable and trim
             riskLevel: "medium",
             status: "active",
             ui: { entry: "ui/app-base.js", styles: "ui/app-base.css", tagName: null },
-            uiSlots: [{ id: "workspace", region: "viewport", title: "Workspace" }],
+            uiSlots: [
+                {
+                    capabilities: ["nom_entity_host"],
+                    default: true,
+                    icon: "workspace",
+                    id: "nom-workspace",
+                    order: 10,
+                    placement: "top",
+                    region: "window",
+                    title: "Workspace",
+                    windowMode: "multi",
+                },
+            ],
             version: "0.1.0",
             wasmDeclared: false,
             wasmEnabled: false,
@@ -991,7 +1010,7 @@ test("lazy block-handler plugins invoke disposePluginRuntime on disable and trim
             return {
                 configPath: "/tmp/config.nom",
                 modules: {
-                    app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
+                    app: { window_frame: "custom", window_header_mode: "auto" },
                     global: { theme: "dark" },
                     plugins: { allow_external: false, approved_external_wasm: [], disabled: [], wasm_enabled: true },
                 },
@@ -1063,8 +1082,8 @@ test("lazy block-handler plugins invoke disposePluginRuntime on disable and trim
         await app.ready;
         await flushMicrotasks();
 
-        const viewportHost = doc.getElementById("viewport-host");
-        assert.ok(viewportHost.querySelector(".demo-diagram-rendered"));
+        const stageHost = doc.getElementById("tile-stage");
+        assert.ok(stageHost.querySelector(".demo-diagram-rendered"));
         assert.equal(lastThemeSeen, "dark");
         assert.deepEqual(getTrackedLazyPluginIds(), ["demo"]);
 
@@ -1097,9 +1116,9 @@ test("lazy block-handler plugins invoke disposePluginRuntime on disable and trim
         assert.equal(runtimeDisposeCalls, 1, "disabling lazy block plugin must invoke disposePluginRuntime");
         assert.deepEqual(getTrackedLazyPluginIds(), [], "disabling plugin must leave zero tracked lazy runtimes");
         assert.equal(doc.head.querySelector('[data-plugin-style="demo"]'), null);
-        assert.equal(viewportHost.querySelector(".demo-diagram-rendered"), null);
+        assert.equal(stageHost.querySelector(".demo-diagram-rendered"), null);
 
-        const notice = viewportHost.querySelector(".schema-unsupported-notice");
+        const notice = stageHost.querySelector(".schema-unsupported-notice");
         assert.ok(notice, "disabled plugin block must render a distinct unsupported notice");
         assert.ok(notice.textContent.includes("Demo diagrams"));
         assert.ok(notice.textContent.includes("demo"));
@@ -1119,7 +1138,7 @@ test("lazy block-handler plugins invoke disposePluginRuntime on disable and trim
     }
 });
 
-test("mid-load host-permission revocation, dispose/vault-close teardown, overlay cleanup, and bottom panel validation", async () => {
+test("mid-load host-permission revocation, dispose/vault-close teardown, overlay cleanup, and drawer side validation", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const globalObject = {
         HTMLElement: MockElement,
@@ -1150,7 +1169,7 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
         riskLevel: "high",
         status: "active",
         ui: { entry: "ui/perm-race.js", styles: "ui/perm-race.css", tagName: null },
-        uiSlots: [{ default: true, id: "perm-vp", order: 10, region: "viewport", title: "Perm" }],
+        uiSlots: [{ default: true, id: "perm-vp", order: 10, region: "window", title: "Perm", windowMode: "multi" }],
         wasmMode: "none",
     };
     const extCloseRace = {
@@ -1164,7 +1183,7 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
         riskLevel: "medium",
         status: "active",
         ui: { entry: "ui/close-race.js", styles: "ui/close-race.css", tagName: null },
-        uiSlots: [{ id: "close-status", order: 20, region: "status_bar", title: "Close" }],
+        uiSlots: [{ id: "close-status", order: 20, region: "top_bar", title: "Close" }],
         wasmMode: "none",
     };
     const extDisposeRace = {
@@ -1178,7 +1197,7 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
         riskLevel: "medium",
         status: "active",
         ui: { entry: "ui/dispose-race.js", styles: "ui/dispose-race.css", tagName: null },
-        uiSlots: [{ default: true, id: "dispose-vp", order: 10, region: "viewport", title: "Dispose" }],
+        uiSlots: [{ default: true, id: "dispose-vp", order: 10, region: "window", title: "Dispose", windowMode: "multi" }],
         wasmMode: "none",
     };
     let currentPlugins = [];
@@ -1212,13 +1231,14 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
                         capturedPermShell = context.shell;
                         const hasRead = typeof context.systemFs?.listDirectory === "function";
                         activationSnapshots.push({ attempt, hasRead });
-                        context.shell.registerViewport({
+                        context.shell.registerWindowType({
                             default: true,
-                            id: `perm-vp-${attempt}`,
+                            id: `ext-perm-race:perm-vp-${attempt}`,
                             mount({ container }) {
                                 container.textContent = `Attempt ${attempt}`;
                             },
                             title: "Perm",
+                            windowMode: "multi",
                         });
                         if (attempt === 1) {
                             context.shell.showDialog({
@@ -1259,11 +1279,12 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
             if (url.includes("dispose-race")) {
                 return {
                     async activate(context) {
-                        context.shell.registerViewport({
+                        context.shell.registerWindowType({
                             default: true,
-                            id: "dispose-vp",
+                            id: "ext-dispose-race:dispose-vp",
                             mount() {},
                             title: "Dispose",
+                            windowMode: "multi",
                         });
                         context.shell.showDialog({
                             body() {
@@ -1377,41 +1398,49 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
         app.dispose();
     }
 
-    // Dedicated "bottom" panel isolation check on a clean active plugin.
+    // Dedicated Window Shell invalid drawer side ("top") isolation check on a clean active plugin.
     const panelDoc = createMockDocumentFromIndexHtml();
-    let testShell = null;
+    let capturedWindowShell = null;
     const panelApp = mountApp({
         documentObject: panelDoc,
         globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
         importPluginModule: async () => ({
             activate(context) {
-                testShell = context.shell;
-                context.shell.registerViewport({
+                context.shell.registerWindowType({
                     default: true,
-                    id: "panel-check-vp",
-                    mount() {},
+                    id: "panel-tester:panel-check",
+                    mount({ windowShell }) {
+                        capturedWindowShell = windowShell;
+                        windowShell.registerDrawerView("right", {
+                            default: true,
+                            id: "right-only-view",
+                            mount(container) {
+                                container.textContent = "Right view";
+                            },
+                            title: "Right view",
+                        });
+                        windowShell.registerDrawerView("bottom", {
+                            default: true,
+                            id: "bottom-only-view",
+                            mount(container) {
+                                container.textContent = "Bottom view";
+                            },
+                            title: "Bottom view",
+                        });
+                        windowShell.registerDrawerView(/** @type {any} */ ("top"), {
+                            id: "illegal-top-view",
+                            mount(container) {
+                                container.textContent = "Illegal top view";
+                            },
+                            title: "Top view",
+                        });
+                        windowShell.setDrawerOpen("right", true);
+                        windowShell.setDrawerOpen("bottom", true);
+                        windowShell.setDrawerOpen(/** @type {any} */ ("top"), true);
+                        windowShell.activateDrawerView(/** @type {any} */ ("top"), "right-only-view");
+                    },
                     title: "Panel check",
-                });
-                context.shell.registerPanelView("right", {
-                    default: true,
-                    id: "right-only-view",
-                    mount(container) {
-                        container.textContent = "Right view";
-                    },
-                    title: "Right view",
-                });
-                context.shell.registerPanelView(/** @type {any} */ ("bottom"), {
-                    id: "illegal-bottom-view",
-                    mount(container) {
-                        container.textContent = "Illegal bottom view";
-                    },
-                    title: "Bottom view",
-                });
-                context.shell.registerPanelFooter(/** @type {any} */ ("bottom"), {
-                    id: "illegal-bottom-footer",
-                    mount(container) {
-                        container.textContent = "Illegal bottom footer";
-                    },
+                    windowMode: "multi",
                 });
                 return { dispose() {} };
             },
@@ -1430,7 +1459,7 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
                         riskLevel: "low",
                         status: "active",
                         ui: { entry: "ui/panel-tester.js", styles: null, tagName: null },
-                        uiSlots: [{ default: true, id: "panel-check-vp", region: "viewport", title: "Panel check" }],
+                        uiSlots: [{ default: true, id: "panel-check", region: "window", title: "Panel check", windowMode: "multi" }],
                         wasmMode: "none",
                     },
                 ];
@@ -1439,12 +1468,10 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
     });
     try {
         await panelApp.ready;
-        assert.equal(panelDoc.getElementById("right-panel-body").textContent.includes("Illegal bottom"), false);
-        assert.equal(panelDoc.getElementById("right-panel-footer").textContent.includes("Illegal bottom"), false);
-        assert.equal(testShell.getActivePanelViewId(/** @type {any} */ ("bottom")), null);
-        assert.equal(testShell.isPanelOpen(/** @type {any} */ ("bottom")), false);
-        assert.equal(testShell.isPanelAvailable(/** @type {any} */ ("bottom")), false);
-        assert.equal(testShell.activatePanelView(/** @type {any} */ ("bottom"), "right-only-view"), false);
+        assert.ok(capturedWindowShell, "windowShell handle must be provided to window mount");
+        assert.equal(panelDoc.getElementById("tile-stage").textContent.includes("Illegal top"), false);
+        assert.ok(panelDoc.querySelector(".tile-drawer-right").textContent.includes("Right view"));
+        assert.ok(panelDoc.querySelector(".tile-drawer-bottom").textContent.includes("Bottom view"));
     } finally {
         panelApp.dispose();
     }
@@ -1634,7 +1661,7 @@ test("external warning dialog and per-plugin external JS UI enablement require e
             async getConfig() {
                 return {
                     modules: {
-                        app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
+                        app: { window_frame: "custom", window_header_mode: "auto" },
                         global: { language: "en", theme: "dark" },
                         plugins: { allow_external: true, wasm_enabled: true },
                     },

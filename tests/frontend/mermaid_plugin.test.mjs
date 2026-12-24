@@ -1551,7 +1551,7 @@ test("end-to-end Shell + app-base + mermaid plugin: renders diagram, disables wi
         await app.ready;
         await flushMicrotasks();
 
-        const viewportHost = doc.getElementById("viewport-host");
+        const viewportHost = doc.getElementById("tile-stage");
         assert.ok(viewportHost.querySelector("stratomicon-mermaid-block")?.querySelector("svg"));
         assert.equal(
             viewportHost.querySelector(".block-card")?.classList.contains("block-card-framed"),

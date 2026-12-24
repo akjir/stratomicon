@@ -12,7 +12,7 @@ use crate::error::PluginError;
 use crate::manifest::types::MAX_MANIFEST_DEPTH;
 use crate::manifest::validate;
 
-/// Seen-field bitmask slots shared across single-block manifest decoders (up to 9 fields per block).
+/// Seen-field bitmask slots shared across single-block manifest decoders (up to 12 fields per block).
 pub(crate) const SEEN_BIT_0: u16 = 1 << 0;
 /// Seen-field bitmask slot 1.
 pub(crate) const SEEN_BIT_1: u16 = 1 << 1;
@@ -30,8 +30,14 @@ pub(crate) const SEEN_BIT_6: u16 = 1 << 6;
 pub(crate) const SEEN_BIT_7: u16 = 1 << 7;
 /// Seen-field bitmask slot 8.
 pub(crate) const SEEN_BIT_8: u16 = 1 << 8;
+/// Seen-field bitmask slot 9.
+pub(crate) const SEEN_BIT_9: u16 = 1 << 9;
+/// Seen-field bitmask slot 10.
+pub(crate) const SEEN_BIT_10: u16 = 1 << 10;
+/// Seen-field bitmask slot 11.
+pub(crate) const SEEN_BIT_11: u16 = 1 << 11;
 
-const _: () = assert!(SEEN_BIT_8 != 0);
+const _: () = assert!(SEEN_BIT_11 != 0);
 
 /// Extracts all direct fields from a Top-Level Block, rejecting any Nested Sub-Block (`depth > 2`).
 pub(crate) fn collect_block_fields(block: &BlockNode) -> Result<Vec<&FieldNode>, PluginError> {

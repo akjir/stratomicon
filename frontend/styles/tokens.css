@@ -25,11 +25,7 @@
     --workspace-bg: var(--bg);
     --chrome-bg: var(--surface);
     --header-height: 38px;
-    --ribbon-width: 42px;
-    --left-panel-width: 260px;
-    --right-panel-width: 264px;
-    --viewport-split-ratio: 0.5;
-    --window-controls-width: 114px;
+    --ribbon-width: 44px;
     --radius: 8px;
     --radius-sm: 6px;
     --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -84,11 +80,19 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-    html .window-control-btn,
-    html .workspace-tab,
-    html .workspace-tab-close,
-    html .tab-add-button,
-    html .panel-resize-handle::after,
+    html .tile-os-ctrl-btn,
+    html .tile-ws-pill,
+    html .tile-ws-add-btn,
+    html .tile-active-window-pill,
+    html .tile-topbar-pill-btn,
+    html .tile-ribbon-btn,
+    html .tile-window,
+    html .tile-window-header,
+    html .tile-win-btn,
+    html .tile-split-gutter::after,
+    html .tile-drawer-resize-handle::after,
+    html .tile-drop-preview,
+    html .tile-empty-card,
     html .icon-btn,
     html .icon-tab-btn,
     html .btn,
