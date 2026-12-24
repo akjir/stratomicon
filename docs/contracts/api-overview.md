@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0-draft` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `139` |
-| Tauri IPC commands (`tauri.enabled`) | `139` |
-| HTTP RPC commands (`http.enabled`) | `104` |
-| MCP tools (`mcp.enabled`, strict opt-in) | `41` |
+| Total public RPC commands | `144` |
+| Tauri IPC commands (`tauri.enabled`) | `144` |
+| HTTP RPC commands (`http.enabled`) | `109` |
+| MCP tools (`mcp.enabled`, strict opt-in) | `42` |
 | Auxiliary HTTP/streaming endpoints | `5` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
-| Registered wire error codes | `179` |
+| Registered wire error codes | `185` |
 
 ## 2. Auxiliary Endpoints
 
@@ -40,6 +40,7 @@
 | `clear_logs` | `logging` | `write` | `none` | `clear_logs` | `POST /api/logs/clear` | off | `clearLogs` | `LogSnapshotDto` | `diagnostics_only` |
 | `clear_workspace_state` | `workspace` | `write` | `none` | `clear_workspace_state` | `POST /api/workspace-state/clear` | off | `clearWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `close_vault` | `vault` | `write` | `none` | `close_vault` | `POST /api/vault/close` | off | `closeVault` | `RuntimeStatusDto` | `vault_lifecycle` |
+| `configure_webdav_sync` | `sync` | `write` | `none` | `configure_webdav_sync` | `POST /api/sync/webdav/config/set` | off | `configureWebdavSync` | `WebDavSyncConfigDto` | `privileged_config_mutation` |
 | `copy_vault_file` | `files` | `write` | `none` | `copy_vault_file` | `POST /api/files/copy` | off | `copyVaultFile` | `VaultFileEntryDto` | `core_write` |
 | `create_entity` | `entities` | `write` | `none` | `create_entity` | `POST /api/entities/create` | `create_entity` | `createEntity` | `EntityDetailDto` | `core_write` |
 | `create_folder` | `folders` | `write` | `none` | `create_folder` | `POST /api/folders/create` | `create_folder` | `createFolder` | `Vec<String>` | `core_write` |
@@ -62,6 +63,8 @@
 | `get_server_status` | `vault` | `read` | `none` | `get_server_status` | `GET /api/server/status` | off | `getServerStatus` | `ServerStatusDto` | `core_read` |
 | `get_sync_conflict` | `sync` | `read` | `none` | `get_sync_conflict` | `POST /api/sync/conflicts/get` | `get_sync_conflict` | `getSyncConflict` | `SyncConflictDetailDto` | `core_read` |
 | `get_sync_rules_for` | `files` | `read` | `none` | `get_sync_rules_for` | `POST /api/plugins/sync-rules` | `get_sync_rules_for` | `getSyncRulesFor` | `ResolvedSyncRules` | `core_read` |
+| `get_sync_status` | `sync` | `read` | `none` | `get_sync_status` | `GET /api/sync/status` | `get_sync_status` | `getSyncStatus` | `SyncStatusDto` | `core_read` |
+| `get_webdav_sync_config` | `sync` | `read` | `none` | `get_webdav_sync_config` | `GET /api/sync/webdav/config` | off | `getWebdavSyncConfig` | `WebDavSyncConfigDto` | `core_read` |
 | `get_workspace_state` | `workspace` | `read` | `none` | `get_workspace_state` | `GET /api/workspace-state` | off | `getWorkspaceState` | `WorkspaceStateSnapshotDto` | `workspace_session_only` |
 | `insert_block_after` | `entities` | `write` | `required` | `insert_block_after` | `POST /api/entities/blocks/insert-after` | `insert_block_after` | `insertBlockAfter` | `EntityMutationResultDto` | `core_write` |
 | `invoke_plugin_command` | `plugins` | `write` | `none` | `invoke_plugin_command` | `POST /api/plugins/invoke` | `invoke_plugin_command` | `invokePluginCommand` | `JsonValue` | `sandboxed_plugin_exec` |
@@ -164,6 +167,8 @@
 | `set_vault_path` | `vault` | `write` | `none` | `set_vault_path` | `POST /api/runtime/vault-path` | off | `setVaultPath` | `RuntimeStatusDto` | `vault_lifecycle` |
 | `start_server` | `vault` | `write` | `none` | `start_server` | `POST /api/server/start` | off | `startServer` | `ServerStatusDto` | `desktop_server_control` |
 | `stop_server` | `vault` | `write` | `none` | `stop_server` | `POST /api/server/stop` | off | `stopServer` | `ServerStatusDto` | `desktop_server_control` |
+| `test_webdav_connection` | `sync` | `read` | `none` | `test_webdav_connection` | `POST /api/sync/webdav/test` | off | `testWebdavConnection` | `WebDavConnectionTestResultDto` | `core_read` |
+| `trigger_sync` | `sync` | `write` | `none` | `trigger_sync` | `POST /api/sync/trigger` | off | `triggerSync` | `SyncCycleSummaryDto` | `core_write` |
 | `trim_memory` | `vault` | `write` | `none` | `trim_memory` | `POST /api/runtime/trim-memory` | off | `trimMemory` | `MemoryTrimReportDto` | `runtime_maintenance` |
 | `update_block` | `entities` | `write` | `required` | `update_block` | `POST /api/entities/blocks/update` | `update_block` | `updateBlock` | `EntityMutationResultDto` | `core_write` |
 | `validate_raw_nom` | `entities` | `read` | `none` | `validate_raw_nom` | `POST /api/entities/validate-raw` | off | `validateRawNom` | `RawNomValidationDto` | `core_read` |

@@ -223,10 +223,11 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(tool_names.len(), 41);
+        assert_eq!(tool_names.len(), 42);
         assert!(tool_names.contains(&"query_vault"));
         assert!(tool_names.contains(&"list_sync_conflicts"));
         assert!(tool_names.contains(&"get_sync_conflict"));
+        assert!(tool_names.contains(&"get_sync_status"));
         let mut sorted_names = tool_names.clone();
         sorted_names.sort_unstable();
         assert_eq!(
@@ -238,6 +239,10 @@ mod tests {
                 && !tool_names.contains(&"set_global_wasm_enabled")
                 && !tool_names.contains(&"set_plugin_host_permissions")
                 && !tool_names.contains(&"reveal_file_in_explorer")
+                && !tool_names.contains(&"configure_webdav_sync")
+                && !tool_names.contains(&"get_webdav_sync_config")
+                && !tool_names.contains(&"test_webdav_connection")
+                && !tool_names.contains(&"trigger_sync")
                 && !tool_names.contains(&"plugin_move_vault_file")
                 && !tool_names.contains(&"plugin_rename_folder")
                 && !tool_names.contains(&"purge_document_history")

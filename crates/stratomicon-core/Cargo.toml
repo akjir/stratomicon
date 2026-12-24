@@ -11,6 +11,11 @@ serde_json.workspace = true
 stratomicon-library.workspace = true
 stratomicon-plugin.workspace = true
 stratomicon-ruleset.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true

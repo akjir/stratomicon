@@ -799,8 +799,15 @@ fn sync_conflict_report_status_summary_and_event_dtos_serialize_camel_case_contr
 
     let status_dto = SyncStatusDto::from(SyncStatusSnapshot {
         baseline_entry_count: 12,
+        configured: true,
+        enabled: true,
+        has_credentials: true,
+        last_error: None,
         last_sync_generation: 7,
         last_synced_at: Some(detected_at),
+        sync_in_progress: false,
+        sync_interval_seconds: 300,
+        sync_mode: stratomicon_core::WebDavSyncMode::Manual,
         unresolved_conflict_count: 1,
     });
     let status_json = serde_json::to_value(&status_dto).expect("serialize sync status dto");
@@ -808,8 +815,15 @@ fn sync_conflict_report_status_summary_and_event_dtos_serialize_camel_case_contr
         status_json,
         json!({
             "baselineEntryCount": 12,
+            "configured": true,
+            "enabled": true,
+            "hasCredentials": true,
+            "lastError": null,
             "lastSyncGeneration": 7,
             "lastSyncedAt": "2026-06-01T12:30:00Z",
+            "syncInProgress": false,
+            "syncIntervalSeconds": 300,
+            "syncMode": "manual",
             "unresolvedConflictCount": 1
         })
     );

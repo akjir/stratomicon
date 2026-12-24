@@ -206,7 +206,7 @@ Every Core module scope (and, where specified, individual security-critical fiel
 | `logging` | `device_only` | `app-log` | Forbidden | All platforms |
 | `plugins` | `local_only` *(except `wasm_enabled`: `device_only`)* | None (host Shell/Core only) | Forbidden | All platforms |
 | `server` | `device_only` | None (host Shell/Core only) | Forbidden | Desktop (Windows, Linux) and Standalone CLI; unavailable on Android |
-| `sync` | `portable` for `tombstone_retention_days`; `local_only` for future transport fields | None (host Core/Sync only) | Forbidden | All platforms |
+| `sync` | `portable` for `tombstone_retention_days`; `local_only` for `webdav_*` transport fields | None (host Core/Sync only) | Forbidden | All platforms |
 | `vaults` | `device_only` | None (host Core only) | Forbidden | All platforms |
 
 ### 3.2 Built-In Core Section Contracts (`STRAT-CONFIG-008`)
@@ -292,10 +292,18 @@ Controls the local-first `axum` HTTP/SSE and MCP server (desktop Windows/Linux e
 - `bind_address` (`string`, `length 3 256`, default `"127.0.0.1:3847"`): Loopback socket address (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`, valid port `1..=65535`). Non-loopback host addresses MUST be rejected (`InvalidConfigField`) because public internet hosting is out of scope.
 - `mcp_enabled` (`bool`, default `true`): Controls whether Streamable HTTP `/mcp` endpoints are active.
 
-#### 9. `sync` (Reserved Core Sync Namespace)
+#### 9. `sync` (`portable` for `tombstone_retention_days`; `local_only` for `webdav_*`)
 
 - `tombstone_retention_days` (`int`, `range 1 3650`, default `30`, `portable`): Supplies the explicit `retention_days` parameter required by [`NOM-SYNC-007`](nom-sync-spec-1.0.0.md#31-retention-parameter-and-recording-top-level-block-deletions-nom-sync-007) for save-time `deleted` tombstone expiry pruning and reconciliation.
-- **Open Boundary Reservation:** Future WebDAV synchronization transport options (such as remote endpoint `url`, polling interval, bounded concurrency cap, or ignore patterns) belong to the `sync` section in a future companion specification and MUST enforce `local_only` tier policy for endpoint/device settings and zero persisted credentials (`STRAT-CONFIG-013`).
+- **Vault-Local WebDAV Transport Options (`local_only`, permitted in `tier device` and `tier vault_local`, strictly forbidden in `tier vault_shared`):**
+  - `webdav_enabled` (`bool`, default `false`, `local_only`): Enables WebDAV synchronization for the active vault.
+  - `webdav_url` (`string`, `length 0 2048`, default `""`, `local_only`): Validated WebDAV endpoint URL (`https://...` required by default; `http://...` permitted ONLY when `webdav_allow_insecure_local_http` is `true` AND the host resolves syntactically to loopback `localhost`/`127.0.0.1`/`[::1]` or a private RFC 1918/ULA LAN address). URL userinfo (`@`), query strings, fragments, and control characters MUST be rejected.
+  - `webdav_base_path` (`string`, `length 0 512`, default `""`, `local_only`): Normalized vault-relative WebDAV collection prefix beneath `webdav_url` (empty targets the endpoint root; rejects `.`, `..`, backslashes, colons, control bytes, and `.stratomicon`).
+  - `webdav_username` (`string`, `length 0 256`, default `""`, `local_only`): Optional non-secret WebDAV username for HTTP Basic authentication (rejects control bytes and `:`).
+  - `webdav_sync_mode` (`enum`: `manual` | `interval`, default `manual`, `local_only`): Selects manual trigger-only sync (`manual`) or periodic interval scheduling (`interval`).
+  - `webdav_sync_interval_seconds` (`int`, `range 30 86400`, default `300`, `local_only`): Periodic synchronization interval in seconds when `webdav_sync_mode == interval`.
+  - `webdav_allow_insecure_local_http` (`bool`, default `false`, `local_only`): Explicit opt-in allowing unencrypted `http://` exclusively for loopback or private LAN WebDAV servers in local testing or LAN environments; public remote `http://` endpoints remain unconditionally rejected.
+- **Strict Credential Separation (`STRAT-CONFIG-013`):** Passwords, Bearer tokens, API keys, and `Authorization` values MUST NEVER be stored in `config.nom` (any tier). Any key inside `sync` whose ASCII-lowercased name contains `password`, `passwd`, `secret`, `token`, `credential`, `authorization`, `api_key`, `apikey`, `bearer`, or `private_key` MUST be rejected at validation and write time (`ConfigInvalidKey`). Secret credentials are supplied exclusively at runtime via `SyncCredentialProvider` (OS keyring, environment variables, or protected in-memory host storage) and registered with `LogStore` for redaction.
 
 #### 10. `vaults` (`device_only`)
 

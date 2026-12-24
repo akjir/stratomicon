@@ -21,6 +21,7 @@ use crate::events::CoreEvent;
 use crate::history::HistoryRetentionPolicy;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::storage::files::{FileHandlerPluginOption, FileHandlerPreferenceEntry};
+use crate::sync::webdav_config::WebDavConfig;
 
 use super::telemetry::EventLogSink;
 
@@ -380,7 +381,10 @@ impl ConfigService {
             && key == "restore_workspace_state";
         let is_vault_local_history = matches!(scope, ConfigScope::Module(name) if name == "history")
             && self.store.vault_local_id().is_some();
-        if is_vault_local_restore || is_vault_local_history {
+        let is_vault_local_webdav = matches!(scope, ConfigScope::Module(name) if name == "sync")
+            && key.starts_with("webdav_")
+            && self.store.vault_local_id().is_some();
+        if is_vault_local_restore || is_vault_local_history || is_vault_local_webdav {
             self.store.remove_vault_local_option(scope, key)
         } else {
             self.store.remove_option(scope, key)
@@ -475,7 +479,10 @@ impl ConfigService {
             && key == "restore_workspace_state";
         let is_vault_local_history = matches!(scope, ConfigScope::Module(name) if name == "history")
             && self.store.vault_local_id().is_some();
-        if is_vault_local_restore || is_vault_local_history {
+        let is_vault_local_webdav = matches!(scope, ConfigScope::Module(name) if name == "sync")
+            && key.starts_with("webdav_")
+            && self.store.vault_local_id().is_some();
+        if is_vault_local_restore || is_vault_local_history || is_vault_local_webdav {
             self.store.set_vault_local_option(scope, key, value)
         } else {
             self.store.set_option(scope, key, value)
@@ -510,6 +517,60 @@ impl ConfigService {
     #[must_use]
     pub(crate) fn vault_local_id(&self) -> Option<&str> {
         self.store.vault_local_id()
+    }
+
+    /// Atomically persists non-secret `WebDAV` sync settings into the active vault's `vault_local`
+    /// `config.nom` and emits [`CoreEvent::ConfigChanged`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation or atomic persistence fails.
+    pub(crate) fn persist_webdav_sync_config(
+        &mut self,
+        config: &WebDavConfig,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<ConfigSnapshot, CoreError> {
+        let scope = ConfigScope::Module("sync".to_owned());
+        let interval_i64 = i64::try_from(config.sync_interval_seconds).unwrap_or(300);
+        let entries = [
+            (
+                "webdav_allow_insecure_local_http",
+                ConfigValue::Bool(config.allow_insecure_local_http),
+            ),
+            (
+                "webdav_base_path",
+                ConfigValue::String(config.base_path.clone()),
+            ),
+            ("webdav_enabled", ConfigValue::Bool(config.enabled)),
+            (
+                "webdav_sync_interval_seconds",
+                ConfigValue::Integer(interval_i64),
+            ),
+            (
+                "webdav_sync_mode",
+                ConfigValue::String(config.sync_mode.as_str().to_owned()),
+            ),
+            (
+                "webdav_url",
+                ConfigValue::String(config.endpoint_url.clone()),
+            ),
+            (
+                "webdav_username",
+                ConfigValue::String(config.username.clone().unwrap_or_default()),
+            ),
+        ];
+        let snapshot = self.store.set_vault_local_options_batch(&scope, &entries)?;
+        sink.emit(CoreEvent::ConfigChanged {
+            keys: entries.iter().map(|(key, _)| (*key).to_owned()).collect(),
+            scope,
+        });
+        Ok(snapshot)
+    }
+
+    /// Resolves effective vault-local `WebDAV` synchronization settings (never containing secrets).
+    #[must_use]
+    pub(crate) fn webdav_sync_config(&self) -> WebDavConfig {
+        self.store.document().webdav_sync_config()
     }
 }
 

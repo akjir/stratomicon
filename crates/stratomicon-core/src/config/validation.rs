@@ -14,6 +14,10 @@ use crate::history::{
     MAX_HISTORY_TOTAL_BYTES, MIN_HISTORY_AGE_DAYS, MIN_HISTORY_ENTRIES_PER_DOCUMENT,
     MIN_HISTORY_TOTAL_BYTES,
 };
+use crate::sync::webdav_config::{
+    normalize_webdav_base_path, validate_webdav_url, validate_webdav_username, WebDavSyncMode,
+    MAX_WEBDAV_SYNC_INTERVAL_SECONDS, MIN_WEBDAV_SYNC_INTERVAL_SECONDS,
+};
 
 use super::types::{
     ConfigScope, ConfigTier, ConfigValue, MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_SCOPES,
@@ -116,8 +120,31 @@ pub(super) fn is_tier_allowed_for_option(tier: ConfigTier, directive: &str, key:
             matches!(tier, ConfigTier::Device | ConfigTier::VaultLocal)
         }
         ("app", _) | ("plugins", "wasm_enabled") => tier == ConfigTier::Device,
+        ("sync", sync_key) if sync_key.starts_with("webdav_") => {
+            matches!(tier, ConfigTier::Device | ConfigTier::VaultLocal)
+        }
         _ => is_tier_allowed_for_directive(tier, directive),
     }
+}
+
+/// Returns `true` when `key` looks like a credential or secret forbidden inside `config.nom` `sync`.
+#[must_use]
+pub(super) fn is_forbidden_sync_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "credential",
+        "authorization",
+        "api_key",
+        "apikey",
+        "bearer",
+        "private_key",
+    ]
+    .iter()
+    .any(|forbidden| lower.contains(forbidden))
 }
 
 /// Validates a `STRAT-CONFIG 0.8.0` option key (`[a-z][a-z0-9_-]{0,63}`).
@@ -168,11 +195,14 @@ pub(super) fn is_valid_file_handling_key(key: &str) -> bool {
     })
 }
 
-/// Validates an option key under `directive`, allowing numeric-leading extensions in `file-handling`.
+/// Validates an option key under `directive`, allowing numeric-leading extensions in `file-handling`
+/// and forbidding credential keys inside `sync`.
 #[must_use]
 pub(super) fn is_valid_option_key_for_directive(directive: &str, key: &str) -> bool {
     if directive == "file-handling" {
         is_valid_file_handling_key(key)
+    } else if directive == "sync" && is_forbidden_sync_secret_key(key) {
+        false
     } else {
         is_valid_config_key(key)
     }
@@ -356,7 +386,8 @@ pub(super) fn validate_core_option_value(
         | ("history", "enabled")
         | ("logging", "enabled" | "include_plugins")
         | ("plugins", "allow_external" | "wasm_enabled")
-        | ("server", "allow_remote_vault_switch" | "auto_start" | "mcp_enabled") => match value {
+        | ("server", "allow_remote_vault_switch" | "auto_start" | "mcp_enabled")
+        | ("sync", "webdav_enabled" | "webdav_allow_insecure_local_http") => match value {
             ConfigValue::Bool(_) => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
@@ -438,6 +469,55 @@ pub(super) fn validate_core_option_value(
             }
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
+        ("sync", "webdav_sync_mode") => match value {
+            ConfigValue::String(mode) if WebDavSyncMode::from_str_name(mode).is_some() => Ok(()),
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("sync", "webdav_sync_interval_seconds") => {
+            let min_val = i64::try_from(MIN_WEBDAV_SYNC_INTERVAL_SECONDS).unwrap_or(30);
+            let max_val = i64::try_from(MAX_WEBDAV_SYNC_INTERVAL_SECONDS).unwrap_or(86_400);
+            match value {
+                ConfigValue::Integer(seconds) if (min_val..=max_val).contains(seconds) => Ok(()),
+                _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+            }
+        }
+        ("sync", "webdav_base_path") => match value {
+            ConfigValue::String(raw)
+                if raw.trim().is_empty() || normalize_webdav_base_path(raw).is_ok() =>
+            {
+                Ok(())
+            }
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("sync", "webdav_username") => match value {
+            ConfigValue::String(raw) => {
+                let trimmed = raw.trim();
+                let candidate = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+                validate_webdav_username(candidate)
+                    .map_err(|_| CoreError::ConfigInvalidValue { line: 1 })
+            }
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("sync", "webdav_url") => match value {
+            ConfigValue::String(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Ok(())
+                } else {
+                    let _ = validate_webdav_url(trimmed, true)
+                        .map_err(|_| CoreError::ConfigInvalidValue { line: 1 })?;
+                    Ok(())
+                }
+            }
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("sync", sync_key) if is_forbidden_sync_secret_key(sync_key) => {
+            Err(CoreError::ConfigInvalidKey)
+        }
         _ => Ok(()),
     }
 }

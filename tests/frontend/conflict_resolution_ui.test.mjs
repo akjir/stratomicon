@@ -988,3 +988,184 @@ test("conflict dialogs render adversarial HTML/script payloads strictly as text 
         app.dispose();
     }
 });
+
+test("transport parity: Tauri IPC and HTTP adapters normalize WebDAV sync commands and react to sync_conflicts_detected", async () => {
+    const sampleStatus = {
+        baselineEntryCount: 14,
+        configured: true,
+        enabled: true,
+        hasCredentials: true,
+        lastError: null,
+        lastSyncGeneration: 5,
+        lastSyncedAt: "2026-12-24T08:00:00Z",
+        syncInProgress: false,
+        syncIntervalSeconds: 300,
+        syncMode: "interval",
+        unresolvedConflictCount: 1,
+    };
+    const sampleConfig = {
+        allowInsecureLocalHttp: false,
+        basePath: "vault-main",
+        configured: true,
+        enabled: true,
+        hasCredentials: true,
+        syncIntervalSeconds: 300,
+        syncMode: "interval",
+        url: "https://dav.example.com/dav",
+        username: "alice",
+    };
+    const sampleProbe = {
+        baseCollectionExists: true,
+        basePath: "vault-main",
+        davHeader: "1, 2",
+        endpointUrl: "https://dav.example.com/dav",
+        errorCode: null,
+        httpStatus: 207,
+        latencyMs: 18,
+        message: "WebDAV connection succeeded and vault base folder is accessible.",
+        ok: true,
+    };
+    const sampleCycle = {
+        conflicts: [],
+        deferredLocalOcc: [],
+        deletedLocal: [],
+        deletedRemote: [],
+        merged: ["Notes/Plan.nom"],
+        movedLocal: [],
+        movedRemote: [],
+        pulled: ["Notes/Inbox.nom"],
+        pushed: ["Notes/New.nom"],
+        unchanged: ["Welcome.nom"],
+    };
+
+    const tauriCalls = [];
+    const tauriTransport = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                tauriCalls.push({ args, command });
+                switch (command) {
+                    case "get_sync_status":
+                        return sampleStatus;
+                    case "get_webdav_sync_config":
+                    case "configure_webdav_sync":
+                        return sampleConfig;
+                    case "test_webdav_connection":
+                        return sampleProbe;
+                    case "trigger_sync":
+                        return sampleCycle;
+                    default:
+                        throw new Error(`Unexpected Tauri command: ${command}`);
+                }
+            },
+        },
+    });
+
+    const httpCalls = [];
+    const httpTransport = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url, init) {
+            httpCalls.push({
+                body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+                method: init?.method,
+                url,
+            });
+            let body = null;
+            if (url.endsWith("/api/sync/status")) {
+                body = sampleStatus;
+            } else if (
+                url.endsWith("/api/sync/webdav/config") ||
+                url.endsWith("/api/sync/webdav/config/set")
+            ) {
+                body = sampleConfig;
+            } else if (url.endsWith("/api/sync/webdav/test")) {
+                body = sampleProbe;
+            } else if (url.endsWith("/api/sync/trigger")) {
+                body = sampleCycle;
+            }
+            return {
+                async json() {
+                    return body;
+                },
+                ok: true,
+                status: 200,
+            };
+        },
+    });
+
+    const configRequest = {
+        allowInsecureLocalHttp: false,
+        basePath: "vault-main",
+        enabled: true,
+        password: "secret-only-in-request",
+        syncIntervalSeconds: 300,
+        syncMode: "interval",
+        url: "https://dav.example.com/dav",
+        username: "alice",
+    };
+
+    for (const adapter of [tauriTransport, httpTransport]) {
+        assert.deepEqual(await adapter.getSyncStatus(), sampleStatus);
+        assert.deepEqual(await adapter.getWebdavSyncConfig(), sampleConfig);
+        assert.deepEqual(await adapter.configureWebdavSync(configRequest), sampleConfig);
+        assert.deepEqual(await adapter.testWebdavConnection({}), sampleProbe);
+        assert.deepEqual(await adapter.triggerSync(), sampleCycle);
+    }
+
+    assert.deepEqual(
+        tauriCalls.map((entry) => entry.command),
+        [
+            "get_sync_status",
+            "get_webdav_sync_config",
+            "configure_webdav_sync",
+            "test_webdav_connection",
+            "trigger_sync",
+        ]
+    );
+    assert.deepEqual(
+        httpCalls.map((entry) => `${entry.method} ${new URL(entry.url).pathname}`),
+        [
+            "GET /api/sync/status",
+            "GET /api/sync/webdav/config",
+            "POST /api/sync/webdav/config/set",
+            "POST /api/sync/webdav/test",
+            "POST /api/sync/trigger",
+        ]
+    );
+
+    // Live `sync_conflicts_detected` and `sync_completed` events refresh Step 19's Conflict Center badge.
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = createMockGlobalObject();
+    const harnessTransport = createSyncConflictHarnessTransport({ initialConflictDetails: [] });
+    const app = mountApp({
+        documentObject,
+        globalObject,
+        transport: harnessTransport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+        const statusBtn = documentObject.getElementById("sync-conflicts-status-button");
+        assert.equal(statusBtn.hidden, true);
+
+        harnessTransport.conflictDetails.set(
+            "sc_dav01",
+            makeSampleSyncDetail({ conflictId: "sc_dav01", relativePath: "Synced.nom" })
+        );
+        harnessTransport.emitEvent({
+            event: {
+                conflictIds: ["sc_dav01"],
+                type: "sync_conflicts_detected",
+                unresolvedCount: 1,
+            },
+            seq: 20,
+            source: "sync",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        assert.equal(statusBtn.hidden, false);
+        assert.equal(statusBtn.textContent, "1 conflict");
+    } finally {
+        app.dispose();
+    }
+});

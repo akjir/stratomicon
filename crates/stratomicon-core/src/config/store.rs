@@ -265,6 +265,36 @@ impl ConfigStore {
         Ok(self.snapshot())
     }
 
+    /// Sets multiple `local_only` options inside the active vault's `vault_local` `config.nom`
+    /// (falling back to device `config.nom` only when no `vault_local` ID is attached) in one atomic write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when tier policy, validation, or disk persistence fails.
+    pub(crate) fn set_vault_local_options_batch(
+        &mut self,
+        scope: &ConfigScope,
+        entries: &[(&str, ConfigValue)],
+    ) -> Result<ConfigSnapshot, CoreError> {
+        let now = NomUtcTimestamp::now();
+        if let Some(vault_id) = self.vault_local_id.as_deref() {
+            let mut candidate = match self.vault_local_stored.clone() {
+                Some(existing) => existing,
+                None => StoredConfigFile::new_minimal_for_vault_local(vault_id, now)?,
+            };
+            for (key, value) in entries {
+                candidate.set_option(scope, key, value.clone(), false, now)?;
+            }
+            self.commit_vault_local(candidate)?;
+            return Ok(self.snapshot());
+        }
+        let mut candidate = self.stored.clone();
+        for (key, value) in entries {
+            candidate.set_option(scope, key, value.clone(), false, now)?;
+        }
+        self.commit_stored(candidate)
+    }
+
     /// Removes one option from `scope` and atomically persists canonical `NOM 1.0.0` `config.nom`.
     ///
     /// # Errors

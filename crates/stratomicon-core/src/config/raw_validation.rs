@@ -8,12 +8,13 @@ use stratomicon_library::{is_valid_entity_id, is_valid_sha256_hex, NomUtcTimesta
 use stratomicon_plugin::PluginPermission;
 
 use crate::error::CoreError;
+use crate::sync::webdav_config::validate_webdav_url;
 
-use super::types::ConfigTier;
+use super::types::{ConfigTier, ConfigValue};
 use super::validation::{
     ensure_tier_allows_directive, ensure_tier_allows_option, expect_single_bare_word,
-    is_valid_config_key, is_valid_file_handling_key, is_valid_plugin_namespace,
-    parse_field_to_config_value, validate_core_option_value,
+    is_forbidden_sync_secret_key, is_valid_config_key, is_valid_file_handling_key,
+    is_valid_plugin_namespace, parse_field_to_config_value, validate_core_option_value,
 };
 
 /// Accumulated policy fields parsed from one raw `plugin <id>` sub-block for validation.
@@ -119,18 +120,43 @@ fn validate_raw_approved_permissions_field(field: &FieldNode) -> Result<(), Core
 
 /// Validates direct fields inside a standard Core scalar Top-Level Block on raw save.
 fn validate_raw_core_scalar_block(tier: ConfigTier, block: &BlockNode) -> Result<(), CoreError> {
+    let allow_insecure_local_http = if block.directive == "sync" {
+        block.children.iter().any(|member| {
+            matches!(
+                member,
+                BlockMember::Field(field)
+                    if field.name == "webdav_allow_insecure_local_http"
+                        && matches!(parse_field_to_config_value(field), Some(ConfigValue::Bool(true)))
+            )
+        })
+    } else {
+        false
+    };
+
     for member in &block.children {
         let BlockMember::Field(field) = member else {
             continue;
         };
         ensure_tier_allows_option(tier, &block.directive, &field.name)?;
-        if !is_valid_config_key(&field.name) {
+        if !is_valid_config_key(&field.name)
+            || (block.directive == "sync" && is_forbidden_sync_secret_key(&field.name))
+        {
             return Err(CoreError::ConfigInvalidKey);
         }
         let value =
             parse_field_to_config_value(field).ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
         value.validate()?;
         validate_core_option_value(&block.directive, &field.name, &value)?;
+        if block.directive == "sync" && field.name == "webdav_url" {
+            if let ConfigValue::String(ref raw_url) = value {
+                let trimmed = raw_url.trim();
+                if !trimmed.is_empty()
+                    && validate_webdav_url(trimmed, allow_insecure_local_http).is_err()
+                {
+                    return Err(CoreError::ConfigInvalidValue { line: 1 });
+                }
+            }
+        }
     }
     Ok(())
 }

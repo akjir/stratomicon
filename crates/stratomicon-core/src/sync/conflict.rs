@@ -10,6 +10,8 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use stratomicon_library::{sanitize_single_line_label, truncate_utf8, NomUtcTimestamp, Sha256};
 
+use crate::sync::webdav_config::{WebDavSyncMode, DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS};
+
 /// Maximum UTF-8 byte length retained in each base/local/remote conflict preview excerpt (`1 KiB`).
 pub const MAX_CONFLICT_EXCERPT_BYTES: usize = 1_024;
 
@@ -205,17 +207,49 @@ impl SyncConflictReport {
     }
 }
 
-/// Summary status snapshot of a vault's local synchronization state under `.stratomicon/sync/`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Summary status snapshot of a vault's local synchronization and `WebDAV` runtime state.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyncStatusSnapshot {
     /// Number of files currently tracked in the local baseline store.
     pub baseline_entry_count: usize,
+    /// True when a non-empty `WebDAV` endpoint URL is configured for the active vault.
+    pub configured: bool,
+    /// True when `WebDAV` synchronization is enabled for the active vault.
+    pub enabled: bool,
+    /// True when credentials are available in the active credential provider or environment.
+    pub has_credentials: bool,
+    /// Sanitized diagnostic message from the most recent failed sync cycle, if any.
+    pub last_error: Option<String>,
     /// Highest observed monotonic remote sync generation watermark.
     pub last_sync_generation: u64,
     /// UTC timestamp of the most recently completed synchronization cycle, when available.
     pub last_synced_at: Option<NomUtcTimestamp>,
+    /// True while a synchronization cycle is actively running for the open vault.
+    pub sync_in_progress: bool,
+    /// Configured periodic synchronization interval in seconds (`30..=86400`).
+    pub sync_interval_seconds: u64,
+    /// Configured synchronization trigger mode (`manual` or `interval`).
+    pub sync_mode: WebDavSyncMode,
     /// Number of unresolved conflicts currently persisted in the local conflict store.
     pub unresolved_conflict_count: usize,
+}
+
+impl Default for SyncStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            baseline_entry_count: 0,
+            configured: false,
+            enabled: false,
+            has_credentials: false,
+            last_error: None,
+            last_sync_generation: 0,
+            last_synced_at: None,
+            sync_in_progress: false,
+            sync_interval_seconds: DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS,
+            sync_mode: WebDavSyncMode::Manual,
+            unresolved_conflict_count: 0,
+        }
+    }
 }
 
 /// Extracts a bounded UTF-8 preview excerpt from raw bytes, returning `None` for non-UTF-8 binaries.

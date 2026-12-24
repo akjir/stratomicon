@@ -186,14 +186,15 @@ impl CoreApi {
         })
     }
 
-    /// Returns an aggregate [`SyncStatusSnapshot`] for the currently open vault's local sync store.
+    /// Returns an aggregate [`SyncStatusSnapshot`] for the currently open vault's local sync store
+    /// enriched with vault-local `WebDAV` configuration and runtime run status.
     ///
     /// # Errors
     ///
     /// Returns [`SyncError`] when no vault is open or reading `.stratomicon/sync/` fails.
     pub fn get_sync_status(&self) -> Result<SyncStatusSnapshot, SyncError> {
-        let store = self.sync_store()?;
-        store.status_snapshot()
+        let base = self.sync_store()?.status_snapshot()?;
+        self.enrich_sync_status(base).map_err(SyncError::Core)
     }
 
     /// Invokes an active plugin's byte-based `on_sync_conflict` hook under active trust/WASM policy.

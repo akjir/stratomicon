@@ -467,6 +467,7 @@ impl SyncLocalStore {
             last_sync_generation: baseline.last_sync_generation,
             last_synced_at: baseline.last_synced_at,
             unresolved_conflict_count: conflicts.len(),
+            ..SyncStatusSnapshot::default()
         })
     }
 

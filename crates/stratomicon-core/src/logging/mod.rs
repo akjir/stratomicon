@@ -8,6 +8,7 @@ mod sanitize;
 mod store;
 mod types;
 
+pub(crate) use self::sanitize::sanitize_log_text;
 pub use self::store::LogFilterGate;
 pub(crate) use self::store::LogStore;
 pub use self::types::{

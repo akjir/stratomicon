@@ -298,6 +298,49 @@
       }
     },
     {
+      "category": "sync",
+      "coreBridge": {
+        "exposed": true,
+        "method": "configure_webdav_sync"
+      },
+      "errorCodes": [
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_invalid_value",
+        "config_scope_forbidden",
+        "io_error",
+        "state_unavailable",
+        "sync_config_invalid",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "configureWebdavSync",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "configure_webdav_sync",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "ConfigureWebDavSyncRequestDto",
+      "responseType": "WebDavSyncConfigDto",
+      "securityBoundary": "privileged_config_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/sync/webdav/config/set"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "configure_webdav_sync",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "files",
       "coreBridge": {
         "exposed": true,
@@ -1215,6 +1258,84 @@
         },
         "tauri": {
           "command": "get_sync_rules_for",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "sync",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_sync_status"
+      },
+      "errorCodes": [
+        "invalid_tool_arguments",
+        "io_error",
+        "state_unavailable",
+        "sync_store_corrupt",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "getSyncStatus",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_sync_status",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "SyncStatusDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/sync/status"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "get_sync_status",
+          "zeroParams": true
+        },
+        "tauri": {
+          "command": "get_sync_status",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "sync",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_webdav_sync_config"
+      },
+      "errorCodes": [
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "getWebdavSyncConfig",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_webdav_sync_config",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "WebDavSyncConfigDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/sync/webdav/config"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "get_webdav_sync_config",
           "enabled": true
         }
       }
@@ -5649,6 +5770,92 @@
       }
     },
     {
+      "category": "sync",
+      "coreBridge": {
+        "exposed": true,
+        "method": "test_webdav_connection"
+      },
+      "errorCodes": [
+        "state_unavailable",
+        "sync_auth_failed",
+        "sync_config_invalid",
+        "sync_not_configured",
+        "sync_remote_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "testWebdavConnection",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "test_webdav_connection",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "TestWebDavConnectionRequestDto",
+      "responseType": "WebDavConnectionTestResultDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/sync/webdav/test"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "test_webdav_connection",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "sync",
+      "coreBridge": {
+        "exposed": true,
+        "method": "trigger_sync"
+      },
+      "errorCodes": [
+        "io_error",
+        "state_unavailable",
+        "sync_auth_failed",
+        "sync_config_invalid",
+        "sync_in_progress",
+        "sync_not_configured",
+        "sync_publish_conflict",
+        "sync_remote_unavailable",
+        "sync_store_corrupt",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "triggerSync",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "trigger_sync",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "SyncCycleSummaryDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/sync/trigger"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "trigger_sync",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "vault",
       "coreBridge": {
         "exposed": true,
@@ -6806,6 +7013,18 @@
       "source": "protocol"
     },
     {
+      "code": "sync_auth_failed",
+      "description": "WebDAV synchronization authentication or authorization failed.",
+      "httpStatus": 502,
+      "source": "core"
+    },
+    {
+      "code": "sync_config_invalid",
+      "description": "WebDAV synchronization configuration failed TLS, path, or validation checks.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
       "code": "sync_conflict_invalid_input",
       "description": "Sync conflict resolution parameters are invalid or unsupported for this conflict.",
       "httpStatus": 400,
@@ -6821,6 +7040,30 @@
       "code": "sync_conflict_payload_unavailable",
       "description": "Full remote or conflict payload is unavailable for the selected resolution strategy.",
       "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "sync_in_progress",
+      "description": "A synchronization cycle is already active for the open vault.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "sync_not_configured",
+      "description": "WebDAV synchronization is not configured for the active vault.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "sync_publish_conflict",
+      "description": "Synchronization exhausted compare-and-swap publish retries due to concurrent remote updates.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "sync_remote_unavailable",
+      "description": "Remote WebDAV synchronization endpoint is unreachable, timed out, or returned an error.",
+      "httpStatus": 503,
       "source": "core"
     },
     {

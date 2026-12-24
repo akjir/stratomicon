@@ -719,6 +719,13 @@ fn plugin_and_sync_tool_definitions() -> Vec<JsonValue> {
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }),
         json!({
+            "name": "get_sync_status",
+            "title": "Get sync status",
+            "description": "Read the active vault's synchronization status, baseline count, unresolved conflict count, last sync timestamp, and sanitized WebDAV readiness flags (read-only). Configuring, testing, or triggering remote sync remains restricted to UI/HTTP/IPC outside MCP.",
+            "inputSchema": { "type": "object", "additionalProperties": false },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
             "name": "list_sync_conflicts",
             "title": "List sync conflicts",
             "description": "List all unresolved multi-device synchronization conflicts persisted in .stratomicon/sync/conflicts.json (read-only). Resolving sync conflicts requires explicit user approval outside MCP.",
@@ -872,9 +879,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_is_sorted_has_41_entries_and_declares_strict_zero_param_schemas() {
+    fn tool_catalog_is_sorted_has_42_entries_and_declares_strict_zero_param_schemas() {
         let definitions = list_tool_definitions();
-        assert_eq!(definitions.len(), 41);
+        assert_eq!(definitions.len(), 42);
         let names: Vec<&str> = definitions
             .iter()
             .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
@@ -888,6 +895,7 @@ mod tests {
             "get_config",
             "get_index_health",
             "get_runtime_status",
+            "get_sync_status",
             "list_folders",
             "list_plugins",
             "list_sync_conflicts",

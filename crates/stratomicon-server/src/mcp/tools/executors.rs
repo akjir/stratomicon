@@ -342,6 +342,15 @@ pub(super) fn execute_get_sync_rules_for(
     to_json_value(state.core().get_sync_rules_for(&parsed.relative_path)?)
 }
 
+/// Executes `get_sync_status` (read-only status snapshot).
+pub(super) fn execute_get_sync_status(
+    state: &ServerState,
+    arguments: &JsonValue,
+) -> Result<JsonValue, ServerError> {
+    ensure_empty_arguments(arguments)?;
+    to_json_value(state.core().get_sync_status()?)
+}
+
 /// Executes `insert_block_after`.
 pub(super) fn execute_insert_block_after(
     state: &ServerState,

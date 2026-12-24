@@ -48,6 +48,10 @@ import {
     normalizeResolveSyncConflictResult,
     normalizeSyncConflictDetail,
     normalizeSyncConflictList,
+    normalizeSyncCycleSummary,
+    normalizeSyncStatus,
+    normalizeWebdavConnectionTestResult,
+    normalizeWebdavSyncConfig,
 } from "./transport_norm_sync.js";
 import {
     normalizeDeletedFolder,
@@ -91,6 +95,10 @@ const SHARED_RPC_SPECS = Object.freeze({
     clearLogs: { normalize: normalizeLogSnapshot },
     clearWorkspaceState: { normalize: normalizeWorkspaceStateMutation },
     closeVault: { normalize: normalizeRuntimeStatus },
+    configureWebdavSync: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizeWebdavSyncConfig,
+    },
     copyVaultFile: {
         buildArgs: (sourceRelativePath, targetRelativePath) => ({
             sourceRelativePath,
@@ -167,6 +175,8 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (relativePath) => ({ relativePath }),
         normalize: normalizeSyncRules,
     },
+    getSyncStatus: { normalize: normalizeSyncStatus },
+    getWebdavSyncConfig: { normalize: normalizeWebdavSyncConfig },
     getWorkspaceState: { normalize: normalizeWorkspaceStateSnapshot },
     insertBlockAfter: {
         buildArgs: (request) => ({ request }),
@@ -514,6 +524,11 @@ const SHARED_RPC_SPECS = Object.freeze({
     },
     startServer: { normalize: normalizeServerStatus },
     stopServer: { normalize: normalizeServerStatus },
+    testWebdavConnection: {
+        buildArgs: (request = {}) => ({ request }),
+        normalize: normalizeWebdavConnectionTestResult,
+    },
+    triggerSync: { normalize: normalizeSyncCycleSummary },
     trimMemory: { normalize: normalizeMemoryTrimReport },
     updateBlock: {
         buildArgs: (request) => ({ request }),

@@ -249,12 +249,30 @@ pub enum CoreError {
     },
     /// Active vault lifecycle epoch changed while an off-lock operation was executing.
     StaleVaultEpoch,
+    /// `WebDAV` synchronization authentication or authorization failed.
+    SyncAuthFailed,
+    /// `WebDAV` synchronization configuration failed TLS, path, or validation checks.
+    SyncConfigInvalid {
+        /// Sanitized diagnostic explaining why the configuration was rejected.
+        detail: String,
+    },
     /// Sync conflict resolution parameters were invalid or unsupported for the target conflict.
     SyncConflictInvalidInput,
     /// Requested persistent synchronization conflict identifier was not found.
     SyncConflictNotFound,
     /// Full lossless conflict payload was unavailable for the requested resolution strategy.
     SyncConflictPayloadUnavailable,
+    /// A synchronization cycle is already active for the open vault.
+    SyncInProgress,
+    /// `WebDAV` synchronization is not configured or enabled for the active vault.
+    SyncNotConfigured,
+    /// Synchronization exhausted compare-and-swap publish retries due to concurrent remote updates.
+    SyncPublishConflict,
+    /// Remote `WebDAV` synchronization endpoint is unreachable, timed out, or returned an error.
+    SyncRemoteUnavailable {
+        /// Sanitized diagnostic explaining why the remote operation failed.
+        detail: String,
+    },
     /// Vault-local synchronization metadata store failed integrity or limit checks.
     SyncStoreCorrupt,
     /// Target relative path already exists on disk.
@@ -339,7 +357,10 @@ impl Display for CoreError {
                 error.line,
                 error.column
             ),
-            Self::InvalidQuery { detail } | Self::SchemaValidationFailed { detail } => {
+            Self::InvalidQuery { detail }
+            | Self::SchemaValidationFailed { detail }
+            | Self::SyncConfigInvalid { detail }
+            | Self::SyncRemoteUnavailable { detail } => {
                 write!(formatter, "{} ({detail})", self.public_message())
             }
             Self::RevisionConflict {
@@ -603,6 +624,14 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
             "stale_vault_epoch",
             "Vault state changed before the operation could complete.",
         ),
+        CoreError::SyncAuthFailed => ErrorPresentation::new(
+            "sync_auth_failed",
+            "WebDAV synchronization authentication or authorization failed.",
+        ),
+        CoreError::SyncConfigInvalid { .. } => ErrorPresentation::new(
+            "sync_config_invalid",
+            "WebDAV synchronization configuration failed TLS, path, or validation checks.",
+        ),
         CoreError::SyncConflictInvalidInput => ErrorPresentation::new(
             "sync_conflict_invalid_input",
             "Sync conflict resolution parameters are invalid or unsupported for this conflict.",
@@ -614,6 +643,22 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::SyncConflictPayloadUnavailable => ErrorPresentation::new(
             "sync_conflict_payload_unavailable",
             "Full remote or conflict payload is unavailable for the selected resolution strategy.",
+        ),
+        CoreError::SyncInProgress => ErrorPresentation::new(
+            "sync_in_progress",
+            "A synchronization cycle is already active for the open vault.",
+        ),
+        CoreError::SyncNotConfigured => ErrorPresentation::new(
+            "sync_not_configured",
+            "WebDAV synchronization is not configured for the active vault.",
+        ),
+        CoreError::SyncPublishConflict => ErrorPresentation::new(
+            "sync_publish_conflict",
+            "Synchronization exhausted compare-and-swap publish retries due to concurrent remote updates.",
+        ),
+        CoreError::SyncRemoteUnavailable { .. } => ErrorPresentation::new(
+            "sync_remote_unavailable",
+            "Remote WebDAV synchronization endpoint is unreachable, timed out, or returned an error.",
         ),
         CoreError::SyncStoreCorrupt => ErrorPresentation::new(
             "sync_store_corrupt",
@@ -862,9 +907,15 @@ mod tests {
             CoreError::RevisionConflict { .. } => "revision_conflict",
             CoreError::SchemaValidationFailed { .. } => "schema_validation_failed",
             CoreError::StaleVaultEpoch => "stale_vault_epoch",
+            CoreError::SyncAuthFailed => "sync_auth_failed",
+            CoreError::SyncConfigInvalid { .. } => "sync_config_invalid",
             CoreError::SyncConflictInvalidInput => "sync_conflict_invalid_input",
             CoreError::SyncConflictNotFound => "sync_conflict_not_found",
             CoreError::SyncConflictPayloadUnavailable => "sync_conflict_payload_unavailable",
+            CoreError::SyncInProgress => "sync_in_progress",
+            CoreError::SyncNotConfigured => "sync_not_configured",
+            CoreError::SyncPublishConflict => "sync_publish_conflict",
+            CoreError::SyncRemoteUnavailable { .. } => "sync_remote_unavailable",
             CoreError::SyncStoreCorrupt => "sync_store_corrupt",
             CoreError::TargetPathExists => "target_path_exists",
             CoreError::TargetPathIsFile => "target_path_is_file",
@@ -972,12 +1023,30 @@ mod tests {
             CoreError::StaleVaultEpoch => {
                 "Vault state changed before the operation could complete."
             }
+            CoreError::SyncAuthFailed => {
+                "WebDAV synchronization authentication or authorization failed."
+            }
+            CoreError::SyncConfigInvalid { .. } => {
+                "WebDAV synchronization configuration failed TLS, path, or validation checks."
+            }
             CoreError::SyncConflictInvalidInput => {
                 "Sync conflict resolution parameters are invalid or unsupported for this conflict."
             }
             CoreError::SyncConflictNotFound => "Requested synchronization conflict was not found.",
             CoreError::SyncConflictPayloadUnavailable => {
                 "Full remote or conflict payload is unavailable for the selected resolution strategy."
+            }
+            CoreError::SyncInProgress => {
+                "A synchronization cycle is already active for the open vault."
+            }
+            CoreError::SyncNotConfigured => {
+                "WebDAV synchronization is not configured for the active vault."
+            }
+            CoreError::SyncPublishConflict => {
+                "Synchronization exhausted compare-and-swap publish retries due to concurrent remote updates."
+            }
+            CoreError::SyncRemoteUnavailable { .. } => {
+                "Remote WebDAV synchronization endpoint is unreachable, timed out, or returned an error."
             }
             CoreError::SyncStoreCorrupt => {
                 "Local synchronization metadata store is corrupt or exceeds bounds."
@@ -1094,9 +1163,19 @@ mod tests {
                 detail: "MissingRequiredField at line 3".to_owned(),
             },
             CoreError::StaleVaultEpoch,
+            CoreError::SyncAuthFailed,
+            CoreError::SyncConfigInvalid {
+                detail: "HTTPS is required.".to_owned(),
+            },
             CoreError::SyncConflictInvalidInput,
             CoreError::SyncConflictNotFound,
             CoreError::SyncConflictPayloadUnavailable,
+            CoreError::SyncInProgress,
+            CoreError::SyncNotConfigured,
+            CoreError::SyncPublishConflict,
+            CoreError::SyncRemoteUnavailable {
+                detail: "Remote timed out.".to_owned(),
+            },
             CoreError::SyncStoreCorrupt,
             CoreError::TargetPathExists,
             CoreError::TargetPathIsFile,

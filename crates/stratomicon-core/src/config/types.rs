@@ -15,6 +15,10 @@ use crate::history::{
     MAX_HISTORY_TOTAL_BYTES, MIN_HISTORY_AGE_DAYS, MIN_HISTORY_ENTRIES_PER_DOCUMENT,
     MIN_HISTORY_TOTAL_BYTES,
 };
+use crate::sync::webdav_config::{
+    WebDavConfig, WebDavSyncMode, DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS,
+    MAX_WEBDAV_SYNC_INTERVAL_SECONDS, MIN_WEBDAV_SYNC_INTERVAL_SECONDS,
+};
 
 /// Canonical filename for Stratomicon's plain-text configuration file.
 pub const CONFIG_FILE_NAME: &str = "config.nom";
@@ -147,6 +151,30 @@ impl ConfigDocument {
         sync.insert(
             "tombstone_retention_days".to_owned(),
             ConfigValue::Integer(30),
+        );
+        sync.insert(
+            "webdav_allow_insecure_local_http".to_owned(),
+            ConfigValue::Bool(false),
+        );
+        sync.insert(
+            "webdav_base_path".to_owned(),
+            ConfigValue::String(String::new()),
+        );
+        sync.insert("webdav_enabled".to_owned(), ConfigValue::Bool(false));
+        sync.insert(
+            "webdav_sync_interval_seconds".to_owned(),
+            ConfigValue::Integer(
+                i64::try_from(DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS).unwrap_or(300),
+            ),
+        );
+        sync.insert(
+            "webdav_sync_mode".to_owned(),
+            ConfigValue::String(WebDavSyncMode::Manual.as_str().to_owned()),
+        );
+        sync.insert("webdav_url".to_owned(), ConfigValue::String(String::new()));
+        sync.insert(
+            "webdav_username".to_owned(),
+            ConfigValue::String(String::new()),
         );
         sections.insert(ConfigScope::Module("sync".to_owned()), sync);
 
@@ -437,6 +465,56 @@ impl ConfigDocument {
     pub(crate) fn tombstone_retention_days(&self) -> i64 {
         self.get_module_i64("sync", "tombstone_retention_days")
             .map_or(30, |days| days.clamp(1, 3_650))
+    }
+
+    /// Resolves effective vault-local `WebDAV` sync configuration from `section "sync"` (never containing secrets).
+    #[must_use]
+    pub(crate) fn webdav_sync_config(&self) -> WebDavConfig {
+        let allow_insecure_local_http = self
+            .get_module_bool("sync", "webdav_allow_insecure_local_http")
+            .unwrap_or(false);
+        let base_path = self
+            .get_module_str("sync", "webdav_base_path")
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let enabled = self
+            .get_module_bool("sync", "webdav_enabled")
+            .unwrap_or(false);
+        let endpoint_url = self
+            .get_module_str("sync", "webdav_url")
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let sync_interval_seconds =
+            match self.get_module_i64("sync", "webdav_sync_interval_seconds") {
+                Some(seconds) if seconds >= 0 => u64::try_from(seconds)
+                    .unwrap_or(MAX_WEBDAV_SYNC_INTERVAL_SECONDS)
+                    .clamp(
+                        MIN_WEBDAV_SYNC_INTERVAL_SECONDS,
+                        MAX_WEBDAV_SYNC_INTERVAL_SECONDS,
+                    ),
+                _ => DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS,
+            };
+        let sync_mode = self
+            .get_module_str("sync", "webdav_sync_mode")
+            .and_then(WebDavSyncMode::from_str_name)
+            .unwrap_or(WebDavSyncMode::Manual);
+        let username = self
+            .get_module_str("sync", "webdav_username")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        WebDavConfig {
+            allow_insecure_local_http,
+            base_path,
+            enabled,
+            endpoint_url,
+            sync_interval_seconds,
+            sync_mode,
+            username,
+            ..WebDavConfig::default()
+        }
     }
 }
 

@@ -19,6 +19,7 @@ mod plugins;
 mod ruleset;
 mod sync;
 mod vault;
+pub(crate) mod webdav_sync;
 mod workspace_state;
 
 use std::sync::Arc;
@@ -39,6 +40,7 @@ use crate::services::{
     ChangeGroupService, ConfigService, CoreReadHandle, LogService, PluginService,
     VaultLifecycleDeps, VaultSession, WorkspaceAccessContext, WorkspaceService,
 };
+use crate::sync::credentials::{DefaultSyncCredentialProvider, SyncCredentialProvider};
 
 /// Single public entry point for all external consumers of `stratomicon-core`.
 ///
@@ -54,6 +56,9 @@ pub struct CoreApi {
     logging: LogService,
     plugins: PluginService,
     read_handle: CoreReadHandle,
+    sync_credentials: Arc<dyn SyncCredentialProvider>,
+    sync_in_progress: bool,
+    sync_last_error: Option<String>,
     vault_session: VaultSession,
     workspace: WorkspaceService,
 }
@@ -79,6 +84,9 @@ impl CoreApi {
             plugins: PluginService::new(read_handle.clone()),
             vault_session: VaultSession::new(mode, read_handle.clone()),
             read_handle,
+            sync_credentials: Arc::new(DefaultSyncCredentialProvider::new()),
+            sync_in_progress: false,
+            sync_last_error: None,
             workspace: WorkspaceService::new(),
         }
     }
@@ -101,6 +109,9 @@ impl CoreApi {
             plugins: PluginService::with_wasm_engine(read_handle.clone(), wasm_engine),
             vault_session: VaultSession::new(mode, read_handle.clone()),
             read_handle,
+            sync_credentials: Arc::new(DefaultSyncCredentialProvider::new()),
+            sync_in_progress: false,
+            sync_last_error: None,
             workspace: WorkspaceService::new(),
         }
     }
@@ -120,6 +131,11 @@ impl CoreApi {
     /// Replaces the UTC clock used for subsequent `NOM Sync 1.0.0` mutation timestamps.
     pub fn set_clock(&mut self, clock: Arc<dyn SyncClock>) {
         self.clock = clock;
+    }
+
+    /// Replaces the runtime credential provider used for `WebDAV` synchronization secrets.
+    pub fn set_sync_credential_provider(&mut self, provider: Arc<dyn SyncCredentialProvider>) {
+        self.sync_credentials = provider;
     }
 
     /// Emits a domain event tagged with the active vault epoch and mutation source.
@@ -154,6 +170,7 @@ impl CoreApi {
         &mut self,
         operation: impl FnOnce(&mut VaultSession, &mut VaultLifecycleDeps<'_>) -> T,
     ) -> T {
+        let epoch_before = self.vault_session.vault_epoch();
         let mut deps = VaultLifecycleDeps {
             active_source: self.active_source,
             change_groups: &mut self.change_groups,
@@ -163,7 +180,12 @@ impl CoreApi {
             plugins: &mut self.plugins,
             workspace: &mut self.workspace,
         };
-        operation(&mut self.vault_session, &mut deps)
+        let result = operation(&mut self.vault_session, &mut deps);
+        if self.vault_session.vault_epoch() != epoch_before {
+            self.sync_in_progress = false;
+            self.sync_last_error = None;
+        }
+        result
     }
 
     /// Builds a read-only [`WorkspaceAccessContext`] snapshot for [`WorkspaceService`].

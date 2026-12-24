@@ -85,11 +85,12 @@ pub use crate::ruleset_validation::{
     CompileErrorDto, EntityValidationStatusDto, ValidationDiagnosticDto, ValidationReportDto,
 };
 pub use crate::sync::{
-    ConflictKindDto, DeletionResolutionDto, ResolveSyncConflictRequestDto,
-    ResolveSyncConflictResultDto, SyncBlockMergeChoiceDto, SyncConflictBlockDiffDto,
-    SyncConflictBlockStatusDto, SyncConflictDetailDto, SyncConflictReportDto,
-    SyncConflictResolutionStrategyDto, SyncConflictSideSnapshotDto, SyncCycleSummaryDto,
-    SyncStatusDto,
+    ConfigureWebDavSyncRequestDto, ConflictKindDto, DeletionResolutionDto,
+    ResolveSyncConflictRequestDto, ResolveSyncConflictResultDto, SyncBlockMergeChoiceDto,
+    SyncConflictBlockDiffDto, SyncConflictBlockStatusDto, SyncConflictDetailDto,
+    SyncConflictReportDto, SyncConflictResolutionStrategyDto, SyncConflictSideSnapshotDto,
+    SyncCycleSummaryDto, SyncStatusDto, TestWebDavConnectionRequestDto,
+    WebDavConnectionTestResultDto, WebDavSyncConfigDto, WebDavSyncModeDto,
 };
 pub use crate::telemetry::{
     LockAccessKind, LockOperationStatsDto, LockStatsDto, LockTelemetryRecorder,

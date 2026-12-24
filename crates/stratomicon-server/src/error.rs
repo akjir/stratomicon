@@ -338,6 +338,9 @@ const fn core_error_access_or_resource_status(error: &CoreError) -> Option<Statu
         | CoreError::RevisionConflict { .. }
         | CoreError::StaleVaultEpoch
         | CoreError::SyncConflictPayloadUnavailable
+        | CoreError::SyncInProgress
+        | CoreError::SyncNotConfigured
+        | CoreError::SyncPublishConflict
         | CoreError::TargetPathExists
         | CoreError::TargetPathIsFile => Some(StatusCode::CONFLICT),
         _ => None,
@@ -355,9 +358,11 @@ const fn core_error_limit_or_runtime_status(error: &CoreError) -> Option<StatusC
         | CoreError::VaultLimitExceeded { .. }
         | CoreError::VaultPathTooLong { .. }
         | CoreError::WorkspaceStateTooLarge { .. } => Some(StatusCode::PAYLOAD_TOO_LARGE),
+        CoreError::SyncAuthFailed => Some(StatusCode::BAD_GATEWAY),
         CoreError::ChangeGroupLimitExceeded { .. }
         | CoreError::EventSubscriberLimitExceeded { .. }
-        | CoreError::IndexDegraded => Some(StatusCode::SERVICE_UNAVAILABLE),
+        | CoreError::IndexDegraded
+        | CoreError::SyncRemoteUnavailable { .. } => Some(StatusCode::SERVICE_UNAVAILABLE),
         CoreError::HistorySnapshotCorrupt
         | CoreError::IndexFailure(_)
         | CoreError::Io(_)
@@ -456,6 +461,9 @@ mod tests {
             | CoreError::RevisionConflict { .. }
             | CoreError::StaleVaultEpoch
             | CoreError::SyncConflictPayloadUnavailable
+            | CoreError::SyncInProgress
+            | CoreError::SyncNotConfigured
+            | CoreError::SyncPublishConflict
             | CoreError::TargetPathExists
             | CoreError::TargetPathIsFile => StatusCode::CONFLICT,
             CoreError::ConfigFileTooLarge { .. }
@@ -466,9 +474,11 @@ mod tests {
             | CoreError::VaultLimitExceeded { .. }
             | CoreError::VaultPathTooLong { .. }
             | CoreError::WorkspaceStateTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            CoreError::SyncAuthFailed => StatusCode::BAD_GATEWAY,
             CoreError::ChangeGroupLimitExceeded { .. }
             | CoreError::EventSubscriberLimitExceeded { .. }
-            | CoreError::IndexDegraded => StatusCode::SERVICE_UNAVAILABLE,
+            | CoreError::IndexDegraded
+            | CoreError::SyncRemoteUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             CoreError::HistorySnapshotCorrupt
             | CoreError::IndexFailure(_)
             | CoreError::Io(_)
@@ -510,6 +520,7 @@ mod tests {
             | CoreError::NullByteInVaultPath
             | CoreError::RawTextInvalidContent
             | CoreError::SchemaValidationFailed { .. }
+            | CoreError::SyncConfigInvalid { .. }
             | CoreError::SyncConflictInvalidInput
             | CoreError::UnsupportedFileHandlerExtension
             | CoreError::VaultMoveIntoSelf

@@ -45,6 +45,7 @@ pub(crate) fn call_tool(
         "get_runtime_status" => executors::execute_get_runtime_status(&mcp_state, &arguments),
         "get_sync_conflict" => executors::execute_get_sync_conflict(&mcp_state, arguments),
         "get_sync_rules_for" => executors::execute_get_sync_rules_for(&mcp_state, arguments),
+        "get_sync_status" => executors::execute_get_sync_status(&mcp_state, &arguments),
         "insert_block_after" => executors::execute_insert_block_after(&mcp_state, arguments),
         "invoke_plugin_command" => executors::execute_invoke_plugin_command(&mcp_state, arguments),
         "list_document_history" => executors::execute_list_document_history(&mcp_state, arguments),

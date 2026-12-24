@@ -51,6 +51,11 @@ pub enum RemoteError {
         /// Vault-relative remote path targeted by the interrupted write.
         path: String,
     },
+    /// Caller supplied a malformed, insecure, or unsupported remote transport configuration.
+    InvalidConfiguration {
+        /// Sanitized explanation of the rejected configuration.
+        reason: String,
+    },
     /// Caller supplied a malformed, absolute, or traversal-bearing remote path.
     InvalidPath {
         /// Sanitized validation reason.
@@ -87,6 +92,11 @@ pub enum RemoteError {
         /// Vault-relative remote path whose CAS precondition failed.
         path: String,
     },
+    /// Remote endpoint rejected authentication or authorization (`HTTP 401` / `403`).
+    Unauthorized {
+        /// Sanitized explanation without exposing credentials or headers.
+        message: String,
+    },
     /// Remote endpoint is temporarily unreachable or unavailable.
     Unavailable {
         /// Sanitized explanation of the transient outage.
@@ -107,6 +117,9 @@ impl Display for RemoteError {
                 formatter,
                 "remote write to '{path}' was interrupted after {bytes_written} bytes"
             ),
+            Self::InvalidConfiguration { reason } => {
+                write!(formatter, "invalid remote configuration: {reason}")
+            }
             Self::InvalidPath { reason } => write!(formatter, "invalid remote path: {reason}"),
             Self::Io { message } => write!(formatter, "remote I/O error: {message}"),
             Self::LimitExceeded { limit, path } => {
@@ -119,6 +132,9 @@ impl Display for RemoteError {
             Self::Offline { device_id: None } => formatter.write_str("remote device is offline"),
             Self::PreconditionFailed { path, .. } => {
                 write!(formatter, "remote CAS precondition failed for '{path}'")
+            }
+            Self::Unauthorized { message } => {
+                write!(formatter, "remote authentication failed: {message}")
             }
             Self::Unavailable { message } => write!(formatter, "remote unavailable: {message}"),
         }

@@ -181,7 +181,7 @@ pub(super) fn parse_log_line_entry(line: &str) -> LogLineEntry {
 
 /// Redacts registered secrets, credentials, tokens, and URL userinfo in a single `O(N)` pass.
 #[must_use]
-pub(super) fn sanitize_log_text(input: &str, secrets: &[String]) -> String {
+pub(crate) fn sanitize_log_text(input: &str, secrets: &[String]) -> String {
     if input.is_empty() {
         return String::new();
     }

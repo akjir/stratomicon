@@ -242,6 +242,7 @@ interface StratomiconTransport {
     clearWorkspaceState?: () => Promise<WorkspaceStateMutation>;
     closeVault: () => Promise<RuntimeStatus>;
     closeWindow: () => Promise<null>;
+    configureWebdavSync?: (request: ConfigureWebDavSyncRequest) => Promise<WebDavSyncConfig>;
     copyVaultFile?: (
         sourceRelativePath: string,
         targetRelativePath: string
@@ -274,6 +275,8 @@ interface StratomiconTransport {
     getServerStatus: () => Promise<ServerStatus>;
     getSyncConflict?: (conflictId: string) => Promise<SyncConflictDetail>;
     getSyncRulesFor: (relativePath: string) => Promise<ResolvedSyncRules>;
+    getSyncStatus?: () => Promise<SyncStatus>;
+    getWebdavSyncConfig?: () => Promise<WebDavSyncConfig>;
     getWindowState: () => Promise<WindowState>;
     getWorkspaceState?: () => Promise<WorkspaceStateSnapshot>;
     insertBlockAfter?: (request: InsertBlockAfterRequest) => Promise<EntityMutationResult>;
@@ -556,7 +559,11 @@ interface StratomiconTransport {
     ) => () => void;
     subscribeWindowCloseRequested?: (handler: () => void) => () => void;
     subscribeWindowStateChanged?: (handler: (windowState: WindowState) => void) => () => void;
+    testWebdavConnection?: (
+        request?: TestWebDavConnectionRequest
+    ) => Promise<WebDavConnectionTestResult>;
     toggleMaximizeWindow: () => Promise<WindowState>;
+    triggerSync?: () => Promise<SyncCycleSummary>;
     trimMemory?: () => Promise<MemoryTrimReport>;
     updateBlock?: (request: UpdateBlockRequest) => Promise<EntityMutationResult>;
     validateRawNom: (

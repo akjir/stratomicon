@@ -203,10 +203,160 @@ function normalizeSyncConflictSide(payload, transportKind) {
 }
 
 /**
+ * Validates the aggregate synchronization status payload returned by `getSyncStatus`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {SyncStatus}
+ */
+export function normalizeSyncStatus(payload, transportKind) {
+    const message = "Backend returned an invalid sync status payload.";
+    const record = requireRecord(payload, message, transportKind);
+    if (
+        !Number.isFinite(record.baselineEntryCount) ||
+        /** @type {number} */ (record.baselineEntryCount) < 0 ||
+        typeof record.configured !== "boolean" ||
+        typeof record.enabled !== "boolean" ||
+        typeof record.hasCredentials !== "boolean" ||
+        !Number.isFinite(record.lastSyncGeneration) ||
+        /** @type {number} */ (record.lastSyncGeneration) < 0 ||
+        typeof record.syncInProgress !== "boolean" ||
+        !Number.isFinite(record.syncIntervalSeconds) ||
+        /** @type {number} */ (record.syncIntervalSeconds) < 0 ||
+        (record.syncMode !== "manual" && record.syncMode !== "interval") ||
+        !Number.isFinite(record.unresolvedConflictCount) ||
+        /** @type {number} */ (record.unresolvedConflictCount) < 0
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        baselineEntryCount: /** @type {number} */ (record.baselineEntryCount),
+        configured: record.configured,
+        enabled: record.enabled,
+        hasCredentials: record.hasCredentials,
+        lastError: normalizeOptionalString(record.lastError),
+        lastSyncGeneration: /** @type {number} */ (record.lastSyncGeneration),
+        lastSyncedAt: normalizeOptionalString(record.lastSyncedAt),
+        syncInProgress: record.syncInProgress,
+        syncIntervalSeconds: /** @type {number} */ (record.syncIntervalSeconds),
+        syncMode: /** @type {WebDavSyncMode} */ (record.syncMode),
+        unresolvedConflictCount: /** @type {number} */ (record.unresolvedConflictCount),
+    };
+}
+
+/**
+ * Validates the synchronization cycle summary returned by `triggerSync`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {SyncCycleSummary}
+ */
+export function normalizeSyncCycleSummary(payload, transportKind) {
+    const message = "Backend returned an invalid sync cycle summary.";
+    const record = requireRecord(payload, message, transportKind);
+    const conflicts = normalizeSyncConflictList(record.conflicts ?? [], transportKind);
+    return {
+        conflicts,
+        deferredLocalOcc: normalizeStringArray(record.deferredLocalOcc, message, transportKind),
+        deletedLocal: normalizeStringArray(record.deletedLocal, message, transportKind),
+        deletedRemote: normalizeStringArray(record.deletedRemote, message, transportKind),
+        merged: normalizeStringArray(record.merged, message, transportKind),
+        movedLocal: normalizeStringArray(record.movedLocal, message, transportKind),
+        movedRemote: normalizeStringArray(record.movedRemote, message, transportKind),
+        pulled: normalizeStringArray(record.pulled, message, transportKind),
+        pushed: normalizeStringArray(record.pushed, message, transportKind),
+        unchanged: normalizeStringArray(record.unchanged, message, transportKind),
+    };
+}
+
+/**
+ * Validates the sanitized WebDAV sync configuration returned by `getWebdavSyncConfig` or `configureWebdavSync`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {WebDavSyncConfig}
+ */
+export function normalizeWebdavSyncConfig(payload, transportKind) {
+    const message = "Backend returned an invalid WebDAV sync configuration.";
+    const record = requireRecord(payload, message, transportKind);
+    if (
+        typeof record.allowInsecureLocalHttp !== "boolean" ||
+        typeof record.basePath !== "string" ||
+        typeof record.configured !== "boolean" ||
+        typeof record.enabled !== "boolean" ||
+        typeof record.hasCredentials !== "boolean" ||
+        !Number.isFinite(record.syncIntervalSeconds) ||
+        /** @type {number} */ (record.syncIntervalSeconds) < 0 ||
+        (record.syncMode !== "manual" && record.syncMode !== "interval") ||
+        typeof record.url !== "string" ||
+        typeof record.username !== "string"
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        allowInsecureLocalHttp: record.allowInsecureLocalHttp,
+        basePath: record.basePath,
+        configured: record.configured,
+        enabled: record.enabled,
+        hasCredentials: record.hasCredentials,
+        syncIntervalSeconds: /** @type {number} */ (record.syncIntervalSeconds),
+        syncMode: /** @type {WebDavSyncMode} */ (record.syncMode),
+        url: record.url,
+        username: record.username,
+    };
+}
+
+/**
+ * Validates the diagnostic connection probe outcome returned by `testWebdavConnection`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {WebDavConnectionTestResult}
+ */
+export function normalizeWebdavConnectionTestResult(payload, transportKind) {
+    const message = "Backend returned an invalid WebDAV connection test result.";
+    const record = requireRecord(payload, message, transportKind);
+    if (
+        typeof record.baseCollectionExists !== "boolean" ||
+        typeof record.basePath !== "string" ||
+        typeof record.endpointUrl !== "string" ||
+        !Number.isFinite(record.latencyMs) ||
+        /** @type {number} */ (record.latencyMs) < 0 ||
+        typeof record.message !== "string" ||
+        typeof record.ok !== "boolean"
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    const httpStatus =
+        typeof record.httpStatus === "number" && Number.isFinite(record.httpStatus)
+            ? record.httpStatus
+            : null;
+    return {
+        baseCollectionExists: record.baseCollectionExists,
+        basePath: record.basePath,
+        davHeader: normalizeOptionalString(record.davHeader),
+        endpointUrl: record.endpointUrl,
+        errorCode: normalizeOptionalString(record.errorCode),
+        httpStatus,
+        latencyMs: /** @type {number} */ (record.latencyMs),
+        message: record.message,
+        ok: record.ok,
+    };
+}
+
+/**
  * Coerces an optional string wire property to `string | null`.
  * @param {unknown} value Candidate property value.
  * @returns {string | null}
  */
 function normalizeOptionalString(value) {
     return typeof value === "string" ? value : null;
+}
+
+/**
+ * Validates a required array of strings on a sync payload.
+ * @param {unknown} value Candidate array property.
+ * @param {string} message Error message when invalid.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<string>}
+ */
+function normalizeStringArray(value, message, transportKind) {
+    const raw = requireArray(value, message, transportKind);
+    return raw.filter((entry) => typeof entry === "string");
 }

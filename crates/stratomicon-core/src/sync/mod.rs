@@ -7,22 +7,32 @@
 //! traits ([`SyncRemote`]), and multi-device local simulator harness ([`SyncSimulator`]).
 
 pub(crate) mod conflict;
+pub(crate) mod credentials;
 mod device;
 mod engine;
 pub(crate) mod error;
 mod handler;
 mod handlers_builtin;
 pub(crate) mod nom_reconcile;
+mod orchestrator;
 pub(crate) mod remote;
 pub(crate) mod resolution;
 mod simulated_remote;
 mod simulator;
 pub(crate) mod store;
 mod verify;
+pub(crate) mod webdav_config;
+pub(crate) mod webdav_remote;
+pub(crate) mod webdav_xml;
 
 pub use self::conflict::{
     ConflictKind, SyncConflictBuilder, SyncConflictReport, SyncStatusSnapshot,
     MAX_CONFLICT_DETAIL_BYTES, MAX_CONFLICT_EXCERPT_BYTES, SYNC_CONFLICT_ID_PREFIX,
+};
+pub use self::credentials::{
+    DefaultSyncCredentialProvider, InMemoryCredentialStore, SecretString, SyncCredentialProvider,
+    WebDavAuth, ENV_WEBDAV_BEARER_TOKEN, ENV_WEBDAV_PASSWORD, ENV_WEBDAV_USERNAME,
+    MAX_WEBDAV_SECRET_BYTES,
 };
 pub use self::device::{DeviceConfig, SimulatedDevice, SimulatorError};
 pub use self::engine::{
@@ -65,4 +75,22 @@ pub use self::store::{
 };
 pub use self::verify::{
     ConvergenceViolation, IntegrityViolation, VaultConvergenceReport, VaultIntegrityReport,
+};
+pub use self::webdav_config::{
+    normalize_webdav_base_path, sanitize_webdav_error_text, validate_sync_interval,
+    validate_webdav_object_path, validate_webdav_url, validate_webdav_username,
+    ConfigureWebDavSyncRequest, TestWebDavConnectionRequest, ValidatedWebDavEndpoint, WebDavConfig,
+    WebDavConnectionTestResult, WebDavSyncConfigSnapshot, WebDavSyncMode,
+    DEFAULT_WEBDAV_CONNECT_TIMEOUT_MS, DEFAULT_WEBDAV_MAX_RETRIES,
+    DEFAULT_WEBDAV_REQUEST_TIMEOUT_MS, DEFAULT_WEBDAV_RETRY_BASE_DELAY_MS,
+    DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS, MAX_WEBDAV_BASE_PATH_BYTES,
+    MAX_WEBDAV_CONNECT_TIMEOUT_MS, MAX_WEBDAV_ERROR_BYTES, MAX_WEBDAV_REQUEST_TIMEOUT_MS,
+    MAX_WEBDAV_RETRIES, MAX_WEBDAV_RETRY_BASE_DELAY_MS, MAX_WEBDAV_SYNC_INTERVAL_SECONDS,
+    MAX_WEBDAV_URL_BYTES, MAX_WEBDAV_USERNAME_BYTES, MIN_WEBDAV_CONNECT_TIMEOUT_MS,
+    MIN_WEBDAV_REQUEST_TIMEOUT_MS, MIN_WEBDAV_SYNC_INTERVAL_SECONDS,
+};
+pub use self::webdav_remote::{normalize_webdav_etag, WebDavRemote};
+pub use self::webdav_xml::{
+    parse_http_or_iso_timestamp, parse_propfind_multistatus, DavPropfindEntry,
+    MAX_PROPFIND_XML_BYTES,
 };

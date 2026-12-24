@@ -146,12 +146,54 @@ pub enum CoreEvent {
         /// Machine-readable reason code explaining why full resynchronization is needed.
         reason: String,
     },
+    /// A synchronization cycle finished cleanly (possibly recording unresolved conflicts).
+    SyncCompleted {
+        /// Number of unresolved conflicts remaining after the cycle.
+        conflict_count: usize,
+        /// Number of local files deferred due to concurrent local OCC edits.
+        deferred_local_occ_count: usize,
+        /// Number of files deleted locally to match remote deletions.
+        deleted_local_count: usize,
+        /// Number of files deleted on remote to match local deletions.
+        deleted_remote_count: usize,
+        /// UTC timestamp when the synchronization cycle completed (`YYYY-MM-DDTHH:MM:SSZ`).
+        last_synced_at: String,
+        /// Number of files cleanly merged via a `SyncHandler`.
+        merged_count: usize,
+        /// Number of `.nom` entities moved locally.
+        moved_local_count: usize,
+        /// Number of `.nom` entities moved remotely.
+        moved_remote_count: usize,
+        /// Number of files pulled from remote into local disk and `SQLite`.
+        pulled_count: usize,
+        /// Number of files pushed to remote via CAS.
+        pushed_count: usize,
+    },
     /// Unresolved synchronization conflicts in `.stratomicon/sync/conflicts.json` were added, updated, or cleared.
     SyncConflictsChanged {
         /// Sorted deterministic conflict identifiers (`sc-<16-hex>`) currently unresolved.
         conflict_ids: Vec<String>,
         /// Total number of unresolved synchronization conflicts currently persisted.
         unresolved_count: usize,
+    },
+    /// A synchronization cycle detected one or more unresolved conflicts requiring user review.
+    SyncConflictsDetected {
+        /// Sorted deterministic conflict identifiers (`sc-<16-hex>`) detected or still unresolved.
+        conflict_ids: Vec<String>,
+        /// Total number of unresolved synchronization conflicts currently persisted.
+        unresolved_count: usize,
+    },
+    /// A synchronization cycle aborted with a sanitized error (never containing credentials).
+    SyncFailed {
+        /// Stable machine-readable error code matching `CoreError::code`.
+        error_code: String,
+        /// Sanitized Sentence-case diagnostic message safe for UI display and logs.
+        message: String,
+    },
+    /// A synchronization cycle started for the active vault.
+    SyncStarted {
+        /// Trigger source identifier (for example `"manual"` or `"interval"`).
+        trigger: String,
     },
     /// A watched desktop OS directory outside the active vault reported a filesystem change.
     SystemFsChanged {
@@ -221,7 +263,11 @@ impl CoreEvent {
             Self::LogsUpdated { .. } => "logs_updated",
             Self::PluginsChanged => "plugins_changed",
             Self::ResyncRequired { .. } => "resync_required",
+            Self::SyncCompleted { .. } => "sync_completed",
             Self::SyncConflictsChanged { .. } => "sync_conflicts_changed",
+            Self::SyncConflictsDetected { .. } => "sync_conflicts_detected",
+            Self::SyncFailed { .. } => "sync_failed",
+            Self::SyncStarted { .. } => "sync_started",
             Self::SystemFsChanged { .. } => "system_fs_changed",
             Self::VaultClosed { .. } => "vault_closed",
             Self::VaultClosing { .. } => "vault_closing",
@@ -666,11 +712,46 @@ mod tests {
                 "resync_required",
             ),
             (
+                CoreEvent::SyncCompleted {
+                    conflict_count: 0,
+                    deferred_local_occ_count: 0,
+                    deleted_local_count: 0,
+                    deleted_remote_count: 0,
+                    last_synced_at: "2026-12-23T00:00:00Z".to_owned(),
+                    merged_count: 1,
+                    moved_local_count: 0,
+                    moved_remote_count: 0,
+                    pulled_count: 2,
+                    pushed_count: 1,
+                },
+                "sync_completed",
+            ),
+            (
                 CoreEvent::SyncConflictsChanged {
                     conflict_ids: vec!["sc-0123456789abcdef".to_owned()],
                     unresolved_count: 1,
                 },
                 "sync_conflicts_changed",
+            ),
+            (
+                CoreEvent::SyncConflictsDetected {
+                    conflict_ids: vec!["sc-0123456789abcdef".to_owned()],
+                    unresolved_count: 1,
+                },
+                "sync_conflicts_detected",
+            ),
+            (
+                CoreEvent::SyncFailed {
+                    error_code: "sync_remote_unavailable".to_owned(),
+                    message: "Remote timed out.".to_owned(),
+                },
+                "sync_failed",
+            ),
+            (
+                CoreEvent::SyncStarted {
+                    trigger: "manual".to_owned(),
+                },
+                "sync_started",
             ),
             (
                 CoreEvent::SystemFsChanged {

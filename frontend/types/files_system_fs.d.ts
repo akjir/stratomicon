@@ -353,6 +353,88 @@ interface ResolveSyncConflictResult {
     strategy: SyncConflictResolutionStrategy;
 }
 
+/** Configured WebDAV synchronization trigger mode. */
+type WebDavSyncMode = "interval" | "manual";
+
+/** Aggregate vault synchronization and WebDAV runtime status DTO returned by `getSyncStatus`. */
+interface SyncStatus {
+    baselineEntryCount: number;
+    configured: boolean;
+    enabled: boolean;
+    hasCredentials: boolean;
+    lastError: string | null;
+    lastSyncGeneration: number;
+    lastSyncedAt: string | null;
+    syncInProgress: boolean;
+    syncIntervalSeconds: number;
+    syncMode: WebDavSyncMode;
+    unresolvedConflictCount: number;
+}
+
+/** Deterministic summary returned by one `triggerSync` cycle. */
+interface SyncCycleSummary {
+    conflicts: SyncConflictReport[];
+    deferredLocalOcc: string[];
+    deletedLocal: string[];
+    deletedRemote: string[];
+    merged: string[];
+    movedLocal: string[];
+    movedRemote: string[];
+    pulled: string[];
+    pushed: string[];
+    unchanged: string[];
+}
+
+/** Sanitized vault-local WebDAV sync configuration DTO (never contains secrets). */
+interface WebDavSyncConfig {
+    allowInsecureLocalHttp: boolean;
+    basePath: string;
+    configured: boolean;
+    enabled: boolean;
+    hasCredentials: boolean;
+    syncIntervalSeconds: number;
+    syncMode: WebDavSyncMode;
+    url: string;
+    username: string;
+}
+
+/** Request payload accepted by `configureWebdavSync`. */
+interface ConfigureWebDavSyncRequest {
+    allowInsecureLocalHttp?: boolean;
+    basePath?: string;
+    bearerToken?: string | null;
+    clearCredentials?: boolean;
+    enabled: boolean;
+    password?: string | null;
+    syncIntervalSeconds?: number;
+    syncMode?: WebDavSyncMode;
+    url: string;
+    username?: string;
+}
+
+/** Optional unsaved override payload accepted by `testWebdavConnection`. */
+interface TestWebDavConnectionRequest {
+    allowInsecureLocalHttp?: boolean | null;
+    basePath?: string | null;
+    bearerToken?: string | null;
+    password?: string | null;
+    url?: string | null;
+    username?: string | null;
+}
+
+/** Diagnostic outcome returned by `testWebdavConnection`. */
+interface WebDavConnectionTestResult {
+    baseCollectionExists: boolean;
+    basePath: string;
+    davHeader: string | null;
+    endpointUrl: string;
+    errorCode: string | null;
+    httpStatus: number | null;
+    latencyMs: number;
+    message: string;
+    ok: boolean;
+}
+
 /** Declarative file handler entry declared by a plugin manifest. */
 interface FileHandlerSpec {
     extensions: string[];

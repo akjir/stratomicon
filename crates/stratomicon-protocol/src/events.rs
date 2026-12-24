@@ -165,6 +165,30 @@ pub enum CoreEventDto {
         /// Machine-readable reason code.
         reason: String,
     },
+    /// A synchronization cycle finished cleanly (possibly recording unresolved conflicts).
+    #[serde(rename_all = "camelCase")]
+    SyncCompleted {
+        /// Number of unresolved conflicts remaining after the cycle.
+        conflict_count: usize,
+        /// Number of local files deferred due to concurrent local OCC edits.
+        deferred_local_occ_count: usize,
+        /// Number of files deleted locally to match remote deletions.
+        deleted_local_count: usize,
+        /// Number of files deleted on remote to match local deletions.
+        deleted_remote_count: usize,
+        /// UTC timestamp when the synchronization cycle completed (`YYYY-MM-DDTHH:MM:SSZ`).
+        last_synced_at: String,
+        /// Number of files cleanly merged via a `SyncHandler`.
+        merged_count: usize,
+        /// Number of `.nom` entities moved locally.
+        moved_local_count: usize,
+        /// Number of `.nom` entities moved remotely.
+        moved_remote_count: usize,
+        /// Number of files pulled from remote into local disk and `SQLite`.
+        pulled_count: usize,
+        /// Number of files pushed to remote via CAS.
+        pushed_count: usize,
+    },
     /// Unresolved synchronization conflicts in `.stratomicon/sync/conflicts.json` changed.
     #[serde(rename_all = "camelCase")]
     SyncConflictsChanged {
@@ -172,6 +196,28 @@ pub enum CoreEventDto {
         conflict_ids: Vec<String>,
         /// Total count of unresolved synchronization conflicts currently persisted.
         unresolved_count: usize,
+    },
+    /// A synchronization cycle detected one or more unresolved conflicts requiring user review.
+    #[serde(rename_all = "camelCase")]
+    SyncConflictsDetected {
+        /// Sorted deterministic conflict identifiers (`sc-<16-hex>`) detected or still unresolved.
+        conflict_ids: Vec<String>,
+        /// Total count of unresolved synchronization conflicts currently persisted.
+        unresolved_count: usize,
+    },
+    /// A synchronization cycle aborted with a sanitized error (never exposing secrets).
+    #[serde(rename_all = "camelCase")]
+    SyncFailed {
+        /// Stable machine-readable error code matching `CoreError::code`.
+        error_code: String,
+        /// Sanitized Sentence-case diagnostic message safe for UI display and logs.
+        message: String,
+    },
+    /// A synchronization cycle started for the active vault.
+    #[serde(rename_all = "camelCase")]
+    SyncStarted {
+        /// Trigger source identifier (for example `"manual"` or `"interval"`).
+        trigger: String,
     },
     /// A watched desktop OS directory reported a filesystem change.
     #[serde(rename_all = "camelCase")]
@@ -262,7 +308,22 @@ impl From<CoreEvent> for CoreEventDto {
                 FolderRenamed { new_relative_path, old_relative_path },
                 LogsUpdated { error_count, revision, total_entries, warning_count },
                 ResyncRequired { reason },
+                SyncCompleted {
+                    conflict_count,
+                    deferred_local_occ_count,
+                    deleted_local_count,
+                    deleted_remote_count,
+                    last_synced_at,
+                    merged_count,
+                    moved_local_count,
+                    moved_remote_count,
+                    pulled_count,
+                    pushed_count,
+                },
                 SyncConflictsChanged { conflict_ids, unresolved_count },
+                SyncConflictsDetected { conflict_ids, unresolved_count },
+                SyncFailed { error_code, message },
+                SyncStarted { trigger },
                 SystemFsChanged { change_kind, path, watch_id },
                 VaultClosed { previous_vault_path },
                 VaultClosing { vault_path },

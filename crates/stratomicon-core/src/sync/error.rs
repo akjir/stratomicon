@@ -13,6 +13,7 @@ use stratomicon_plugin::PluginError;
 
 use crate::error::CoreError;
 use crate::sync::remote::RemoteError;
+use crate::sync::webdav_config::sanitize_webdav_error_text;
 
 /// Typed error returned by [`crate::SyncHandler`] and [`crate::SyncEngine`] operations.
 #[derive(Debug)]
@@ -76,10 +77,9 @@ impl SyncError {
             Self::InvalidParameter { .. } | Self::InvalidRetentionDays { .. } => {
                 CoreError::SyncConflictInvalidInput
             }
-            Self::InvalidStoreData { .. }
-            | Self::PublishRetriesExhausted { .. }
-            | Self::Remote(_)
-            | Self::StoreLimitExceeded { .. } => CoreError::SyncStoreCorrupt,
+            Self::InvalidStoreData { .. } | Self::StoreLimitExceeded { .. } => {
+                CoreError::SyncStoreCorrupt
+            }
             Self::Io(error) => CoreError::Io(error),
             Self::LocalRevisionConflict {
                 current_revision,
@@ -92,6 +92,8 @@ impl SyncError {
             },
             Self::NomBase(error) => CoreError::NomBase(error),
             Self::Plugin(error) => CoreError::Plugin(error),
+            Self::PublishRetriesExhausted { .. } => CoreError::SyncPublishConflict,
+            Self::Remote(remote_error) => map_remote_error_to_core(remote_error),
         }
     }
 }
@@ -181,5 +183,27 @@ impl From<PluginError> for SyncError {
 impl From<RemoteError> for SyncError {
     fn from(error: RemoteError) -> Self {
         Self::Remote(error)
+    }
+}
+
+/// Maps a [`RemoteError`] into a sanitized [`CoreError`] without leaking secrets or raw headers.
+fn map_remote_error_to_core(error: RemoteError) -> CoreError {
+    match error {
+        RemoteError::InvalidConfiguration { reason } | RemoteError::InvalidPath { reason, .. } => {
+            CoreError::SyncConfigInvalid {
+                detail: sanitize_webdav_error_text(&reason, &[]),
+            }
+        }
+        RemoteError::PreconditionFailed { .. } => CoreError::SyncPublishConflict,
+        RemoteError::Unauthorized { .. } => CoreError::SyncAuthFailed,
+        RemoteError::CorruptData { .. }
+        | RemoteError::InterruptedWrite { .. }
+        | RemoteError::Io { .. }
+        | RemoteError::LimitExceeded { .. }
+        | RemoteError::NotFound { .. }
+        | RemoteError::Offline { .. }
+        | RemoteError::Unavailable { .. } => CoreError::SyncRemoteUnavailable {
+            detail: sanitize_webdav_error_text(&error.to_string(), &[]),
+        },
     }
 }

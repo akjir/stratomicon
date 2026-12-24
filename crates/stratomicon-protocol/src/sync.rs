@@ -6,13 +6,16 @@
 //! conflict reports ([`SyncConflictReportDto`]).
 
 use std::collections::BTreeMap;
+use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
-    ConflictKind, DeletionResolution, ResolveSyncConflictRequest, SyncBlockMergeChoice,
-    SyncConflictBlockDiff, SyncConflictBlockStatus, SyncConflictDetail, SyncConflictReport,
-    SyncConflictResolutionResult, SyncConflictResolutionStrategy, SyncConflictSideSnapshot,
-    SyncCycleSummary, SyncStatusSnapshot,
+    ConfigureWebDavSyncRequest, ConflictKind, DeletionResolution, ResolveSyncConflictRequest,
+    SyncBlockMergeChoice, SyncConflictBlockDiff, SyncConflictBlockStatus, SyncConflictDetail,
+    SyncConflictReport, SyncConflictResolutionResult, SyncConflictResolutionStrategy,
+    SyncConflictSideSnapshot, SyncCycleSummary, SyncStatusSnapshot, TestWebDavConnectionRequest,
+    WebDavConnectionTestResult, WebDavSyncConfigSnapshot, WebDavSyncMode,
+    DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS,
 };
 
 /// Wire classification of an unresolved synchronization conflict (`snake_case`).
@@ -221,16 +224,59 @@ impl From<SyncCycleSummary> for SyncCycleSummaryDto {
     }
 }
 
-/// Serializable camelCase snapshot of a vault's local synchronization state.
+/// Wire representation of the configured `WebDAV` synchronization trigger mode (`snake_case`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebDavSyncModeDto {
+    /// Periodic automatic synchronization at the configured interval.
+    Interval,
+    /// Explicit user-triggered synchronization only.
+    #[default]
+    Manual,
+}
+
+impl From<WebDavSyncMode> for WebDavSyncModeDto {
+    fn from(mode: WebDavSyncMode) -> Self {
+        match mode {
+            WebDavSyncMode::Interval => Self::Interval,
+            WebDavSyncMode::Manual => Self::Manual,
+        }
+    }
+}
+
+impl From<WebDavSyncModeDto> for WebDavSyncMode {
+    fn from(mode: WebDavSyncModeDto) -> Self {
+        match mode {
+            WebDavSyncModeDto::Interval => Self::Interval,
+            WebDavSyncModeDto::Manual => Self::Manual,
+        }
+    }
+}
+
+/// Serializable camelCase snapshot of a vault's local synchronization and `WebDAV` runtime state.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatusDto {
     /// Number of files currently tracked in `.stratomicon/sync/baseline.json`.
     pub baseline_entry_count: usize,
+    /// True when a non-empty `WebDAV` endpoint URL is configured for the active vault.
+    pub configured: bool,
+    /// True when `WebDAV` synchronization is enabled for the active vault.
+    pub enabled: bool,
+    /// True when credentials are available in the runtime credential provider or environment.
+    pub has_credentials: bool,
+    /// Sanitized diagnostic message from the most recent failed sync cycle, if any.
+    pub last_error: Option<String>,
     /// Highest observed monotonic remote sync generation watermark.
     pub last_sync_generation: u64,
     /// UTC timestamp of the most recently completed sync cycle (`YYYY-MM-DDTHH:MM:SSZ`), if any.
     pub last_synced_at: Option<String>,
+    /// True while a synchronization cycle is actively running for the open vault.
+    pub sync_in_progress: bool,
+    /// Configured periodic synchronization interval in seconds (`30..=86400`).
+    pub sync_interval_seconds: u64,
+    /// Configured synchronization trigger mode (`manual` or `interval`).
+    pub sync_mode: WebDavSyncModeDto,
     /// Number of unresolved conflicts currently persisted in `.stratomicon/sync/conflicts.json`.
     pub unresolved_conflict_count: usize,
 }
@@ -239,9 +285,229 @@ impl From<SyncStatusSnapshot> for SyncStatusDto {
     fn from(status: SyncStatusSnapshot) -> Self {
         Self {
             baseline_entry_count: status.baseline_entry_count,
+            configured: status.configured,
+            enabled: status.enabled,
+            has_credentials: status.has_credentials,
+            last_error: status.last_error,
             last_sync_generation: status.last_sync_generation,
             last_synced_at: status.last_synced_at.map(|ts| ts.to_string()),
+            sync_in_progress: status.sync_in_progress,
+            sync_interval_seconds: status.sync_interval_seconds,
+            sync_mode: WebDavSyncModeDto::from(status.sync_mode),
             unresolved_conflict_count: status.unresolved_conflict_count,
+        }
+    }
+}
+
+/// Serializable camelCase sanitized `WebDAV` sync configuration DTO (never exposes secrets).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDavSyncConfigDto {
+    /// Explicit opt-in allowing unencrypted `http://` only for loopback or private LAN hosts.
+    pub allow_insecure_local_http: bool,
+    /// Normalized relative vault base collection path inside the `WebDAV` endpoint.
+    pub base_path: String,
+    /// True when a non-empty `WebDAV` endpoint URL is configured.
+    pub configured: bool,
+    /// True when `WebDAV` synchronization is enabled for the active vault.
+    pub enabled: bool,
+    /// True when credentials are available in the active credential provider or environment.
+    pub has_credentials: bool,
+    /// Configured periodic synchronization interval in seconds (`30..=86400`).
+    pub sync_interval_seconds: u64,
+    /// Configured synchronization trigger mode (`manual` or `interval`).
+    pub sync_mode: WebDavSyncModeDto,
+    /// Sanitized `WebDAV` endpoint URL (empty when unconfigured).
+    pub url: String,
+    /// Non-secret `WebDAV` username (empty when unset).
+    pub username: String,
+}
+
+impl From<WebDavSyncConfigSnapshot> for WebDavSyncConfigDto {
+    fn from(snapshot: WebDavSyncConfigSnapshot) -> Self {
+        Self {
+            allow_insecure_local_http: snapshot.allow_insecure_local_http,
+            base_path: snapshot.base_path,
+            configured: snapshot.configured,
+            enabled: snapshot.enabled,
+            has_credentials: snapshot.has_credentials,
+            sync_interval_seconds: snapshot.sync_interval_seconds,
+            sync_mode: WebDavSyncModeDto::from(snapshot.sync_mode),
+            url: snapshot.url,
+            username: snapshot.username,
+        }
+    }
+}
+
+/// Default sync interval helper for serde deserialization.
+const fn default_sync_interval_seconds() -> u64 {
+    DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS
+}
+
+/// Serializable camelCase request payload for `configure_webdav_sync` (redacts secrets in `Debug`).
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigureWebDavSyncRequestDto {
+    /// Explicit opt-in allowing unencrypted `http://` only for loopback or private LAN hosts.
+    #[serde(default)]
+    pub allow_insecure_local_http: bool,
+    /// Relative collection path inside the endpoint dedicated to this vault (empty = root).
+    #[serde(default)]
+    pub base_path: String,
+    /// Optional HTTP Bearer token stored strictly in the runtime credential provider.
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    /// When `true`, removes any stored password or bearer token for the active vault.
+    #[serde(default)]
+    pub clear_credentials: bool,
+    /// Whether `WebDAV` synchronization is enabled for the active vault.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional HTTP Basic password stored strictly in the runtime credential provider.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Periodic synchronization interval in seconds (`30..=86400`).
+    #[serde(default = "default_sync_interval_seconds")]
+    pub sync_interval_seconds: u64,
+    /// Synchronization trigger mode (`manual` or `interval`).
+    #[serde(default)]
+    pub sync_mode: WebDavSyncModeDto,
+    /// `WebDAV` endpoint URL (`https://...`, or loopback/LAN `http://...` with explicit opt-in).
+    #[serde(default)]
+    pub url: String,
+    /// Optional non-secret username stored in `vault_local` `config.nom`.
+    #[serde(default)]
+    pub username: String,
+}
+
+impl Debug for ConfigureWebDavSyncRequestDto {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("ConfigureWebDavSyncRequestDto")
+            .field("allow_insecure_local_http", &self.allow_insecure_local_http)
+            .field("base_path", &self.base_path)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("clear_credentials", &self.clear_credentials)
+            .field("enabled", &self.enabled)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("sync_interval_seconds", &self.sync_interval_seconds)
+            .field("sync_mode", &self.sync_mode)
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .finish()
+    }
+}
+
+impl From<ConfigureWebDavSyncRequestDto> for ConfigureWebDavSyncRequest {
+    fn from(dto: ConfigureWebDavSyncRequestDto) -> Self {
+        Self {
+            allow_insecure_local_http: dto.allow_insecure_local_http,
+            base_path: dto.base_path,
+            bearer_token: dto.bearer_token,
+            clear_credentials: dto.clear_credentials,
+            enabled: dto.enabled,
+            password: dto.password,
+            sync_interval_seconds: dto.sync_interval_seconds,
+            sync_mode: WebDavSyncMode::from(dto.sync_mode),
+            url: dto.url,
+            username: dto.username,
+        }
+    }
+}
+
+/// Serializable camelCase request payload for `test_webdav_connection` (redacts secrets in `Debug`).
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestWebDavConnectionRequestDto {
+    /// Optional override for local/LAN `http://` opt-in.
+    #[serde(default)]
+    pub allow_insecure_local_http: Option<bool>,
+    /// Optional override for vault base collection path.
+    #[serde(default)]
+    pub base_path: Option<String>,
+    /// Optional transient HTTP Bearer token for this test probe only.
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    /// Optional transient HTTP Basic password for this test probe only.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional override for the `WebDAV` endpoint URL.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Optional override for the `WebDAV` username.
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+impl Debug for TestWebDavConnectionRequestDto {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("TestWebDavConnectionRequestDto")
+            .field("allow_insecure_local_http", &self.allow_insecure_local_http)
+            .field("base_path", &self.base_path)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .finish()
+    }
+}
+
+impl From<TestWebDavConnectionRequestDto> for TestWebDavConnectionRequest {
+    fn from(dto: TestWebDavConnectionRequestDto) -> Self {
+        Self {
+            allow_insecure_local_http: dto.allow_insecure_local_http,
+            base_path: dto.base_path,
+            bearer_token: dto.bearer_token,
+            password: dto.password,
+            url: dto.url,
+            username: dto.username,
+        }
+    }
+}
+
+/// Serializable camelCase diagnostic outcome returned by `test_webdav_connection`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDavConnectionTestResultDto {
+    /// True when the configured `base_path` collection currently exists on the server.
+    pub base_collection_exists: bool,
+    /// Normalized vault base collection path tested.
+    pub base_path: String,
+    /// Optional server `DAV` capability header (sanitized single line).
+    pub dav_header: Option<String>,
+    /// Sanitized endpoint URL (never contains userinfo or secrets).
+    pub endpoint_url: String,
+    /// Machine-readable error code when `ok` is `false`.
+    pub error_code: Option<String>,
+    /// HTTP status code observed from the server when a response was received.
+    pub http_status: Option<u16>,
+    /// Round-trip duration in milliseconds.
+    pub latency_ms: u64,
+    /// Sanitized Sentence-case human-readable summary.
+    pub message: String,
+    /// True when the `WebDAV` server responded cleanly with valid authentication and TLS.
+    pub ok: bool,
+}
+
+impl From<WebDavConnectionTestResult> for WebDavConnectionTestResultDto {
+    fn from(result: WebDavConnectionTestResult) -> Self {
+        Self {
+            base_collection_exists: result.base_collection_exists,
+            base_path: result.base_path,
+            dav_header: result.dav_header,
+            endpoint_url: result.endpoint_url,
+            error_code: result.error_code,
+            http_status: result.http_status,
+            latency_ms: result.latency_ms,
+            message: result.message,
+            ok: result.ok,
         }
     }
 }

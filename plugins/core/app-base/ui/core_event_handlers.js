@@ -143,7 +143,13 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
         shell.on("core:index:rebuilt", (envelope) => {
             handleCoreIndexRebuilt(runtime, controllers, envelope);
         }),
+        shell.on("core:sync:completed", () => {
+            void controllers.conflict?.refreshSyncConflicts();
+        }),
         shell.on("core:sync:conflicts_changed", () => {
+            void controllers.conflict?.refreshSyncConflicts();
+        }),
+        shell.on("core:sync:conflicts_detected", () => {
             void controllers.conflict?.refreshSyncConflicts();
         }),
         shell.on("core:resync", (envelope) => {

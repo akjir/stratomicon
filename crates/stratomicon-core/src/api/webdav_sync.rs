@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Thin [`CoreApi`] facade for vault-local `WebDAV` synchronization configuration, secure
+//! credential separation, non-mutating connection probes, enriched sync status reporting, and
+//! sanitized sync lifecycle event emission.
+//!
+//! Strictly imports only leaf `crate::sync::{conflict, credentials, error, webdav_config,
+//! webdav_remote}` modules (never `sync::engine`, `sync::orchestrator`, or `sync::mod`) to keep
+//! `stratomicon-core`'s internal module DAG strictly acyclic.
+
+use std::collections::BTreeMap;
+
+use crate::api::CoreApi;
+use crate::error::CoreError;
+use crate::events::{CoreEvent, MutationSource};
+use crate::logging::LogLevel;
+use crate::services::EventLogSink;
+use crate::sync::conflict::SyncStatusSnapshot;
+use crate::sync::credentials::{SecretString, WebDavAuth};
+use crate::sync::error::SyncError;
+use crate::sync::webdav_config::{
+    normalize_webdav_base_path, sanitize_webdav_error_text, validate_sync_interval,
+    validate_webdav_url, validate_webdav_username, ConfigureWebDavSyncRequest,
+    TestWebDavConnectionRequest, WebDavConfig, WebDavConnectionTestResult,
+    WebDavSyncConfigSnapshot,
+};
+use crate::sync::webdav_remote::WebDavRemote;
+
+/// Summary metrics forwarded from `sync::orchestrator` to emit [`CoreEvent::SyncCompleted`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SyncCompletedNotice {
+    pub(crate) conflict_ids: Vec<String>,
+    pub(crate) deferred_local_occ_count: usize,
+    pub(crate) deleted_local_count: usize,
+    pub(crate) deleted_remote_count: usize,
+    pub(crate) last_synced_at: String,
+    pub(crate) merged_count: usize,
+    pub(crate) moved_local_count: usize,
+    pub(crate) moved_remote_count: usize,
+    pub(crate) pulled_count: usize,
+    pub(crate) pushed_count: usize,
+}
+
+impl CoreApi {
+    /// Updates vault-local `WebDAV` sync settings in `vault_local` `config.nom` and stores or
+    /// clears credentials strictly inside the runtime [`crate::SyncCredentialProvider`] (never in
+    /// `.nom` files or logs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, [`CoreError::SyncConfigInvalid`]
+    /// when URL/TLS, base path, username, interval, or secret validation fails, or [`CoreError`]
+    /// on config persistence failure.
+    pub fn configure_webdav_sync(
+        &mut self,
+        request: &ConfigureWebDavSyncRequest,
+    ) -> Result<WebDavSyncConfigSnapshot, CoreError> {
+        let vault_key = self.active_vault_credential_key()?;
+
+        let trimmed_url = request.url.trim();
+        let trimmed_username = request.username.trim();
+        let optional_username = if trimmed_username.is_empty() {
+            None
+        } else {
+            Some(trimmed_username)
+        };
+        if request.enabled && trimmed_url.is_empty() {
+            return Err(CoreError::SyncConfigInvalid {
+                detail: "WebDAV URL is required when synchronization is enabled.".to_owned(),
+            });
+        }
+        if !trimmed_url.is_empty() {
+            validate_webdav_url(trimmed_url, request.allow_insecure_local_http)
+                .map_err(|err| SyncError::Remote(err).into_core_error())?;
+        }
+        let normalized_base = normalize_webdav_base_path(&request.base_path)
+            .map_err(|err| SyncError::Remote(err).into_core_error())?;
+        validate_webdav_username(optional_username)
+            .map_err(|err| SyncError::Remote(err).into_core_error())?;
+        validate_sync_interval(request.sync_interval_seconds)
+            .map_err(|err| SyncError::Remote(err).into_core_error())?;
+
+        let new_auth = parse_requested_auth_update(
+            optional_username,
+            request.password.as_deref(),
+            request.bearer_token.as_deref(),
+            request.clear_credentials,
+        )?;
+        if let Some(ref auth) = new_auth {
+            self.register_sync_redaction_tokens(&auth.redaction_tokens());
+        }
+
+        if request.clear_credentials {
+            let _ = self
+                .sync_credentials
+                .clear(&vault_key)
+                .map_err(SyncError::into_core_error)?;
+        } else if let Some(auth) = new_auth {
+            self.sync_credentials
+                .store(&vault_key, auth)
+                .map_err(SyncError::into_core_error)?;
+        }
+
+        let validated_config = WebDavConfig {
+            allow_insecure_local_http: request.allow_insecure_local_http,
+            base_path: normalized_base,
+            enabled: request.enabled,
+            endpoint_url: trimmed_url.to_owned(),
+            sync_interval_seconds: request.sync_interval_seconds,
+            sync_mode: request.sync_mode,
+            username: optional_username.map(str::to_owned),
+            ..WebDavConfig::default()
+        };
+
+        let vault_epoch = self.vault_session.vault_epoch();
+        let active_source = self.active_source;
+        let mut sink = EventLogSink::new(
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            active_source,
+        );
+        let _ = self
+            .config
+            .persist_webdav_sync_config(&validated_config, &mut sink)?;
+
+        let snapshot = self.get_webdav_sync_config()?;
+        let mut fields = BTreeMap::new();
+        fields.insert("configured".to_owned(), snapshot.configured.to_string());
+        fields.insert("enabled".to_owned(), snapshot.enabled.to_string());
+        fields.insert(
+            "has_credentials".to_owned(),
+            snapshot.has_credentials.to_string(),
+        );
+        fields.insert(
+            "sync_mode".to_owned(),
+            snapshot.sync_mode.as_str().to_owned(),
+        );
+        fields.insert(
+            "sync_interval_seconds".to_owned(),
+            snapshot.sync_interval_seconds.to_string(),
+        );
+        self.record_sync_log(LogLevel::Info, "sync.webdav.configured", None, &fields);
+        Ok(snapshot)
+    }
+
+    /// Returns the sanitized vault-local `WebDAV` sync configuration (never exposing secrets).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open.
+    pub fn get_webdav_sync_config(&self) -> Result<WebDavSyncConfigSnapshot, CoreError> {
+        let vault_key = self.active_vault_credential_key()?;
+        let config = self.config.webdav_sync_config();
+        let has_credentials = self
+            .sync_credentials
+            .has_credentials(&vault_key)
+            .unwrap_or(false);
+        Ok(WebDavSyncConfigSnapshot {
+            allow_insecure_local_http: config.allow_insecure_local_http,
+            base_path: config.base_path,
+            configured: !config.endpoint_url.trim().is_empty(),
+            enabled: config.enabled,
+            has_credentials,
+            sync_interval_seconds: config.sync_interval_seconds,
+            sync_mode: config.sync_mode,
+            url: config.endpoint_url,
+            username: config.username.unwrap_or_default(),
+        })
+    }
+
+    /// Resolves and validates a [`WebDavRemote`] client for a non-mutating connection probe so
+    /// transport bridges (`CoreBridge`) can execute the network round-trip off the core lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, [`CoreError::SyncNotConfigured`]
+    /// when neither saved nor overridden URL is present, or [`CoreError::SyncConfigInvalid`] when
+    /// URL/TLS, base path, username, or credential parameters fail validation.
+    pub fn prepare_webdav_connection_test(
+        &mut self,
+        request: &TestWebDavConnectionRequest,
+    ) -> Result<WebDavRemote, CoreError> {
+        let vault_key = self.active_vault_credential_key()?;
+        let saved = self.config.webdav_sync_config();
+
+        let effective_url = request
+            .url
+            .as_deref()
+            .map_or_else(|| saved.endpoint_url.trim(), str::trim)
+            .to_owned();
+        if effective_url.is_empty() {
+            return Err(CoreError::SyncNotConfigured);
+        }
+
+        let effective_base_path = request
+            .base_path
+            .as_deref()
+            .unwrap_or(&saved.base_path)
+            .to_owned();
+        let effective_allow_insecure = request
+            .allow_insecure_local_http
+            .unwrap_or(saved.allow_insecure_local_http);
+        let effective_username = match request.username.as_deref() {
+            Some(override_user) => {
+                let trimmed = override_user.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            None => saved.username,
+        };
+
+        let explicit_auth = parse_requested_auth_update(
+            effective_username.as_deref(),
+            request.password.as_deref(),
+            request.bearer_token.as_deref(),
+            false,
+        )?;
+        let auth = match explicit_auth {
+            Some(candidate) => candidate,
+            None => self
+                .sync_credentials
+                .resolve(&vault_key, effective_username.as_deref())
+                .map_err(SyncError::into_core_error)?
+                .unwrap_or(WebDavAuth::None),
+        };
+        self.register_sync_redaction_tokens(&auth.redaction_tokens());
+
+        let effective_config = WebDavConfig {
+            allow_insecure_local_http: effective_allow_insecure,
+            base_path: effective_base_path,
+            endpoint_url: effective_url,
+            username: effective_username,
+            ..saved
+        };
+        WebDavRemote::new(effective_config, auth)
+            .map_err(|error| SyncError::Remote(error).into_core_error())
+    }
+
+    /// Executes a non-mutating `WebDAV` connectivity, TLS, and authentication probe against either
+    /// the saved vault-local settings or optional unsaved overrides in `request`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`], [`CoreError::SyncNotConfigured`], or
+    /// [`CoreError::SyncConfigInvalid`] before sending any network request.
+    pub fn test_webdav_connection(
+        &mut self,
+        request: &TestWebDavConnectionRequest,
+    ) -> Result<WebDavConnectionTestResult, CoreError> {
+        let remote = self.prepare_webdav_connection_test(request)?;
+        Ok(remote.test_connection())
+    }
+
+    /// Returns a stable vault credential lookup key (`vault_id` when registered, else normalized vault path).
+    pub(crate) fn active_vault_credential_key(&self) -> Result<String, CoreError> {
+        let _ = self.vault_session.open_vault_ref()?;
+        if let Some(vault_id) = self.config.vault_local_id() {
+            return Ok(vault_id.to_owned());
+        }
+        self.vault_session
+            .session()
+            .vault_path()
+            .map(|path| path.as_str().to_owned())
+            .ok_or(CoreError::VaultNotOpen)
+    }
+
+    /// Marks a sync run active and emits [`CoreEvent::SyncStarted`], rejecting concurrent re-entry.
+    pub(crate) fn begin_sync_run(&mut self, trigger: &str) -> Result<(), CoreError> {
+        let _ = self.vault_session.open_vault_ref()?;
+        if self.sync_in_progress {
+            return Err(CoreError::SyncInProgress);
+        }
+        self.sync_in_progress = true;
+        let normalized_trigger = if trigger.trim().is_empty() {
+            "manual".to_owned()
+        } else {
+            trigger.trim().to_owned()
+        };
+        let mut fields = BTreeMap::new();
+        fields.insert("trigger".to_owned(), normalized_trigger.clone());
+        self.record_sync_log(LogLevel::Info, "sync.cycle.started", None, &fields);
+        let vault_epoch = self.vault_session.vault_epoch();
+        self.events.emit_and_notify(
+            vault_epoch,
+            MutationSource::Sync,
+            CoreEvent::SyncStarted {
+                trigger: normalized_trigger,
+            },
+        );
+        Ok(())
+    }
+
+    /// Builds a configured [`WebDavRemote`] for the active open vault after registering secret
+    /// redaction tokens with [`crate::logging::LogStore`].
+    pub(crate) fn build_configured_webdav_remote(&mut self) -> Result<WebDavRemote, CoreError> {
+        let vault_key = self.active_vault_credential_key()?;
+        let config = self.config.webdav_sync_config();
+        if !config.enabled || config.endpoint_url.trim().is_empty() {
+            return Err(CoreError::SyncNotConfigured);
+        }
+        let auth = self
+            .sync_credentials
+            .resolve(&vault_key, config.username.as_deref())
+            .map_err(SyncError::into_core_error)?
+            .unwrap_or(WebDavAuth::None);
+        self.register_sync_redaction_tokens(&auth.redaction_tokens());
+        WebDavRemote::new(config, auth).map_err(|error| SyncError::Remote(error).into_core_error())
+    }
+
+    /// Enriches a baseline/conflict [`SyncStatusSnapshot`] with active `WebDAV` configuration,
+    /// credential availability, and in-memory run status.
+    pub(crate) fn enrich_sync_status(
+        &self,
+        mut status: SyncStatusSnapshot,
+    ) -> Result<SyncStatusSnapshot, CoreError> {
+        let vault_key = self.active_vault_credential_key()?;
+        let config = self.config.webdav_sync_config();
+        let has_credentials = self
+            .sync_credentials
+            .has_credentials(&vault_key)
+            .unwrap_or(false);
+        status.configured = !config.endpoint_url.trim().is_empty();
+        status.enabled = config.enabled;
+        status.has_credentials = has_credentials;
+        status.last_error.clone_from(&self.sync_last_error);
+        status.sync_in_progress = self.sync_in_progress;
+        status.sync_interval_seconds = config.sync_interval_seconds;
+        status.sync_mode = config.sync_mode;
+        Ok(status)
+    }
+
+    /// Finalizes a failed sync run, persists the sanitized last error, logs it, and emits
+    /// [`CoreEvent::SyncFailed`].
+    pub(crate) fn finish_sync_run_failure(&mut self, error: &CoreError, extra_secrets: &[String]) {
+        self.sync_in_progress = false;
+        let sanitized_message = sanitize_webdav_error_text(&error.to_string(), extra_secrets);
+        self.sync_last_error = Some(sanitized_message.clone());
+
+        let mut fields = BTreeMap::new();
+        fields.insert("error_code".to_owned(), error.code().to_owned());
+        self.record_sync_log(
+            LogLevel::Error,
+            "sync.cycle.failed",
+            Some(&sanitized_message),
+            &fields,
+        );
+        let vault_epoch = self.vault_session.vault_epoch();
+        self.events.emit_and_notify(
+            vault_epoch,
+            MutationSource::Sync,
+            CoreEvent::SyncFailed {
+                error_code: error.code().to_owned(),
+                message: sanitized_message,
+            },
+        );
+    }
+
+    /// Finalizes a completed sync run, clears `sync_last_error`, emits [`CoreEvent::SyncConflictsDetected`]
+    /// when conflicts exist, and emits [`CoreEvent::SyncCompleted`].
+    pub(crate) fn finish_sync_run_success(&mut self, mut notice: SyncCompletedNotice) {
+        self.sync_in_progress = false;
+        self.sync_last_error = None;
+        notice.conflict_ids.sort_unstable();
+        notice.conflict_ids.dedup();
+        let conflict_count = notice.conflict_ids.len();
+        let vault_epoch = self.vault_session.vault_epoch();
+
+        if !notice.conflict_ids.is_empty() {
+            self.events.emit_and_notify(
+                vault_epoch,
+                MutationSource::Sync,
+                CoreEvent::SyncConflictsDetected {
+                    conflict_ids: notice.conflict_ids,
+                    unresolved_count: conflict_count,
+                },
+            );
+        }
+
+        let mut fields = BTreeMap::new();
+        fields.insert("conflict_count".to_owned(), conflict_count.to_string());
+        fields.insert("merged_count".to_owned(), notice.merged_count.to_string());
+        fields.insert("pulled_count".to_owned(), notice.pulled_count.to_string());
+        fields.insert("pushed_count".to_owned(), notice.pushed_count.to_string());
+        self.record_sync_log(LogLevel::Info, "sync.cycle.completed", None, &fields);
+
+        self.events.emit_and_notify(
+            vault_epoch,
+            MutationSource::Sync,
+            CoreEvent::SyncCompleted {
+                conflict_count,
+                deferred_local_occ_count: notice.deferred_local_occ_count,
+                deleted_local_count: notice.deleted_local_count,
+                deleted_remote_count: notice.deleted_remote_count,
+                last_synced_at: notice.last_synced_at,
+                merged_count: notice.merged_count,
+                moved_local_count: notice.moved_local_count,
+                moved_remote_count: notice.moved_remote_count,
+                pulled_count: notice.pulled_count,
+                pushed_count: notice.pushed_count,
+            },
+        );
+    }
+
+    /// Registers credential tokens in [`crate::logging::LogStore`] so they are redacted in all logs.
+    pub(crate) fn register_sync_redaction_tokens(&mut self, tokens: &[String]) {
+        let store = self.logging.store_mut();
+        for token in tokens {
+            store.register_secret(token);
+        }
+    }
+}
+
+/// Validates optional Basic password or Bearer token updates from configure/test requests.
+fn parse_requested_auth_update(
+    username: Option<&str>,
+    password: Option<&str>,
+    bearer_token: Option<&str>,
+    clear_credentials: bool,
+) -> Result<Option<WebDavAuth>, CoreError> {
+    if clear_credentials {
+        return Ok(None);
+    }
+    let has_password = password.is_some_and(|raw| !raw.is_empty());
+    let has_bearer = bearer_token.is_some_and(|raw| !raw.is_empty());
+    if has_password && has_bearer {
+        return Err(CoreError::SyncConfigInvalid {
+            detail: "Specify either a password or a bearer token, not both.".to_owned(),
+        });
+    }
+    if let Some(raw_token) = bearer_token.filter(|raw| !raw.is_empty()) {
+        let token = SecretString::new(raw_token).ok_or_else(|| CoreError::SyncConfigInvalid {
+            detail: "Bearer token is empty, oversized, or contains forbidden control bytes."
+                .to_owned(),
+        })?;
+        return Ok(Some(WebDavAuth::Bearer { token }));
+    }
+    if let Some(raw_password) = password.filter(|raw| !raw.is_empty()) {
+        let effective_username = username.ok_or_else(|| CoreError::SyncConfigInvalid {
+            detail: "WebDAV username is required when setting a password.".to_owned(),
+        })?;
+        let secret =
+            SecretString::new(raw_password).ok_or_else(|| CoreError::SyncConfigInvalid {
+                detail: "Password is empty, oversized, or contains forbidden control bytes."
+                    .to_owned(),
+            })?;
+        return Ok(Some(WebDavAuth::Basic {
+            password: secret,
+            username: effective_username.to_owned(),
+        }));
+    }
+    Ok(None)
+}

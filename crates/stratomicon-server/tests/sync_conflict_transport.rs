@@ -419,4 +419,169 @@ mod tests {
 
         let _ = fs::remove_dir_all(&sim_root);
     }
+
+    #[tokio::test]
+    async fn http_and_mcp_webdav_sync_endpoints_enforce_validation_credentials_and_mcp_boundaries()
+    {
+        let root = unique_temp_root("webdav-transport");
+        let vault_dir = root.join("vault");
+        let config_path = root.join("config.nom");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_config_path(&config_path)
+            .expect("configure config path");
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("load core plugins");
+        let _ = state
+            .open_vault(Some(vault_dir.to_str().expect("utf8 path")), false)
+            .expect("open vault");
+        let app = build_router(state.clone());
+
+        // 1. Initial GET /api/sync/status and MCP get_sync_status report unconfigured vault cleanly.
+        let (status_code, status_body) =
+            send_json(&app, Method::GET, "/api/sync/status", None).await;
+        assert_eq!(status_code, StatusCode::OK);
+        assert_eq!(status_body["configured"], json!(false));
+        assert_eq!(status_body["enabled"], json!(false));
+        assert_eq!(status_body["hasCredentials"], json!(false));
+        assert_eq!(status_body["syncMode"], json!("manual"));
+
+        let mcp_status = call_mcp_tool(&state, 10, "get_sync_status", json!({}));
+        assert_eq!(mcp_status["result"]["isError"], json!(false));
+        assert_eq!(
+            mcp_status["result"]["structuredContent"]["configured"],
+            json!(false)
+        );
+        assert_eq!(
+            mcp_status["result"]["structuredContent"]["unresolvedConflictCount"],
+            json!(0)
+        );
+
+        // 2. Privileged WebDAV mutation/probe commands are strictly excluded from MCP (-32602).
+        for excluded_tool in [
+            "configure_webdav_sync",
+            "get_webdav_sync_config",
+            "test_webdav_connection",
+            "trigger_sync",
+        ] {
+            let denied = call_mcp_tool(&state, 11, excluded_tool, json!({}));
+            assert_eq!(
+                denied["error"]["code"],
+                json!(-32602),
+                "MCP must exclude `{excluded_tool}`"
+            );
+        }
+
+        // 3. Triggering sync while unconfigured returns HTTP 409 sync_not_configured.
+        let (unconfigured_status, unconfigured_body) =
+            send_json(&app, Method::POST, "/api/sync/trigger", Some(json!({}))).await;
+        assert_eq!(unconfigured_status, StatusCode::CONFLICT);
+        assert_eq!(unconfigured_body["code"], json!("sync_not_configured"));
+
+        // 4. Configuring plaintext public http:// is rejected with HTTP 400 sync_config_invalid.
+        let (tls_status, tls_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/webdav/config/set",
+            Some(json!({
+                "request": {
+                    "allowInsecureLocalHttp": true,
+                    "basePath": "notes",
+                    "enabled": true,
+                    "password": "NeverLoggedPassword!",
+                    "syncIntervalSeconds": 180,
+                    "syncMode": "interval",
+                    "url": "http://example.com/dav",
+                    "username": "alice"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(tls_status, StatusCode::BAD_REQUEST);
+        assert_eq!(tls_body["code"], json!("sync_config_invalid"));
+        assert!(!tls_body.to_string().contains("NeverLoggedPassword!"));
+
+        // 5. Valid HTTPS configuration stores non-secret fields + credentials without echoing password.
+        let (cfg_status, cfg_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/webdav/config/set",
+            Some(json!({
+                "request": {
+                    "allowInsecureLocalHttp": false,
+                    "basePath": "team/vault",
+                    "enabled": true,
+                    "password": "SecretHttpPassword!99",
+                    "syncIntervalSeconds": 240,
+                    "syncMode": "interval",
+                    "url": "https://dav.example.com/remote.php/dav/files/alice",
+                    "username": "alice"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(cfg_status, StatusCode::OK);
+        assert_eq!(cfg_body["configured"], json!(true));
+        assert_eq!(cfg_body["enabled"], json!(true));
+        assert_eq!(cfg_body["hasCredentials"], json!(true));
+        assert_eq!(cfg_body["basePath"], json!("team/vault"));
+        assert_eq!(cfg_body["syncIntervalSeconds"], json!(240));
+        assert_eq!(cfg_body["syncMode"], json!("interval"));
+        assert!(!cfg_body.to_string().contains("SecretHttpPassword!99"));
+
+        let (get_cfg_status, get_cfg_body) =
+            send_json(&app, Method::GET, "/api/sync/webdav/config", None).await;
+        assert_eq!(get_cfg_status, StatusCode::OK);
+        assert_eq!(get_cfg_body, cfg_body);
+
+        // 6. Connection test override against a closed loopback port returns sanitized ok=false.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temp port");
+        let closed_port = closed_listener.local_addr().expect("local addr").port();
+        drop(closed_listener);
+        let (probe_status, probe_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/webdav/test",
+            Some(json!({
+                "request": {
+                    "allowInsecureLocalHttp": true,
+                    "basePath": "",
+                    "password": "TransientProbeSecret!42",
+                    "url": format!("http://127.0.0.1:{closed_port}/dav"),
+                    "username": "alice"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(probe_status, StatusCode::OK);
+        assert_eq!(probe_body["ok"], json!(false));
+        assert_eq!(probe_body["errorCode"], json!("sync_remote_unavailable"));
+        assert!(!probe_body.to_string().contains("TransientProbeSecret!42"));
+
+        // 7. Clearing credentials drops hasCredentials to false while keeping non-secret URL.
+        let (clear_status, clear_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/webdav/config/set",
+            Some(json!({
+                "allowInsecureLocalHttp": false,
+                "basePath": "team/vault",
+                "clearCredentials": true,
+                "enabled": false,
+                "syncIntervalSeconds": 240,
+                "syncMode": "manual",
+                "url": "https://dav.example.com/remote.php/dav/files/alice",
+                "username": "alice"
+            })),
+        )
+        .await;
+        assert_eq!(clear_status, StatusCode::OK);
+        assert_eq!(clear_body["hasCredentials"], json!(false));
+        assert_eq!(clear_body["enabled"], json!(false));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
