@@ -15,7 +15,7 @@ import {
     syncRawEditorScroll,
     syncRawErrorHighlight,
     syncRawLineNumbers,
-} from "../../plugins/core/app-base/ui/raw_editor.js";
+} from "../../plugins/core/app-docs/ui/raw_editor.js";
 import {
     WELCOME_ENTITY_ID,
     createFakeTransport,
@@ -634,7 +634,7 @@ test("Editor settings configure tab width, auto-format on save, and smart auto-i
 
         assert.deepEqual(transport.calls.pluginSetConfigOption[0], {
             key: "tab_width",
-            pluginId: "app-base",
+            pluginId: "app-docs",
             scope: { kind: "module", name: "editor" },
             value: 2,
         });
@@ -936,7 +936,7 @@ test("legacy saveRawNom path without saveRawNomFile checks targetEntityId before
 
 test("computeUtf8ByteLength matches TextEncoder and syncRawLineNumbers updates gutter incrementally", async () => {
     const { computeCursorAndLineCount, computeUtf8ByteLength, formatByteCount } = await import(
-        "../../plugins/core/app-base/ui/workspace_helpers.js"
+        "../../plugins/core/app-docs/ui/workspace_helpers.js"
     );
     const { createMockDocument } = await import("./helpers/mock_dom.mjs");
 

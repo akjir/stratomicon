@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Declarative `STRAT-PLUGIN 0.4.0-draft` data model and constants for `plugin.nom` manifests.
+//! Declarative `STRAT-PLUGIN 0.4.0` data model and constants for `plugin.nom` manifests.
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +24,9 @@ pub const MAX_MANIFEST_BLOCK_HANDLERS: usize = 64;
 
 /// Maximum permitted raw UTF-8 byte length of a single `plugin.nom` manifest (`256 KiB`).
 pub const MAX_MANIFEST_BYTES: usize = 262_144;
+
+/// Maximum permitted Core-only built-in `config_modules` entries inside a single plugin manifest.
+pub const MAX_MANIFEST_CONFIG_MODULES: usize = 16;
 
 /// Maximum permitted `config_section` blocks inside a single plugin manifest (`STRAT-CONFIG-012`).
 pub const MAX_MANIFEST_CONFIG_SECTIONS: usize = 8;
@@ -61,7 +64,7 @@ pub const MAX_MANIFEST_UI_SLOTS: usize = 32;
 /// Maximum permitted `vault_seed` blocks inside a single Core plugin manifest (`STRAT-PLUGIN-006`).
 pub const MAX_MANIFEST_VAULT_SEEDS: usize = 32;
 
-/// Maximum permitted `view_file` blocks inside a single plugin manifest (`STRAT-PLUGIN 0.4.0-draft`).
+/// Maximum permitted `view_file` blocks inside a single plugin manifest (`STRAT-PLUGIN 0.4.0`).
 pub const MAX_MANIFEST_VIEWS: usize = 32;
 
 /// Maximum permitted byte length of a relative plugin asset path (`STRAT-PLUGIN-007`).
@@ -211,12 +214,15 @@ pub struct FileHandlerSpec {
     pub priority: u32,
 }
 
-/// Validated parsed representation of a `STRAT-PLUGIN 0.3.0` `plugin.nom` manifest file.
+/// Validated parsed representation of a `STRAT-PLUGIN 0.4.0` `plugin.nom` manifest file.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginManifest {
     /// Declared `.nom` Top-Level Block Web Component handlers.
     pub block_handlers: Vec<BlockHandlerSpec>,
+    /// Core-only built-in `config.nom` module sections writable by this plugin (for example `editor`, `history`, `logging`, `sync`).
+    #[serde(default)]
+    pub config_modules: Vec<String>,
     /// Optional explicit `STRAT-CONFIG 0.8.0` section and tier policy declarations.
     pub config_sections: Vec<ConfigSectionSpec>,
     /// Concise human-readable plugin description (empty when omitted).
@@ -235,7 +241,7 @@ pub struct PluginManifest {
     pub origin: PluginOrigin,
     /// Explicit capability permissions requested by the plugin.
     pub permissions: Vec<PluginPermission>,
-    /// Declared `STRAT-PLUGIN` manifest specification version (`"0.3.0"`).
+    /// Declared `STRAT-PLUGIN` manifest specification version (`"0.4.0"`).
     pub plugin_spec: String,
     /// True when this bundled Core plugin is mandatory and must stay active.
     pub required: bool,
@@ -292,6 +298,7 @@ impl PluginManifest {
     #[must_use]
     pub fn uses_core_only_features(&self) -> bool {
         self.required
+            || !self.config_modules.is_empty()
             || !self.vault_seeds.is_empty()
             || self
                 .ui_slots
@@ -300,7 +307,9 @@ impl PluginManifest {
             || self.permissions.iter().any(|permission| {
                 matches!(
                     permission,
-                    PluginPermission::LogManage | PluginPermission::LogRead
+                    PluginPermission::LogManage
+                        | PluginPermission::LogRead
+                        | PluginPermission::SyncManage
                 )
             })
     }
@@ -372,6 +381,9 @@ pub enum PluginPermission {
     /// Query registered desktop OS applications, launch files with a chosen app, and open a terminal.
     #[serde(rename = "os:launch")]
     OsLaunch,
+    /// Configure, test, trigger, and resolve vault synchronization and conflicts through `CoreApi` (Core plugins only).
+    #[serde(rename = "sync:manage")]
+    SyncManage,
     /// Provide declarative sync rules and programmatic sync hook decisions.
     #[serde(rename = "sync:rules")]
     SyncRules,
@@ -401,6 +413,7 @@ impl PluginPermission {
             Self::LogManage => "log:manage",
             Self::LogRead => "log:read",
             Self::OsLaunch => "os:launch",
+            Self::SyncManage => "sync:manage",
             Self::SyncRules => "sync:rules",
             Self::SystemFsRead => "system_fs:read",
             Self::SystemFsTrash => "system_fs:trash",
@@ -420,6 +433,7 @@ impl PluginPermission {
             "log:manage" => Some(Self::LogManage),
             "log:read" => Some(Self::LogRead),
             "os:launch" => Some(Self::OsLaunch),
+            "sync:manage" => Some(Self::SyncManage),
             "sync:rules" => Some(Self::SyncRules),
             "system_fs:read" => Some(Self::SystemFsRead),
             "system_fs:trash" => Some(Self::SystemFsTrash),
@@ -448,7 +462,7 @@ pub struct RulesetDeclSpec {
     pub path: String,
 }
 
-/// Declarative zero-code `.nom` view file entry declared inside `plugin.nom` (`STRAT-PLUGIN 0.4.0-draft`).
+/// Declarative zero-code `.nom` view file entry declared inside `plugin.nom` (`STRAT-PLUGIN 0.4.0`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewDeclSpec {
@@ -456,7 +470,7 @@ pub struct ViewDeclSpec {
     pub path: String,
 }
 
-/// Ribbon launcher placement for `window` and `ribbon_action` slots (`STRAT-PLUGIN 0.4.0-draft`).
+/// Ribbon launcher placement for `window` and `ribbon_action` slots (`STRAT-PLUGIN 0.4.0`).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SlotPlacement {
@@ -492,7 +506,7 @@ impl SlotPlacement {
     }
 }
 
-/// Canonical Tile App Shell region targeted by a plugin UI contribution (`STRAT-PLUGIN 0.4.0-draft`).
+/// Canonical Tile App Shell region targeted by a plugin UI contribution (`STRAT-PLUGIN 0.4.0`).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiRegion {
@@ -562,12 +576,14 @@ pub struct UiSlotSpec {
     pub window_mode: Option<WindowMode>,
 }
 
-/// Entity-blind Shell routing capability declared on a `region window` slot (`STRAT-PLUGIN 0.4.0-draft`).
+/// Entity-blind Shell routing capability declared on a `region window` slot (`STRAT-PLUGIN 0.4.0`).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowCapability {
     /// Capable of hosting and opening `.nom` entities via `shell.openEntity(entityId, blockId)`.
     NomEntityHost,
+    /// Capable of hosting and opening vault files (non-`.nom` and invalid `.nom`) via `shell.openVaultFile(relativePath)`.
+    VaultFileHost,
 }
 
 impl WindowCapability {
@@ -576,6 +592,7 @@ impl WindowCapability {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NomEntityHost => "nom_entity_host",
+            Self::VaultFileHost => "vault_file_host",
         }
     }
 
@@ -584,12 +601,13 @@ impl WindowCapability {
     pub fn from_str_name(value: &str) -> Option<Self> {
         match value {
             "nom_entity_host" => Some(Self::NomEntityHost),
+            "vault_file_host" => Some(Self::VaultFileHost),
             _ => None,
         }
     }
 }
 
-/// Instance cardinality policy for a Tile Window Type (`STRAT-PLUGIN 0.4.0-draft`).
+/// Instance cardinality policy for a Tile Window Type (`STRAT-PLUGIN 0.4.0`).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowMode {

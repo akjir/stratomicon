@@ -429,7 +429,7 @@ mod tests {
             .expect("save shell state");
         let _ = store
             .save_plugin(
-                "app-base",
+                "app-docs",
                 1,
                 json!({ "split": true }),
                 MAX_EXTERNAL_PLUGIN_STATE_BYTES,
@@ -452,7 +452,7 @@ mod tests {
             Some(&json!({ "activeViewportId": "nom-workspace" }))
         );
         assert_eq!(
-            snapshot.plugins.get("app-base").map(|entry| &entry.data),
+            snapshot.plugins.get("app-docs").map(|entry| &entry.data),
             Some(&json!({ "split": true }))
         );
 

@@ -12,7 +12,7 @@ import test from "node:test";
 import {
     getBlockFieldString,
     getBlockFieldsByName,
-} from "../../plugins/core/app-base/ui/nom_ast_helpers.js";
+} from "../../plugins/core/app-docs/ui/nom_ast_helpers.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
@@ -310,7 +310,7 @@ test("Display mode renders selectable links that copy display text and omits mut
             .dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const linkSpawnedWindows = documentObject.querySelectorAll(
-            '.tile-window[data-type-id="app-base:nom-workspace"]'
+            '.tile-window[data-type-id="app-docs:documents"]'
         );
         assert.equal(
             linkSpawnedWindows.length,
@@ -661,7 +661,7 @@ test("switching Edit -> Display saves dirty inline edits, guards validation erro
         coreFileButton.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
 
-        const tiledWindows = documentObject.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]');
+        const tiledWindows = documentObject.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]');
         assert.equal(tiledWindows.length, 2, "Ctrl+Click must open the file in a new tiled window");
         const secondWindowId = tiledWindows[1].dataset.windowId;
         assert.equal(documentObject.getElementById(`${secondWindowId}-mode-toggle-button`).textContent, "Edit");
@@ -890,7 +890,7 @@ test("initial startup with closed runtime vaultEpoch 0 and subsequent vault swit
 
 test("setEditMode and setRawMode abort cleanly if vaultGeneration changes or pane closes while awaiting save", async () => {
     const { setEditMode, setRawMode } = await import(
-        "../../plugins/core/app-base/ui/pane_mode_actions.js"
+        "../../plugins/core/app-docs/ui/pane_mode_actions.js"
     );
 
     let renderCalls = 0;

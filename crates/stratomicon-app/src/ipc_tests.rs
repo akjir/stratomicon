@@ -648,7 +648,7 @@ fn setup_verified_logging_app_state(temp_root: &Path) -> AppState {
         .configure_core_plugins_dir_verified(&core_plugins, &whitelist, &[])
         .expect("verified core plugin loading must succeed");
     assert_eq!(report.rejected, Vec::new());
-    assert!(report.loaded_ids.iter().any(|id| id == "app-base"));
+    assert!(report.loaded_ids.iter().any(|id| id == "app-docs"));
     assert!(report.loaded_ids.iter().any(|id| id == "app-log"));
     assert!(report.loaded_ids.iter().any(|id| id == "pdf"));
 
@@ -1072,7 +1072,7 @@ fn move_vault_file_and_plugin_move_vault_file_enforce_file_write_permission() {
     let moved_nom = state
         .core()
         .plugin_move_vault_file(
-            "app-base",
+            "app-docs",
             "Welcome to Stratomicon.nom",
             "archive/Welcome Moved.nom",
             None,
@@ -1135,7 +1135,7 @@ fn rename_folder_and_plugin_rename_folder_serialize_dto_enforce_permissions_and_
 
     let renamed = state
         .core()
-        .plugin_rename_folder("app-base", "projects", "initiatives")
+        .plugin_rename_folder("app-docs", "projects", "initiatives")
         .expect("app-base must rename folder");
     let renamed_json = serde_json::to_value(&renamed).expect("serialize RenamedFolderDto");
     assert_eq!(
@@ -1161,7 +1161,7 @@ fn rename_folder_and_plugin_rename_folder_serialize_dto_enforce_permissions_and_
     assert_eq!(
         state
             .core()
-            .plugin_rename_folder("app-base", "journal", "archive")
+            .plugin_rename_folder("app-docs", "journal", "archive")
             .expect_err("existing folder collision")
             .code(),
         "folder_already_exists"
@@ -1169,7 +1169,7 @@ fn rename_folder_and_plugin_rename_folder_serialize_dto_enforce_permissions_and_
     assert_eq!(
         state
             .core()
-            .plugin_rename_folder("app-base", "journal", "README")
+            .plugin_rename_folder("app-docs", "journal", "README")
             .expect_err("existing file collision")
             .code(),
         "target_path_is_file"
@@ -1177,7 +1177,7 @@ fn rename_folder_and_plugin_rename_folder_serialize_dto_enforce_permissions_and_
     assert_eq!(
         state
             .core()
-            .plugin_rename_folder("app-base", "missing", "valid")
+            .plugin_rename_folder("app-docs", "missing", "valid")
             .expect_err("missing source folder")
             .code(),
         "folder_not_found"
@@ -1185,7 +1185,7 @@ fn rename_folder_and_plugin_rename_folder_serialize_dto_enforce_permissions_and_
     assert_eq!(
         state
             .core()
-            .plugin_rename_folder("app-base", "journal", "bad/name")
+            .plugin_rename_folder("app-docs", "journal", "bad/name")
             .expect_err("invalid folder name")
             .code(),
         "invalid_folder_name"

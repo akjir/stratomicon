@@ -468,24 +468,50 @@ fn plugin_scoped_config_apis_enforce_core_module_ownership() {
     let (vault_dir, mut core) =
         setup_plugin_permissions_vault("plugin-scoped-config").expect("setup vault");
     let editor_scope = ConfigScope::module("editor").expect("editor scope");
+    let history_scope = ConfigScope::module("history").expect("history scope");
     let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let sync_scope = ConfigScope::module("sync").expect("sync scope");
     let plugins_scope = ConfigScope::module("plugins").expect("plugins scope");
 
     let editor_section = core
         .plugin_set_config_option(
-            "app-base",
+            "app-docs",
             &editor_scope,
             "tab_width",
             ConfigValue::Integer(2),
         )
-        .expect("app-base must update editor section");
+        .expect("app-docs must update editor section");
     assert_eq!(
         editor_section.get("tab_width"),
         Some(&ConfigValue::Integer(2))
     );
+    let history_section = core
+        .plugin_set_config_option(
+            "app-docs",
+            &history_scope,
+            "max_age_days",
+            ConfigValue::Integer(14),
+        )
+        .expect("app-docs must update history section");
+    assert_eq!(
+        history_section.get("max_age_days"),
+        Some(&ConfigValue::Integer(14))
+    );
+    let sync_section = core
+        .plugin_set_config_option(
+            "app-sync",
+            &sync_scope,
+            "tombstone_retention_days",
+            ConfigValue::Integer(45),
+        )
+        .expect("app-sync must update sync section");
+    assert_eq!(
+        sync_section.get("tombstone_retention_days"),
+        Some(&ConfigValue::Integer(45))
+    );
     assert!(matches!(
         core.plugin_set_config_option(
-            "app-base",
+            "app-docs",
             &logging_scope,
             "enabled",
             ConfigValue::Bool(true)
@@ -494,7 +520,7 @@ fn plugin_scoped_config_apis_enforce_core_module_ownership() {
     ));
     assert!(matches!(
         core.plugin_set_config_option(
-            "app-base",
+            "app-docs",
             &plugins_scope,
             "allow_external",
             ConfigValue::Bool(false)

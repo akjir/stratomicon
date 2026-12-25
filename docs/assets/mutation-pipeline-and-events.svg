@@ -9,7 +9,7 @@
       .stage-amber { fill: rgba(227, 170, 79, 0.12); stroke: #e3aa4f; stroke-width: 1.5; }
       .stage-commit { fill: rgba(70, 190, 138, 0.16); stroke: #46be8a; stroke-width: 2.2; }
       .stage-purple { fill: rgba(181, 137, 255, 0.12); stroke: #b589ff; stroke-width: 1.5; }
-      .stage-danger { fill: rgba(228, 104, 104, 0.11); stroke: #e46868; stroke-width: 1.4; }
+      .stage-danger { fill: rgba(242, 116, 116, 0.11); stroke: #f27474; stroke-width: 1.4; }
       .sub-card { fill: #12171f; stroke: #2c3747; stroke-width: 1.2; }
       .actor-pill { fill: #1c232d; stroke: #3a4a60; stroke-width: 1.1; }
       .badge-blue { fill: #5e9ff8; }
@@ -219,7 +219,7 @@
   <text x="802" y="560" class="title-sm">Session &amp; Multi-Window Guards</text>
   <text x="802" y="582" class="label-muted">• Monotonic vault_epoch increments on every vault open/close:</text>
   <text x="802" y="598" class="mono-amber">  stale async writes fail with stale_vault_epoch</text>
-  <text x="802" y="618" class="label-muted">• Multiple app-base windows retain one shared DocumentStore;</text>
+  <text x="802" y="618" class="label-muted">• Multiple app-docs windows retain one shared DocumentStore;</text>
   <text x="802" y="634" class="label-muted">  dirty drafts compare revision before applying external updates</text>
   <text x="802" y="654" class="mono-green">  so unsaved typing is never silently overwritten.</text>
 </svg>

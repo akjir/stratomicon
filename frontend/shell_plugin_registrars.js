@@ -191,15 +191,20 @@ export function createWindowTypeRegistrar(context, plugin, registrarOptions = {}
         /** @type {"top" | "bottom" | "none"} */
         const placement =
             spec.placement === "bottom" || spec.placement === "none" ? spec.placement : "top";
-        if (placement === "bottom" && !canUseCoreBottomPlacement(plugin)) {
+        if (placement === "bottom" && !canUseCoreBottomPlacementForSlot(plugin, typeId)) {
             throw new Error(
                 "Only verified Core plugins declaring a bottom placement slot may register bottom ribbon windows."
             );
         }
+        const hasDeclaredWindowSlots =
+            Array.isArray(plugin?.uiSlots) &&
+            plugin.uiSlots.some((slot) => slot?.region === "window");
         const declaredCapabilities = collectDeclaredWindowCapabilities(plugin, typeId);
         const requestedCapabilities = Array.isArray(spec.capabilities) ? spec.capabilities : [];
         const verifiedCapabilities = requestedCapabilities.filter(
-            (cap) => typeof cap === "string" && (isCore || declaredCapabilities.has(cap))
+            (cap) =>
+                typeof cap === "string" &&
+                (declaredCapabilities.has(cap) || (isCore && !hasDeclaredWindowSlots))
         );
 
         const windowMode = spec.windowMode === "single" ? "single" : "multi";
@@ -219,6 +224,8 @@ export function createWindowTypeRegistrar(context, plugin, registrarOptions = {}
             minWidthPx: spec.minWidth,
             mount: spec.mount,
             onOpenEntity: typeof spec.onOpenEntity === "function" ? spec.onOpenEntity : null,
+            onOpenVaultFile:
+                typeof spec.onOpenVaultFile === "function" ? spec.onOpenVaultFile : null,
             order: Number.isFinite(spec.order) ? spec.order : 100,
             origin: plugin.origin ?? "external",
             placement,
@@ -254,6 +261,21 @@ export function removeArrayEntry(targetList, entry) {
     if (index !== -1) {
         targetList.splice(index, 1);
     }
+}
+
+function canUseCoreBottomPlacementForSlot(plugin, typeId) {
+    if (plugin?.origin !== "core") {
+        return false;
+    }
+    if (!Array.isArray(plugin?.uiSlots) || plugin.uiSlots.length === 0) {
+        return true;
+    }
+    return plugin.uiSlots.some(
+        (slot) =>
+            slot?.region === "window" &&
+            slot?.placement === "bottom" &&
+            (slot.id === typeId || `${plugin.id}:${slot.id}` === typeId)
+    );
 }
 
 function collectDeclaredWindowCapabilities(plugin, typeId) {

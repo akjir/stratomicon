@@ -33,6 +33,7 @@ import {
     createPluginLogApi,
     isPluginActive,
 } from "./shell_dom.js";
+import { createShellIcon } from "./shell_icons.js";
 import { UI_TOKENS, getActiveTheme } from "./stratomicon-ui/theme_helpers.js";
 import { fetchPluginAssetText, fetchUiKitStylesText } from "./transport_plugin_assets.js";
 
@@ -46,6 +47,7 @@ const ALL_SANDBOX_THEME_VARS = Object.freeze(
         ])
     )
 );
+export const DEFAULT_BEFORE_CLOSE_TIMEOUT_MS = 2_000;
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 export const DEFAULT_UNMOUNT_TIMEOUT_MS = 120;
 const HOST_BOUND_FETCH_CACHE = new WeakMap();
@@ -59,7 +61,13 @@ const MIN_REPORTED_FRAME_HEIGHT_PX = 48;
 const PLUGIN_ASSET_INFLIGHT_CACHE = new WeakMap();
 const PLUGIN_ASSET_TEXT_CACHE = new WeakMap();
 const PLUGIN_ERROR_RATE_WINDOW_MS = 1_000;
-const QUEUEABLE_PRE_MOUNT_EVENTS = new Set(["slot:action", "slot:activate"]);
+const QUEUEABLE_PRE_MOUNT_EVENTS = new Set([
+    "plugin:custom-event",
+    "shell:open-entity",
+    "shell:open-vault-file",
+    "slot:action",
+    "slot:activate",
+]);
 const SANDBOX_FOCUS_RATE_WINDOW_MS = 1_000;
 export const SANDBOX_IFRAME_ATTRIBUTE = "allow-scripts";
 const SANDBOX_IFRAME_DATA_ATTR = "data-stratomicon-plugin-sandbox";
@@ -163,15 +171,24 @@ export function activateSandboxedExternalPlugin(
             fetchAssetText: context.fetchPluginAssetText,
             getVaultEpoch: () => capturedVaultEpoch,
             globalObject,
+            initialDrawerState: extraOptions.initialDrawerState ?? null,
             isAlive: () => isContextAlive() && !state.disposed,
             isAuthorizedInteractive,
             isCurrentEpoch,
             isModalOpen,
             isPluginActive: () => isPluginActive(state.pluginDescriptors.get(plugin.id)),
+            launchParams: extraOptions.launchParams ?? null,
+            onCustomShellEvent: (eventName, payload) => {
+                for (const siblingHandle of activeHandles) {
+                    siblingHandle.sendEvent("plugin:custom-event", { eventName, payload });
+                }
+            },
             onFocusFromSandbox: extraOptions.onFocusFromSandbox,
             onIframeMounted: context.onSandboxIframeMounted,
+            onSandboxShortcut: context.dispatchSandboxShortcut,
             onShellEvent: on,
             plugin,
+            restoredState: extraOptions.restoredState ?? null,
             restoreWorkspaceState: state.restoreWorkspaceState !== false,
             scopedConfig,
             scopedFiles,
@@ -259,6 +276,10 @@ export function mountSandboxedPluginIframe(container, options) {
     const slotId = options.slotId ?? null;
     const windowId = options.windowId ?? null;
     const workspaceId = Number.isSafeInteger(options.workspaceId) ? options.workspaceId : 1;
+    const beforeCloseTimeoutMs = resolvePositiveMs(
+        options.beforeCloseTimeoutMs,
+        DEFAULT_BEFORE_CLOSE_TIMEOUT_MS
+    );
     const handshakeTimeoutMs = resolvePositiveMs(
         options.handshakeTimeoutMs,
         DEFAULT_HANDSHAKE_TIMEOUT_MS
@@ -315,8 +336,12 @@ export function mountSandboxedPluginIframe(container, options) {
     container.replaceChildren(wrapper);
 
     let disposed = false;
+    let hasBeforeCloseGuard = false;
     let unmounting = false;
     let initialized = false;
+    let nextBeforeCloseRequestId = 1;
+    /** @type {Map<number, { resolve: (allowed: boolean) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
+    const pendingBeforeCloseChecks = new Map();
     /** @type {Record<string, unknown> | null} */
     let latestNomContext = options.nomContext
         ? serializeNomContextSnapshot(options.nomContext, surface)
@@ -383,6 +408,20 @@ export function mountSandboxedPluginIframe(container, options) {
           }
         : null;
 
+    const resolvedWindowShellCallbacks = options.windowShellCallbacks
+        ? {
+              ...options.windowShellCallbacks,
+              setBeforeCloseGuardActive(active) {
+                  hasBeforeCloseGuard = Boolean(active);
+                  options.windowShellCallbacks?.setBeforeCloseGuardActive?.(Boolean(active));
+              },
+          }
+        : {
+              setBeforeCloseGuardActive(active) {
+                  hasBeforeCloseGuard = Boolean(active);
+              },
+          };
+
     const rpcDispatcher = createPluginBridgeRpcDispatcher({
         fileCallbacks: options.fileCallbacks ?? null,
         globalObject,
@@ -399,6 +438,7 @@ export function mountSandboxedPluginIframe(container, options) {
         maxRequestsPerSecond: options.maxRequestsPerSecond,
         nomCallbacks,
         now: options.now,
+        onCustomShellEvent: options.onCustomShellEvent,
         plugin,
         rpcTimeoutMs: options.rpcTimeoutMs,
         scopedConfig,
@@ -409,7 +449,7 @@ export function mountSandboxedPluginIframe(container, options) {
         scopedTransport,
         sharedModalState: options.sharedModalState ?? null,
         shellApi: options.shellApi ?? null,
-        windowShellCallbacks: options.windowShellCallbacks ?? null,
+        windowShellCallbacks: resolvedWindowShellCallbacks,
     });
 
     const revokeFrameBlob = () => {
@@ -435,10 +475,22 @@ export function mountSandboxedPluginIframe(container, options) {
         hostCleanups.length = 0;
     };
 
+    const resolvePendingBeforeCloseChecks = (allowed) => {
+        for (const [checkId, pending] of [...pendingBeforeCloseChecks.entries()]) {
+            pendingBeforeCloseChecks.delete(checkId);
+            if (pending.timerId !== null) {
+                clearTimeout(pending.timerId);
+            }
+            pending.resolve(allowed);
+        }
+    };
+
     const stopActiveChannel = (notifyUnmount = false) => {
         fetchAbortController.abort();
         rpcDispatcher.dispose();
         runHostCleanups();
+        resolvePendingBeforeCloseChecks(true);
+        hasBeforeCloseGuard = false;
         pendingPreMountEvents.length = 0;
         errorLogRateLimiter.reset();
         focusRateLimiter.reset();
@@ -517,6 +569,56 @@ export function mountSandboxedPluginIframe(container, options) {
         if (typeof options.onPluginError === "function") {
             options.onPluginError(safeMessage);
         }
+    };
+
+    const requestBeforeClose = (explicitTimeoutMs = beforeCloseTimeoutMs) => {
+        if (disposed || unmounting || !initialized || activePort === null || !hasBeforeCloseGuard) {
+            return Promise.resolve(true);
+        }
+        const effectiveTimeoutMs = resolvePositiveMs(explicitTimeoutMs, beforeCloseTimeoutMs);
+        const requestId = nextBeforeCloseRequestId;
+        nextBeforeCloseRequestId += 1;
+        return new Promise((resolve) => {
+            const entry = {
+                resolve: (allowed) => resolve(Boolean(allowed)),
+                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
+            };
+            const armTimer = () => {
+                entry.timerId = setTimeout(() => {
+                    if (!pendingBeforeCloseChecks.has(requestId)) {
+                        return;
+                    }
+                    if (isModalOpen()) {
+                        armTimer();
+                        return;
+                    }
+                    pendingBeforeCloseChecks.delete(requestId);
+                    entry.timerId = null;
+                    resolve(true);
+                }, effectiveTimeoutMs);
+                const timerHandle = /** @type {{ unref?: () => void }} */ (
+                    /** @type {unknown} */ (entry.timerId)
+                );
+                if (typeof timerHandle?.unref === "function") {
+                    timerHandle.unref();
+                }
+            };
+            pendingBeforeCloseChecks.set(requestId, entry);
+            armTimer();
+            try {
+                activePort.postMessage({
+                    protocol: PLUGIN_BRIDGE_PROTOCOL,
+                    requestId,
+                    type: "host:before-close-check",
+                });
+            } catch {
+                pendingBeforeCloseChecks.delete(requestId);
+                if (entry.timerId !== null) {
+                    clearTimeout(entry.timerId);
+                }
+                resolve(true);
+            }
+        });
     };
 
     const sendEvent = (eventName, payload = {}) => {
@@ -767,6 +869,34 @@ export function mountSandboxedPluginIframe(container, options) {
                 }
                 return;
             }
+            if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "sandbox:shortcut") {
+                const normalizedShortcut = normalizeSandboxShortcutPayload(payload);
+                if (
+                    normalizedShortcut !== null &&
+                    !iframe.hidden &&
+                    iframe.parentNode &&
+                    focusRateLimiter.allow() &&
+                    (normalizedShortcut.key === "Escape" ||
+                        canAcceptSandboxFocus(documentObject, iframe, isModalOpen))
+                ) {
+                    options.onSandboxShortcut?.(normalizedShortcut);
+                }
+                return;
+            }
+            if (
+                payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
+                payload.type === "sandbox:before-close-result"
+            ) {
+                const pending = pendingBeforeCloseChecks.get(payload.requestId);
+                if (pending) {
+                    pendingBeforeCloseChecks.delete(payload.requestId);
+                    if (pending.timerId !== null) {
+                        clearTimeout(pending.timerId);
+                    }
+                    pending.resolve(payload.allowed !== false);
+                }
+                return;
+            }
             if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "plugin:error") {
                 if (payload.fatal) {
                     const message = sanitizeHostPluginErrorMessage(
@@ -871,6 +1001,7 @@ export function mountSandboxedPluginIframe(container, options) {
         },
         isDisposed: () => disposed,
         ready,
+        requestBeforeClose,
         sendEvent,
         sendNomUpdate(nextNomContext) {
             if (disposed || unmounting) {
@@ -1353,10 +1484,13 @@ async function initializeSandboxSession(context) {
             fileContext: options.fileContext ?? null,
             handler: options.handler ?? null,
             hasShellApi: options.shellApi !== null && options.shellApi !== undefined,
+            initialDrawerState: options.initialDrawerState ?? null,
+            launchParams: options.launchParams ?? null,
             nomContext: getLatestNomContext(),
             nonce,
             plugin: serializePluginDescriptorSnapshot(plugin),
             protocol: PLUGIN_BRIDGE_PROTOCOL,
+            restoredState: options.restoredState ?? null,
             restoreWorkspaceState: options.restoreWorkspaceState !== false,
             size: {
                 height: Number.isFinite(container.clientHeight) ? container.clientHeight : 0,
@@ -1515,6 +1649,8 @@ function registerManifestSlotsInSandbox(args) {
     } = args;
     const windowSlots = uiSlots.filter((slot) => slot?.region === "window");
     const primaryWindowTypeId = windowSlots[0] ? `${plugin.id}:${windowSlots[0].id}` : null;
+    /** @type {Map<string, SandboxedIframeMountHandle>} */
+    const windowHandlesById = new Map();
     let hasMountableUiSlot = false;
 
     for (const slot of uiSlots) {
@@ -1533,11 +1669,23 @@ function registerManifestSlotsInSandbox(args) {
                 minHeight: slot.minHeight ?? undefined,
                 minWidth: slot.minWidth ?? undefined,
                 mount(windowContext) {
-                    const { container, windowId, windowShell, workspaceId } = windowContext;
+                    const {
+                        container,
+                        launchParams = null,
+                        restoredState = null,
+                        windowId,
+                        windowShell,
+                        workspaceId,
+                    } = windowContext;
+                    const initialDrawerState =
+                        context.workspaceStore?.getWindow?.(windowId)?.drawerState ?? null;
                     const mounted = mountSlotFrame(container, "window", slot.id, {
+                        initialDrawerState,
+                        launchParams,
                         onFocusFromSandbox: () => {
                             context.focusWindowFromSandbox?.(windowId);
                         },
+                        restoredState,
                         title: slot.title || plugin.name || plugin.id,
                         windowId,
                         windowShellCallbacks: {
@@ -1545,8 +1693,22 @@ function registerManifestSlotsInSandbox(args) {
                             focus: () => windowShell.focus(),
                             getMetrics: () => windowShell.getMetrics(),
                             setDirty: (dirty) => windowShell.setDirty(dirty),
+                            setHeaderActions: (actions) => {
+                                const buttons = buildSandboxHeaderActionButtons(
+                                    documentObject,
+                                    actions,
+                                    (actionId) => {
+                                        mounted.handle.sendEvent("window:header-action", {
+                                            id: actionId,
+                                        });
+                                    }
+                                );
+                                windowShell.setHeaderActions(buttons);
+                            },
                             setHeaderBadge: (text, tone) =>
                                 windowShell.setHeaderBadge(text, /** @type {any} */ (tone)),
+                            setIcon: (iconName) => windowShell.setIcon(iconName),
+                            setSubtitle: (subtitle) => windowShell.setSubtitle(subtitle),
                             setTitle: (nextTitle) => windowShell.setTitle(nextTitle),
                             syncDrawers: (payload) => {
                                 const hostShell = context.getWindowShell?.(windowId);
@@ -1578,12 +1740,44 @@ function registerManifestSlotsInSandbox(args) {
                                     ).drawerMode = payload.drawerMode;
                                 }
                                 hostShell?.setExternalDrawerMirror(mirrorConfig);
+                                const persistedPatch = extractPersistedDrawerStatePatch(payload);
+                                if (persistedPatch !== null) {
+                                    context.workspaceStore?.updateWindowDrawerState?.(
+                                        windowId,
+                                        persistedPatch
+                                    );
+                                }
                             },
                         },
                         workspaceId,
                     });
+                    windowHandlesById.set(windowId, mounted.handle);
+                    const unsubscribeBeforeClose =
+                        typeof windowShell?.onBeforeClose === "function"
+                            ? windowShell.onBeforeClose(() => mounted.handle.requestBeforeClose())
+                            : () => {};
+                    const unsubscribeExternalDrop =
+                        typeof windowShell?.onExternalFileDrop === "function"
+                            ? windowShell.onExternalFileDrop((dropEvent) => {
+                                  mounted.handle.sendEvent("window:external-file-drop", dropEvent);
+                              })
+                            : () => {};
                     context.registerWindowIframe?.(windowId, mounted.handle.element);
-                    return () => mounted.disposeAsync();
+                    return () => {
+                        windowHandlesById.delete(windowId);
+                        unsubscribeBeforeClose();
+                        unsubscribeExternalDrop();
+                        windowShell?.setHeaderActions?.([]);
+                        return mounted.disposeAsync();
+                    };
+                },
+                onOpenEntity(payload) {
+                    const targetHandle = windowHandlesById.get(payload.windowId);
+                    targetHandle?.sendEvent("shell:open-entity", payload);
+                },
+                onOpenVaultFile(payload) {
+                    const targetHandle = windowHandlesById.get(payload.windowId);
+                    targetHandle?.sendEvent("shell:open-vault-file", payload);
                 },
                 order: slot.order,
                 placement: slot.placement === "none" ? "none" : "top",
@@ -1656,6 +1850,103 @@ function registerManifestSlotsInSandbox(args) {
             }
         });
     }
+}
+
+function buildSandboxHeaderActionButtons(documentObject, actions, onTrigger) {
+    if (!Array.isArray(actions) || actions.length === 0) {
+        return [];
+    }
+    /** @type {HTMLElement[]} */
+    const elements = [];
+    for (const action of actions) {
+        if (!action || typeof action !== "object" || typeof action.id !== "string") {
+            continue;
+        }
+        const button = documentObject.createElement("button");
+        button.type = "button";
+        button.className = "tile-win-btn tile-win-plugin-action";
+        button.setAttribute("data-header-action-id", action.id);
+        const accessibleLabel = action.title || action.label || action.id;
+        button.title = accessibleLabel;
+        button.setAttribute("aria-label", accessibleLabel);
+        if (typeof action.pressed === "boolean") {
+            button.setAttribute("aria-pressed", String(action.pressed));
+        }
+        if (typeof action.icon === "string" && action.icon.length > 0) {
+            button.appendChild(createShellIcon(documentObject, action.icon, "ui-icon-xs"));
+        }
+        if (typeof action.label === "string" && action.label.length > 0) {
+            const labelEl = documentObject.createElement("span");
+            labelEl.textContent = action.label;
+            button.appendChild(labelEl);
+        }
+        const actionId = action.id;
+        button.addEventListener("click", (event) => {
+            event.stopPropagation();
+            onTrigger(actionId);
+        });
+        elements.push(button);
+    }
+    return elements;
+}
+
+function extractPersistedDrawerStatePatch(payload) {
+    const rawState = payload?.state;
+    if (!rawState || typeof rawState !== "object") {
+        return null;
+    }
+    /** @type {Record<string, unknown>} */
+    const patch = {};
+    if (typeof rawState.leftOpen === "boolean") {
+        patch.leftOpen = rawState.leftOpen;
+    }
+    if (typeof rawState.rightOpen === "boolean") {
+        patch.rightOpen = rawState.rightOpen;
+    }
+    if (typeof rawState.bottomOpen === "boolean") {
+        patch.bottomOpen = rawState.bottomOpen;
+    }
+    if (rawState.activeLeftViewId === null || typeof rawState.activeLeftViewId === "string") {
+        patch.activeLeftViewId = rawState.activeLeftViewId;
+    }
+    if (rawState.activeRightViewId === null || typeof rawState.activeRightViewId === "string") {
+        patch.activeRightViewId = rawState.activeRightViewId;
+    }
+    if (rawState.activeBottomViewId === null || typeof rawState.activeBottomViewId === "string") {
+        patch.activeBottomViewId = rawState.activeBottomViewId;
+    }
+    if (typeof rawState.leftWidthPx === "number" && Number.isFinite(rawState.leftWidthPx)) {
+        patch.leftWidthPx = Math.round(rawState.leftWidthPx);
+    }
+    if (typeof rawState.rightWidthPx === "number" && Number.isFinite(rawState.rightWidthPx)) {
+        patch.rightWidthPx = Math.round(rawState.rightWidthPx);
+    }
+    if (typeof rawState.bottomHeightPx === "number" && Number.isFinite(rawState.bottomHeightPx)) {
+        patch.bottomHeightPx = Math.round(rawState.bottomHeightPx);
+    }
+    return Object.keys(patch).length > 0 ? patch : null;
+}
+
+function normalizeSandboxShortcutPayload(rawPayload) {
+    if (!rawPayload || typeof rawPayload !== "object" || typeof rawPayload.key !== "string") {
+        return null;
+    }
+    const key = rawPayload.key.slice(0, 24);
+    const code = typeof rawPayload.code === "string" ? rawPayload.code.slice(0, 32) : "";
+    const altKey = Boolean(rawPayload.altKey);
+    const shiftKey = Boolean(rawPayload.shiftKey);
+    const ctrlKey = Boolean(rawPayload.ctrlKey);
+    const metaKey = Boolean(rawPayload.metaKey);
+    if (ctrlKey || metaKey) {
+        return null;
+    }
+    if (key === "Escape") {
+        return { altKey: false, code: code || "Escape", ctrlKey: false, key, metaKey: false, shiftKey: false };
+    }
+    if (!altKey) {
+        return null;
+    }
+    return { altKey: true, code, ctrlKey: false, key, metaKey: false, shiftKey };
 }
 
 function resolveHostFetchImpl(globalObject) {

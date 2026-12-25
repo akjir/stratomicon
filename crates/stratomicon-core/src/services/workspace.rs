@@ -367,13 +367,7 @@ fn require_open_vault_and_epoch(
 /// Resolves the maximum permitted workspace state byte quota while loading `workspace_state.json`.
 #[must_use]
 fn resolve_workspace_state_load_quota(plugins: &PluginRegistry, plugin_id: &str) -> usize {
-    if plugins.is_core_plugin(plugin_id) {
-        return MAX_CORE_PLUGIN_STATE_BYTES;
-    }
-    if plugins.contains_plugin(plugin_id) {
-        return MAX_EXTERNAL_PLUGIN_STATE_BYTES;
-    }
-    if plugin_id.starts_with("app-") {
+    if plugins.is_known_core_plugin(plugin_id) {
         MAX_CORE_PLUGIN_STATE_BYTES
     } else {
         MAX_EXTERNAL_PLUGIN_STATE_BYTES

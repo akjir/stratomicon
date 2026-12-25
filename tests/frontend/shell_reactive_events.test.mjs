@@ -349,10 +349,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             },
         },
     });
-    const appBaseModule = await import("../../plugins/core/app-base/ui/app-base.js");
+    const appBaseModule = await import("../../plugins/core/app-docs/ui/app-docs.js");
     const appLogModule = await import("../../plugins/core/app-log/ui/app-log.js");
     const importPluginModule = async (url) => {
-        if (url === "mock-plugin://app-base/ui/app-base.js") {
+        if (url === "mock-plugin://app-docs/ui/app-docs.js") {
             return appBaseModule;
         }
         if (url === "mock-plugin://app-log/ui/app-log.js") {

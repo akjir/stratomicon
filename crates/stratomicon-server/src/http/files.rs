@@ -27,6 +27,15 @@ struct CopyVaultFileBody {
     target_relative_path: String,
 }
 
+/// Request wrapper for `POST /api/files/create-raw-text`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateRawTextBody {
+    #[serde(default)]
+    content: String,
+    relative_path: String,
+}
+
 /// Request wrapper for `POST /api/files/delete`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +78,16 @@ struct PluginCopyVaultFileBody {
     plugin_id: String,
     source_relative_path: String,
     target_relative_path: String,
+}
+
+/// Request wrapper for `POST /api/plugins/files/create-raw-text`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginCreateRawTextBody {
+    #[serde(default)]
+    content: String,
+    plugin_id: String,
+    relative_path: String,
 }
 
 /// Request wrapper for `POST /api/plugins/files/delete`.
@@ -143,6 +162,7 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/file-handlers", get(handle_list_file_handlers))
         .route("/api/file-handlers/set", post(handle_set_file_handler))
         .route("/api/files/copy", post(handle_copy_vault_file))
+        .route("/api/files/create-raw-text", post(handle_create_raw_text))
         .route("/api/files/delete", post(handle_delete_vault_file))
         .route("/api/files/move", post(handle_move_vault_file))
         .route("/api/files/open", post(handle_open_vault_file))
@@ -163,6 +183,10 @@ pub(super) fn router() -> Router<ServerState> {
         .route(
             "/api/plugins/files/copy",
             post(handle_plugin_copy_vault_file),
+        )
+        .route(
+            "/api/plugins/files/create-raw-text",
+            post(handle_plugin_create_raw_text),
         )
         .route(
             "/api/plugins/files/delete",
@@ -196,6 +220,21 @@ async fn handle_copy_vault_file(
     .await?;
     middleware::log_debug("transport", "Handled POST /api/files/copy.");
     Ok(Json(copied).into_response())
+}
+
+/// Handles `POST /api/files/create-raw-text`.
+async fn handle_create_raw_text(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<CreateRawTextBody>,
+) -> Result<Response, ServerError> {
+    let created = run_blocking(move || {
+        Ok(state
+            .core()
+            .create_raw_text_file(&payload.relative_path, &payload.content)?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/files/create-raw-text.");
+    Ok(Json(created).into_response())
 }
 
 /// Handles `POST /api/files/delete`.
@@ -319,6 +358,26 @@ async fn handle_plugin_copy_vault_file(
     .await?;
     middleware::log_debug("transport", "Handled POST /api/plugins/files/copy.");
     Ok(Json(copied).into_response())
+}
+
+/// Handles `POST /api/plugins/files/create-raw-text`, enforcing plugin `file:write` permission.
+async fn handle_plugin_create_raw_text(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginCreateRawTextBody>,
+) -> Result<Response, ServerError> {
+    let created = run_blocking(move || {
+        Ok(state.core().plugin_create_raw_text_file(
+            &payload.plugin_id,
+            &payload.relative_path,
+            &payload.content,
+        )?)
+    })
+    .await?;
+    middleware::log_debug(
+        "transport",
+        "Handled POST /api/plugins/files/create-raw-text.",
+    );
+    Ok(Json(created).into_response())
 }
 
 /// Handles `POST /api/plugins/files/delete`, enforcing plugin `file:write` permission.

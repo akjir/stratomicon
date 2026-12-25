@@ -649,13 +649,7 @@ fn ensure_writable_plugin_config_scope(
     scope.validate()?;
     match scope {
         ConfigScope::Plugin(target_id) if target_id == plugin_id => Ok(()),
-        ConfigScope::Module(module_name)
-            if plugins.is_core_plugin(plugin_id)
-                && matches!(
-                    (plugin_id, module_name.as_str()),
-                    ("app-base", "editor") | ("app-log", "logging")
-                ) =>
-        {
+        ConfigScope::Module(module_name) if plugins.owns_config_module(plugin_id, module_name) => {
             Ok(())
         }
         ConfigScope::Module(_) | ConfigScope::Plugin(_) => Err(CoreError::ConfigScopeForbidden),

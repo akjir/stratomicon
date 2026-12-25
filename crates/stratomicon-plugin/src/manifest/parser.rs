@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Top-level `STRAT-PLUGIN 0.3.0` `plugin.nom` manifest decoder built directly on `NOM Base 1.0.0`.
+//! Top-level `STRAT-PLUGIN 0.4.0` `plugin.nom` manifest decoder built directly on `NOM Base 1.0.0`.
+
+use std::collections::HashSet;
 
 use stratomicon_library::semver::SemVer;
 use stratomicon_library::{parse_nom_base_str, ArgumentToken, BlockNode, FieldNode};
@@ -12,15 +14,16 @@ use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
     PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
     ViewDeclSpec, WasmSpec, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_BYTES,
-    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS,
-    MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS,
-    MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS,
-    PLUGIN_SPEC_VERSION,
+    MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DESCRIPTION_SCALARS,
+    MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_NAME_SCALARS,
+    MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS,
+    MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, PLUGIN_SPEC_VERSION,
 };
 use crate::manifest::validate;
 use crate::sync_contract::SyncRuleSpec;
 
 /// Seen-field bitflags for top-level direct fields inside `plugin`.
+const SEEN_CONFIG_MODULES: u16 = 1 << 8;
 const SEEN_DESCRIPTION: u16 = 1 << 0;
 const SEEN_ID: u16 = 1 << 1;
 const SEEN_NAME: u16 = 1 << 2;
@@ -30,11 +33,12 @@ const SEEN_PLUGIN_SPEC: u16 = 1 << 5;
 const SEEN_REQUIRED: u16 = 1 << 6;
 const SEEN_VERSION: u16 = 1 << 7;
 
-const _: () = assert!(SEEN_VERSION != 0);
+const _: () = assert!(SEEN_CONFIG_MODULES != 0);
 
 /// Internal accumulator populated while decoding a `NOM Base 1.0.0` `plugin` Entity.
 struct ManifestBuilder {
     block_handlers: Vec<BlockHandlerSpec>,
+    config_modules: Vec<String>,
     config_sections: Vec<ConfigSectionSpec>,
     description: String,
     entity_handlers: Vec<EntityHandlerSpec>,
@@ -63,6 +67,7 @@ impl ManifestBuilder {
     const fn new(entity_id: String) -> Self {
         Self {
             block_handlers: Vec::new(),
+            config_modules: Vec::new(),
             config_sections: Vec::new(),
             description: String::new(),
             entity_handlers: Vec::new(),
@@ -116,6 +121,16 @@ impl ManifestBuilder {
             "required" => {
                 blocks::mark_unique_field(&mut self.seen_fields, SEEN_REQUIRED, "required", line)?;
                 self.required = blocks::parse_bool_argument(field)?;
+                Ok(())
+            }
+            "config_modules" => {
+                blocks::mark_unique_field(
+                    &mut self.seen_fields,
+                    SEEN_CONFIG_MODULES,
+                    "config_modules",
+                    line,
+                )?;
+                self.config_modules = parse_config_modules_field(field)?;
                 Ok(())
             }
             "permissions" => {
@@ -261,6 +276,7 @@ impl ManifestBuilder {
 
         let manifest = PluginManifest {
             block_handlers: self.block_handlers,
+            config_modules: self.config_modules,
             config_sections: self.config_sections,
             description: self.description,
             entity_handlers: self.entity_handlers,
@@ -286,7 +302,7 @@ impl ManifestBuilder {
     }
 }
 
-/// Parses a `STRAT-PLUGIN 0.3.0` `plugin.nom` file using `NOM Base 1.0.0` into a validated [`PluginManifest`].
+/// Parses a `STRAT-PLUGIN 0.4.0` `plugin.nom` file using `NOM Base 1.0.0` into a validated [`PluginManifest`].
 ///
 /// # Errors
 ///
@@ -296,7 +312,7 @@ pub fn parse_plugin_manifest(source: &str) -> Result<PluginManifest, PluginError
     parse_plugin_manifest_with_version(source).map(|(manifest, _)| manifest)
 }
 
-/// Parses a `STRAT-PLUGIN 0.3.0` `plugin.nom` file returning both the validated [`PluginManifest`]
+/// Parses a `STRAT-PLUGIN 0.4.0` `plugin.nom` file returning both the validated [`PluginManifest`]
 /// and its pre-parsed [`SemVer`] so callers avoid redundant version parsing.
 pub(crate) fn parse_plugin_manifest_with_version(
     source: &str,
@@ -323,6 +339,31 @@ pub(crate) fn parse_plugin_manifest_with_version(
         builder.apply_top_level_block(block)?;
     }
     builder.build(entity_line)
+}
+
+/// Parses a Core-only `config_modules` multi-argument `BareWord` field enforcing bounds and uniqueness.
+fn parse_config_modules_field(field: &FieldNode) -> Result<Vec<String>, PluginError> {
+    let line = field.location().line;
+    if field.arguments.is_empty() {
+        return Err(PluginError::ManifestInvalidValue { line });
+    }
+    if field.arguments.len() > MAX_MANIFEST_CONFIG_MODULES {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_CONFIG_MODULES,
+        });
+    }
+    let mut parsed = Vec::with_capacity(field.arguments.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(field.arguments.len());
+    for token in &field.arguments {
+        let ArgumentToken::BareWord(raw) = token else {
+            return Err(PluginError::ManifestInvalidValue { line });
+        };
+        if !validate::is_valid_config_module_name(raw) || !seen.insert(raw.as_str()) {
+            return Err(PluginError::ManifestInvalidValue { line });
+        }
+        parsed.push(raw.clone());
+    }
+    Ok(parsed)
 }
 
 /// Parses a `permissions` multi-argument `BareWord` field enforcing bounds and uniqueness.
@@ -361,6 +402,7 @@ const fn permission_bit(permission: PluginPermission) -> u16 {
         PluginPermission::LogManage => 1 << 4,
         PluginPermission::LogRead => 1 << 5,
         PluginPermission::OsLaunch => 1 << 6,
+        PluginPermission::SyncManage => 1 << 12,
         PluginPermission::SyncRules => 1 << 7,
         PluginPermission::SystemFsRead => 1 << 8,
         PluginPermission::SystemFsTrash => 1 << 9,

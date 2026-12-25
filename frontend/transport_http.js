@@ -179,6 +179,7 @@ function createHttpCoreExecutors(sendJson) {
         copyVaultFile: (args) => sendJson("POST", "/api/files/copy", args),
         createEntity: (args) => sendJson("POST", "/api/entities/create", args),
         createFolder: (args) => sendJson("POST", "/api/folders/create", args),
+        createRawTextFile: (args) => sendJson("POST", "/api/files/create-raw-text", args),
         createVault: (args) => sendJson("POST", "/api/vaults/create", args),
         deleteBlock: (args) => sendJson("POST", "/api/entities/blocks/delete", args),
         deleteEntity: (args) => sendJson("POST", "/api/entities/delete", args),
@@ -226,6 +227,8 @@ function createHttpCoreExecutors(sendJson) {
         pluginClearWorkspaceState: (args) =>
             sendJson("POST", "/api/plugins/workspace-state/clear", args),
         pluginCopyVaultFile: (args) => sendJson("POST", "/api/plugins/files/copy", args),
+        pluginCreateRawTextFile: (args) =>
+            sendJson("POST", "/api/plugins/files/create-raw-text", args),
         pluginDeleteFolder: (args) => sendJson("POST", "/api/plugins/folders/delete", args),
         pluginDeleteVaultFile: (args) => sendJson("POST", "/api/plugins/files/delete", args),
         pluginGetConfig: (args) => sendJson("POST", "/api/plugins/config/get", args),

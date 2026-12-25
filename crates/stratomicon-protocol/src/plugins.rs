@@ -18,10 +18,12 @@ pub struct PluginDescriptorDto {
     pub active: bool,
     /// Declared desktop host-privileged permissions currently approved under hash-pinned policy.
     pub approved_host_permissions: Vec<&'static str>,
-    /// Declared `.nom` Top-Level Block Web Component handlers (`STRAT-PLUGIN 0.3.0`).
+    /// Declared `.nom` Top-Level Block Web Component handlers (`STRAT-PLUGIN 0.4.0`).
     pub block_handlers: Vec<BlockHandlerSpec>,
     /// Source code auditability (`declarative_data`, `inspectable_script`, `mixed_script_and_opaque_wasm`, `opaque_binary`).
     pub code_auditability: &'static str,
+    /// Core-only built-in `config.nom` module sections writable by this plugin.
+    pub config_modules: Vec<String>,
     /// Declared `STRAT-CONFIG 0.8.0` configuration sections and tier policies.
     pub config_sections: Vec<ConfigSectionSpec>,
     /// Non-crashing validation diagnostics for any malformed packaged `view_file` entries.
@@ -105,6 +107,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
                 .collect(),
             block_handlers: descriptor.block_handlers,
             code_auditability: descriptor.code_auditability.as_str(),
+            config_modules: descriptor.config_modules,
             config_sections: descriptor.config_sections,
             declarative_view_diagnostics: descriptor.declarative_view_diagnostics,
             declarative_views: descriptor.declarative_views,

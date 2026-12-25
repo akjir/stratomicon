@@ -8,7 +8,7 @@ import {
     buildBlockReorderHandle,
     createBlockDragController,
     resolveBlockDropTarget,
-} from "../../plugins/core/app-base/ui/block_drag.js";
+} from "../../plugins/core/app-docs/ui/block_drag.js";
 import { createMockDocument, createMockGlobalObject, MockElement } from "./helpers/mock_dom.mjs";
 
 function createMockDom() {

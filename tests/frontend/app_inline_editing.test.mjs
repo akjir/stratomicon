@@ -10,13 +10,13 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
-import { createLinkAutocomplete } from "../../plugins/core/app-base/ui/autocomplete.js";
+import { createLinkAutocomplete } from "../../plugins/core/app-docs/ui/autocomplete.js";
 import {
     getBlockFieldString,
     getBlockFieldsByName,
     getEntityTags,
-} from "../../plugins/core/app-base/ui/nom_ast_helpers.js";
-import { autoSizeTextarea, syncAutoSizeTextareas } from "../../plugins/core/app-base/ui/views.js";
+} from "../../plugins/core/app-docs/ui/nom_ast_helpers.js";
+import { autoSizeTextarea, syncAutoSizeTextareas } from "../../plugins/core/app-docs/ui/views.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
@@ -1169,7 +1169,7 @@ test("generic schema_form_view edits entity fields and variadic tags without mut
         async listPlugins() {
             const plugins = await baseTransport.listPlugins();
             return plugins.map((plugin) =>
-                plugin.id === "app-base" ? { ...plugin, entityHandlers: [] } : plugin
+                plugin.id === "app-docs" ? { ...plugin, entityHandlers: [] } : plugin
             );
         },
         async saveEntity(file) {
@@ -1292,13 +1292,13 @@ test("generic schema_form_view edits entity fields and variadic tags without mut
 
 test("save serializer executes 3 overlapping saves strictly sequentially in FIFO order", async () => {
     const { createSaveController } = await import(
-        "../../plugins/core/app-base/ui/save_controller.js"
+        "../../plugins/core/app-docs/ui/save_controller.js"
     );
     const { createWorkspacePaneRuntime } = await import(
-        "../../plugins/core/app-base/ui/workspace_pane_state.js"
+        "../../plugins/core/app-docs/ui/workspace_pane_state.js"
     );
     const { createWorkspaceState } = await import(
-        "../../plugins/core/app-base/ui/workspace_model.js"
+        "../../plugins/core/app-docs/ui/workspace_model.js"
     );
 
     const baseTransport = createFakeTransport();

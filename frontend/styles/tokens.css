@@ -13,8 +13,8 @@
     --on-accent: #0f1318;
     --success: #46be8a;
     --success-soft: rgba(70, 190, 138, 0.14);
-    --danger: #e46868;
-    --danger-soft: rgba(228, 104, 104, 0.15);
+    --danger: #f27474;
+    --danger-soft: rgba(242, 116, 116, 0.15);
     --on-danger: #0f1318;
     --warn: #e3aa4f;
     --warn-soft: rgba(227, 170, 79, 0.15);
@@ -45,13 +45,13 @@ html[data-theme="light"] {
     --accent: #2260c4;
     --accent-soft: rgba(34, 96, 196, 0.11);
     --on-accent: #ffffff;
-    --success: #1b8755;
-    --success-soft: rgba(27, 135, 85, 0.11);
+    --success: #157347;
+    --success-soft: rgba(21, 115, 71, 0.11);
     --danger: #c63939;
     --danger-soft: rgba(198, 57, 57, 0.11);
     --on-danger: #ffffff;
-    --warn: #9f6713;
-    --warn-soft: rgba(159, 103, 19, 0.12);
+    --warn: #8f5808;
+    --warn-soft: rgba(143, 88, 8, 0.12);
     --template: #6942bf;
     --template-soft: rgba(105, 66, 191, 0.11);
     --shadow-popover: 0 10px 26px rgba(15, 23, 42, 0.14);

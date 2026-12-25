@@ -11,10 +11,13 @@ import {
     readShellStylesheet,
 } from "./helpers/shell_styles.mjs";
 
-const APP_BASE_CSS_URL = new URL("../../plugins/core/app-base/ui/app-base.css", import.meta.url);
-const APP_BASE_DOM_URL = new URL("../../plugins/core/app-base/ui/workspace_dom.js", import.meta.url);
+const APP_BASE_CSS_URL = new URL("../../plugins/core/app-docs/ui/app-docs.css", import.meta.url);
+const APP_BASE_DOM_URL = new URL("../../plugins/core/app-docs/ui/workspace_dom.js", import.meta.url);
 const APP_LOG_CSS_URL = new URL("../../plugins/core/app-log/ui/app-log.css", import.meta.url);
+const APP_SYNC_CSS_URL = new URL("../../plugins/core/app-sync/ui/app-sync.css", import.meta.url);
+const IMAGE_VIEWER_CSS_URL = new URL("../../plugins/core/image/ui/image-viewer.css", import.meta.url);
 const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
+const SANDBOX_BOOTSTRAP_URL = new URL("../../frontend/plugin_sandbox_bootstrap.js", import.meta.url);
 
 const BLOCK_CARD_RULE_PATTERN = /(?:^|\n)\.block-card\s*\{([^}]*)\}/;
 const BLOCK_DRAG_GUTTER_RULE_PATTERN = /(?:^|\n)\.block-drag-gutter\s*\{([^}]*)\}/;
@@ -1397,4 +1400,97 @@ test("Tile Shell CSS enforces stacking isolation, layout paint containment, head
             toastBody.includes("overflow-wrap: anywhere;"),
         ".tile-toast must constrain toast width and wrap long messages safely"
     );
+});
+
+test("WCAG 2.1 AA theme tokens stay synchronized between shell tokens.css and sandbox bootstrap", () => {
+    const shellStyles = readShellStylesheet();
+    const sandboxBootstrap = readFileSync(SANDBOX_BOOTSTRAP_URL, "utf8");
+
+    const darkRootBody = extractRuleBody(shellStyles, ROOT_BLOCK_PATTERN, ":root dark theme");
+    assert.ok(
+        darkRootBody.includes("--danger: #f27474;"),
+        "dark theme --danger must use WCAG AA #f27474"
+    );
+    assert.ok(
+        sandboxBootstrap.includes("--danger: #f27474;"),
+        "plugin sandbox bootstrap must mirror dark --danger #f27474"
+    );
+
+    const lightRootBody = extractRuleBody(
+        shellStyles,
+        LIGHT_THEME_BLOCK_PATTERN,
+        'html[data-theme="light"]'
+    );
+    assert.ok(
+        lightRootBody.includes("--success: #157347;") && lightRootBody.includes("--warn: #8f5808;"),
+        "light theme --success and --warn must use WCAG AA #157347 and #8f5808"
+    );
+    assert.ok(
+        sandboxBootstrap.includes("--success: #157347;") &&
+            sandboxBootstrap.includes("--warn: #8f5808;"),
+        "plugin sandbox bootstrap must mirror light --success #157347 and --warn #8f5808"
+    );
+});
+
+test("app-docs.css, app-sync.css, and image-viewer.css define responsive container queries, reduced motion, and clean plugin ownership", () => {
+    const appDocsStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+    const appSyncStyles = readFileSync(APP_SYNC_CSS_URL, "utf8");
+    const imageViewerStyles = readFileSync(IMAGE_VIEWER_CSS_URL, "utf8");
+
+    assert.ok(
+        appDocsStyles.includes(".app-docs-viewport"),
+        "app-docs.css must use .app-docs-viewport"
+    );
+    for (const removedSelector of [
+        ".app-base-viewport",
+        ".query-result-item",
+        ".inline-row-remove",
+        ".compact-label",
+        ".quick-switcher-overlay",
+    ]) {
+        assert.equal(
+            appDocsStyles.includes(removedSelector),
+            false,
+            `app-docs.css must omit removed selector ${removedSelector}`
+        );
+    }
+
+    for (const requiredSelector of [
+        "@container tile-window-body (max-width: 560px)",
+        "@media (prefers-reduced-motion: reduce)",
+        ".history-list",
+        ".search-match-highlight",
+        ".outline-item-heading[data-heading-level=\"2\"]",
+        ".unsaved-raw-dialog",
+    ]) {
+        assert.ok(
+            appDocsStyles.includes(requiredSelector),
+            `app-docs.css must define ${requiredSelector}`
+        );
+    }
+
+    for (const syncSelector of [
+        ".sync-status-pill",
+        ".sync-settings-root",
+        ".sync-conflict-dialog-root",
+        ".sync-conflict-inline-error",
+    ]) {
+        assert.ok(
+            appSyncStyles.includes(syncSelector),
+            `app-sync.css must define ${syncSelector}`
+        );
+    }
+
+    for (const imageSelector of [
+        ".image-viewer-shell",
+        ".image-viewer-toolbar",
+        '.image-viewer-stage[data-checkerboard="true"]',
+        ".image-viewer-img-fit",
+        "@media (prefers-reduced-motion: reduce)",
+    ]) {
+        assert.ok(
+            imageViewerStyles.includes(imageSelector),
+            `image-viewer.css must define ${imageSelector}`
+        );
+    }
 });

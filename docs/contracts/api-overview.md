@@ -10,11 +10,11 @@
 | Metric | Value |
 | :--- | :--- |
 | Schema version | `1.0.0` |
-| Contract version | `0.3.0-draft` |
+| Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `144` |
-| Tauri IPC commands (`tauri.enabled`) | `144` |
-| HTTP RPC commands (`http.enabled`) | `109` |
+| Total public RPC commands | `146` |
+| Tauri IPC commands (`tauri.enabled`) | `146` |
+| HTTP RPC commands (`http.enabled`) | `111` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `42` |
 | Auxiliary HTTP/streaming endpoints | `5` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
@@ -44,6 +44,7 @@
 | `copy_vault_file` | `files` | `write` | `none` | `copy_vault_file` | `POST /api/files/copy` | off | `copyVaultFile` | `VaultFileEntryDto` | `core_write` |
 | `create_entity` | `entities` | `write` | `none` | `create_entity` | `POST /api/entities/create` | `create_entity` | `createEntity` | `EntityDetailDto` | `core_write` |
 | `create_folder` | `folders` | `write` | `none` | `create_folder` | `POST /api/folders/create` | `create_folder` | `createFolder` | `Vec<String>` | `core_write` |
+| `create_raw_text_file` | `files` | `write` | `none` | `create_raw_text_file` | `POST /api/files/create-raw-text` | off | `createRawTextFile` | `RawTextFileDetailDto` | `core_write` |
 | `create_vault` | `vault` | `write` | `none` | `create_vault` | `POST /api/vaults/create` | off | `createVault` | `VaultMutationResultDto` | `vault_lifecycle` |
 | `delete_block` | `entities` | `write` | `required` | `delete_block` | `POST /api/entities/blocks/delete` | `delete_block` | `deleteBlock` | `EntityMutationResultDto` | `core_write` |
 | `delete_entity` | `entities` | `write` | `optional` | `delete_entity` | `POST /api/entities/delete` | `delete_entity` | `deleteEntity` | `IndexStatsDto` | `core_write` |
@@ -93,6 +94,7 @@
 | `plugin_clear_logs` | `logging` | `write` | `none` | `plugin_clear_logs` | `POST /api/plugins/logs/clear` | off | `pluginClearLogs` | `LogSnapshotDto` | `plugin_capability_gated` |
 | `plugin_clear_workspace_state` | `workspace` | `write` | `none` | `plugin_clear_workspace_state` | `POST /api/plugins/workspace-state/clear` | off | `pluginClearWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `plugin_copy_vault_file` | `files` | `write` | `none` | `plugin_copy_vault_file` | `POST /api/plugins/files/copy` | off | `pluginCopyVaultFile` | `VaultFileEntryDto` | `plugin_capability_gated` |
+| `plugin_create_raw_text_file` | `files` | `write` | `none` | `plugin_create_raw_text_file` | `POST /api/plugins/files/create-raw-text` | off | `pluginCreateRawTextFile` | `RawTextFileDetailDto` | `plugin_capability_gated` |
 | `plugin_delete_folder` | `folders` | `write` | `none` | `plugin_delete_folder` | `POST /api/plugins/folders/delete` | off | `pluginDeleteFolder` | `DeletedFolderDto` | `plugin_capability_gated` |
 | `plugin_delete_vault_file` | `files` | `write` | `optional` | `plugin_delete_vault_file` | `POST /api/plugins/files/delete` | off | `pluginDeleteVaultFile` | `IndexStatsDto` | `plugin_capability_gated` |
 | `plugin_get_config` | `config` | `read` | `none` | `plugin_get_config` | `POST /api/plugins/config/get` | off | `pluginGetConfig` | `JsonValue` | `plugin_capability_gated` |

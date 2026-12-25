@@ -163,7 +163,7 @@ pub enum PluginError {
         /// Normalized relative path of the invalid vault seed file.
         path: String,
     },
-    /// Missing, wrong-form, or non-`0.3.0` `plugin_spec` Field in `plugin.nom`.
+    /// Missing, wrong-form, or non-`0.4.0` `plugin_spec` Field in `plugin.nom`.
     UnsupportedPluginSpec {
         /// One-based line number of the manifest entity or `plugin_spec` statement.
         line: usize,

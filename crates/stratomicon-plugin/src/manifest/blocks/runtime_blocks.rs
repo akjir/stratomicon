@@ -169,7 +169,7 @@ pub(crate) fn parse_vault_seed_block(block: &BlockNode) -> Result<VaultSeedSpec,
     Ok(VaultSeedSpec { source, target })
 }
 
-/// Parses a `view_file` Top-Level Block (`STRAT-PLUGIN 0.4.0-draft`).
+/// Parses a `view_file` Top-Level Block (`STRAT-PLUGIN 0.4.0`).
 pub(crate) fn parse_view_file_block(block: &BlockNode) -> Result<ViewDeclSpec, PluginError> {
     args::ensure_no_sub_blocks(block)?;
     let mut seen_mask: u16 = 0;

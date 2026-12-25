@@ -79,10 +79,12 @@ export function createShellDeclarativeViewsManager(context) {
                             globalObject,
                             onEvent: on,
                             onNotify: (message, tone) => notify(message, tone ?? "info"),
-                            onOpenEntity: (entityId, blockId) => {
-                                openEntity(entityId, blockId ?? null);
+                            onOpenEntity: (entityId, blockId, openOptions) => {
+                                openEntity(entityId, blockId ?? null, openOptions);
                             },
+                            restoredState: windowContext.restoredState ?? null,
                             transport,
+                            windowShell: windowContext.windowShell ?? null,
                         });
                         return () => handle.dispose();
                     },

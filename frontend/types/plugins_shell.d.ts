@@ -200,6 +200,7 @@ interface PluginDescriptor {
     approvedHostPermissions?: string[];
     blockHandlers?: BlockHandlerSpec[];
     codeAuditability?: PluginCodeAuditability | string;
+    configModules?: string[];
     configSections?: ConfigSectionSpec[];
     declarativeViewDiagnostics?: DeclarativeViewDiagnostic[];
     declarativeViews?: DeclarativeViewSpec[];
@@ -574,6 +575,26 @@ interface WindowMetrics {
     width: number;
 }
 
+/** Declarative header action button descriptor supported in Core and sandboxed external windows. */
+interface WindowHeaderActionDescriptor {
+    icon?: string;
+    id: string;
+    label?: string;
+    onClick?: () => void;
+    pressed?: boolean;
+    title?: string;
+}
+
+/** Sanitized keyboard chord forwarded from a focused external plugin iframe to the host shell. */
+interface SandboxShortcutPayload {
+    altKey: boolean;
+    code: string;
+    ctrlKey: boolean;
+    key: string;
+    metaKey: boolean;
+    shiftKey: boolean;
+}
+
 /** Frozen per-window mini-shell API injected as `windowContext.windowShell`. */
 interface WindowShellApi {
     activateDrawerView: (side: WindowDrawerSide, viewId: string) => void;
@@ -581,18 +602,23 @@ interface WindowShellApi {
     focus: () => void;
     getMetrics: () => WindowMetrics;
     onBeforeClose: (guard: () => Promise<boolean> | boolean) => () => void;
+    onCaptureCloseState: (handler: () => unknown) => () => void;
     onExternalFileDrop: (handler: (event: ExternalFileDropEvent) => void) => () => void;
     registerDrawerView: (side: WindowDrawerSide, spec: WindowDrawerViewSpec) => () => void;
     setDirty: (dirty: boolean) => void;
     setDrawerOpen: (side: WindowDrawerSide, open: boolean) => void;
-    setHeaderActions: (elements: HTMLElement[]) => void;
+    setHeaderActions: (elements: Array<HTMLElement | WindowHeaderActionDescriptor>) => void;
     setHeaderBadge: (text: string | null, tone?: "error" | "info" | "success" | "warn") => void;
+    setIcon: (iconName: string) => void;
+    setSubtitle: (subtitle: string | null) => void;
     setTitle: (nextTitle: string) => void;
 }
 
 /** Frozen mount context passed into `registerWindowType({ mount })` for each window instance. */
 interface WindowMountContext {
     container: HTMLElement;
+    launchParams?: Record<string, unknown> | null;
+    restoredState?: unknown;
     readonly signal: AbortSignal;
     windowId: string;
     windowShell: Readonly<WindowShellApi>;
@@ -606,13 +632,20 @@ interface MountedWindowShell {
         optionsSnapshot?: { headerMode?: string; isMaximized?: boolean }
     ) => void;
     canClose: () => Promise<boolean>;
+    captureCloseState: () => unknown;
     closeOverlayDrawers: () => boolean;
     deliverExternalFileDrop: (payload: ExternalFileDropEvent) => boolean;
     dispose: () => void;
+    focusTile?: () => void;
     getDrawerAvailability: () => { bottom: boolean; left: boolean; right: boolean };
     getDrawerState: () => WindowDrawerState;
-    mountPlugin: (typeSpec: TileWindowTypeRegistration | null, workspaceId: number) => void;
+    mountPlugin: (
+        typeSpec: TileWindowTypeRegistration | null,
+        workspaceId: number,
+        mountExtras?: { launchParams?: Record<string, unknown> | null; restoredState?: unknown }
+    ) => void;
     root: HTMLElement;
+    setDrawerHeightLive: (nextHeightPx: number) => number;
     setDrawerWidthLive: (side: "left" | "right", nextWidthPx: number) => number;
     setExternalDrawerMirror: (
         mirrorConfig: {
@@ -642,7 +675,10 @@ interface TileWindowRecord {
     dirty: boolean;
     drawerState: WindowDrawerState;
     icon: string;
+    launchParams?: Record<string, unknown> | null;
     pluginId: string;
+    restoredState?: unknown;
+    subtitle?: string | null;
     title: string;
     typeId: string;
     windowId: string;
@@ -678,6 +714,13 @@ interface TileWindowTypeRegistration {
               windowId: string;
           }) => void)
         | null;
+    onOpenVaultFile:
+        | ((payload: {
+              newWindow: boolean;
+              relativePath: string;
+              windowId: string;
+          }) => void)
+        | null;
     order: number;
     origin: string;
     placement: "bottom" | "none" | "top";
@@ -703,9 +746,13 @@ interface TileWorkspaceRecord {
 interface TileWorkspaceStore {
     balanceWorkspace: (workspaceId?: number) => boolean;
     canUndo: () => boolean;
-    closeWindow: (windowId: string, closeOptions?: { recordUndo?: boolean }) => boolean;
+    closeWindow: (
+        windowId: string,
+        closeOptions?: { capturedState?: unknown; recordUndo?: boolean }
+    ) => boolean;
     expandWorkspaces: () => number;
     findEntityHostWindowType: () => TileWindowTypeRegistration | null;
+    findVaultFileHostWindowType: () => TileWindowTypeRegistration | null;
     focusSpatialNeighbor: (direction: string, stageRect: TileRect) => string | null;
     focusWindow: (windowId: string, focusOptions?: { switchWorkspace?: boolean }) => boolean;
     getActiveWorkspace: () => TileWorkspaceRecord;
@@ -953,6 +1000,7 @@ interface PluginBridgeResponse {
 
 /** Host options passed to `mountSandboxedPluginIframe`. */
 interface MountSandboxedPluginIframeOptions {
+    beforeCloseTimeoutMs?: number;
     documentObject?: Document;
     entryPath?: string | null;
     entrySource?: string;
@@ -966,17 +1014,20 @@ interface MountSandboxedPluginIframeOptions {
     globalObject?: StratomiconGlobalObject;
     handler?: Record<string, unknown> | null;
     handshakeTimeoutMs?: number;
+    initialDrawerState?: WindowDrawerState | null;
     isAlive?: () => boolean;
     isAuthorizedInteractive?: () => boolean;
     isCurrentEpoch?: () => boolean;
     isModalOpen?: () => boolean;
     isPluginActive?: () => boolean;
+    launchParams?: Record<string, unknown> | null;
     maxInflight?: number;
     maxPayloadBytes?: number;
     maxRequestsPerSecond?: number;
     nomCallbacks?: Record<string, unknown> | null;
     nomContext?: NomHandlerViewContext | null;
     now?: () => number;
+    onCustomShellEvent?: (eventName: string, payload: unknown) => void;
     onFocusFromSandbox?: () => void;
     onIframeMounted?: (info: {
         frameDocument: Readonly<{
@@ -990,11 +1041,13 @@ interface MountSandboxedPluginIframeOptions {
         nonce: string;
     }) => void;
     onPluginError?: (message: string) => void;
+    onSandboxShortcut?: (shortcut: SandboxShortcutPayload) => void;
     onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void;
     plugin:
         | PluginDescriptor
         | {
               approvedHostPermissions?: string[];
+              configModules?: string[];
               id: string;
               name?: string;
               origin?: string;
@@ -1004,6 +1057,7 @@ interface MountSandboxedPluginIframeOptions {
               uiSlots?: UiSlotSpec[];
               version?: string;
           };
+    restoredState?: unknown;
     restoreWorkspaceState?: boolean;
     rpcTimeoutMs?: number;
     scopedConfig?: Readonly<PluginConfigApi>;
@@ -1029,8 +1083,12 @@ interface MountSandboxedPluginIframeOptions {
         close?: () => void;
         focus?: () => void;
         getMetrics?: () => WindowMetrics;
+        setBeforeCloseGuardActive?: (active: boolean) => void;
         setDirty?: (dirty: boolean) => void;
+        setHeaderActions?: (actions: WindowHeaderActionDescriptor[]) => void;
         setHeaderBadge?: (text: string | null, tone?: string) => void;
+        setIcon?: (iconName: string) => void;
+        setSubtitle?: (subtitle: string | null) => void;
         setTitle?: (title: string) => void;
         syncDrawers?: (payload: Record<string, any>) => void;
     } | null;
@@ -1045,6 +1103,7 @@ interface SandboxedIframeMountHandle {
     isDisposed: () => boolean;
     readonly isInitialized: boolean;
     ready: Promise<boolean>;
+    requestBeforeClose: (timeoutMs?: number) => Promise<boolean>;
     sendEvent: (eventName: string, payload?: unknown) => boolean;
     sendNomUpdate: (nextNomContext: NomHandlerViewContext) => void;
 }
@@ -1209,6 +1268,7 @@ interface PluginFilesApi {
         sourceRelativePath: string,
         targetRelativePath: string
     ) => Promise<VaultFileEntry>;
+    createRawTextFile: (relativePath: string, content?: string) => Promise<RawTextFileDetail>;
     deleteFolder: (
         relativePath: string,
         deleteOptions?: { recursive?: boolean }
@@ -1287,6 +1347,10 @@ interface ShellPluginApi {
         rawPath: string | null,
         openOptions?: { mustExist?: boolean; seedIfEmpty?: boolean; throwOnError?: boolean }
     ) => Promise<VaultSnapshot | null>;
+    openVaultFile: (
+        relativePath: string,
+        openOptions?: { newWindow?: boolean; placement?: string }
+    ) => boolean;
     openVaultSwitcher: () => void;
     rebuildIndex: () => Promise<IndexStats | null>;
     refreshRibbon: () => void;
@@ -1332,6 +1396,11 @@ interface ShellPluginApi {
             newWindow: boolean;
             windowId: string;
         }) => void;
+        onOpenVaultFile?: (payload: {
+            newWindow: boolean;
+            relativePath: string;
+            windowId: string;
+        }) => void;
         order?: number;
         placement?: "bottom" | "none" | "top";
         ribbonVisible?: boolean | (() => boolean);
@@ -1349,6 +1418,7 @@ interface ShellPluginApi {
         spawnOptions?: {
             axis?: BspAxis;
             drawerState?: Partial<WindowDrawerState>;
+            launchParams?: Record<string, unknown> | null;
             placement?: "auto" | "bottom" | "left" | "right" | "top";
             targetWindowId?: string;
             title?: string;
@@ -1523,6 +1593,7 @@ interface ShellPluginManagerContext {
     closeWindowById: (windowId: string) => Promise<boolean>;
     contextMenu: ContextMenuController;
     copyText?: (text: string) => Promise<boolean>;
+    dispatchSandboxShortcut?: (shortcut: SandboxShortcutPayload) => void;
     documentObject: Document;
     elements: Record<string, any>;
     emit: (eventName: string, payload?: unknown) => void;
@@ -1542,6 +1613,10 @@ interface ShellPluginManagerContext {
     openEntity: (
         entityId: string,
         blockId?: string | null,
+        openOptions?: { newWindow?: boolean; placement?: string }
+    ) => boolean;
+    openVaultFile: (
+        relativePath: string,
         openOptions?: { newWindow?: boolean; placement?: string }
     ) => boolean;
     openVaultPath: (

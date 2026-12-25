@@ -34,6 +34,26 @@ pub(crate) async fn copy_vault_file(
     .await
 }
 
+/// Handles the `create_raw_text_file` IPC command for creating new non-`.nom` text files.
+#[tauri::command]
+pub(crate) async fn create_raw_text_file(
+    relative_path: String,
+    content: String,
+    state: State<'_, AppState>,
+) -> Result<RawTextFileDetailDto, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled create_raw_text_file IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .create_raw_text_file(&relative_path, &content)
+        },
+    )
+    .await
+}
+
 /// Handles the `delete_vault_file` IPC command for both `.nom` and non-`.nom` files.
 #[tauri::command]
 pub(crate) async fn delete_vault_file(
@@ -177,6 +197,27 @@ pub(crate) async fn plugin_copy_vault_file(
                 &source_relative_path,
                 &target_relative_path,
             )
+        },
+    )
+    .await
+}
+
+/// Handles the `plugin_create_raw_text_file` IPC command enforcing plugin `file:write` permission.
+#[tauri::command]
+pub(crate) async fn plugin_create_raw_text_file(
+    plugin_id: String,
+    relative_path: String,
+    content: String,
+    state: State<'_, AppState>,
+) -> Result<RawTextFileDetailDto, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled plugin_create_raw_text_file IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .plugin_create_raw_text_file(&plugin_id, &relative_path, &content)
         },
     )
     .await

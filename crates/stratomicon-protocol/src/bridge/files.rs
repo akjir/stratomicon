@@ -35,6 +35,22 @@ impl CoreBridge {
         .map(VaultFileEntryDto::from)
     }
 
+    /// Creates a brand-new non-`.nom` plain-text vault file without overwriting existing targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, path targets `.nom` or collides, or I/O fails.
+    pub fn create_raw_text_file(
+        &self,
+        relative_path: &str,
+        content: &str,
+    ) -> Result<RawTextFileDetailDto, CoreBridgeError> {
+        self.mutate_core("create_raw_text_file", |api| {
+            api.create_raw_text_file(relative_path, content)
+        })
+        .map(RawTextFileDetailDto::from)
+    }
+
     /// Permanently deletes a `.nom` or non-`.nom` vault file inside the active vault.
     ///
     /// # Errors
@@ -222,6 +238,23 @@ impl CoreBridge {
             api.plugin_copy_vault_file(plugin_id, source_relative_path, target_relative_path)
         })
         .map(VaultFileEntryDto::from)
+    }
+
+    /// Creates a new non-`.nom` plain-text vault file on behalf of an active plugin holding `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin lacks `file:write`, path collides, or I/O fails.
+    pub fn plugin_create_raw_text_file(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+        content: &str,
+    ) -> Result<RawTextFileDetailDto, CoreBridgeError> {
+        self.mutate_core("plugin_create_raw_text_file", |api| {
+            api.plugin_create_raw_text_file(plugin_id, relative_path, content)
+        })
+        .map(RawTextFileDetailDto::from)
     }
 
     /// Permanently deletes any vault file on behalf of an active plugin holding `file:write`.

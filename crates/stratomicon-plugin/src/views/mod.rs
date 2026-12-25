@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Declarative `NOM Base 1.0.0` view model, strict allowlist validation, and `.nom` parser
-//! (`STRAT-PLUGIN 0.4.0-draft`).
+//! (`STRAT-PLUGIN 0.4.0`).
 //!
 //! Declarative views define zero-code `table`, `list`, and `board` surfaces compiled directly
 //! into typed Step 14 vault queries without JavaScript or WebAssembly execution.

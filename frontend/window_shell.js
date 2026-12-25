@@ -17,7 +17,9 @@ import {
 } from "./shell_dom.js";
 import { createShellIcon } from "./shell_icons.js";
 import {
+    DRAWER_MAX_HEIGHT_PX,
     DRAWER_MAX_WIDTH_PX,
+    DRAWER_MIN_HEIGHT_PX,
     DRAWER_MIN_WIDTH_PX,
     MAX_DRAWER_VIEWS_PER_SIDE,
     MAX_TITLE_LENGTH,
@@ -31,12 +33,13 @@ import {
 const MAX_HEADER_ACTIONS = 6;
 const MAX_HEADER_BADGE_LENGTH = 32;
 const MAX_MOUNT_ERROR_LENGTH = 280;
+const MIN_CENTER_SURFACE_HEIGHT_PX = 120;
 const MIN_CENTER_SURFACE_WIDTH_PX = 250;
 
 /**
  * Creates one mounted Window Shell DOM frame and frozen plugin capability handle.
- * @param {{ callbacks: { onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>) => void, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right") => void, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
- * @returns {MountedWindowShell & { focusTile: () => void }}
+ * @param {{ callbacks: { onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>) => void, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
+ * @returns {MountedWindowShell & { captureCloseState: () => unknown, focusTile: () => void }}
  */
 export function createWindowShell(options) {
     const { callbacks, documentObject, record } = options;
@@ -46,13 +49,19 @@ export function createWindowShell(options) {
     /** @type {{ bottom: Array<WindowDrawerViewSpec>, left: Array<WindowDrawerViewSpec>, right: Array<WindowDrawerViewSpec> }} */
     const drawerViews = { bottom: [], left: [], right: [] };
     const drawerViewsVersion = { bottom: 0, left: 0, right: 0 };
-    /** @type {{ bottom: (() => void) | null, left: (() => void) | null, right: (() => void) | null }} */
-    const mountedDrawerCleanups = { bottom: null, left: null, right: null };
+    /** @type {{ bottom: Map<string, { cleanup: (() => void) | null, container: HTMLElement, failed?: boolean }>, left: Map<string, { cleanup: (() => void) | null, container: HTMLElement, failed?: boolean }>, right: Map<string, { cleanup: (() => void) | null, container: HTMLElement, failed?: boolean }> }} */
+    const mountedDrawerViewsBySide = {
+        bottom: new Map(),
+        left: new Map(),
+        right: new Map(),
+    };
     /** @type {{ bottom: string | null, left: string | null, right: string | null }} */
-    const mountedDrawerViewIds = { bottom: null, left: null, right: null };
+    const activeDrawerViewIds = { bottom: null, left: null, right: null };
     const lastMountedSyncSignature = { bottom: "", left: "", right: "" };
     /** @type {Set<() => Promise<boolean> | boolean>} */
     const beforeCloseGuards = new Set();
+    /** @type {(() => unknown) | null} */
+    let captureCloseStateHandler = null;
     /** @type {Set<(event: ExternalFileDropEvent) => void>} */
     const externalFileDropHandlers = new Set();
 
@@ -92,9 +101,12 @@ export function createWindowShell(options) {
     let lastBottomDrawerHidden = true;
     let lastLeftResizeHidden = true;
     let lastRightResizeHidden = true;
+    let lastBottomResizeHidden = true;
     let lastFocused = false;
     let lastHidden = false;
+    let lastIcon = record.icon;
     let lastTitle = record.title;
+    let lastSubtitle = typeof record.subtitle === "string" ? record.subtitle : "";
     let lastDirty = Boolean(record.dirty);
     let lastOverlayScrimActive = false;
     /** @type {HTMLElement | null} */
@@ -144,6 +156,11 @@ export function createWindowShell(options) {
     titleLabel.className = "tile-window-title";
     titleLabel.textContent = record.title;
 
+    const subtitleLabel = documentObject.createElement("span");
+    subtitleLabel.className = "tile-window-subtitle";
+    subtitleLabel.textContent = lastSubtitle;
+    subtitleLabel.hidden = lastSubtitle.length === 0;
+
     const dirtyDot = documentObject.createElement("span");
     dirtyDot.className = "tile-window-dirty-dot";
     dirtyDot.title = "Unsaved changes";
@@ -153,7 +170,7 @@ export function createWindowShell(options) {
     headerBadge.className = "tile-window-header-badge";
     headerBadge.hidden = true;
 
-    dragHandle.append(gripIcon, titleIconSlot, titleLabel, dirtyDot, headerBadge);
+    dragHandle.append(gripIcon, titleIconSlot, titleLabel, subtitleLabel, dirtyDot, headerBadge);
 
     const pluginActionsHost = documentObject.createElement("div");
     pluginActionsHost.className = "tile-window-plugin-actions";
@@ -172,7 +189,7 @@ export function createWindowShell(options) {
     const bottomDrawerToggle = createHeaderIconButton(
         documentObject,
         "panel-bottom",
-        "Toggle bottom drawer",
+        "Toggle bottom drawer (Alt+/)",
         "tile-window-drawer-btn tile-window-bottom-toggle"
     );
     bottomDrawerToggle.hidden = true;
@@ -219,9 +236,10 @@ export function createWindowShell(options) {
     const surface = documentObject.createElement("div");
     surface.className = "tile-window-surface";
 
+    const bottomResizeHandle = buildDrawerResizeHandle(documentObject, "bottom");
     const bottomDrawer = buildDrawerDom(documentObject, "bottom");
 
-    centerColumn.append(surface, bottomDrawer.root);
+    centerColumn.append(surface, bottomResizeHandle, bottomDrawer.root);
 
     const rightResizeHandle = buildDrawerResizeHandle(documentObject, "right");
     const rightDrawer = buildDrawerDom(documentObject, "right");
@@ -409,6 +427,10 @@ export function createWindowShell(options) {
                 lastRightResizeHidden = true;
                 rightResizeHandle.hidden = true;
             }
+            if (!lastBottomResizeHidden) {
+                lastBottomResizeHidden = true;
+                bottomResizeHandle.hidden = true;
+            }
             if (lastOverlayScrimActive) {
                 lastOverlayScrimActive = false;
                 overlayScrim.hidden = true;
@@ -520,6 +542,7 @@ export function createWindowShell(options) {
 
         const nextLeftResizeHidden = !leftOpen || useOverlaySideDrawers;
         const nextRightResizeHidden = !rightOpen || useOverlaySideDrawers;
+        const nextBottomResizeHidden = !bottomOpen;
         if (nextLeftResizeHidden !== lastLeftResizeHidden) {
             lastLeftResizeHidden = nextLeftResizeHidden;
             leftResizeHandle.hidden = nextLeftResizeHidden;
@@ -527,6 +550,10 @@ export function createWindowShell(options) {
         if (nextRightResizeHidden !== lastRightResizeHidden) {
             lastRightResizeHidden = nextRightResizeHidden;
             rightResizeHandle.hidden = nextRightResizeHidden;
+        }
+        if (nextBottomResizeHidden !== lastBottomResizeHidden) {
+            lastBottomResizeHidden = nextBottomResizeHidden;
+            bottomResizeHandle.hidden = nextBottomResizeHidden;
         }
 
         if (overlayScrimActive !== lastOverlayScrimActive) {
@@ -571,13 +598,14 @@ export function createWindowShell(options) {
                 : side === "right"
                   ? "activeRightViewId"
                   : "activeBottomViewId";
-        const preSyncSignature = `${drawerViewsVersion[side]}|${isOpen ? 1 : 0}|${drawerState[activeKey] ?? ""}|${mountedDrawerViewIds[side] ?? ""}`;
+        const preSyncSignature = `${drawerViewsVersion[side]}|${isOpen ? 1 : 0}|${drawerState[activeKey] ?? ""}|${activeDrawerViewIds[side] ?? ""}`;
         if (lastMountedSyncSignature[side] === preSyncSignature) {
             return;
         }
 
         const list = drawerViews[side];
         const drawerDom = drawersBySide[side];
+        const mountedMap = mountedDrawerViewsBySide[side];
         let activeId = drawerState[activeKey];
         if (!list.some((view) => view.id === activeId)) {
             activeId = (list.find((view) => view.default) ?? list[0])?.id ?? null;
@@ -591,55 +619,107 @@ export function createWindowShell(options) {
         });
 
         if (!isOpen || activeId === null) {
-            lastMountedSyncSignature[side] = `${drawerViewsVersion[side]}|${isOpen ? 1 : 0}|${drawerState[activeKey] ?? ""}|${mountedDrawerViewIds[side] ?? ""}`;
+            activeDrawerViewIds[side] = null;
+            for (const entry of mountedMap.values()) {
+                entry.container.hidden = true;
+            }
+            lastMountedSyncSignature[side] = `${drawerViewsVersion[side]}|${isOpen ? 1 : 0}|${drawerState[activeKey] ?? ""}|`;
             return;
         }
-        if (mountedDrawerViewIds[side] === activeId) {
-            lastMountedSyncSignature[side] = `${drawerViewsVersion[side]}|1|${activeId}|${activeId}`;
-            return;
-        }
-        disposeDrawerView(side);
+
         const viewSpec = list.find((view) => view.id === activeId);
         if (!viewSpec) {
             lastMountedSyncSignature[side] = `${drawerViewsVersion[side]}|1|${activeId}|`;
             return;
         }
-        mountedDrawerViewIds[side] = activeId;
+
+        const wasAlreadyActive = activeDrawerViewIds[side] === activeId;
+        activeDrawerViewIds[side] = activeId;
         lastMountedSyncSignature[side] = `${drawerViewsVersion[side]}|1|${activeId}|${activeId}`;
-        drawerDom.body.replaceChildren();
-        try {
-            const cleanup = viewSpec.mount(drawerDom.body, { signal: abortController.signal });
-            mountedDrawerCleanups[side] = normalizeCleanup(cleanup);
-        } catch (error) {
-            mountedDrawerCleanups[side] = null;
-            renderMountErrorFallback(
-                documentObject,
-                drawerDom.body,
-                "Drawer view failed to load",
-                error
-            );
+
+        for (const [entryId, entry] of [...mountedMap.entries()]) {
+            if (entryId !== activeId && entry.failed) {
+                mountedMap.delete(entryId);
+                entry.container.remove();
+            } else {
+                entry.container.hidden = entryId !== activeId;
+            }
+        }
+
+        let mountedEntry = mountedMap.get(activeId) ?? null;
+        if (!mountedEntry) {
+            const paneContainer = documentObject.createElement("div");
+            paneContainer.className = "tile-drawer-view-pane";
+            paneContainer.dataset.drawerViewId = activeId;
+            drawerDom.body.appendChild(paneContainer);
+            let cleanup = null;
+            try {
+                cleanup = normalizeCleanup(
+                    viewSpec.mount(paneContainer, { signal: abortController.signal })
+                );
+            } catch (error) {
+                renderMountErrorFallback(
+                    documentObject,
+                    paneContainer,
+                    "Drawer view failed to load",
+                    error
+                );
+                mountedMap.set(activeId, { cleanup: null, container: paneContainer, failed: true });
+                return;
+            }
+            mountedEntry = { cleanup, container: paneContainer, failed: false };
+            mountedMap.set(activeId, mountedEntry);
+        }
+
+        if (!wasAlreadyActive) {
+            try {
+                viewSpec.onActivate?.();
+            } catch {
+                // Isolate plugin drawer activation failures.
+            }
+        }
+    };
+
+    const disposeSingleDrawerView = (side, viewId) => {
+        if (!isValidDrawerSide(side)) {
             return;
         }
-        try {
-            viewSpec.onActivate?.();
-        } catch {
-            // Isolate plugin drawer activation failures.
+        const mountedMap = mountedDrawerViewsBySide[side];
+        const entry = mountedMap.get(viewId);
+        if (!entry) {
+            return;
         }
+        mountedMap.delete(viewId);
+        if (typeof entry.cleanup === "function") {
+            try {
+                entry.cleanup();
+            } catch {
+                // Isolate plugin cleanup failures during drawer unregistration.
+            }
+        }
+        entry.container.remove();
+        if (activeDrawerViewIds[side] === viewId) {
+            activeDrawerViewIds[side] = null;
+        }
+        lastMountedSyncSignature[side] = "";
     };
 
     const disposeDrawerView = (side) => {
         if (!isValidDrawerSide(side)) {
             return;
         }
-        if (typeof mountedDrawerCleanups[side] === "function") {
-            try {
-                mountedDrawerCleanups[side]();
-            } catch {
-                // Isolate plugin cleanup failures during drawer switch or close.
+        const mountedMap = mountedDrawerViewsBySide[side];
+        for (const entry of mountedMap.values()) {
+            if (typeof entry.cleanup === "function") {
+                try {
+                    entry.cleanup();
+                } catch {
+                    // Isolate plugin cleanup failures during drawer switch or close.
+                }
             }
         }
-        mountedDrawerCleanups[side] = null;
-        mountedDrawerViewIds[side] = null;
+        mountedMap.clear();
+        activeDrawerViewIds[side] = null;
         lastMountedSyncSignature[side] = "";
         drawersBySide[side].body.replaceChildren();
     };
@@ -887,6 +967,16 @@ export function createWindowShell(options) {
         { signal: abortController.signal }
     );
 
+    bottomResizeHandle.addEventListener(
+        "pointerdown",
+        (event) => {
+            if (event.button === 0) {
+                callbacks.onStartDrawerResize(event, windowId, "bottom");
+            }
+        },
+        { signal: abortController.signal }
+    );
+
     /** @type {WindowShellApi} */
     const windowShellApi = Object.freeze({
         activateDrawerView(side, viewId) {
@@ -940,6 +1030,17 @@ export function createWindowShell(options) {
             beforeCloseGuards.add(guard);
             return () => beforeCloseGuards.delete(guard);
         },
+        onCaptureCloseState(handler) {
+            if (isDisposed || typeof handler !== "function") {
+                return () => {};
+            }
+            captureCloseStateHandler = handler;
+            return () => {
+                if (captureCloseStateHandler === handler) {
+                    captureCloseStateHandler = null;
+                }
+            };
+        },
         onExternalFileDrop(handler) {
             if (isDisposed || typeof handler !== "function") {
                 return () => {};
@@ -984,9 +1085,7 @@ export function createWindowShell(options) {
                 if (index >= 0) {
                     list.splice(index, 1);
                     drawerViewsVersion[side] += 1;
-                    if (mountedDrawerViewIds[side] === viewId) {
-                        disposeDrawerView(side);
-                    }
+                    disposeSingleDrawerView(side, viewId);
                     if (!isMountingPlugin) {
                         syncDrawerLayoutMode();
                     }
@@ -1021,6 +1120,31 @@ export function createWindowShell(options) {
             pluginActionsHost.replaceChildren(...safeElements);
         },
         setHeaderBadge,
+        setIcon(iconName) {
+            if (isDisposed || typeof iconName !== "string") {
+                return;
+            }
+            const cleaned = sanitizeLabel(iconName, 64, "");
+            if (cleaned.length === 0 || cleaned === lastIcon) {
+                return;
+            }
+            lastIcon = cleaned;
+            titleIconSlot.replaceChildren(createShellIcon(documentObject, cleaned, "ui-icon-xs"));
+            callbacks.onUpdateMeta(windowId, { icon: cleaned });
+        },
+        setSubtitle(nextSubtitle) {
+            if (isDisposed) {
+                return;
+            }
+            const sanitized = sanitizeLabel(nextSubtitle ?? "", MAX_TITLE_LENGTH, "");
+            if (sanitized === lastSubtitle) {
+                return;
+            }
+            lastSubtitle = sanitized;
+            subtitleLabel.textContent = sanitized;
+            subtitleLabel.hidden = sanitized.length === 0;
+            callbacks.onUpdateMeta(windowId, { subtitle: sanitized });
+        },
         setTitle(nextTitle) {
             if (isDisposed) {
                 return;
@@ -1145,6 +1269,16 @@ export function createWindowShell(options) {
             }
             return !isDisposed && !abortController.signal.aborted;
         },
+        captureCloseState() {
+            if (isDisposed || typeof captureCloseStateHandler !== "function") {
+                return null;
+            }
+            try {
+                return captureCloseStateHandler() ?? null;
+            } catch {
+                return null;
+            }
+        },
         closeOverlayDrawers,
         deliverExternalFileDrop(payload) {
             let handled = false;
@@ -1168,6 +1302,7 @@ export function createWindowShell(options) {
             preOverlayDrawerFocus = null;
             blurActiveElementIfInsideRoot();
             beforeCloseGuards.clear();
+            captureCloseStateHandler = null;
             externalFileDropHandlers.clear();
             abortController.abort();
             disposeDrawerView("left");
@@ -1216,7 +1351,7 @@ export function createWindowShell(options) {
             externalDrawerMirror !== null
                 ? { ...drawerState, ...externalDrawerMirror.state }
                 : { ...drawerState },
-        mountPlugin(typeSpec, workspaceId) {
+        mountPlugin(typeSpec, workspaceId, mountExtras = {}) {
             if (typeof typeSpec?.mount !== "function") {
                 return;
             }
@@ -1225,6 +1360,8 @@ export function createWindowShell(options) {
                 const cleanup = typeSpec.mount(
                     Object.freeze({
                         container: surface,
+                        launchParams: mountExtras?.launchParams ?? null,
+                        restoredState: mountExtras?.restoredState ?? null,
                         signal: abortController.signal,
                         windowId,
                         windowShell: windowShellApi,
@@ -1246,6 +1383,32 @@ export function createWindowShell(options) {
             }
         },
         root,
+        setDrawerHeightLive(nextHeightPx) {
+            const maxByWindow =
+                currentHeightPx > 0
+                    ? Math.max(
+                          DRAWER_MIN_HEIGHT_PX,
+                          Math.min(
+                              DRAWER_MAX_HEIGHT_PX,
+                              currentHeightPx - MIN_CENTER_SURFACE_HEIGHT_PX
+                          )
+                      )
+                    : DRAWER_MAX_HEIGHT_PX;
+            const clamped = clampFiniteNumber(
+                nextHeightPx,
+                DRAWER_MIN_HEIGHT_PX,
+                maxByWindow,
+                160
+            );
+            if (drawerState.bottomHeightPx !== clamped) {
+                drawerState.bottomHeightPx = clamped;
+                if (lastBottomDrawerHeightProp !== clamped) {
+                    lastBottomDrawerHeightProp = clamped;
+                    root.style.setProperty("--tile-bottom-drawer-height", `${clamped}px`);
+                }
+            }
+            return clamped;
+        },
         setDrawerWidthLive(side, nextWidthPx) {
             const isDocked = root.dataset.drawerMode !== "overlay";
             let maxAllowedWidth = DRAWER_MAX_WIDTH_PX;
@@ -1329,6 +1492,18 @@ export function createWindowShell(options) {
                 titleLabel.textContent = nextRecord.title;
                 root.setAttribute("aria-label", nextRecord.title);
             }
+            const nextSubtitle = typeof nextRecord.subtitle === "string" ? nextRecord.subtitle : "";
+            if (nextSubtitle !== lastSubtitle) {
+                lastSubtitle = nextSubtitle;
+                subtitleLabel.textContent = nextSubtitle;
+                subtitleLabel.hidden = nextSubtitle.length === 0;
+            }
+            if (typeof nextRecord.icon === "string" && nextRecord.icon && nextRecord.icon !== lastIcon) {
+                lastIcon = nextRecord.icon;
+                titleIconSlot.replaceChildren(
+                    createShellIcon(documentObject, nextRecord.icon, "ui-icon-xs")
+                );
+            }
             const nextDirty = Boolean(nextRecord.dirty);
             if (nextDirty !== lastDirty) {
                 lastDirty = nextDirty;
@@ -1403,7 +1578,7 @@ function buildDrawerResizeHandle(documentObject, side) {
     const handle = documentObject.createElement("div");
     handle.className = `tile-drawer-resize-handle tile-drawer-resize-${side}`;
     handle.setAttribute("role", "separator");
-    handle.setAttribute("aria-orientation", "vertical");
+    handle.setAttribute("aria-orientation", side === "bottom" ? "horizontal" : "vertical");
     handle.setAttribute("aria-label", `Resize ${side} drawer`);
     handle.hidden = true;
     return handle;

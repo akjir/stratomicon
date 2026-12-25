@@ -1345,7 +1345,7 @@ test("end-to-end Shell + app-base + mermaid plugin: renders diagram, disables wi
     disposeAllLazyPluginRuntimes();
     disposeMermaidRuntime();
 
-    const appBaseModule = await import("../../plugins/core/app-base/ui/app-base.js");
+    const appBaseModule = await import("../../plugins/core/app-docs/ui/app-docs.js");
     const doc = createMockDocumentFromIndexHtml();
     const globalObject = {
         ...createMockDomParserGlobal(),
@@ -1397,16 +1397,30 @@ test("end-to-end Shell + app-base + mermaid plugin: renders diagram, disables wi
                 { directive: "document", priority: 100, tagName: "stratomicon-document-view" },
             ],
             fileHandlers: [],
-            id: "app-base",
-            name: "Workspace",
+            configModules: ["editor", "history"],
+            id: "app-docs",
+            name: "Documents",
             origin: "core",
-            permissions: ["config:read", "file:read", "file:write"],
+            permissions: ["config:read", "config:write", "file:read", "file:write"],
             required: true,
             riskLevel: "medium",
             status: "active",
-            ui: { entry: "ui/app-base.js", styles: "ui/app-base.css", tagName: null },
-            uiSlots: [{ id: "workspace", region: "viewport", title: "Workspace" }],
-            version: "0.1.0",
+            ui: { entry: "ui/app-docs.js", styles: "ui/app-docs.css", tagName: null },
+            uiSlots: [
+                {
+                    capabilities: ["nom_entity_host", "vault_file_host"],
+                    default: true,
+                    icon: "documents",
+                    id: "documents",
+                    order: 10,
+                    placement: "top",
+                    region: "window",
+                    title: "Documents",
+                    windowMode: "multi",
+                },
+                { id: "editor", order: 20, region: "settings", title: "Editor" },
+            ],
+            version: "0.10.0",
             wasmDeclared: false,
             wasmEnabled: false,
             wasmMode: "none",
@@ -1536,7 +1550,7 @@ test("end-to-end Shell + app-base + mermaid plugin: renders diagram, disables wi
         documentObject: doc,
         globalObject,
         importPluginModule: async (url) => {
-            if (url.startsWith("mock-plugin://app-base/")) {
+            if (url.startsWith("mock-plugin://app-docs/")) {
                 return appBaseModule;
             }
             if (url.startsWith("mock-plugin://mermaid/")) {

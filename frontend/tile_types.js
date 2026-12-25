@@ -14,7 +14,9 @@ export const DEFAULT_MIN_TILE_WIDTH_PX = 280;
 export const DEFAULT_OUTER_GAP_PX = 6;
 export const DEFAULT_RIGHT_DRAWER_WIDTH_PX = 236;
 export const DEFAULT_VISIBLE_WORKSPACES = 5;
+export const DRAWER_MAX_HEIGHT_PX = 340;
 export const DRAWER_MAX_WIDTH_PX = 360;
+export const DRAWER_MIN_HEIGHT_PX = 100;
 export const DRAWER_MIN_WIDTH_PX = 160;
 export const DROP_CENTER_MAX_RATIO = 0.76;
 export const DROP_CENTER_MIN_RATIO = 0.24;
@@ -89,8 +91,8 @@ export function createDefaultDrawerState(overrides = {}) {
                 : null,
         bottomHeightPx: clampFiniteNumber(
             safeOverrides.bottomHeightPx,
-            100,
-            340,
+            DRAWER_MIN_HEIGHT_PX,
+            DRAWER_MAX_HEIGHT_PX,
             DEFAULT_BOTTOM_DRAWER_HEIGHT_PX
         ),
         bottomOpen: Boolean(safeOverrides.bottomOpen),

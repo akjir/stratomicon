@@ -16,12 +16,12 @@ import {
     DOCUMENT_STATES,
     createDocumentStateMachine,
     isTransitionAllowed,
-} from "../../plugins/core/app-base/ui/document_state_machine.js";
+} from "../../plugins/core/app-docs/ui/document_state_machine.js";
 import {
     buildEntityDocumentKey,
     buildFileDocumentKey,
     createDocumentStore,
-} from "../../plugins/core/app-base/ui/document_store.js";
+} from "../../plugins/core/app-docs/ui/document_store.js";
 
 function createFakeDetail(entityId, revision, bodyText = "Initial body") {
     return {

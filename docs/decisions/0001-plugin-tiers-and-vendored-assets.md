@@ -5,9 +5,9 @@
 
 ## Context
 
-Stratomicon separates rule-blind `.nom` storage (`stratomicon-core`) from concrete schemas (`STRAT-RULESET 0.5.0`) and UI renderers (`STRAT-PLUGIN 0.3.0`). Integrating third-party tools such as Mermaid diagrams as bundled Core plugins creates three architectural risks if left uncodified:
+Stratomicon separates rule-blind `.nom` storage (`stratomicon-core`) from concrete schemas (`STRAT-RULESET 0.5.0`) and UI renderers (`STRAT-PLUGIN 0.4.0`). Integrating third-party tools such as Mermaid diagrams as bundled Core plugins creates three architectural risks if left uncodified:
 
-1. **Specification bloat:** Adding tool-specific blocks to `STRAT-DOC` ([strat-document-spec-0.1.0.md](../specs/strat-document-spec-0.1.0.md)) or `plugins/core/app-base/rulesets/document.nom` couples the universal document format to third-party ecosystems.
+1. **Specification bloat:** Adding tool-specific blocks to `STRAT-DOC` ([strat-document-spec-0.2.0.md](../specs/strat-document-spec-0.2.0.md)) or `plugins/core/app-docs/rulesets/document.nom` couples the universal document format to third-party ecosystems.
 2. **Directive lock-in:** Unprefixed directives under `namespace core` cannot move cleanly to `origin external` without breaking existing `.nom` files under `STRAT-RULESET-010`.
 3. **Runtime footprint and supply-chain drift:** Heavy third-party JS libraries loaded directly into the main App Shell JS realm stay pinned in the WebView ES Module Map even after disabling a plugin, and unverified vendored files violate license hygiene and `P-MINIMAL-DEPS`.
 
@@ -23,7 +23,7 @@ Every Stratomicon plugin belongs to exactly one of three tiers:
 | **Tier 2: Optional Core** | `origin core`, `required false` | Yes (Settings -> Plugins) | Excluded from `STRAT-DOC`; documented in `plugins/core/<id>/README.md` and `docs/guides/plugins.md` | Permitted with explicit user approval and `vendor/` manifest |
 | **Tier 3: External** | `origin external` | Yes (opt-in trust policy) | Self-contained outside Stratomicon core specs | Permitted (`vendor/` convention recommended) |
 
-Optional Core plugins (`pdf`, `mermaid`, and future first-party integrations) MUST NOT add domain entities or blocks to `STRAT-DOC` or `plugins/core/app-base/`.
+Optional Core plugins (`image`, `pdf`, `mermaid`, and future first-party integrations) MUST NOT add domain entities or blocks to `STRAT-DOC` or `plugins/core/app-docs/`.
 
 ### 1.1 Separation of Code Auditability and Technical Runtime Isolation
 
@@ -45,7 +45,7 @@ All Optional Core plugins and External plugins defining `.nom` entities or Top-L
 
 - Visually distinguishes optional or third-party blocks from universal `STRAT-DOC` blocks.
 - Preserves lossless portability between Tier 2 (Optional Core) and Tier 3 (External) without vault migration under `STRAT-RULESET-010`.
-- Allows the App Shell and `app-base` to surface the probable owning plugin prefix when a `.nom` file is opened on a device where the providing plugin is not installed.
+- Allows the App Shell and `app-docs` to surface the probable owning plugin prefix when a `.nom` file is opened on a device where the providing plugin is not installed.
 
 ### 3. Zero-Footprint Plugin Unloading and Isolated Heavy Runtimes
 
@@ -66,7 +66,7 @@ All Optional Core plugins and External plugins defining `.nom` entities or Top-L
 When no active `block_handler` (or `entity_handler`) claims a node and no active `STRAT-RULESET` rule governs it:
 
 - The App Shell exposes read-only inactive-handler metadata (`shell.nomViews.resolveInactiveBlockHandler` / `resolveInactiveEntityHandler`) from discovered plugin descriptors without activating the plugin.
-- `app-base` renders a visually distinct notice banner identifying the exact inactive plugin and status (with a direct **Open plugin settings** button), or the `<plugin_id>_` directive prefix when uninstalled, while preserving all raw Layer 1 `.nom` fields losslessly below (`NOM-EXT-001`).
+- `app-docs` renders a visually distinct notice banner identifying the exact inactive plugin and status (with a direct **Open plugin settings** button), or the `<plugin_id>_` directive prefix when uninstalled, while preserving all raw Layer 1 `.nom` fields losslessly below (`NOM-EXT-001`).
 
 ## Consequences
 

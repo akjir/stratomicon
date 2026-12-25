@@ -312,6 +312,9 @@ export function normalizePluginDescriptor(payload, transportKind) {
             : [],
         blockHandlers: Array.isArray(record.blockHandlers) ? record.blockHandlers : [],
         codeAuditability: trustProfile.codeAuditability,
+        configModules: Array.isArray(record.configModules)
+            ? record.configModules.filter((entry) => typeof entry === "string")
+            : [],
         declarativeViewDiagnostics: Array.isArray(record.declarativeViewDiagnostics)
             ? record.declarativeViewDiagnostics
             : [],

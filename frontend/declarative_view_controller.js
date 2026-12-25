@@ -45,9 +45,11 @@ const VAULT_OPENED_EVENT_TOPICS = ["vault:opened", "core:vault:opened"];
  *   globalObject?: StratomiconGlobalObject,
  *   onEvent?: (eventName: string, handler: (payload: any) => void) => () => void,
  *   onNotify?: (message: string, tone?: "info" | "success" | "warn" | "error") => void,
- *   onOpenEntity?: (entityId: string, blockId: string | null) => void,
+ *   onOpenEntity?: (entityId: string, blockId: string | null, openOptions?: { newWindow?: boolean }) => void,
  *   refreshDebounceMs?: number,
+ *   restoredState?: unknown,
  *   transport: StratomiconTransport | Record<string, any>,
+ *   windowShell?: Readonly<WindowShellApi> | null,
  * }} MountDeclarativeViewOptions
  */
 
@@ -69,8 +71,18 @@ export function mountDeclarativeView(container, viewSpec, options) {
             : DEFAULT_REFRESH_DEBOUNCE_MS;
 
     const initialSort = resolveInitialSortClause(viewSpec);
+    const restoredRecord =
+        options.restoredState && typeof options.restoredState === "object"
+            ? /** @type {Record<string, any>} */ (options.restoredState)
+            : null;
+    const restoredSort =
+        restoredRecord?.activeSort && typeof restoredRecord.activeSort === "object"
+            ? /** @type {QuerySort} */ (restoredRecord.activeSort)
+            : initialSort;
+    const restoredFilter =
+        typeof restoredRecord?.quickFilterText === "string" ? restoredRecord.quickFilterText : "";
     const state = {
-        activeSort: initialSort,
+        activeSort: restoredSort,
         conflictMessage: /** @type {string | null} */ (null),
         currentCursor: /** @type {string | null} */ (null),
         cursorHistory: /** @type {Array<string | null>} */ ([]),
@@ -79,7 +91,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
         lastResult: /** @type {QueryResult | null} */ (null),
         loading: false,
         mutatingEntityIds: new Set(),
-        quickFilterText: "",
+        quickFilterText: restoredFilter,
         requestGeneration: 0,
     };
 
@@ -135,11 +147,11 @@ export function mountDeclarativeView(container, viewSpec, options) {
         }
     };
 
-    const handleOpenEntity = (entityId, blockId = null) => {
+    const handleOpenEntity = (entityId, blockId = null, openOptions = {}) => {
         if (state.disposed || typeof entityId !== "string" || entityId.length === 0) {
             return;
         }
-        options.onOpenEntity?.(entityId, blockId ?? null);
+        options.onOpenEntity?.(entityId, blockId ?? null, openOptions);
     };
 
     const handleCreateEntity = async (action) => {
@@ -361,6 +373,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
         }
         const totalCount = state.lastResult?.totalCount ?? 0;
         countBadge.textContent = String(totalCount);
+        options.windowShell?.setHeaderBadge?.(String(totalCount), "info");
 
         renderNotices();
         renderBody();
@@ -489,6 +502,8 @@ export function mountDeclarativeView(container, viewSpec, options) {
         countBadge,
         createActions,
         documentObject,
+        hasWindowShell: Boolean(options.windowShell),
+        initialFilterText: state.quickFilterText,
         onCreateAction: (action) => void handleCreateEntity(action),
         onFilterInput: (value) => {
             state.quickFilterText = value;
@@ -498,6 +513,18 @@ export function mountDeclarativeView(container, viewSpec, options) {
         viewSpec,
     });
     headerHost.appendChild(toolbar);
+    if (options.windowShell) {
+        if (typeof viewSpec.description === "string" && viewSpec.description.trim().length > 0) {
+            options.windowShell.setSubtitle?.(viewSpec.description.trim());
+        }
+        const unregisterCapture = options.windowShell.onCaptureCloseState?.(() => ({
+            activeSort: state.activeSort ? { ...state.activeSort } : null,
+            quickFilterText: state.quickFilterText,
+        }));
+        if (typeof unregisterCapture === "function") {
+            eventUnsubscribers.push(unregisterCapture);
+        }
+    }
 
     STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, container, [root]);
 
@@ -669,7 +696,7 @@ function buildQuickFilterIndex(result, viewSpec) {
 
 /**
  * Builds the top declarative view toolbar with title, count badge, quick filter, create, and refresh actions.
- * @param {{ countBadge: HTMLElement, createActions: Array<DeclarativeViewActionSpec>, documentObject: Document, onCreateAction: (action: DeclarativeViewActionSpec) => void, onFilterInput: (value: string) => void, onRefresh: () => void, viewSpec: DeclarativeViewSpec }} spec Toolbar builder inputs.
+ * @param {{ countBadge: HTMLElement, createActions: Array<DeclarativeViewActionSpec>, documentObject: Document, hasWindowShell?: boolean, initialFilterText?: string, onCreateAction: (action: DeclarativeViewActionSpec) => void, onFilterInput: (value: string) => void, onRefresh: () => void, viewSpec: DeclarativeViewSpec }} spec Toolbar builder inputs.
  * @returns {HTMLElement}
  */
 function buildViewToolbar(spec) {
@@ -677,6 +704,8 @@ function buildViewToolbar(spec) {
         countBadge,
         createActions,
         documentObject,
+        hasWindowShell = false,
+        initialFilterText = "",
         onCreateAction,
         onFilterInput,
         onRefresh,
@@ -685,16 +714,18 @@ function buildViewToolbar(spec) {
 
     const titleWrap = documentObject.createElement("div");
     titleWrap.className = "dview-title-group";
-    const heading = documentObject.createElement("h2");
-    heading.className = "dview-title";
-    heading.textContent = viewSpec.title;
-    titleWrap.append(heading, countBadge);
+    if (!hasWindowShell) {
+        const heading = documentObject.createElement("h2");
+        heading.className = "dview-title";
+        heading.textContent = viewSpec.title;
+        titleWrap.append(heading, countBadge);
 
-    if (typeof viewSpec.description === "string" && viewSpec.description.trim().length > 0) {
-        const subtitle = documentObject.createElement("p");
-        subtitle.className = "dview-description";
-        subtitle.textContent = viewSpec.description;
-        titleWrap.appendChild(subtitle);
+        if (typeof viewSpec.description === "string" && viewSpec.description.trim().length > 0) {
+            const subtitle = documentObject.createElement("p");
+            subtitle.className = "dview-description";
+            subtitle.textContent = viewSpec.description;
+            titleWrap.appendChild(subtitle);
+        }
     }
 
     const filterInput = STRATOMICON_UI.components.createInput(documentObject, {
@@ -705,7 +736,9 @@ function buildViewToolbar(spec) {
         },
         placeholder: "Filter items...",
         type: "search",
+        value: initialFilterText,
     });
+    filterInput.dataset.nomPlainInput = "true";
 
     /** @type {Array<HTMLElement>} */
     const endControls = [filterInput];
@@ -731,7 +764,7 @@ function buildViewToolbar(spec) {
 
     return STRATOMICON_UI.components.createToolbar(documentObject, {
         className: "dview-toolbar",
-        left: [titleWrap],
+        left: hasWindowShell ? [] : [titleWrap],
         right: endControls,
     });
 }

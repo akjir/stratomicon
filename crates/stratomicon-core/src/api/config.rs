@@ -108,7 +108,7 @@ impl CoreApi {
     /// Removes one option inside `plugin_id`'s writable config scope after enforcing `config:write`.
     ///
     /// External plugins may write only to `ConfigScope::Plugin(plugin_id)`. Verified Core plugins
-    /// may also write to their explicitly owned module section (`app-base` -> `editor`, `app-log` -> `logging`).
+    /// may also write to built-in module sections explicitly declared via `config_modules` in `plugin.nom`.
     ///
     /// # Errors
     ///
@@ -145,7 +145,7 @@ impl CoreApi {
     /// Sets one option inside `plugin_id`'s writable config scope after enforcing `config:write`.
     ///
     /// External plugins may write only to `ConfigScope::Plugin(plugin_id)`. Verified Core plugins
-    /// may also write to their explicitly owned module section (`app-base` -> `editor`, `app-log` -> `logging`).
+    /// may also write to built-in module sections explicitly declared via `config_modules` in `plugin.nom`.
     ///
     /// # Errors
     ///

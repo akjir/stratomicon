@@ -107,7 +107,7 @@
   <!-- ================= RANK 1A: stratomicon-plugin ================= -->
   <rect x="234" y="126" width="206" height="202" rx="8" class="card-plug" />
   <text x="246" y="149" class="title-sm">stratomicon-plugin</text>
-  <text x="246" y="166" class="mono-amber">STRAT-PLUGIN 0.4.0-draft</text>
+  <text x="246" y="166" class="mono-amber">STRAT-PLUGIN 0.4.0</text>
   <line x1="246" y1="176" x2="428" y2="176" stroke="#5a4926" />
   <text x="246" y="196" class="label-muted">• plugin.nom + dir / .nomp</text>
   <text x="246" y="213" class="label-muted">• CorePluginWhitelist SHA</text>
@@ -168,7 +168,7 @@
   <text x="732" y="198" class="label-md">Parity &amp; Concurrency:</text>
   <text x="732" y="218" class="label-muted">• Entity-blind JSON DTOs</text>
   <text x="732" y="236" class="label-muted">• api-contract.json (1:1)</text>
-  <text x="732" y="254" class="label-muted">• 144 commands / 186 errs</text>
+  <text x="732" y="254" class="label-muted">• 146 commands / 186 errs</text>
   <text x="732" y="272" class="label-muted">• Single-writer CoreApi</text>
   <text x="732" y="290" class="label-muted">• Parallel WAL readers</text>
   <text x="732" y="308" class="label-muted">• Off-lock WASM &amp; index</text>

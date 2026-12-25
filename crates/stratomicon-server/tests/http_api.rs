@@ -1667,7 +1667,7 @@ mod tests {
             Method::POST,
             "/api/plugins/files/move",
             Some(json!({
-                "pluginId": "app-base",
+                "pluginId": "app-docs",
                 "oldRelativePath": "Welcome to Stratomicon.nom",
                 "newRelativePath": "archive/Welcome HTTP.nom"
             })),
@@ -1806,7 +1806,7 @@ mod tests {
             Method::POST,
             "/api/plugins/folders/rename",
             Some(json!({
-                "pluginId": "app-base",
+                "pluginId": "app-docs",
                 "oldRelativePath": "projects",
                 "newName": "initiatives"
             })),
@@ -2248,7 +2248,7 @@ mod tests {
                 "expectedVaultEpoch": vault_epoch,
                 "shell": { "version": 1, "data": { "activeViewportId": "nom-workspace" } },
                 "plugins": {
-                    "app-base": { "version": 1, "data": { "split": true } }
+                    "app-docs": { "version": 1, "data": { "split": true } }
                 }
             })),
             &[],
@@ -2261,7 +2261,7 @@ mod tests {
             &router,
             Method::POST,
             "/api/plugins/workspace-state/get",
-            Some(json!({ "pluginId": "app-base" })),
+            Some(json!({ "pluginId": "app-docs" })),
             &[],
         )
         .await;
@@ -2422,7 +2422,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
             (
                 "/api/plugins/config/set",
                 json!({
-                    "pluginId": "app-base",
+                    "pluginId": "app-docs",
                     "scope": { "kind": "module", "name": "server" },
                     "key": "allow_remote_vault_switch",
                     "value": true
@@ -2431,7 +2431,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
             (
                 "/api/plugins/config/remove",
                 json!({
-                    "pluginId": "app-base",
+                    "pluginId": "app-docs",
                     "scope": { "kind": "module", "name": "server" },
                     "key": "allow_remote_vault_switch"
                 }),
@@ -2525,7 +2525,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
             Method::POST,
             "/api/plugins/logs/emit",
             Some(json!({
-                "pluginId": "app-base",
+                "pluginId": "app-docs",
                 "level": "info",
                 "event": "plugin_null_fields_test",
                 "fields": null,

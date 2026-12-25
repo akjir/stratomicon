@@ -4,7 +4,7 @@
 //! Central [`PluginRegistry`] store coordinating discovery, trust policy enforcement, asset
 //! resolution, handler dispatch, and sandboxed WebAssembly invocations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -32,6 +32,7 @@ use crate::wasm_runtime::{self, WasmEngine, WasmFileInput, WasmPluginInfo};
 /// Central registry managing Core and External runtime plugins, trust policy, assets, and WASM calls.
 pub struct PluginRegistry {
     engine: Arc<dyn WasmEngine>,
+    excluded_core_ids: BTreeSet<String>,
     plugins: BTreeMap<String, RegisteredPlugin>,
     policy: PluginTrustPolicy,
 }
@@ -48,6 +49,7 @@ impl PluginRegistry {
     pub fn with_engine(policy: PluginTrustPolicy, engine: Arc<dyn WasmEngine>) -> Self {
         Self {
             engine,
+            excluded_core_ids: BTreeSet::new(),
             plugins: BTreeMap::new(),
             policy,
         }
@@ -98,6 +100,9 @@ impl PluginRegistry {
             .map(|(plugin_id, _)| plugin_id.clone())
             .collect();
         self.plugins.retain(|_, plugin| plugin.origin != origin);
+        if origin == PluginOrigin::Core {
+            self.excluded_core_ids.clear();
+        }
         for plugin_id in removed_ids {
             self.engine.evict_plugin(&plugin_id);
         }
@@ -231,6 +236,13 @@ impl PluginRegistry {
             .is_some_and(|entry| entry.origin == PluginOrigin::Core)
     }
 
+    /// Returns true when `plugin_id` is either a loaded verified Core plugin or a discovered Core
+    /// plugin skipped by active startup exclusions (such as bare App Shell skeleton mode).
+    #[must_use]
+    pub fn is_known_core_plugin(&self, plugin_id: &str) -> bool {
+        self.is_core_plugin(plugin_id) || self.excluded_core_ids.contains(plugin_id)
+    }
+
     /// Returns true when `plugin_id` is registered and currently active under policy.
     #[must_use]
     pub fn is_plugin_active(&self, plugin_id: &str) -> bool {
@@ -269,6 +281,7 @@ impl PluginRegistry {
     ) -> Result<usize, PluginError> {
         discovery::load_plugins_from_dir(
             &mut self.plugins,
+            Some(&mut self.excluded_core_ids),
             directory,
             PluginOrigin::Core,
             excluded_ids,
@@ -292,6 +305,7 @@ impl PluginRegistry {
     ) -> Result<CorePluginLoadReport, PluginError> {
         discovery::load_core_plugins_dir_verified(
             &mut self.plugins,
+            &mut self.excluded_core_ids,
             directory,
             whitelist,
             excluded_ids,
@@ -310,7 +324,13 @@ impl PluginRegistry {
         if !directory.exists() {
             return Ok(0);
         }
-        discovery::load_plugins_from_dir(&mut self.plugins, directory, PluginOrigin::External, &[])
+        discovery::load_plugins_from_dir(
+            &mut self.plugins,
+            None,
+            directory,
+            PluginOrigin::External,
+            &[],
+        )
     }
 
     /// Scans a vault's external plugins directory while isolating per-candidate errors so a single
@@ -336,6 +356,21 @@ impl PluginRegistry {
         extension: &str,
     ) -> Vec<FileHandlerCandidate> {
         dispatch::matching_file_handlers_for_extension(&self.plugins, &self.policy, extension)
+    }
+
+    /// Returns true when the active verified Core plugin `plugin_id` declares write ownership over
+    /// the built-in `config.nom` module `module_name` via `config_modules` in `plugin.nom`.
+    #[must_use]
+    pub fn owns_config_module(&self, plugin_id: &str, module_name: &str) -> bool {
+        self.plugins.get(plugin_id).is_some_and(|entry| {
+            entry.origin == PluginOrigin::Core
+                && dispatch::is_entry_active(&self.policy, entry)
+                && entry
+                    .manifest
+                    .config_modules
+                    .iter()
+                    .any(|declared| declared == module_name)
+        })
     }
 
     /// Returns the declared [`ConfigTierPolicy`] for `<plugin_id>_<section>`, defaulting to `Portable` (`STRAT-PLUGIN-015`).

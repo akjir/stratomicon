@@ -21,12 +21,62 @@ import test from "node:test";
 import { TransportError } from "../../frontend/transport_errors.js";
 import { createHttpTransport } from "../../frontend/transport_http.js";
 import { createTauriTransport } from "../../frontend/transport_tauri.js";
+import * as appSyncPluginModule from "../../plugins/core/app-sync/ui/app-sync.js";
 import {
     WELCOME_ENTITY_ID,
     computeFakeRevision,
     createFakeTransport,
-    mountApp,
+    mountApp as mountBaseApp,
 } from "./helpers/app_base_harness.mjs";
+
+function createAppSyncPluginDescriptor() {
+    return {
+        active: true,
+        blockHandlers: [],
+        configModules: ["sync"],
+        description: "Mandatory core WebDAV synchronization and multi-device conflict resolution plugin.",
+        enabled: true,
+        entityHandlers: [],
+        fileHandlers: [],
+        id: "app-sync",
+        name: "Sync",
+        origin: "core",
+        packageFormat: "directory",
+        permissions: ["config:read", "config:write", "sync:manage"],
+        required: true,
+        riskCategory: "inspectable_script",
+        riskLabel: "Medium",
+        riskLevel: "medium",
+        rulesetFiles: [],
+        status: "active",
+        sync: null,
+        ui: {
+            entry: "ui/app-sync.js",
+            styles: "ui/app-sync.css",
+            tagName: null,
+        },
+        uiSlots: [
+            { id: "sync", order: 30, region: "settings", title: "Sync" },
+            { id: "sync-status", order: 10, region: "top_bar", title: "Sync status" },
+        ],
+        vaultSeeds: [],
+        version: "0.1.0",
+        wasmArtifactAvailable: false,
+        wasmCommands: [],
+        wasmDeclared: false,
+        wasmEnabled: false,
+    };
+}
+
+function mountApp(options = {}) {
+    return mountBaseApp({
+        ...options,
+        pluginModules: {
+            "mock-plugin://app-sync/ui/app-sync.js": appSyncPluginModule,
+            ...(options.pluginModules ?? {}),
+        },
+    });
+}
 import {
     createMockDocumentFromIndexHtml,
     createMockGlobalObject,
@@ -70,7 +120,11 @@ function collectAllText(root) {
 }
 
 function createSyncConflictHarnessTransport(options = {}) {
-    const base = createFakeTransport({ enforceOcc: true, ...options });
+    const base = createFakeTransport({
+        enforceOcc: true,
+        ...options,
+        extraPlugins: [createAppSyncPluginDescriptor(), ...(options.extraPlugins ?? [])],
+    });
     let subscribedHandler = null;
     /** @type {Map<string, SyncConflictDetail>} */
     const conflictDetails = new Map();
@@ -419,12 +473,12 @@ test("OCC conflict flow resolves via Adopt disk, Save local on new base, and Man
         });
         await flushMicrotasks();
 
-        // Both split panes enter Conflict and status indicator reflects 1 conflict.
+        // Both split panes enter Conflict and sidebar indicator reflects 1 local OCC conflict.
         assert.equal(documentObject.getElementById("external-change-banner").hidden, false);
         assert.equal(secondEl("external-change-banner").hidden, false);
-        assert.equal(documentObject.getElementById("sync-conflicts-status-button").hidden, false);
+        assert.equal(documentObject.getElementById("sidebar-sync-conflicts-banner").hidden, false);
         assert.equal(
-            documentObject.getElementById("sync-conflicts-status-button").textContent,
+            documentObject.getElementById("sidebar-sync-conflicts-banner").textContent,
             "1 conflict"
         );
 
@@ -454,7 +508,7 @@ test("OCC conflict flow resolves via Adopt disk, Save local on new base, and Man
         // Both panes transition cleanly to Clean with the disk version and hide conflict indicators.
         assert.equal(documentObject.getElementById("external-change-banner").hidden, true);
         assert.equal(secondEl("external-change-banner").hidden, true);
-        assert.equal(documentObject.getElementById("sync-conflicts-status-button").hidden, true);
+        assert.equal(documentObject.getElementById("sidebar-sync-conflicts-banner").hidden, true);
         assert.ok(
             documentObject
                 .getElementById("display-blocks")
@@ -778,7 +832,9 @@ test("multi-device Sync Conflict Center lists conflicts, resolves all strategies
         toggleManualBtn.dispatchEvent({ type: "click" });
         const manualTextarea = findDescendant(
             documentObject.body,
-            (node) => node.className?.includes("conflict-manual-merge-input")
+            (node) =>
+                node.className?.includes("sync-conflict-manual-input") ||
+                node.className?.includes("conflict-manual-merge-input")
         );
         const submitManualBtn = findDescendant(
             documentObject.body,
@@ -790,7 +846,9 @@ test("multi-device Sync Conflict Center lists conflicts, resolves all strategies
 
         const alertBox = findDescendant(
             documentObject.body,
-            (node) => node.className?.includes("conflict-inline-error")
+            (node) =>
+                node.className?.includes("sync-conflict-inline-error") ||
+                node.className?.includes("conflict-inline-error")
         );
         assert.equal(alertBox.getAttribute("role"), "alert");
         assert.equal(alertBox.hidden, false);

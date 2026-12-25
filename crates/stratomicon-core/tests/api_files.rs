@@ -536,7 +536,7 @@ fn file_handling_rejects_nom_unknown_extensions_and_invalid_handlers_and_preserv
         );
     }
 
-    for bad_handler in ["bogus", "plugin:", "plugin:missing", "plugin:app-base"] {
+    for bad_handler in ["bogus", "plugin:", "plugin:missing", "plugin:app-docs"] {
         assert!(
             matches!(
                 core.set_file_handler(".pdf", bad_handler),
@@ -581,7 +581,7 @@ fn move_vault_file_moves_nom_and_non_nom_files_safely_and_enforces_file_write_pe
 
     let moved_nom = core
         .plugin_move_vault_file(
-            "app-base",
+            "app-docs",
             "Welcome to Stratomicon.nom",
             "archive/Welcome Renamed.nom",
             None,
@@ -604,7 +604,7 @@ fn move_vault_file_moves_nom_and_non_nom_files_safely_and_enforces_file_write_pe
     assert!(!vault_dir.join("Welcome to Stratomicon.nom").exists());
 
     let moved_pdf = core
-        .plugin_move_vault_file("app-base", "notes/report.pdf", "archive/summary.pdf", None)
+        .plugin_move_vault_file("app-docs", "notes/report.pdf", "archive/summary.pdf", None)
         .expect("app-base must be allowed to move non-.nom file");
     assert!(!moved_pdf.is_nom);
     assert_eq!(moved_pdf.entity_id, None);
@@ -675,7 +675,7 @@ fn rename_folder_enforces_vault_state_plugin_file_write_permission_and_collision
     fs::write(vault_dir.join("README"), "root readme").expect("seed README file");
 
     let renamed_by_app_base = core
-        .plugin_rename_folder("app-base", "notes", "journal")
+        .plugin_rename_folder("app-docs", "notes", "journal")
         .expect("app-base with file:write must rename folder");
     assert_eq!(renamed_by_app_base.old_relative_path, "notes");
     assert_eq!(renamed_by_app_base.new_relative_path, "journal");
@@ -714,11 +714,11 @@ fn rename_folder_enforces_vault_state_plugin_file_write_permission_and_collision
     ));
 
     assert!(matches!(
-        core.plugin_rename_folder("app-base", "journal", "archive"),
+        core.plugin_rename_folder("app-docs", "journal", "archive"),
         Err(CoreError::FolderAlreadyExists)
     ));
     assert!(matches!(
-        core.plugin_rename_folder("app-base", "journal", "README"),
+        core.plugin_rename_folder("app-docs", "journal", "README"),
         Err(CoreError::TargetPathIsFile)
     ));
 
@@ -749,7 +749,7 @@ fn plugin_scoped_file_and_sync_apis_enforce_manifest_permissions() {
     let initial_notes_rev = Revision::from_bytes(b"hello world");
     let saved_notes = core
         .plugin_save_raw_text_file(
-            "app-base",
+            "app-docs",
             "notes.txt",
             "updated",
             initial_notes_rev.as_str(),
@@ -775,7 +775,7 @@ fn plugin_scoped_file_and_sync_apis_enforce_manifest_permissions() {
 
     assert!(core.plugin_get_sync_rules_for("pdf", "notes.txt").is_ok());
     assert!(matches!(
-        core.plugin_get_sync_rules_for("app-base", "notes.txt"),
+        core.plugin_get_sync_rules_for("app-docs", "notes.txt"),
         Err(CoreError::Plugin(PluginError::PermissionDenied {
             permission: "sync:rules"
         }))

@@ -1,0 +1,33 @@
+NOM 1.0.0
+
+plugin 6sYnC0v1mP 2026-12-25T00:00:00Z {
+    plugin_spec 0.4.0
+    id app-sync
+    name "Sync"
+    version 0.1.0
+    description "Mandatory core WebDAV synchronization settings, live sync status indicator, manual sync trigger, and vault-wide conflict resolution workflow."
+    origin core
+    required true
+    permissions config:read config:write sync:manage
+    config_modules sync
+
+    ui ui-main 2026-12-25T00:00:00Z {
+        entry "ui/app-sync.js"
+        styles "ui/app-sync.css"
+    }
+
+    ui_slot slot-sync-status 2026-12-25T00:00:00Z {
+        id sync-status
+        region top_bar
+        title "Sync status"
+        icon refresh
+        order 10
+    }
+
+    ui_slot slot-sync-settings 2026-12-25T00:00:00Z {
+        id sync
+        region settings
+        title "Sync"
+        order 15
+    }
+}

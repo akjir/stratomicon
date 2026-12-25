@@ -478,6 +478,49 @@
       }
     },
     {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "create_raw_text_file"
+      },
+      "errorCodes": [
+        "invalid_raw_text_path",
+        "invalid_relative_vault_path",
+        "io_error",
+        "raw_text_file_too_large",
+        "raw_text_invalid_content",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "createRawTextFile",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "create_raw_text_file",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string, content: string }",
+      "responseType": "RawTextFileDetailDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/create-raw-text"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "create_raw_text_file",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "vault",
       "coreBridge": {
         "exposed": true,
@@ -2527,6 +2570,52 @@
         },
         "tauri": {
           "command": "plugin_copy_vault_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_create_raw_text_file"
+      },
+      "errorCodes": [
+        "invalid_raw_text_path",
+        "invalid_relative_vault_path",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "raw_text_file_too_large",
+        "raw_text_invalid_content",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginCreateRawTextFile",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_create_raw_text_file",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, relativePath: string, content: string }",
+      "responseType": "RawTextFileDetailDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/files/create-raw-text"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_create_raw_text_file",
           "enabled": true
         }
       }
@@ -6200,7 +6289,7 @@
       }
     }
   ],
-  "contractVersion": "0.3.0-draft",
+  "contractVersion": "0.3.0",
   "errorCodes": [
     {
       "code": "block_not_found",

@@ -194,8 +194,8 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
     await scoped.pluginSetConfigOption("app-base", "ping_count", 1, null);
     await scoped.pluginLogEvent("app-base", "info", "spoof.attempt");
     assert.equal(
-        scoped.resolvePluginAssetUrl("app-base", "ui/app-base.js"),
-        "plugin://mock-external/ui/app-base.js"
+        scoped.resolvePluginAssetUrl("app-base", "ui/app-docs.js"),
+        "plugin://mock-external/ui/app-docs.js"
     );
 
     assert.deepEqual(rawCalls, [
@@ -234,8 +234,9 @@ test("App Shell enforces event topic protection, window/settings ownership, and 
         {
             active: true,
             enabled: true,
-            id: "app-base",
-            name: "Workspace",
+            configModules: ["editor", "history"],
+            id: "app-docs",
+            name: "Documents",
             origin: "core",
             permissions: ["config:read", "config:write", "file:read", "file:write"],
             required: true,
@@ -246,13 +247,14 @@ test("App Shell enforces event topic protection, window/settings ownership, and 
                 {
                     capabilities: ["nom_entity_host"],
                     default: true,
-                    id: "nom-workspace",
+                    id: "documents",
                     order: 10,
                     placement: "top",
                     region: "window",
-                    title: "Workspace",
+                    title: "Documents",
                     windowMode: "multi",
                 },
+                { id: "editor", order: 20, region: "settings", title: "Editor" },
             ],
         },
         {
@@ -319,14 +321,14 @@ test("App Shell enforces event topic protection, window/settings ownership, and 
         fetchPluginAssetText: harness.fetchPluginAssetText,
         globalObject: harness.globalObject,
         importPluginModule: async (url) => {
-            if (url === "mock-plugin://app-base/ui/base.js") {
+            if (url === "mock-plugin://app-docs/ui/base.js") {
                 return {
                     activate(ctx) {
                         capturedCoreContext = ctx;
                         ctx.shell.registerWindowType({
                             capabilities: ["nom_entity_host"],
                             default: true,
-                            id: "app-base:nom-workspace",
+                            id: "app-docs:documents",
                             mount({ container }) {
                                 const el = doc.createElement("div");
                                 el.textContent = "Core Workspace";
@@ -364,7 +366,7 @@ test("App Shell enforces event topic protection, window/settings ownership, and 
         const focusedWindowId = capturedCoreContext.shell.getFocusedWindowId();
         const openWindows = capturedCoreContext.shell.getOpenWindows();
         const focusedWindow = openWindows.find((item) => item.windowId === focusedWindowId);
-        assert.equal(focusedWindow?.typeId, "app-base:nom-workspace");
+        assert.equal(focusedWindow?.typeId, "app-docs:documents");
         assert.equal(doc.head.querySelector('[data-plugin-style="rogue-ext"]'), null);
 
         // External plugin cannot emit reserved core:* or shell lifecycle topics (including logging:changed) over plugin-bridge/1.

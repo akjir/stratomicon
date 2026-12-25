@@ -320,7 +320,7 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
                     riskLevel: "medium",
                     status: "active",
                     ui: { entry: "ui/backups.js", styles: null, tagName: null },
-                    uiSlots: [{ id: "backups", order: 99, region: "settings", title: "Backups" }],
+                    uiSlots: [{ id: "core-backups", order: 99, region: "settings", title: "Backups" }],
                 },
                 {
                     active: customOptionsActive,

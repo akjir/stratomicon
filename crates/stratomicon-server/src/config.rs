@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use stratomicon_core::EXCLUDE_REQUIRED_CORE_PLUGINS;
 use stratomicon_library::is_truthy_env_flag;
 
 use crate::error::ServerError;
@@ -26,7 +27,7 @@ pub const CORE_PLUGINS_DIR_ENV_VAR: &str = "STRATOMICON_CORE_PLUGINS_DIR";
 /// Default local loopback socket address used by the HTTP API and Streamable HTTP MCP server.
 pub const DEFAULT_BIND_ADDRESS: &str = "127.0.0.1:3847";
 
-/// Environment variable disabling all bundled `app-*` Core UI plugins in bare App Shell skeleton mode.
+/// Environment variable disabling all mandatory (`required true`) bundled Core plugins in bare App Shell skeleton mode.
 pub const DISABLE_APP_PLUGINS_ENV_VAR: &str = "STRATOMICON_DISABLE_APP_PLUGINS";
 
 /// Environment variable configuring an optional static frontend directory for browser debugging.
@@ -49,9 +50,6 @@ pub const SERVER_TRANSPORT_ENV_VAR: &str = "STRATOMICON_SERVER_TRANSPORT";
 
 /// Environment variable configuring the initial vault directory path.
 pub const VAULT_PATH_ENV_VAR: &str = "STRATOMICON_VAULT_PATH";
-
-/// Prefix pattern excluding all bundled `app-*` Core UI plugins in bare App Shell skeleton mode.
-const APP_PLUGINS_EXCLUSION_PATTERN: &str = "app-*";
 
 /// Default loopback TCP port bound when no bind address is configured.
 const DEFAULT_PORT: u16 = 3847;
@@ -76,7 +74,7 @@ pub struct ServerConfig {
     pub config_path: Option<PathBuf>,
     /// Optional directory containing bundled Core plugins.
     pub core_plugins_dir: Option<PathBuf>,
-    /// Static Core plugin exclusion patterns (such as `&["app-*"]` when `STRATOMICON_DISABLE_APP_PLUGINS` is set).
+    /// Static Core plugin exclusion patterns (such as `&[EXCLUDE_REQUIRED_CORE_PLUGINS]` when `STRATOMICON_DISABLE_APP_PLUGINS` is set).
     pub excluded_core_plugins: &'static [&'static str],
     /// True when `--bind` or `STRATOMICON_SERVER_BIND` was explicitly provided.
     pub explicit_bind_address: bool,
@@ -194,7 +192,7 @@ impl ServerConfig {
         let disable_app_flag = env_utf8_trimmed(env_lookup, DISABLE_APP_PLUGINS_ENV_VAR)?;
         let excluded_core_plugins: &'static [&'static str] =
             if is_truthy_env_flag(disable_app_flag.as_deref()) {
-                &[APP_PLUGINS_EXCLUSION_PATTERN]
+                &[EXCLUDE_REQUIRED_CORE_PLUGINS]
             } else {
                 &[]
             };
@@ -711,8 +709,8 @@ mod tests {
             .expect("truthy flag must parse");
             assert_eq!(
                 config.excluded_core_plugins,
-                &[APP_PLUGINS_EXCLUSION_PATTERN],
-                "expected `{truthy}` to exclude app-* core plugins"
+                &[EXCLUDE_REQUIRED_CORE_PLUGINS],
+                "expected `{truthy}` to exclude required core plugins"
             );
         }
         for falsy in ["", "0", "false", "no", "off"] {

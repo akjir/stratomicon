@@ -4,8 +4,8 @@
 /**
  * Unit tests for Stratomicon's built-in `frontend/stratomicon-ui/` package:
  * frozen API surface, STRAT-UI CSS invariants, safe DOM helpers, theme/token helpers,
- * composable components, domain-agnostic split workspace, selection engine, pointer drag,
- * overlay service, and keyboard shortcut manager.
+ * composable components, selection engine, pointer drag, overlay service, and keyboard
+ * shortcut manager.
  */
 
 import assert from "node:assert/strict";
@@ -68,29 +68,6 @@ import {
     formatShortcutKey,
 } from "../../frontend/stratomicon-ui/shortcut_manager.js";
 import {
-    activateTab,
-    buildShellTabsPayload,
-    canGoBack,
-    canGoForward,
-    closeOtherTabs,
-    closeSplit,
-    closeTab,
-    createSplitWorkspace,
-    getActiveTab,
-    getHistoryState,
-    getOppositePaneId,
-    getPane,
-    goBack,
-    goForward,
-    hydrateSplitWorkspace,
-    moveTab,
-    navigateTab,
-    openSplit,
-    openTab,
-    serializeSplitWorkspace,
-    setHistoryState,
-} from "../../frontend/stratomicon-ui/split_workspace.js";
-import {
     UI_TOKENS,
     UI_Z_INDEX,
     createStyleScope,
@@ -111,7 +88,7 @@ const STRATOMICON_UI_CSS_URL = new URL(
     import.meta.url
 );
 
-test("STRATOMICON_UI exports a deeply frozen 8-namespace API and stratomicon-ui.css obeys STRAT-UI-* invariants", () => {
+test("STRATOMICON_UI exports a deeply frozen 7-namespace API and stratomicon-ui.css obeys STRAT-UI-* invariants", () => {
     assert.equal(STRATOMICON_UI_VERSION, "1.0.0");
     assert.equal(STRATOMICON_UI.version, "1.0.0");
     assert.equal(Object.isFrozen(STRATOMICON_UI), true);
@@ -122,7 +99,6 @@ test("STRATOMICON_UI exports a deeply frozen 8-namespace API and stratomicon-ui.
         "pointerDrag",
         "selection",
         "shortcuts",
-        "splitWorkspace",
         "theme",
     ]) {
         assert.equal(
@@ -131,6 +107,7 @@ test("STRATOMICON_UI exports a deeply frozen 8-namespace API and stratomicon-ui.
             `STRATOMICON_UI.${key} must be frozen against cross-plugin tampering`
         );
     }
+    assert.equal("splitWorkspace" in STRATOMICON_UI, false, "deprecated splitWorkspace must be removed");
     assert.equal(STRATOMICON_UI.components.createButton, createButton);
     assert.equal(STRATOMICON_UI.components.createFramedCard, createFramedCard);
     assert.equal(STRATOMICON_UI.dom.SVG_NAMESPACE, SVG_NAMESPACE);
@@ -140,7 +117,6 @@ test("STRATOMICON_UI exports a deeply frozen 8-namespace API and stratomicon-ui.
     assert.equal(STRATOMICON_UI.selection.createSelectionState, createSelectionState);
     assert.equal(STRATOMICON_UI.shortcuts.createShortcutManager, createShortcutManager);
     assert.equal(STRATOMICON_UI.shortcuts.buildShortcutSections, buildShortcutSections);
-    assert.equal(STRATOMICON_UI.splitWorkspace.createSplitWorkspace, createSplitWorkspace);
     assert.equal(STRATOMICON_UI.theme.UI_TOKENS, UI_TOKENS);
     assert.equal(STRATOMICON_UI.theme.createStyleScope, createStyleScope);
 
@@ -620,258 +596,6 @@ test("components builds customizable STRAT-UI widgets safely with AbortSignal te
     assert.equal(clicks, 1, "AbortSignal must detach component click listeners");
     assert.equal(iconClicks, 1);
     assert.deepEqual(toggleEvents, [true]);
-});
-
-test("split_workspace is domain-agnostic with custom plugin state, history states, mapTab, closeOtherTabs, and bounds", () => {
-    const navReasons = [];
-    const workspace = createSplitWorkspace(
-        { data: { lane: "backlog" }, icon: "outline", key: "board:main", kind: "board", title: "Main board" },
-        {
-            cloneTabState: (state) => ({ ...state, filters: [.../** @type {string[]} */ (state.filters)] }),
-            createTabState: () => ({ dirty: false, filters: ["open"] }),
-            defaultTitle: "Untitled board",
-            maxHistoryEntries: 5,
-            maxTabsPerPane: 3,
-            onNavigateTab: (tab, _loc, reason) => {
-                navReasons.push(reason);
-                tab.state.filters = ["open"];
-            },
-            tabIdPrefix: "board-tab",
-        }
-    );
-
-    assert.equal(workspace.split, false);
-    assert.equal(workspace.focusedPaneId, "left");
-    assert.equal(getOppositePaneId("left"), "right");
-    const initialTab = getActiveTab(workspace, "left");
-    assert.equal(initialTab?.id, "board-tab-1");
-    assert.equal(initialTab?.location.kind, "board");
-    assert.equal(initialTab?.location.key, "board:main");
-    assert.deepEqual(initialTab?.location.data, { lane: "backlog" });
-    assert.deepEqual(initialTab?.state, { dirty: false, filters: ["open"] });
-    assert.equal("expandedDirs" in initialTab, false, "split_workspace must not leak file-manager fields");
-    assert.equal("searchQuery" in initialTab, false);
-    assert.equal("viewMode" in initialTab, false);
-
-    initialTab.state.filters = ["urgent"];
-    setHistoryState(workspace, "left", { scrollTop: 120 });
-    navigateTab(workspace, "left", { key: "board:sprint", kind: "board", title: "Sprint" });
-    assert.deepEqual(initialTab.state.filters, ["open"]);
-    assert.deepEqual(navReasons, ["navigate"]);
-    setHistoryState(workspace, "left", { scrollTop: 480 });
-
-    assert.equal(canGoBack(initialTab), true);
-    assert.equal(goBack(workspace, "left"), true);
-    assert.deepEqual(getHistoryState(workspace, "left"), { scrollTop: 120 });
-    assert.equal(canGoForward(initialTab), true);
-    assert.equal(goForward(workspace, "left"), true);
-    assert.deepEqual(getHistoryState(workspace, "left"), { scrollTop: 480 });
-    assert.deepEqual(navReasons, ["navigate", "back", "forward"]);
-
-    for (let i = 1; i <= 10; i += 1) {
-        navigateTab(workspace, "left", {
-            icon: "outline",
-            key: `board:step-${i}`,
-            kind: "board",
-            title: `Step ${i}`,
-        });
-    }
-    assert.equal(initialTab.history.length, 5, "custom maxHistoryEntries must cap history");
-
-    const tabTwo = openTab(workspace, "left", { key: "board:two", kind: "board", title: "Two" });
-    const tabThree = openTab(workspace, "left", { key: "board:three", kind: "board", title: "Three" });
-    tabThree.state.dirty = true;
-    const reused = openTab(workspace, "left", { key: "board:four", kind: "board", title: "Four" });
-    assert.equal(reused.id, tabThree.id, "maxTabsPerPane=3 must reuse last tab");
-    assert.equal(reused.state.dirty, false);
-
-    const dropOutcome = moveTab(workspace, {
-        sourcePaneId: "left",
-        tabId: tabTwo.id,
-        targetIndex: 0,
-        targetPaneId: "right",
-    });
-    assert.deepEqual(dropOutcome, { moved: true, splitChanged: true });
-    assert.equal(workspace.split, true);
-
-    const payload = buildShellTabsPayload(workspace, {
-        mapTab: (tab) => ({
-            closable: tab.id !== initialTab.id,
-            dirty: Boolean(tab.state.dirty),
-            id: "tampered-id",
-        }),
-        onActivate() {},
-        onClose() {},
-        onNewTab() {},
-    });
-    assert.equal(payload.panes.left.tabs[0].id, initialTab.id, "mapTab must not override tab id");
-    assert.equal(payload.panes.left.tabs[0].closable, false);
-    assert.equal(payload.panes.left.tabs[0].icon, "outline");
-    assert.equal(payload.panes.right?.tabs.length, 1);
-
-    assert.equal(closeOtherTabs(workspace, "left", initialTab.id), true);
-    assert.equal(getPane(workspace, "left")?.tabs.length, 1);
-
-    const closeLeftLast = closeTab(workspace, "left", initialTab.id);
-    assert.deepEqual(closeLeftLast, { closed: true, splitChanged: true });
-    assert.equal(workspace.split, false);
-    assert.equal(getActiveTab(workspace, "left")?.id, tabTwo.id);
-
-    openSplit(workspace, { key: "board:right", title: "Right" });
-    assert.equal(getActiveTab(workspace, "right")?.location.kind, "default");
-    assert.equal(activateTab(workspace, "left", tabTwo.id), true);
-    assert.equal(closeSplit(workspace), true);
-    assert.equal(workspace.split, false);
-
-    // Dragging sole unsplit tab to right clones its state independently.
-    const soloTab = getActiveTab(workspace, "left");
-    soloTab.state.filters = ["pinned"];
-    const soloSplit = moveTab(workspace, {
-        sourcePaneId: "left",
-        tabId: soloTab.id,
-        targetIndex: 0,
-        targetPaneId: "right",
-    });
-    assert.deepEqual(soloSplit, { moved: true, splitChanged: true });
-    const rightCloned = getActiveTab(workspace, "right");
-    assert.deepEqual(rightCloned.state.filters, ["pinned"]);
-    rightCloned.state.filters.push("extra");
-    assert.deepEqual(soloTab.state.filters, ["pinned"], "cloneTabState must isolate cloned state");
-
-    // serializeSplitWorkspace + hydrateSplitWorkspace round-trip, pruning, and split collapse.
-    const serialized = serializeSplitWorkspace(workspace);
-    assert.equal(serialized.version, 1);
-    assert.equal(serialized.split, true);
-    const hydrated = hydrateSplitWorkspace(
-        serialized,
-        { key: "board:main", kind: "board", title: "Main board" },
-        {
-            cloneTabState: (state) => ({ ...state, filters: [.../** @type {string[]} */ (state.filters)] }),
-            tabIdPrefix: "board-tab",
-        }
-    );
-    assert.ok(hydrated);
-    assert.equal(hydrated.split, true);
-    assert.equal(hydrated.focusedPaneId, "right");
-    assert.deepEqual(getActiveTab(hydrated, "left")?.state.filters, ["pinned"]);
-    assert.deepEqual(getActiveTab(hydrated, "right")?.state.filters, ["pinned", "extra"]);
-
-    // Pruning all right-pane locations collapses split cleanly; pruning all tabs returns null.
-    const collapsed = hydrateSplitWorkspace(
-        serialized,
-        { key: "board:main", kind: "board", title: "Main board" },
-        {
-            reconcileLocation: (location) =>
-                location.key === "board:two" ? location : null,
-        }
-    );
-    assert.ok(collapsed);
-    assert.equal(collapsed.split, true);
-
-    const singlePane = hydrateSplitWorkspace(
-        {
-            ...serialized,
-            panes: {
-                left: serialized.panes.left,
-                right: {
-                    activeTabIndex: 0,
-                    tabs: [
-                        {
-                            history: [{ key: "board:gone", kind: "board", title: "Gone" }],
-                            historyIndex: 0,
-                            location: { key: "board:gone", kind: "board", title: "Gone" },
-                            state: {},
-                        },
-                    ],
-                },
-            },
-        },
-        { key: "board:main", kind: "board", title: "Main board" },
-        {
-            reconcileLocation: (location) =>
-                location.key === "board:gone" ? null : location,
-        }
-    );
-    assert.ok(singlePane);
-    assert.equal(singlePane.split, false);
-    assert.equal(singlePane.focusedPaneId, "left");
-
-    assert.equal(
-        hydrateSplitWorkspace(
-            serialized,
-            { key: "board:main", kind: "board", title: "Main board" },
-            { reconcileLocation: () => null }
-        ),
-        null
-    );
-    assert.equal(
-        hydrateSplitWorkspace({ version: 99 }, { key: "board:main", title: "Main" }),
-        null
-    );
-
-    // Pruning the active history entry keeps tab.location === tab.history[tab.historyIndex],
-    // and serializeLocationData / serializeTabState / hydrateTabState hooks round-trip cleanly.
-    const serializedWithHooks = serializeSplitWorkspace(workspace, {
-        serializeLocationData: (data) => ({ ...data, serialized: true }),
-        serializeTabState: (state) => ({
-            ...state,
-            filters: [.../** @type {string[]} */ (state.filters ?? [])],
-            serializedTag: "v1",
-        }),
-    });
-    assert.equal(serializedWithHooks.panes.left.tabs[0].location.data.serialized, true);
-    assert.equal(serializedWithHooks.panes.left.tabs[0].state.serializedTag, "v1");
-
-    const mismatchedSnapshot = {
-        focusedPaneId: "left",
-        panes: {
-            left: {
-                activeTabIndex: 0,
-                tabs: [
-                    {
-                        history: [
-                            { key: "board:first", kind: "board", title: "First" },
-                            { key: "board:removed", kind: "board", title: "Removed" },
-                            { key: "board:future", kind: "board", title: "Future" },
-                        ],
-                        historyIndex: 1,
-                        location: { key: "board:current", kind: "board", title: "Current" },
-                        state: { filters: ["active"] },
-                    },
-                ],
-            },
-            right: { activeTabIndex: 0, tabs: [] },
-        },
-        split: false,
-        version: 1,
-    };
-    const reconciledHistory = hydrateSplitWorkspace(
-        mismatchedSnapshot,
-        { key: "board:main", kind: "board", title: "Main board" },
-        {
-            hydrateTabState: (rawState) => ({
-                filters: [.../** @type {string[]} */ (rawState.filters ?? [])],
-                hydrated: true,
-            }),
-            reconcileLocation: (location) =>
-                location.key === "board:removed" ? null : location,
-        }
-    );
-    assert.ok(reconciledHistory);
-    const hydratedTab = getActiveTab(reconciledHistory, "left");
-    assert.ok(hydratedTab);
-    assert.equal(hydratedTab.location.key, "board:current");
-    assert.equal(
-        hydratedTab.history[hydratedTab.historyIndex].key,
-        hydratedTab.location.key,
-        "hydrated tab historyIndex must always point to tab.location"
-    );
-    assert.deepEqual(
-        hydratedTab.history.map((entry) => entry.key),
-        ["board:first", "board:current", "board:future"]
-    );
-    assert.equal(hydratedTab.historyIndex, 1);
-    assert.equal(hydratedTab.state.hydrated, true);
 });
 
 test("selection_engine supports single, range, toggle, ordered getSelectedIds, cursor move, and marquee hit-test", () => {
@@ -1651,86 +1375,6 @@ test("regression: overlay_service closes top local popover on Escape before loca
     overlay.dispose();
 });
 
-test("regression: split_workspace handles same-pane no-op moveTab, Array location data, and null serialization", () => {
-    const nestedArray = ["beta"];
-    const sourceData = ["alpha", nestedArray];
-    const workspace = createSplitWorkspace({
-        data: /** @type {any} */ (sourceData),
-        key: "tab:one",
-        title: "One",
-    });
-    const tabOne = getActiveTab(workspace, "left");
-    assert.ok(tabOne);
-    assert.equal(Array.isArray(tabOne.location.data), true, "Array location.data must stay an Array");
-    assert.deepEqual(tabOne.location.data, ["alpha", ["beta"]]);
-    sourceData.push("mutated-outer");
-    nestedArray.push("mutated-inner");
-    assert.deepEqual(tabOne.location.data, ["alpha", ["beta"]], "Array location.data must be cloned");
-
-    const tabTwo = openTab(workspace, "left", { key: "tab:two", title: "Two" });
-    const tabThree = openTab(workspace, "left", { key: "tab:three", title: "Three" });
-    assert.equal(activateTab(workspace, "left", tabOne.id), true);
-    assert.equal(openSplit(workspace, { data: { keep: 1 }, key: "tab:right", title: "Right" }), true);
-    assert.equal(workspace.focusedPaneId, "right");
-
-    // No-op same-pane moves must return moved: false without switching activeTabId or focusedPaneId.
-    const sameSlot = moveTab(workspace, {
-        sourcePaneId: "left",
-        tabId: tabTwo.id,
-        targetIndex: 1,
-        targetPaneId: "left",
-    });
-    assert.deepEqual(sameSlot, { moved: false, splitChanged: false });
-    assert.equal(getPane(workspace, "left")?.activeTabId, tabOne.id);
-    assert.equal(workspace.focusedPaneId, "right");
-
-    const adjacentSlot = moveTab(workspace, {
-        sourcePaneId: "left",
-        tabId: tabTwo.id,
-        targetIndex: 2,
-        targetPaneId: "left",
-    });
-    assert.deepEqual(adjacentSlot, { moved: false, splitChanged: false });
-    assert.equal(getPane(workspace, "left")?.activeTabId, tabOne.id);
-
-    const endNoOp = moveTab(workspace, {
-        sourcePaneId: "left",
-        tabId: tabThree.id,
-        targetIndex: 99,
-        targetPaneId: "left",
-    });
-    assert.deepEqual(endNoOp, { moved: false, splitChanged: false });
-    assert.equal(getPane(workspace, "left")?.activeTabId, tabOne.id);
-
-    // Real same-pane move must reorder, activate moved tab, and update focusedPaneId consistently.
-    const realReorder = moveTab(workspace, {
-        sourcePaneId: "left",
-        tabId: tabTwo.id,
-        targetIndex: 0,
-        targetPaneId: "left",
-    });
-    assert.deepEqual(realReorder, { moved: true, splitChanged: false });
-    assert.deepEqual(
-        getPane(workspace, "left")?.tabs.map((tab) => tab.id),
-        [tabTwo.id, tabOne.id, tabThree.id]
-    );
-    assert.equal(getPane(workspace, "left")?.activeTabId, tabTwo.id);
-    assert.equal(workspace.focusedPaneId, "left");
-
-    // serializeSingleLocation must preserve null data when serializeLocationData returns null.
-    const serialized = serializeSplitWorkspace(workspace, {
-        serializeLocationData: (data) =>
-            data === null ? null : Array.isArray(data) ? [...data] : { ...data, serialized: true },
-    });
-    assert.equal(
-        serialized.panes.left.tabs[0].location.data,
-        null,
-        "null location.data must remain null rather than coercing to {}"
-    );
-    assert.deepEqual(serialized.panes.left.tabs[1].location.data, ["alpha", ["beta"]]);
-    assert.deepEqual(serialized.panes.right.tabs[0].location.data, { keep: 1, serialized: true });
-});
-
 test("regression: dom_helpers blocks executable tags, unsafe attrs, invalid attr names, explicit type override, and SVG injections", () => {
     const doc = createMockDocument();
 
@@ -2055,143 +1699,6 @@ test("regression: shortcut_manager resolves Shadow DOM composedPath and isEditab
         true
     );
     assert.deepEqual(triggered, ["allowed", "blocked"]);
-});
-
-test("regression: split_workspace_codec deep-clones nested data and state with depth cap 16 and prototype-key rejection", () => {
-    const nestedLocationData = { filters: [{ tags: ["a"] }], meta: { sort: "asc" } };
-    const workspace = createSplitWorkspace({
-        data: nestedLocationData,
-        key: "board:nested",
-        title: "Nested",
-    });
-    const leftTab = getActiveTab(workspace, "left");
-    assert.ok(leftTab);
-    nestedLocationData.filters[0].tags.push("mutated");
-    nestedLocationData.meta.sort = "desc";
-    assert.deepEqual(leftTab.location.data, { filters: [{ tags: ["a"] }], meta: { sort: "asc" } });
-
-    leftTab.state.nested = { items: [1, 2] };
-    setHistoryState(workspace, "left", { scroll: { top: 42 } });
-    const splitMove = moveTab(workspace, {
-        sourcePaneId: "left",
-        tabId: leftTab.id,
-        targetIndex: 0,
-        targetPaneId: "right",
-    });
-    assert.deepEqual(splitMove, { moved: true, splitChanged: true });
-    const rightTab = getActiveTab(workspace, "right");
-    assert.ok(rightTab);
-    /** @type {any} */ (rightTab.state.nested).items.push(3);
-    assert.deepEqual(
-        leftTab.state.nested,
-        { items: [1, 2] },
-        "cloning sole tab without cloneTabState must deep-clone nested state"
-    );
-    /** @type {any} */ (getHistoryState(workspace, "right")).scroll.top = 999;
-    assert.deepEqual(
-        getHistoryState(workspace, "left"),
-        { scroll: { top: 42 } },
-        "cloning sole tab must isolate nested historyStates"
-    );
-
-    const untrustedSnapshot = JSON.parse(
-        JSON.stringify({
-            focusedPaneId: "left",
-            panes: {
-                left: {
-                    activeTabIndex: 0,
-                    tabs: [
-                        {
-                            history: [
-                                {
-                                    data: { nested: { values: [10] } },
-                                    key: "board:1",
-                                    kind: "board",
-                                    title: "One",
-                                },
-                            ],
-                            historyIndex: 0,
-                            location: {
-                                data: { nested: { values: [10] } },
-                                key: "board:1",
-                                kind: "board",
-                                title: "One",
-                            },
-                            state: {
-                                filters: [{ id: "f1" }],
-                                nested: { flag: true },
-                            },
-                        },
-                    ],
-                },
-                right: { activeTabIndex: 0, tabs: [] },
-            },
-            split: false,
-            version: 1,
-        })
-    );
-    const maliciousLocationData = JSON.parse(
-        '{"__proto__":{"pollutedLoc":true},"constructor":{"bad":1},"prototype":{"bad":2},"nested":{"__proto__":{"pollutedDeep":true},"values":[10]}}'
-    );
-    const maliciousState = JSON.parse(
-        '{"__proto__":{"pollutedState":true},"constructor":{"bad":1},"prototype":{"bad":2},"filters":[{"id":"f1"}],"nested":{"__proto__":{"pollutedInner":true},"flag":true}}'
-    );
-    untrustedSnapshot.panes.left.tabs[0].location.data = maliciousLocationData;
-    untrustedSnapshot.panes.left.tabs[0].state = maliciousState;
-
-    const hydrated = hydrateSplitWorkspace(untrustedSnapshot, { key: "board:default", title: "Default" });
-    assert.ok(hydrated);
-    const hydratedTab = getActiveTab(hydrated, "left");
-    assert.ok(hydratedTab);
-    assert.equal(Object.hasOwn(hydratedTab.location.data, "__proto__"), false);
-    assert.equal(Object.hasOwn(hydratedTab.location.data, "constructor"), false);
-    assert.equal(Object.hasOwn(hydratedTab.location.data, "prototype"), false);
-    assert.equal(Object.hasOwn(/** @type {any} */ (hydratedTab.location.data).nested, "__proto__"), false);
-    assert.equal(Object.hasOwn(hydratedTab.state, "__proto__"), false);
-    assert.equal(Object.hasOwn(hydratedTab.state, "constructor"), false);
-    assert.equal(Object.hasOwn(hydratedTab.state, "prototype"), false);
-    assert.equal(Object.hasOwn(/** @type {any} */ (hydratedTab.state.nested), "__proto__"), false);
-    assert.equal(/** @type {any} */ ({}).pollutedLoc, undefined);
-    assert.equal(/** @type {any} */ ({}).pollutedState, undefined);
-    assert.equal(/** @type {any} */ ({}).pollutedDeep, undefined);
-    assert.equal(/** @type {any} */ ({}).pollutedInner, undefined);
-
-    maliciousState.filters[0].id = "mutated";
-    maliciousState.nested.flag = false;
-    maliciousLocationData.nested.values.push(99);
-    assert.deepEqual(hydratedTab.state, { filters: [{ id: "f1" }], nested: { flag: true } });
-    assert.deepEqual(hydratedTab.location.data, { nested: { values: [10] } });
-
-    // Depth cap 16 preserves leaves up to depth 16 and safely caps deeper or cyclic objects.
-    let deepObject = /** @type {any} */ ({ leaf: "ok" });
-    for (let depth = 0; depth < 24; depth += 1) {
-        deepObject = { child: deepObject };
-    }
-    const deepWorkspace = createSplitWorkspace({
-        data: deepObject,
-        key: "board:deep",
-        title: "Deep",
-    });
-    const deepTab = getActiveTab(deepWorkspace, "left");
-    assert.ok(deepTab?.location.data);
-    let cursor = /** @type {any} */ (deepTab.location.data);
-    let levels = 0;
-    while (cursor && typeof cursor === "object" && "child" in cursor) {
-        cursor = cursor.child;
-        levels += 1;
-    }
-    assert.equal(levels, 16, "recursive cloner must cap nesting at depth 16");
-    assert.equal(cursor, null, "values beyond depth cap must not alias source objects");
-
-    const cyclicData = /** @type {any} */ ({ label: "root" });
-    cyclicData.self = cyclicData;
-    const cyclicWorkspace = createSplitWorkspace({
-        data: cyclicData,
-        key: "board:cyclic",
-        title: "Cyclic",
-    });
-    const cyclicTab = getActiveTab(cyclicWorkspace, "left");
-    assert.deepEqual(cyclicTab?.location.data, { label: "root", self: null });
 });
 
 test("regression: overlay_service handles sync choose() selection, pre-mount body attach, popover ariaLabel coercion, and malformed builder specs", async () => {

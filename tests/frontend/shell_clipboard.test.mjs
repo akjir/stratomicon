@@ -165,7 +165,7 @@ test("App Shell shell.copyText routes through transport.writeClipboardText and e
                     required: true,
                     riskLevel: "low",
                     status: "active",
-                    ui: { entry: "ui/app-base.js", styles: null, tagName: null },
+                    ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
                     uiSlots: [
                         {
                             default: true,
@@ -217,16 +217,16 @@ test("App Shell shell.copyText routes through transport.writeClipboardText and e
         fetchPluginAssetText: harness.fetchPluginAssetText,
         globalObject: harness.globalObject,
         importPluginModule: async (url) => {
-            if (url.includes("app-base")) {
+            if (url.includes("app-docs")) {
                 return {
                     activate(context) {
                         coreShell = context.shell;
                         context.shell.registerWindowType({
                             default: true,
-                            id: "app-base:main-vp",
+                            id: "app-docs:main-vp",
                             mount() {},
                             order: 10,
-                            title: "Workspace",
+                            title: "Documents",
                             windowMode: "multi",
                         });
                     },
@@ -491,14 +491,14 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
                             priority: 100,
                         },
                     ],
-                    id: "app-base",
-                    name: "Workspace",
+                    id: "app-docs",
+                    name: "Documents",
                     origin: "core",
                     permissions: ["config:read", "file:read", "file:write"],
                     required: true,
                     riskLevel: "low",
                     status: "active",
-                    ui: { entry: "ui/app-base.js", styles: null, tagName: "stratomicon-core-viewer" },
+                    ui: { entry: "ui/app-docs.js", styles: null, tagName: "stratomicon-core-viewer" },
                     uiSlots: [
                         {
                             default: true,
@@ -506,7 +506,7 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
                             order: 10,
                             placement: "top",
                             region: "window",
-                            title: "Workspace",
+                            title: "Documents",
                             windowMode: "multi",
                         },
                     ],
@@ -568,16 +568,16 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
         globalObject: harness.globalObject,
         importPluginModule: async (url) => {
             importedUrls.push(url);
-            if (url.includes("app-base")) {
+            if (url.includes("app-docs")) {
                 return {
                     activate(context) {
                         coreShell = context.shell;
                         context.shell.registerWindowType({
                             default: true,
-                            id: "app-base:main-vp",
+                            id: "app-docs:main-vp",
                             mount() {},
                             order: 10,
-                            title: "Workspace",
+                            title: "Documents",
                             windowMode: "multi",
                         });
                     },
@@ -621,11 +621,11 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
             fileName: "secret.pdf",
             get pluginId() {
                 toctouReads += 1;
-                return toctouReads === 1 ? "acme-ext" : "app-base";
+                return toctouReads === 1 ? "acme-ext" : "app-docs";
             },
             relativePath: "secret.pdf",
             sizeBytes: 10,
-            uiEntry: "ui/app-base.js",
+            uiEntry: "ui/app-docs.js",
             uiTagName: "stratomicon-core-viewer",
         };
         const fileHostDiv = documentObject.createElement("div");
@@ -685,7 +685,7 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
             "Core onCopyText must also be stripped on incremental handle.update()"
         );
         mountedExtBlock.dispose();
-        assert.deepEqual(importedUrls, ["mock-plugin://app-base/ui/app-base.js"]);
+        assert.deepEqual(importedUrls, ["mock-plugin://app-docs/ui/app-docs.js"]);
     } finally {
         app.dispose();
         await settleSandboxMessages(20);

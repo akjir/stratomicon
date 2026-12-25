@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Serializable data model and hard resource bounds for declarative `.nom` views
-//! (`STRAT-PLUGIN 0.4.0-draft`).
+//! (`STRAT-PLUGIN 0.4.0`).
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 

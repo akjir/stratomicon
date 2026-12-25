@@ -22,7 +22,7 @@ import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandb
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and shell slots cleanly while syncing config policy", async () => {
-    const appBaseModule = await import("../../plugins/core/app-base/ui/app-base.js");
+    const appBaseModule = await import("../../plugins/core/app-docs/ui/app-docs.js");
     const doc = createMockDocumentFromIndexHtml();
     const lifecycleLog = [];
     let pdfDisconnectedCount = 0;
@@ -55,28 +55,30 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
             description: "Default workspace.",
             enabled: true,
             fileHandlers: [],
-            id: "app-base",
-            name: "Base workspace",
+            configModules: ["editor", "history"],
+            id: "app-docs",
+            name: "Documents",
             origin: "core",
-            permissions: ["config:read", "file:read", "file:write"],
+            permissions: ["config:read", "config:write", "file:read", "file:write"],
             required: true,
             riskLevel: "medium",
             status: "active",
-            ui: { entry: "ui/app-base.js", styles: "ui/app-base.css", tagName: null },
+            ui: { entry: "ui/app-docs.js", styles: "ui/app-docs.css", tagName: null },
             uiSlots: [
                 {
-                    capabilities: ["nom_entity_host"],
+                    capabilities: ["nom_entity_host", "vault_file_host"],
                     default: true,
-                    icon: "workspace",
-                    id: "nom-workspace",
+                    icon: "documents",
+                    id: "documents",
                     order: 10,
                     placement: "top",
                     region: "window",
-                    title: "Workspace",
+                    title: "Documents",
                     windowMode: "multi",
                 },
+                { id: "editor", order: 20, region: "settings", title: "Editor" },
             ],
-            version: "0.1.0",
+            version: "0.10.0",
             wasmDeclared: false,
             wasmEnabled: false,
             wasmMode: "none",
@@ -145,7 +147,7 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
     ];
 
     const pluginModules = new Map([
-        ["mock-plugin://app-base/ui/app-base.js", appBaseModule],
+        ["mock-plugin://app-docs/ui/app-docs.js", appBaseModule],
         ["mock-plugin://pdf/ui/pdf-viewer.js", {}],
         [
             "mock-plugin://core-gadget/ui/gadget.js",
@@ -831,7 +833,7 @@ test("shell host provides AbortSignal, hash-scoped plugin URLs, lazy handler-onl
 
 test("lazy block-handler plugins invoke disposePluginRuntime on disable and trimPluginMemory on idle hide, leaving zero tracked runtimes", async () => {
     disposeAllLazyPluginRuntimes();
-    const appBaseModule = await import("../../plugins/core/app-base/ui/app-base.js");
+    const appBaseModule = await import("../../plugins/core/app-docs/ui/app-docs.js");
     const doc = createMockDocumentFromIndexHtml();
     const globalObject = {
         HTMLElement: doc.createElement("div").constructor,
@@ -889,28 +891,30 @@ test("lazy block-handler plugins invoke disposePluginRuntime on disable and trim
             enabled: true,
             entityHandlers: [],
             fileHandlers: [],
-            id: "app-base",
-            name: "Base workspace",
+            configModules: ["editor", "history"],
+            id: "app-docs",
+            name: "Documents",
             origin: "core",
-            permissions: ["config:read", "file:read", "file:write"],
+            permissions: ["config:read", "config:write", "file:read", "file:write"],
             required: true,
             riskLevel: "medium",
             status: "active",
-            ui: { entry: "ui/app-base.js", styles: "ui/app-base.css", tagName: null },
+            ui: { entry: "ui/app-docs.js", styles: "ui/app-docs.css", tagName: null },
             uiSlots: [
                 {
-                    capabilities: ["nom_entity_host"],
+                    capabilities: ["nom_entity_host", "vault_file_host"],
                     default: true,
-                    icon: "workspace",
-                    id: "nom-workspace",
+                    icon: "documents",
+                    id: "documents",
                     order: 10,
                     placement: "top",
                     region: "window",
-                    title: "Workspace",
+                    title: "Documents",
                     windowMode: "multi",
                 },
+                { id: "editor", order: 20, region: "settings", title: "Editor" },
             ],
-            version: "0.1.0",
+            version: "0.10.0",
             wasmDeclared: false,
             wasmEnabled: false,
             wasmMode: "none",
@@ -1068,7 +1072,7 @@ test("lazy block-handler plugins invoke disposePluginRuntime on disable and trim
         globalObject,
         idleMemoryTrimDelayMs: 15,
         importPluginModule: async (url) => {
-            if (url.startsWith("mock-plugin://app-base/")) {
+            if (url.startsWith("mock-plugin://app-docs/")) {
                 return appBaseModule;
             }
             if (url.startsWith("mock-plugin://demo/")) {

@@ -148,6 +148,16 @@
     white-space: nowrap;
 }
 
+.tile-window-subtitle {
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex-shrink: 1;
+    min-width: 0;
+}
+
 .tile-window-dirty-dot {
     width: 6px;
     height: 6px;
@@ -244,6 +254,7 @@
 /* Progressive Header Compaction on Narrow Tiles */
 @container tile-window-frame (max-width: 459px) {
     .tile-window-grip,
+    .tile-window-subtitle,
     .tile-window-max-btn,
     .tile-window-bottom-toggle {
         display: none;
@@ -398,6 +409,17 @@
     flex-direction: column;
 }
 
+.tile-drawer-view-pane {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.tile-drawer-view-pane[hidden] {
+    display: none;
+}
+
 .tile-drawer-resize-handle {
     width: 6px;
     margin-left: -3px;
@@ -423,6 +445,26 @@
 
 .tile-drawer-resize-handle:hover::after {
     background: var(--accent);
+}
+
+.tile-drawer-resize-bottom {
+    width: auto;
+    height: 6px;
+    margin-left: 0;
+    margin-right: 0;
+    margin-top: -3px;
+    margin-bottom: -3px;
+    cursor: row-resize;
+}
+
+.tile-drawer-resize-bottom::after {
+    top: 50%;
+    bottom: auto;
+    left: 0;
+    right: 0;
+    width: auto;
+    height: 2px;
+    transform: translateY(-50%);
 }
 
 /* External Plugin Sandbox Host inside Tile Windows and Settings */

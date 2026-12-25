@@ -13,7 +13,7 @@ import {
     MAX_INLINE_SPANS,
     isValidIdentifier,
     parseInline,
-} from "../../plugins/core/app-base/ui/inline.js";
+} from "../../plugins/core/app-docs/ui/inline.js";
 import {
     TransportError,
     createHttpTransport,
@@ -1449,7 +1449,7 @@ test("inline parser handles minimal formatting, all interlink forms, and adversa
 test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, console logs, and direct Tauri leaks", () => {
     const frontendDirectory = path.join(REPOSITORY_ROOT, "frontend");
     const uiKitDirectory = path.join(frontendDirectory, "stratomicon-ui");
-    const appBaseDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-base", "ui");
+    const appBaseDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-docs", "ui");
     const mermaidDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "mermaid", "ui");
     const javascriptFiles = fs
         .readdirSync(frontendDirectory)
@@ -1486,7 +1486,7 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
     assert.ok(uiKitFiles.includes("components.js"));
     assert.ok(uiKitFiles.includes("theme_helpers.js"));
 
-    assert.ok(appBaseFiles.includes("app-base.js"));
+    assert.ok(appBaseFiles.includes("app-docs.js"));
     assert.ok(appBaseFiles.includes("block_drag.js"));
     assert.ok(appBaseFiles.includes("inline.js"));
     assert.ok(appBaseFiles.includes("views.js"));
@@ -1505,7 +1505,7 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
         })),
         ...appBaseFiles.map((fileName) => ({
             allowTauri: false,
-            label: `plugins/core/app-base/ui/${fileName}`,
+            label: `plugins/core/app-docs/ui/${fileName}`,
             path: path.join(appBaseDirectory, fileName),
         })),
         ...mermaidFiles.map((fileName) => ({
@@ -2811,8 +2811,8 @@ test("Tauri transport resolves stratomicon-plugin origin for Android, Windows, H
         },
     });
     assert.equal(
-        androidTransport.resolvePluginAssetUrl("app-base", "ui/app-base.js"),
-        "http://stratomicon-plugin.localhost/plugins/app-base/ui/app-base.js"
+        androidTransport.resolvePluginAssetUrl("app-docs", "ui/app-docs.js"),
+        "http://stratomicon-plugin.localhost/plugins/app-docs/ui/app-docs.js"
     );
     assert.equal(
         androidTransport.resolveVaultFileUrl("docs/manual.pdf"),
@@ -2846,8 +2846,8 @@ test("Tauri transport resolves stratomicon-plugin origin for Android, Windows, H
         },
     });
     assert.equal(
-        windowsTransport.resolvePluginAssetUrl("app-base", "ui/app-base.js"),
-        "http://stratomicon-plugin.localhost/plugins/app-base/ui/app-base.js"
+        windowsTransport.resolvePluginAssetUrl("app-docs", "ui/app-docs.js"),
+        "http://stratomicon-plugin.localhost/plugins/app-docs/ui/app-docs.js"
     );
 
     const linuxTransport = createTauriTransport(tauriStub, {
@@ -2857,8 +2857,8 @@ test("Tauri transport resolves stratomicon-plugin origin for Android, Windows, H
         },
     });
     assert.equal(
-        linuxTransport.resolvePluginAssetUrl("app-base", "ui/app-base.js"),
-        "stratomicon-plugin://localhost/plugins/app-base/ui/app-base.js"
+        linuxTransport.resolvePluginAssetUrl("app-docs", "ui/app-docs.js"),
+        "stratomicon-plugin://localhost/plugins/app-docs/ui/app-docs.js"
     );
 });
 

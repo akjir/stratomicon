@@ -26,7 +26,7 @@ export const WINDOW_CLOSE_FLUSH_TIMEOUT_MS = 500;
 
 /**
  * Creates vault activation, open, transition-guard, rebuild, workspace-state setting, and window-close helpers.
- * @param {{ emitAsync: (eventName: string, payload?: unknown) => Promise<void>, flushPendingShellConfigWrites?: () => Promise<void>, getEventController: () => { applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined) => void }, getPluginManager: () => ShellPluginManager, getSessionStateController: () => { captureAndFlushAll: () => Promise<boolean>, flush: (options?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean>, prepareForOpenVault: () => Promise<void>, resetSavedState: () => Promise<boolean>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void } | null, getSettingsController: () => ShellSettingsController, getVaultController: () => ShellVaultController, notify: (message: string, tone?: string) => void, state: VaultLifecycleHostState }} context Vault lifecycle dependencies.
+ * @param {{ emitAsync: (eventName: string, payload?: unknown) => Promise<void>, flushPendingShellConfigWrites?: () => Promise<void>, getEventController: () => { applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined) => void }, getPluginManager: () => ShellPluginManager, getSessionStateController: () => { captureAndFlushAll: () => Promise<boolean>, flush: (options?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean>, prepareForOpenVault: () => Promise<void>, resetSavedState: () => Promise<boolean>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void } | null, getSettingsController: () => ShellSettingsController, getTilingStage?: () => { canCloseAllWindows?: () => Promise<boolean> } | null, getVaultController: () => ShellVaultController, notify: (message: string, tone?: string) => void, state: VaultLifecycleHostState }} context Vault lifecycle dependencies.
  * @returns {{ activateVaultSnapshot: (snapshot: VaultSnapshot, statusMessage?: string | null) => Promise<VaultSnapshot | null>, flushAndCloseWindow: () => Promise<void>, flushSessionStateBeforeVaultChange: () => Promise<void>, handleResetWorkspaceState: () => Promise<void>, handleRestoreWorkspaceStateChange: (nextEnabled: boolean) => Promise<void>, openVaultPath: (rawPath: string, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, runVaultTransition: <T>(pendingTargetPath: string | null, executeMutation: (transition: { isStale: () => boolean, setTargetPath: (nextPath: string | null | undefined) => void }) => Promise<T>, transitionOptions?: { willSwitchVault?: boolean }) => Promise<T | null>, triggerRebuildIndex: () => Promise<IndexStats | null> }}
  */
 export function createShellVaultLifecycle(context) {
@@ -37,10 +37,19 @@ export function createShellVaultLifecycle(context) {
         getPluginManager,
         getSessionStateController,
         getSettingsController,
+        getTilingStage,
         getVaultController,
         notify,
         state,
     } = context;
+
+    const ensureAllWindowsCanClose = async () => {
+        const stage = typeof getTilingStage === "function" ? getTilingStage() : null;
+        if (!stage || typeof stage.canCloseAllWindows !== "function") {
+            return true;
+        }
+        return await stage.canCloseAllWindows();
+    };
 
     const flushSessionStateBeforeVaultChange = async () => {
         const sessionStateController = getSessionStateController();
@@ -119,6 +128,9 @@ export function createShellVaultLifecycle(context) {
 
     const openVaultPath = async (rawPath, openOptions = {}) => {
         if (!state.transport || state.disposed) {
+            return null;
+        }
+        if (state.vaultSnapshot !== null && !(await ensureAllWindowsCanClose())) {
             return null;
         }
         const transitionGeneration = advanceVaultTransitionGeneration(state);
@@ -232,7 +244,7 @@ export function createShellVaultLifecycle(context) {
             if (isStale()) {
                 return null;
             }
-            notify("Rebuilt SQLite index from canonical .nom files.", "success");
+            notify("Rebuilt SQLite index from vault files.", "success");
             return stats;
         } catch (error) {
             if (!isStale()) {
@@ -324,6 +336,9 @@ export function createShellVaultLifecycle(context) {
         }
         closingWindow = true;
         try {
+            if (!(await ensureAllWindowsCanClose())) {
+                return;
+            }
             const sessionStateController = getSessionStateController();
             await flushWithTimeout(
                 sessionStateController,

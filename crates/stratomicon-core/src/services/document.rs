@@ -410,6 +410,20 @@ impl DocumentService {
         coordinator.save_raw_nom_file(relative_path, raw_source, expected_revision, format_options)
     }
 
+    /// Creates a new non-`.nom` UTF-8 text file through [`MutationCoordinator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on path, content, bound, collision, or persistence failure.
+    pub(crate) fn create_raw_text_file(
+        coordinator: &mut MutationCoordinator<'_>,
+        relative_path: &str,
+        content: &str,
+        sync_rules: ResolvedSyncRules,
+    ) -> Result<RawTextFileDetail, CoreError> {
+        coordinator.create_raw_text_file(relative_path, content, sync_rules)
+    }
+
     /// Saves a raw non-`.nom` UTF-8 text file through [`MutationCoordinator`].
     ///
     /// # Errors

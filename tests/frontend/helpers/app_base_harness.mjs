@@ -2,25 +2,25 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Shared test harness for mounting Stratomicon with the core `app-base` workspace plugin
- * (`STRAT-PLUGIN 0.3.0`) and an in-memory entity-blind fake CoreApi transport.
+ * Shared test harness for mounting Stratomicon with the core `app-docs` documents plugin
+ * (`STRAT-PLUGIN 0.4.0`) and an in-memory entity-blind fake CoreApi transport.
  */
 
 import crypto from "node:crypto";
 
 import { mountApp as mountShellApp } from "../../../frontend/app.js";
 import { TransportError } from "../../../frontend/transport_errors.js";
-import * as appBasePluginModule from "../../../plugins/core/app-base/ui/app-base.js";
-import { getBlockDirectFields } from "../../../plugins/core/app-base/ui/nom_ast_helpers.js";
+import * as appDocsPluginModule from "../../../plugins/core/app-docs/ui/app-docs.js";
+import { getBlockDirectFields } from "../../../plugins/core/app-docs/ui/nom_ast_helpers.js";
 import {
     formatRawNomText,
     normalizeTabWidth,
-} from "../../../plugins/core/app-base/ui/raw_editor_editing.js";
+} from "../../../plugins/core/app-docs/ui/raw_editor_editing.js";
 import {
     buildRenamedVaultFolderPath,
     rewriteFolderPrefix,
     validateVaultFolderName,
-} from "../../../plugins/core/app-base/ui/workspace_helpers.js";
+} from "../../../plugins/core/app-docs/ui/workspace_helpers.js";
 import { MockElement } from "./mock_dom.mjs";
 
 export const CORE_DESIGN_ENTITY_ID = "7cOrEdEs1g";
@@ -41,7 +41,7 @@ export function computeFakeRevision(content) {
 }
 
 /**
- * Creates a standard `STRAT-DOC 0.1.0` `ActiveSchema` fixture matching `plugins/core/app-base/rulesets/document.nom`.
+ * Creates a standard `STRAT-DOC 0.1.0` `ActiveSchema` fixture matching `plugins/core/app-docs/rulesets/document.nom`.
  * @param {Partial<ActiveSchema>} [overrides] Optional extra entity/block/sub-block rules.
  * @returns {ActiveSchema}
  */
@@ -653,7 +653,8 @@ export function createDefaultActiveSchema(overrides = {}) {
 }
 
 /**
- * Creates the core `app-base` `STRAT-PLUGIN 0.4.0` plugin descriptor fixture.
+ * Creates the core `app-docs` `STRAT-PLUGIN 0.4.0` plugin descriptor fixture.
+ * Exported as both `createAppDocsPluginDescriptor` and `createAppBasePluginDescriptor`.
  * @returns {PluginDescriptor}
  */
 export function createAppBasePluginDescriptor() {
@@ -697,7 +698,8 @@ export function createAppBasePluginDescriptor() {
                 tagName: "stratomicon-code-block",
             },
         ],
-        description: "Mandatory core visual workspace plugin.",
+        configModules: ["editor", "history"],
+        description: "Mandatory core documents plugin.",
         enabled: true,
         entityHandlers: [
             {
@@ -712,8 +714,8 @@ export function createAppBasePluginDescriptor() {
             },
         ],
         fileHandlers: [],
-        id: "app-base",
-        name: "Workspace",
+        id: "app-docs",
+        name: "Documents",
         origin: "core",
         packageFormat: "directory",
         permissions: ["config:read", "config:write", "file:read", "file:write"],
@@ -725,36 +727,39 @@ export function createAppBasePluginDescriptor() {
         status: "active",
         sync: null,
         ui: {
-            entry: "ui/app-base.js",
-            styles: "ui/app-base.css",
+            entry: "ui/app-docs.js",
+            styles: "ui/app-docs.css",
             tagName: null,
         },
         uiSlots: [
             {
-                capabilities: ["nom_entity_host"],
+                capabilities: ["nom_entity_host", "vault_file_host"],
                 default: true,
-                id: "nom-workspace",
+                icon: "documents",
+                id: "documents",
                 order: 10,
                 placement: "top",
                 region: "window",
-                title: "Workspace",
+                title: "Documents",
                 windowMode: "multi",
             },
             {
-                id: "editor-settings",
+                id: "editor",
                 order: 20,
                 region: "settings",
                 title: "Editor",
             },
         ],
         vaultSeeds: [],
-        version: "0.1.0",
+        version: "0.10.0",
         wasmArtifactAvailable: false,
         wasmCommands: [],
         wasmDeclared: false,
         wasmEnabled: false,
     };
 }
+
+export const createAppDocsPluginDescriptor = createAppBasePluginDescriptor;
 
 /**
  * Creates a fake in-memory entity-blind CoreApi transport pre-seeded with welcome, design, and task template entities.
@@ -763,16 +768,37 @@ export function createAppBasePluginDescriptor() {
  */
 export function createFakeTransport(transportOptions = {}) {
     const calls = {
+        appendBlock: [],
+        beginChangeGroup: [],
+        cancelChangeGroup: [],
+        copyVaultFile: [],
         createEntity: [],
         createFolder: [],
+        createRawTextFile: [],
+        deleteBlock: [],
         deleteEntity: [],
+        deleteFolder: [],
+        deleteVaultFile: [],
+        finishChangeGroup: [],
         getActiveSchema: [],
+        getHistorySnapshot: [],
+        insertBlockAfter: [],
+        listDocumentHistory: [],
+        moveBlock: [],
         moveEntity: [],
+        moveFolder: [],
         moveVaultFile: [],
+        pluginCopyVaultFile: [],
+        pluginCreateRawTextFile: [],
+        pluginDeleteFolder: [],
+        pluginDeleteVaultFile: [],
+        pluginMoveFolder: [],
         pluginMoveVaultFile: [],
         pluginRenameFolder: [],
         pluginSetConfigOption: [],
+        removeEntityField: [],
         renameFolder: [],
+        restoreDocumentVersion: [],
         revealFileInExplorer: [],
         saveEntity: [],
         saveEntityRevisions: [],
@@ -780,6 +806,8 @@ export function createFakeTransport(transportOptions = {}) {
         saveRawNomFile: [],
         saveRawTextFile: [],
         setConfigOption: [],
+        setEntityField: [],
+        updateBlock: [],
         validateRawNom: [],
     };
     const activeSchema = transportOptions.activeSchema ?? createDefaultActiveSchema();
@@ -791,8 +819,38 @@ export function createFakeTransport(transportOptions = {}) {
                 tab_width: 4,
                 ...(transportOptions.editorConfig ?? {}),
             },
+            history: {
+                enabled: true,
+                max_age_days: 30,
+                max_entries_per_document: 50,
+                max_total_bytes: 104_857_600,
+                ...(transportOptions.historyConfig ?? {}),
+            },
         },
         plugins: {},
+    };
+    const historyEntriesByPath = new Map();
+    let historySeq = 1;
+    let changeGroupSeq = 1;
+    const recordHistorySnapshot = (relativePath, rawContent, entityId = null, origin = "user") => {
+        if (!configStore.modules.history.enabled) {
+            return;
+        }
+        const entryId = `hist-${historySeq}`;
+        historySeq += 1;
+        const list = historyEntriesByPath.get(relativePath) ?? [];
+        list.unshift({
+            changeGroupId: null,
+            createdAtUtc: `2026-12-06T12:00:${String(historySeq % 60).padStart(2, "0")}Z`,
+            entityId,
+            entryId,
+            isBinary: false,
+            origin,
+            rawContent,
+            relativePath,
+            sizeBytes: Buffer.byteLength(String(rawContent ?? ""), "utf8"),
+        });
+        historyEntriesByPath.set(relativePath, list);
     };
     const folders = new Set(["projects", "templates"]);
     const rawFiles = createInitialRawFiles(transportOptions);
@@ -971,6 +1029,14 @@ export function createFakeTransport(transportOptions = {}) {
             if (filter?.directive) {
                 summaries = summaries.filter((item) => item.directive === filter.directive);
             }
+            if (filter?.tag || (filter?.entityFieldName === "tags" && filter?.entityFieldValue)) {
+                const tagNeedle = String(filter.tag ?? filter.entityFieldValue).trim().toLowerCase();
+                summaries = summaries.filter((item) => {
+                    const tagsField = (item.fields ?? []).find((f) => f.name === "tags");
+                    const tags = (tagsField?.arguments ?? []).map((a) => String(a.value ?? "").toLowerCase());
+                    return tags.includes(tagNeedle);
+                });
+            }
             if (filter?.searchQuery) {
                 const needle = String(filter.searchQuery).trim().toLowerCase();
                 summaries = summaries.filter(
@@ -1072,6 +1138,34 @@ export function createFakeTransport(transportOptions = {}) {
             }
             return JSON.parse(JSON.stringify(entry));
         },
+        async pluginCopyVaultFile(pluginId, sourceRelativePath, targetRelativePath) {
+            calls.pluginCopyVaultFile.push({ pluginId, sourceRelativePath, targetRelativePath });
+            if (pluginId !== "app-docs") {
+                throw createCodedError("plugin_permission_denied", "Plugin does not hold file:write permission.");
+            }
+            return this.copyVaultFile(sourceRelativePath, targetRelativePath);
+        },
+        async pluginCreateRawTextFile(pluginId, relativePath, content) {
+            calls.pluginCreateRawTextFile.push({ content, pluginId, relativePath });
+            if (pluginId !== "app-docs") {
+                throw createCodedError("plugin_permission_denied", "Plugin does not hold file:write permission.");
+            }
+            return this.createRawTextFile(relativePath, content);
+        },
+        async pluginDeleteFolder(pluginId, relativePath, recursive = false) {
+            calls.pluginDeleteFolder.push({ pluginId, recursive, relativePath });
+            if (pluginId !== "app-docs") {
+                throw createCodedError("plugin_permission_denied", "Plugin does not hold file:write permission.");
+            }
+            return this.deleteFolder(relativePath, recursive);
+        },
+        async pluginDeleteVaultFile(pluginId, relativePath, expectedRevision = null) {
+            calls.pluginDeleteVaultFile.push({ expectedRevision, pluginId, relativePath });
+            if (pluginId !== "app-docs") {
+                throw createCodedError("plugin_permission_denied", "Plugin does not hold file:write permission.");
+            }
+            return this.deleteVaultFile(relativePath, expectedRevision);
+        },
         async pluginGetConfig(_pluginId, scope, key = null) {
             const bucket =
                 scope?.kind === "plugin"
@@ -1082,9 +1176,16 @@ export function createFakeTransport(transportOptions = {}) {
             }
             return JSON.parse(JSON.stringify(bucket));
         },
+        async pluginMoveFolder(pluginId, oldRelativePath, newRelativePath) {
+            calls.pluginMoveFolder.push({ newRelativePath, oldRelativePath, pluginId });
+            if (pluginId !== "app-docs") {
+                throw createCodedError("plugin_permission_denied", "Plugin does not hold file:write permission.");
+            }
+            return this.moveFolder(oldRelativePath, newRelativePath);
+        },
         async pluginMoveVaultFile(pluginId, oldRelativePath, newRelativePath) {
             calls.pluginMoveVaultFile.push({ newRelativePath, oldRelativePath, pluginId });
-            if (pluginId !== "app-base") {
+            if (pluginId !== "app-docs") {
                 throw new Error("Plugin does not hold the required file:write permission.");
             }
             return executeFakeVaultFileMove(
@@ -1098,7 +1199,7 @@ export function createFakeTransport(transportOptions = {}) {
         },
         async pluginRenameFolder(pluginId, oldRelativePath, newName) {
             calls.pluginRenameFolder.push({ newName, oldRelativePath, pluginId });
-            if (pluginId !== "app-base") {
+            if (pluginId !== "app-docs") {
                 throw createCodedError(
                     "plugin_permission_denied",
                     "Plugin does not hold the required file:write permission."
@@ -1142,6 +1243,7 @@ export function createFakeTransport(transportOptions = {}) {
             }
             const currentRevision = existing.revision ?? computeFakeRevision(existing.rawNom);
             assertOccMatch(expectedRevision, currentRevision, existing.relativePath);
+            recordHistorySnapshot(existing.relativePath, existing.rawNom, existing.file.entity.id);
             existing.file = JSON.parse(JSON.stringify(file));
             existing.rawNom = serializeFakeNom(existing.file);
             existing.revision = computeFakeRevision(
@@ -1304,11 +1406,406 @@ export function createFakeTransport(transportOptions = {}) {
                     diagnostic === null ? createValidValidationReport("document") : null,
             };
         },
+        async beginChangeGroup(request) {
+            calls.beginChangeGroup.push(request);
+            const changeGroupId = `cg-${changeGroupSeq}`;
+            changeGroupSeq += 1;
+            return { changeGroupId };
+        },
+        async finishChangeGroup(changeGroupId) {
+            calls.finishChangeGroup.push(changeGroupId);
+            return { changeGroupId, status: "finished" };
+        },
+        async cancelChangeGroup(changeGroupId, reason = null) {
+            calls.cancelChangeGroup.push({ changeGroupId, reason });
+            return { changeGroupId, status: "cancelled" };
+        },
+        async createRawTextFile(relativePath, content) {
+            calls.createRawTextFile.push({ content, relativePath });
+            if (rawFiles.has(relativePath)) {
+                throw createCodedError("file_already_exists", "File already exists.");
+            }
+            const fileName = relativePath.split("/").pop() ?? relativePath;
+            const entry = {
+                content: String(content ?? ""),
+                fileName,
+                kind: "raw_text",
+                relativePath,
+                revision: computeFakeRevision(String(content ?? "")),
+                sizeBytes: Buffer.byteLength(String(content ?? ""), "utf8"),
+            };
+            rawFiles.set(relativePath, entry);
+            recordAncestorFolders(folders, relativePath);
+            return JSON.parse(JSON.stringify(entry));
+        },
+        async copyVaultFile(sourceRelativePath, targetRelativePath) {
+            calls.copyVaultFile.push({ sourceRelativePath, targetRelativePath });
+            for (const entityEntry of entities.values()) {
+                if (entityEntry.relativePath !== sourceRelativePath) {
+                    continue;
+                }
+                const nextId = makeDeterministicEntityId(createdCounter);
+                createdCounter += 1;
+                const clonedFile = JSON.parse(JSON.stringify(entityEntry.file));
+                clonedFile.entity.id = nextId;
+                const clonedRaw = serializeFakeNom(clonedFile);
+                const nextDetail = {
+                    backlinks: [],
+                    file: clonedFile,
+                    outgoingLinks: [],
+                    rawNom: clonedRaw,
+                    relativePath: targetRelativePath,
+                    rulesetErrors: [],
+                    title: extractStemFromPath(targetRelativePath),
+                    validation: createValidValidationReport(clonedFile.entity.directive),
+                };
+                entities.set(nextId, nextDetail);
+                recordAncestorFolders(folders, targetRelativePath);
+                return {
+                    entityId: nextId,
+                    fileName: targetRelativePath.split("/").pop() ?? targetRelativePath,
+                    isNom: true,
+                    relativePath: targetRelativePath,
+                    sizeBytes: clonedRaw.length,
+                };
+            }
+            const rawEntry = rawFiles.get(sourceRelativePath);
+            if (!rawEntry) {
+                throw createCodedError("file_not_found", `Missing file ${sourceRelativePath}.`);
+            }
+            const fileName = targetRelativePath.split("/").pop() ?? targetRelativePath;
+            const copiedRaw = {
+                ...JSON.parse(JSON.stringify(rawEntry)),
+                fileName,
+                relativePath: targetRelativePath,
+            };
+            rawFiles.set(targetRelativePath, copiedRaw);
+            recordAncestorFolders(folders, targetRelativePath);
+            return {
+                entityId: null,
+                fileName,
+                isNom: false,
+                relativePath: targetRelativePath,
+                sizeBytes: copiedRaw.sizeBytes,
+            };
+        },
+        async deleteVaultFile(relativePath, expectedRevision = null) {
+            calls.deleteVaultFile.push({ expectedRevision, relativePath });
+            if (invalidNomFiles.has(relativePath)) {
+                invalidNomFiles.delete(relativePath);
+                return { deleted: true, relativePath };
+            }
+            if (rawFiles.has(relativePath)) {
+                rawFiles.delete(relativePath);
+                return { deleted: true, relativePath };
+            }
+            for (const [id, entry] of entities.entries()) {
+                if (entry.relativePath === relativePath) {
+                    entities.delete(id);
+                    return { deleted: true, relativePath };
+                }
+            }
+            throw createCodedError("file_not_found", `Missing file ${relativePath}.`);
+        },
+        async deleteFolder(relativePath, recursive = false) {
+            calls.deleteFolder.push({ recursive, relativePath });
+            const prefix = `${relativePath}/`;
+            if (!folders.has(relativePath)) {
+                throw createCodedError("folder_not_found", "Folder not found.");
+            }
+            const hasChildren =
+                [...folders].some((f) => f.startsWith(prefix)) ||
+                [...rawFiles.keys()].some((p) => p.startsWith(prefix)) ||
+                [...invalidNomFiles.keys()].some((p) => p.startsWith(prefix)) ||
+                [...entities.values()].some((e) => e.relativePath.startsWith(prefix));
+            if (hasChildren && !recursive) {
+                throw createCodedError("folder_not_empty", "Folder is not empty.");
+            }
+            for (const folder of [...folders]) {
+                if (folder === relativePath || folder.startsWith(prefix)) {
+                    folders.delete(folder);
+                }
+            }
+            for (const rawPath of [...rawFiles.keys()]) {
+                if (rawPath.startsWith(prefix)) {
+                    rawFiles.delete(rawPath);
+                }
+            }
+            for (const invalidPath of [...invalidNomFiles.keys()]) {
+                if (invalidPath.startsWith(prefix)) {
+                    invalidNomFiles.delete(invalidPath);
+                }
+            }
+            for (const [id, entry] of [...entities.entries()]) {
+                if (entry.relativePath.startsWith(prefix)) {
+                    entities.delete(id);
+                }
+            }
+            return { deleted: true, folders: [...folders].sort(), relativePath };
+        },
+        async moveFolder(oldRelativePath, newRelativePath) {
+            calls.moveFolder.push({ newRelativePath, oldRelativePath });
+            const nextPath = String(newRelativePath ?? "").trim().replace(/^\/+|\/+$/g, "");
+            if (!nextPath || nextPath === oldRelativePath || nextPath.startsWith(`${oldRelativePath}/`)) {
+                throw createCodedError("invalid_folder_move", "Cannot move a folder into itself.");
+            }
+            const nextFolders = new Set();
+            for (const folder of folders) {
+                nextFolders.add(rewriteFolderPrefix(folder, oldRelativePath, nextPath) ?? folder);
+            }
+            folders.clear();
+            for (const f of nextFolders) {
+                folders.add(f);
+            }
+            recordAncestorFolders(folders, nextPath);
+            for (const entry of entities.values()) {
+                const rewritten = rewriteFolderPrefix(entry.relativePath, oldRelativePath, nextPath);
+                if (rewritten) {
+                    entry.relativePath = rewritten;
+                }
+            }
+            for (const [rawPath, entry] of [...rawFiles.entries()]) {
+                const rewritten = rewriteFolderPrefix(rawPath, oldRelativePath, nextPath);
+                if (rewritten) {
+                    rawFiles.delete(rawPath);
+                    rawFiles.set(rewritten, { ...entry, relativePath: rewritten });
+                }
+            }
+            return {
+                folders: [...folders].sort(),
+                movedEntityCount: 0,
+                newRelativePath: nextPath,
+                oldRelativePath,
+            };
+        },
+        async listDocumentHistory(query = {}) {
+            calls.listDocumentHistory.push(query);
+            let matched = [];
+            if (query.relativePath) {
+                matched = historyEntriesByPath.get(query.relativePath) ?? [];
+            } else if (query.entityId) {
+                for (const list of historyEntriesByPath.values()) {
+                    for (const item of list) {
+                        if (item.entityId === query.entityId) {
+                            matched.push(item);
+                        }
+                    }
+                }
+            }
+            const limit = Number.isFinite(query.limit) ? query.limit : 50;
+            const entries = matched.slice(0, limit).map(({ rawContent: _raw, ...meta }) => meta);
+            return { entries, hasMore: matched.length > limit, totalCount: matched.length };
+        },
+        async getHistorySnapshot(entryId) {
+            calls.getHistorySnapshot.push(entryId);
+            for (const list of historyEntriesByPath.values()) {
+                const found = list.find((item) => item.entryId === entryId);
+                if (found) {
+                    return {
+                        contentText: found.rawContent,
+                        entry: { ...found, rawContent: undefined },
+                        isUtf8: true,
+                    };
+                }
+            }
+            throw createCodedError("history_entry_not_found", "History snapshot not found.");
+        },
+        async restoreDocumentVersion(request) {
+            calls.restoreDocumentVersion.push(request);
+            for (const list of historyEntriesByPath.values()) {
+                const found = list.find((item) => item.entryId === request.entryId);
+                if (!found) {
+                    continue;
+                }
+                const target = [...entities.values()].find(
+                    (entry) => entry.relativePath === found.relativePath
+                );
+                if (target) {
+                    recordHistorySnapshot(target.relativePath, target.rawNom, target.file.entity.id, "restore");
+                    target.rawNom = found.rawContent;
+                    target.revision = computeFakeRevision(target.rawNom);
+                    return {
+                        detail: buildResolvedDetail(target),
+                        relativePath: target.relativePath,
+                        revision: target.revision,
+                    };
+                }
+                const rawTarget = rawFiles.get(found.relativePath);
+                if (rawTarget) {
+                    rawTarget.content = found.rawContent;
+                    rawTarget.revision = computeFakeRevision(found.rawContent);
+                    return {
+                        relativePath: rawTarget.relativePath,
+                        revision: rawTarget.revision,
+                    };
+                }
+            }
+            throw createCodedError("history_entry_not_found", "History snapshot not found.");
+        },
+        ...(transportOptions.enableEntityPatches
+            ? {
+                  async appendBlock(request) {
+                      calls.appendBlock.push(JSON.parse(JSON.stringify(request)));
+                      const existing = entities.get(request.entityId);
+                      if (!existing) {
+                          throw createCodedError("entity_not_found", "Entity not found.");
+                      }
+                      recordHistorySnapshot(existing.relativePath, existing.rawNom, request.entityId);
+                      const appended = JSON.parse(JSON.stringify(request.block));
+                      if (!appended.id) {
+                          createdCounter += 1;
+                          appended.id = `bL${String(createdCounter).padStart(2, "0")}`;
+                      }
+                      existing.file.entity.blocks.push(appended);
+                      existing.rawNom = serializeFakeNom(existing.file);
+                      existing.revision = computeFakeRevision(
+                          `${existing.rawNom}\n${JSON.stringify(existing.file)}`
+                      );
+                      return { affectedBlock: appended, affectedBlockId: appended.id, revision: existing.revision };
+                  },
+                  async deleteBlock(request) {
+                      calls.deleteBlock.push(JSON.parse(JSON.stringify(request)));
+                      const existing = entities.get(request.entityId);
+                      if (!existing) {
+                          throw createCodedError("entity_not_found", "Entity not found.");
+                      }
+                      recordHistorySnapshot(existing.relativePath, existing.rawNom, request.entityId);
+                      existing.file.entity.blocks = existing.file.entity.blocks.filter(
+                          (b) => b.id !== request.blockId
+                      );
+                      existing.rawNom = serializeFakeNom(existing.file);
+                      existing.revision = computeFakeRevision(
+                          `${existing.rawNom}\n${JSON.stringify(existing.file)}`
+                      );
+                      return { affectedBlockId: request.blockId, revision: existing.revision };
+                  },
+                  async insertBlockAfter(request) {
+                      calls.insertBlockAfter.push(JSON.parse(JSON.stringify(request)));
+                      const existing = entities.get(request.entityId);
+                      if (!existing) {
+                          throw createCodedError("entity_not_found", "Entity not found.");
+                      }
+                      recordHistorySnapshot(existing.relativePath, existing.rawNom, request.entityId);
+                      const idx = existing.file.entity.blocks.findIndex(
+                          (b) => b.id === request.afterBlockId
+                      );
+                      const insertAt = idx === -1 ? existing.file.entity.blocks.length : idx + 1;
+                      const inserted = JSON.parse(JSON.stringify(request.block));
+                      if (!inserted.id) {
+                          createdCounter += 1;
+                          inserted.id = `bL${String(createdCounter).padStart(2, "0")}`;
+                      }
+                      existing.file.entity.blocks.splice(insertAt, 0, inserted);
+                      existing.rawNom = serializeFakeNom(existing.file);
+                      existing.revision = computeFakeRevision(
+                          `${existing.rawNom}\n${JSON.stringify(existing.file)}`
+                      );
+                      return { affectedBlock: inserted, affectedBlockId: inserted.id, revision: existing.revision };
+                  },
+                  async moveBlock(request) {
+                      calls.moveBlock.push(JSON.parse(JSON.stringify(request)));
+                      const existing = entities.get(request.entityId);
+                      if (!existing) {
+                          throw createCodedError("entity_not_found", "Entity not found.");
+                      }
+                      recordHistorySnapshot(existing.relativePath, existing.rawNom, request.entityId);
+                      const blocks = existing.file.entity.blocks;
+                      const fromIndex = blocks.findIndex((b) => b.id === request.blockId);
+                      const targetPosition = Number.isInteger(request.targetPosition)
+                          ? request.targetPosition
+                          : request.targetIndex;
+                      if (fromIndex !== -1 && Number.isInteger(targetPosition)) {
+                          const [moved] = blocks.splice(fromIndex, 1);
+                          blocks.splice(targetPosition, 0, moved);
+                      }
+                      existing.rawNom = serializeFakeNom(existing.file);
+                      existing.revision = computeFakeRevision(
+                          `${existing.rawNom}\n${JSON.stringify(existing.file)}`
+                      );
+                      return { affectedBlockId: request.blockId, revision: existing.revision };
+                  },
+                  async removeEntityField(request) {
+                      calls.removeEntityField.push(JSON.parse(JSON.stringify(request)));
+                      const existing = entities.get(request.entityId);
+                      if (!existing) {
+                          throw createCodedError("entity_not_found", "Entity not found.");
+                      }
+                      recordHistorySnapshot(existing.relativePath, existing.rawNom, request.entityId);
+                      const fieldName = request.field ?? request.fieldName;
+                      existing.file.entity.fields = existing.file.entity.fields.filter(
+                          (f) => f.name !== fieldName
+                      );
+                      existing.rawNom = serializeFakeNom(existing.file);
+                      existing.revision = computeFakeRevision(
+                          `${existing.rawNom}\n${JSON.stringify(existing.file)}`
+                      );
+                      return { affectedFieldName: fieldName, revision: existing.revision };
+                  },
+                  async setEntityField(request) {
+                      calls.setEntityField.push(JSON.parse(JSON.stringify(request)));
+                      const existing = entities.get(request.entityId);
+                      if (!existing) {
+                          throw createCodedError("entity_not_found", "Entity not found.");
+                      }
+                      recordHistorySnapshot(existing.relativePath, existing.rawNom, request.entityId);
+                      const fieldName = request.field ?? request.fieldName;
+                      const fieldValue = request.value ?? request.arguments ?? [];
+                      const nextField = {
+                          arguments: JSON.parse(JSON.stringify(fieldValue)),
+                          name: fieldName,
+                      };
+                      const idx = existing.file.entity.fields.findIndex(
+                          (f) => f.name === fieldName
+                      );
+                      if (idx === -1) {
+                          existing.file.entity.fields.push(nextField);
+                      } else {
+                          existing.file.entity.fields[idx] = nextField;
+                      }
+                      existing.rawNom = serializeFakeNom(existing.file);
+                      existing.revision = computeFakeRevision(
+                          `${existing.rawNom}\n${JSON.stringify(existing.file)}`
+                      );
+                      return { affectedField: nextField, affectedFieldName: fieldName, revision: existing.revision };
+                  },
+                  async updateBlock(request) {
+                      calls.updateBlock.push(JSON.parse(JSON.stringify(request)));
+                      const existing = entities.get(request.entityId);
+                      if (!existing) {
+                          throw createCodedError("entity_not_found", "Entity not found.");
+                      }
+                      recordHistorySnapshot(existing.relativePath, existing.rawNom, request.entityId);
+                      const idx = existing.file.entity.blocks.findIndex(
+                          (b) => b.id === request.blockId
+                      );
+                      if (idx !== -1) {
+                          const target = existing.file.entity.blocks[idx];
+                          if (request.changes) {
+                              if (Array.isArray(request.changes.children)) {
+                                  target.children = JSON.parse(JSON.stringify(request.changes.children));
+                              }
+                              if (typeof request.changes.directive === "string" && request.changes.directive.length > 0) {
+                                  target.directive = request.changes.directive;
+                              }
+                          } else if (request.block) {
+                              existing.file.entity.blocks[idx] = JSON.parse(
+                                  JSON.stringify(request.block)
+                              );
+                          }
+                      }
+                      existing.rawNom = serializeFakeNom(existing.file);
+                      existing.revision = computeFakeRevision(
+                          `${existing.rawNom}\n${JSON.stringify(existing.file)}`
+                      );
+                      return { affectedBlockId: request.blockId, revision: existing.revision };
+                  },
+              }
+            : {}),
     };
 }
 
 /**
- * Mounts Stratomicon's App Shell with the `app-base` core plugin pre-wired into `importPluginModule`
+ * Mounts Stratomicon's App Shell with the `app-docs` core plugin pre-wired into `importPluginModule`
  * and synchronized `customElements` registry on `globalObject`.
  * @param {object} [options] Options forwarded to `frontend/app.js#mountApp`.
  * @returns {object}
@@ -1325,8 +1822,12 @@ export function mountApp(options = {}) {
     const extraModules = options.pluginModules ?? {};
     return mountShellApp({
         importPluginModule: async (url) => {
-            if (typeof url === "string" && url.endsWith("/app-base/ui/app-base.js")) {
-                return appBasePluginModule;
+            if (
+                typeof url === "string" &&
+                (url.endsWith("/app-docs/ui/app-docs.js") ||
+                    url.endsWith("/app-base/ui/app-base.js"))
+            ) {
+                return appDocsPluginModule;
             }
             if (typeof url === "string" && Object.hasOwn(extraModules, url)) {
                 return extraModules[url];

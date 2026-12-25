@@ -58,7 +58,7 @@ export function isIndexDegradedError(error) {
  * @param {Document} documentObject DOM document factory.
  * @param {{ firstValue: string | null, rawValues: Array<string>, text: string }} extracted Extracted hit field values.
  * @param {string} renderer Allowlisted renderer (`text`, `badge`, `date`, `link`, `boolean`, or `number`).
- * @param {{ onOpenEntity?: ((entityId: string, blockId: string | null) => void) | null }} [options] Renderer callbacks.
+ * @param {{ onOpenEntity?: ((entityId: string, blockId: string | null, openOptions?: { newWindow?: boolean }) => void) | null }} [options] Renderer callbacks.
  * @returns {HTMLElement}
  */
 export function renderDeclarativeFieldValue(documentObject, extracted, renderer, options = {}) {
@@ -201,7 +201,7 @@ function renderDateValue(documentObject, rawValue) {
  * Renders interlink chips (`[[<entity_id>[:<block_id>]*[|<label>]]]`) and plain text segments safely.
  * @param {Document} documentObject DOM document factory.
  * @param {Array<string>} rawValues Raw field strings.
- * @param {((entityId: string, blockId: string | null) => void) | null} onOpenEntity Entity navigation handler.
+ * @param {((entityId: string, blockId: string | null, openOptions?: { newWindow?: boolean }) => void) | null} onOpenEntity Entity navigation handler.
  * @returns {HTMLSpanElement}
  */
 function renderLinkValues(documentObject, rawValues, onOpenEntity) {
@@ -224,7 +224,9 @@ function renderLinkValues(documentObject, rawValues, onOpenEntity) {
                 chip.textContent = segment.label;
                 chip.addEventListener("click", (event) => {
                     event.stopPropagation();
-                    onOpenEntity?.(segment.entityId, segment.blockId);
+                    onOpenEntity?.(segment.entityId, segment.blockId, {
+                        newWindow: Boolean(event?.ctrlKey || event?.metaKey),
+                    });
                 });
                 container.appendChild(chip);
             } else {

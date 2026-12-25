@@ -4,7 +4,7 @@
 
 This guide explains Stratomicon's **Tile App Shell** visually from top to bottom so both non-experts and plugin developers can trace how workspaces, tiling splits, per-window drawers, mobile layouts, and plugin isolation fit together.
 
-For normative contracts, see [UI Framework `0.2.0-draft`](../specs/strat-ui-framework-spec-0.2.0-draft.md), [STRAT-PLUGIN `0.4.0-draft`](../specs/strat-plugin-spec-0.4.0-draft.md), [UI Design Language `0.1.0-draft`](../specs/strat-ui-design-spec-0.1.0-draft.md), and [`ADR-0002`](../decisions/0002-tile-shell-and-plugin-window-isolation.md). For an exact function-by-function reference of all Shell and Plugin APIs, see [Shell and Plugin API Reference](shell-and-plugin-api-reference.md).
+For normative contracts, see [UI Framework `0.2.0`](../specs/strat-ui-framework-spec-0.2.0.md), [STRAT-PLUGIN `0.4.0`](../specs/strat-plugin-spec-0.4.0.md), [UI Design Language `0.1.0`](../specs/strat-ui-design-spec-0.1.0.md), and [`ADR-0002`](../decisions/0002-tile-shell-and-plugin-window-isolation.md). For an exact function-by-function reference of all Shell and Plugin APIs, see [Shell and Plugin API Reference](shell-and-plugin-api-reference.md).
 
 ## 1. The Big Picture: Three Outer Regions and Per-Window Mini-Shells
 
@@ -24,7 +24,7 @@ Every window plugin declares in `plugin.nom` whether users may open multiple ind
 flowchart TD
     Click["User clicks a plugin icon in Region A (Ribbon)"] --> Mode{"Plugin window_mode?"}
 
-    Mode -->|"multi (e.g. Workspace, Task board, External)"| SpawnMulti["Spawn a NEW independent window\nin the active workspace"]
+    Mode -->|"multi (e.g. Documents, Task board, External)"| SpawnMulti["Spawn a NEW independent window\nin the active workspace"]
     SpawnMulti --> Split["Auto-split focused tile\nalong its longest axis"]
     Split --> Independent["New window gets its own windowId,\nits own drawers, and its own active view"]
 
@@ -34,14 +34,14 @@ flowchart TD
     Exists -->|"Yes (in another WS)"| SwitchWs["Switch to that workspace\nand focus the existing window"]
 ```
 
-- **Why multi-window is useful:** You can tile two **Workspace (`app-base`)** windows side by side to compare or edit two notes at once (or edit the same `.nom` note in two views synced live through `DocumentStore`), or place two **Task board** windows side by side.
+- **Why multi-window is useful:** You can tile two **Documents (`app-docs`)** windows side by side to compare or edit two notes at once (or edit the same `.nom` note in two views synced live through `DocumentStore`), or place two **Task board** windows side by side.
 - **Why single-window is useful:** Utility tools like **Diagnostic logs (`app-log`)** represent one global live stream. Enforcing `window_mode single` prevents accidental duplicate consoles while letting you move that single window to any workspace (`1..9`).
 
 ## 3. How Window Tiling & 6-Zone Drag-and-Drop Work
 
 Every workspace (`1..9`) stores a **Binary Space Partitioning (BSP) tree**:
 - Each **Split node** divides a rectangle horizontally (`row`) or vertically (`column`) at a draggable `ratio` (`0.15..0.85`).
-- Each **Leaf node** holds **exactly one window** (no Shell-level window tab stacks). Individual plugins remain free to draw internal tabs inside their central surface when needed, while `app-base` opens additional documents in new tiled windows.
+- Each **Leaf node** holds **exactly one window** (no Shell-level window tab stacks and no internal document tabs in `app-docs`; each tiled `app-docs` window hosts one active view with Back/Forward history and opens additional documents in new tiled windows).
 
 Dragging any window by its **header grip** (or holding `Alt+Drag` anywhere inside the window) reveals six live drop zones plus the `16px` outer stage perimeter dock:
 
@@ -78,12 +78,12 @@ flowchart LR
     W520 -->|"No"| Overlay["Narrow tile (< 520px):\nDrawers open as window-scoped overlays\nwith local scrim (sibling tiles stay clickable!)"]
 
     HeaderWidth["Window Header Width"] --> H460{"Width <= 459px?"}
-    H460 -->|"Yes"| Compact1["Hide secondary badges"]
+    H460 -->|"Yes"| Compact1["Hide grip, subtitle, max & bottom toggle"]
     Compact1 --> H320{"Width <= 319px?"}
-    H320 -->|"Yes"| Compact2["Fold inline actions into ⋮ overflow menu"]
+    H320 -->|"Yes"| Compact2["Hide L/R drawer toggles (all in ⋮ menu)"]
 ```
 
-- **Opt-in drawers only:** If a plugin registers zero drawers (like a Task Board), zero drawer toggle buttons appear in its window header. If `app-base` registers Left (`Files`, `Search`) and Right (`Backlinks`, `Outgoing links`, `Outline`) drawers, `[L]` and `[R]` toggle icons appear automatically.
+- **Opt-in drawers only:** If a plugin registers zero drawers (like a Task Board), zero drawer toggle buttons appear in its window header. If `app-docs` registers Left (`Files`, `Search`) and Right (`Backlinks`, `Outgoing links`, `Outline`, `History`) drawers, `[L]` and `[R]` toggle icons appear automatically. Mounted drawer views stay alive across tab switches so search queries and scroll positions persist.
 - **Window headers (`6B`):** On desktop (`app.window_header_mode = pinned` by default), tiles show an always-visible `31px` header above the body. Press `Alt+H` or click **Headers pinned** in the Top Bar (or select **Auto (hover-reveal)** in Settings) to switch to border-only resting tiles (`--accent` on the focused tile) where moving the mouse to the top `14px` edge reveals the `31px` header. On touch screens and Android, headers always switch automatically to an always-visible `40px` `touch-bar`.
 
 ## 6. Responsive Layout: Desktop, Tablet, and Mobile (`< 640px`)
@@ -97,7 +97,7 @@ flowchart LR
     --> D5["Mobile < 640px / Android\nRegion A moves to 54px Bottom Bar\n44px Top Bar + 40px touch headers\nFast Switcher bottom sheet"]
 ```
 
-## 7. Plugin Isolation & Why `app-base` Is a 100% Pure Plugin
+## 7. Plugin Isolation & Why `app-docs` Is a 100% Pure Plugin
 
 Stratomicon follows one guiding rule for plugins: **"as isolated as necessary, with as much freedom as possible."**
 
@@ -105,21 +105,21 @@ Stratomicon follows one guiding rule for plugins: **"as isolated as necessary, w
 
 From a plugin's viewpoint, **no plugin ever touches Shell DOM, `fetch()`, or Tauri IPC directly**:
 
-1. **External JS UI plugins** sit behind a hard `<iframe sandbox="allow-scripts">` wall (opaque `"null"` origin, SHA-256-pinned CSP, `connect-src 'none'`). Inside their window, they still get full visual freedom (`stratomicon-ui.css`, safe-DOM `context.ui`, and `windowShell` drawers coordinated with the host window header over `plugin-bridge/1` RPC).
+1. **External JS UI plugins** sit behind a hard `<iframe sandbox="allow-scripts">` wall (opaque `"null"` origin, SHA-256-pinned CSP, `connect-src 'none'`). Inside their window, they still get full visual freedom (`stratomicon-ui.css`, all 7 safe-DOM `context.ui` namespaces, and `windowShell` drawers coordinated with the host window header over `plugin-bridge/1` RPC).
 2. **Declarative-only plugins** (`task-tracker`) execute zero JavaScript and zero WebAssembly; the Shell renders their `.nom` view definitions natively as multi-window tiles.
 3. **Sandboxed WASM plugins** (`pdf` or external compute) run in a fuel-metered, memory-capped `wasmi` ABI v2 sandbox reading files only via streaming host slices, with hash-pinned user approval for external binaries.
-4. **Verified Core plugins (`app-base`, `app-log`, `mermaid`, `pdf`)** are verified at build time by the SHA-256 Core whitelist (`crates/stratomicon-app/build.rs`) and run in the Shell realm for zero-latency 60fps typing. Crucially, `app-base` has **zero hardcoded hooks in `frontend/`**: it uses the exact same `context.shell`, `windowShell`, `context.ui`, and `context.state` abstractions as any other plugin.
+4. **Verified Core plugins (`app-docs`, `app-log`, `app-sync`, `image`, `mermaid`, `pdf`)** are verified at build time by the SHA-256 Core whitelist (`crates/stratomicon-app/build.rs`) and run in the Shell realm for zero-latency 60fps typing. Crucially, `app-docs`, `app-sync`, and `app-log` have **zero hardcoded hooks in `frontend/`**: they use the exact same `context.shell`, `windowShell`, `context.ui`, and `context.state` abstractions as any other plugin.
 
-### Example: How Entity-Blind Routing Works Without Hardcoding `app-base`
+### Example: How Entity-Blind Routing Works Without Hardcoding `app-docs`
 
 ```mermaid
 sequenceDiagram
     participant Board as Task board (task-tracker)
     participant Shell as Tile App Shell
-    participant Notes as Any plugin with capability "nom_entity_host" (e.g. app-base)
+    participant Notes as Any plugin with capability "nom_entity_host" (e.g. app-docs)
 
     Board->>Shell: shell.openEntity("4wElC0mE1a", "blk01")
-    Note over Shell: Shell never checks "app-base" or "nom-workspace"!<br/>It searches registered window types for capability "nom_entity_host".
+    Note over Shell: Shell never checks "app-docs" or "documents"!<br/>It searches registered window types for capability "nom_entity_host".
     alt Existing nom_entity_host window is open
         Shell->>Shell: Focus existing window (preferring active workspace)
         Shell->>Notes: onOpenEntity({ entityId, blockId, newWindow, windowId })
@@ -127,10 +127,10 @@ sequenceDiagram
         Shell->>Shell: Spawn preferred default nom_entity_host window
         Shell->>Notes: mount(windowContext) -> onOpenEntity({ entityId, blockId, newWindow, windowId })
     end
-    Notes->>Notes: Open document tab & scroll to block
+    Notes->>Notes: Open document view & scroll to block
 ```
 
-If you launch Stratomicon with `STRATOMICON_DISABLE_APP_PLUGINS=1`, `app-base` and `app-log` are completely absent and the bare Tile Shell still works cleanly with Workspaces `1..9`, Vault switching, Settings, External plugins, and Declarative views.
+If you launch Stratomicon with `STRATOMICON_DISABLE_APP_PLUGINS=1`, mandatory Core `app-docs`, `app-log`, and `app-sync` are completely absent and the bare Tile Shell still works cleanly with Workspaces `1..9`, Vault switching, Settings, External plugins, and Declarative views.
 
 ## 8. Keyboard Shortcuts Quick Reference
 

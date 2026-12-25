@@ -381,6 +381,76 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         Ok(output.entry)
     }
 
+    /// Creates a brand-new non-`.nom` UTF-8 plain-text file atomically through the five-stage
+    /// pipeline without overwriting existing targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when targeting `.nom`, exceeding size bounds, containing NUL bytes,
+    /// colliding with an existing file, or failing on I/O.
+    pub(crate) fn create_raw_text_file(
+        &mut self,
+        relative_path: &str,
+        content: &str,
+        sync_rules: ResolvedSyncRules,
+    ) -> Result<RawTextFileDetail, CoreError> {
+        let check = RevisionCheck::MustNotExist;
+        self.run_five_stage_pipeline(
+            MutationKind::StructuralPathOperation,
+            &check,
+            |files, _index, _rulesets| {
+                let validated = RelativeVaultPath::parse(relative_path)?;
+                if has_nom_extension(validated.as_str()) {
+                    return Err(CoreError::InvalidRawTextPath);
+                }
+                let max_bytes = usize::try_from(MAX_RAW_TEXT_FILE_BYTES).unwrap_or(2 * 1024 * 1024);
+                if content.len() > max_bytes {
+                    return Err(CoreError::RawTextFileTooLarge {
+                        length: content.len(),
+                        max_length: max_bytes,
+                    });
+                }
+                if content.as_bytes().contains(&0) {
+                    return Err(CoreError::RawTextInvalidContent);
+                }
+                let target_exists =
+                    files.verify_create_target_parent_and_exists(validated.as_str())?;
+                let observed = if target_exists {
+                    ObservedRevision::UncheckedExisting
+                } else {
+                    ObservedRevision::absent()
+                };
+                Ok(PreparedStage::new(
+                    validated.as_str().to_owned(),
+                    observed,
+                    validated,
+                ))
+            },
+            |files, validated| {
+                let target_absolute = files.prepare_create_target_for_write(validated.as_str())?;
+                files.write_copied_bytes_atomically_new(&target_absolute, content.as_bytes())?;
+                let revision = Revision::from_bytes(content.as_bytes()).into_string();
+                Ok(PersistedStage::committed(RawTextFileDetail {
+                    content: content.to_owned(),
+                    file_name: extract_file_name(validated.as_str()),
+                    relative_path: validated.as_str().to_owned(),
+                    revision: revision.clone(),
+                    size_bytes: u64::try_from(content.len()).unwrap_or(u64::MAX),
+                    sync_rules,
+                })
+                .with_resulting_revision(Some(revision)))
+            },
+            |_files, _index, _rulesets, detail| Stage4Outcome::Synced(detail),
+            |sink, detail| {
+                sink.emit(CoreEvent::VaultFileChanged {
+                    change_kind: VaultFileChangeKind::Created,
+                    relative_path: detail.relative_path.clone(),
+                    revision: Some(detail.revision.clone()),
+                });
+            },
+        )
+    }
+
     /// Creates a new non-hidden folder inside the open vault through the five-stage pipeline.
     ///
     /// # Errors

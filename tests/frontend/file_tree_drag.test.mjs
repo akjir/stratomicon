@@ -12,7 +12,7 @@ import test from "node:test";
 import {
     createFileTreeDragController,
     resolveFileDropTarget,
-} from "../../plugins/core/app-base/ui/file_tree_drag.js";
+} from "../../plugins/core/app-docs/ui/file_tree_drag.js";
 import {
     buildMovedVaultFilePath,
     buildRenamedVaultFilePath,
@@ -22,11 +22,11 @@ import {
     splitFileNameStemExtension,
     validateVaultFileNameStem,
     validateVaultFolderName,
-} from "../../plugins/core/app-base/ui/workspace_helpers.js";
+} from "../../plugins/core/app-docs/ui/workspace_helpers.js";
 import {
     remapCollapsedFoldersForRename,
     updateFolderPrefixInWorkspace,
-} from "../../plugins/core/app-base/ui/workspace_model.js";
+} from "../../plugins/core/app-docs/ui/workspace_model.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
@@ -314,7 +314,7 @@ test("sidepanel hides extensions, renames .nom and non-.nom inline, drags onto f
         assert.deepEqual(transport.calls.pluginMoveVaultFile[0], {
             newRelativePath: "Start Guide.nom",
             oldRelativePath: "Welcome to Stratomicon.nom",
-            pluginId: "app-base",
+            pluginId: "app-docs",
         });
         assert.equal(documentList.querySelector(".tree-rename-input"), null);
         assert.equal(documentObject.getElementById("doc-path-button").textContent, "Start Guide.nom");
@@ -343,7 +343,7 @@ test("sidepanel hides extensions, renames .nom and non-.nom inline, drags onto f
         assert.deepEqual(transport.calls.pluginMoveVaultFile[1], {
             newRelativePath: "scratch/meeting notes.txt",
             oldRelativePath: "scratch/notes.txt",
-            pluginId: "app-base",
+            pluginId: "app-docs",
         });
         const renamedRawButton = documentList
             .querySelectorAll(".tree-file-item")
@@ -396,7 +396,7 @@ test("sidepanel hides extensions, renames .nom and non-.nom inline, drags onto f
         assert.deepEqual(transport.calls.pluginMoveVaultFile[2], {
             newRelativePath: "projects/Start Guide.nom",
             oldRelativePath: "Start Guide.nom",
-            pluginId: "app-base",
+            pluginId: "app-docs",
         });
 
         // 7. Drag-and-drop active non-.nom file scratch/meeting notes.txt onto vault root updates open tab path.
@@ -427,7 +427,7 @@ test("sidepanel hides extensions, renames .nom and non-.nom inline, drags onto f
         assert.deepEqual(transport.calls.pluginMoveVaultFile[3], {
             newRelativePath: "meeting notes.txt",
             oldRelativePath: "scratch/meeting notes.txt",
-            pluginId: "app-base",
+            pluginId: "app-docs",
         });
         const movedRootRawItem = documentList
             .querySelectorAll(".tree-file-item")
@@ -516,7 +516,7 @@ test("non-desktop platforms omit Reveal in system explorer while preserving inli
             {
                 newRelativePath: "scratch/blurred name.txt",
                 oldRelativePath: "scratch/notes.txt",
-                pluginId: "app-base",
+                pluginId: "app-docs",
             },
         ]);
     } finally {
@@ -797,7 +797,7 @@ test("sidepanel folder context menu and F2 rename folders inline and handle file
         assert.deepEqual(lastCall, {
             newName: "initiatives",
             oldRelativePath: "projects",
-            pluginId: "app-base",
+            pluginId: "app-docs",
         });
         assert.equal(documentList.querySelector(".tree-rename-input"), null);
         assert.equal(
@@ -1057,7 +1057,7 @@ test("multi-window folder rename updates relativePath and header chrome across A
         await flushMicrotasks();
 
         // 2. External core:folder:renamed event (core_event_handlers.js path) updates BOTH Window 1 and Window 2.
-        await transport.pluginRenameFolder("app-base", "initiatives", "roadmap");
+        await transport.pluginRenameFolder("app-docs", "initiatives", "roadmap");
         subscribedHandler({
             event: {
                 newRelativePath: "roadmap",

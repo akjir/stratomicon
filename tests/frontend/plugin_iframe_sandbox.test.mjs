@@ -1815,7 +1815,7 @@ test("WindowShell preserves restored drawer views during mountPlugin, clamps liv
         icon: "folder",
         pluginId: "app-base",
         title: "Workspace",
-        typeId: "app-base:nom-workspace",
+        typeId: "app-docs:documents",
         windowId: "w-1",
         workspaceId: 1,
     };
@@ -4091,5 +4091,342 @@ test("sandbox bootstrap STRAT-UI 1.0.0 parity: listRow aria-disabled, showPopove
     } finally {
         overlaySvc?.dispose();
         handle.dispose({ immediate: true });
+    }
+});
+
+test("sandbox parity: onBeforeClose, onExternalFileDrop, declarative setHeaderActions, icon/subtitle, drawer keep-alive/persistence, shortcuts, custom events, and ui.pointerDrag", async () => {
+    const doc = createMockDocument();
+    const winContainer = doc.createElement("div");
+    const settingsContainer = doc.createElement("div");
+    doc.body.appendChild(winContainer);
+    doc.body.appendChild(settingsContainer);
+
+    const observed = {
+        beforeCloseAllowed: false,
+        customEvents: [],
+        drawerPatches: [],
+        drops: [],
+        headerActionClicks: [],
+        headerActionsRendered: [],
+        icons: [],
+        openedEntities: [],
+        openedVaultFiles: [],
+        shortcuts: [],
+        subtitles: [],
+    };
+    let capturedWindowCtx = null;
+    let capturedSettingsCtx = null;
+    let drawerViewMountCounts = { alpha: 0, beta: 0 };
+
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-parity": {
+                activate(ctx) {
+                    ctx.shell.on("custom:ping", (payload) => {
+                        observed.customEvents.push({ payload, slot: ctx.pluginId });
+                    });
+                    ctx.shell.registerWindowType({
+                        id: "ext-parity:main",
+                        mount(windowContext) {
+                            capturedWindowCtx = { ctx, windowContext };
+                            const ws = windowContext.windowShell;
+                            ws.setIcon("documents");
+                            ws.setSubtitle("folder/demo.nom");
+                            ws.onBeforeClose(() => observed.beforeCloseAllowed);
+                            ws.onExternalFileDrop((drop) => observed.drops.push(drop));
+                            ws.setHeaderActions([
+                                {
+                                    icon: "refresh",
+                                    id: "reload",
+                                    label: "Reload",
+                                    onClick: () => observed.headerActionClicks.push("reload"),
+                                },
+                            ]);
+                            ws.registerDrawerView("left", {
+                                default: true,
+                                icon: "folder",
+                                id: "alpha",
+                                mount(pane) {
+                                    drawerViewMountCounts.alpha += 1;
+                                    const el = ctx.documentObject.createElement("div");
+                                    el.textContent = "Alpha";
+                                    pane.appendChild(el);
+                                },
+                                title: "Alpha",
+                            });
+                            ws.registerDrawerView("left", {
+                                icon: "search",
+                                id: "beta",
+                                mount(pane) {
+                                    drawerViewMountCounts.beta += 1;
+                                    const el = ctx.documentObject.createElement("div");
+                                    el.textContent = "Beta";
+                                    pane.appendChild(el);
+                                },
+                                title: "Beta",
+                            });
+                        },
+                        onOpenEntity(payload) {
+                            observed.openedEntities.push(payload);
+                        },
+                        onOpenVaultFile(payload) {
+                            observed.openedVaultFiles.push(payload);
+                        },
+                    });
+                    ctx.shell.registerSettingsSection({
+                        id: "prefs",
+                        mount() {
+                            capturedSettingsCtx = ctx;
+                        },
+                    });
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+
+    const plugin = {
+        id: "ext-parity",
+        name: "External Parity",
+        origin: "external",
+        permissions: ["file:read"],
+        ui: { entry: "ui/index.js" },
+        uiSlots: [
+            {
+                capabilities: ["nom_entity_host", "vault_file_host"],
+                default: false,
+                icon: "plug",
+                id: "main",
+                order: 10,
+                placement: "top",
+                region: "window",
+                title: "Parity",
+                windowMode: "multi",
+            },
+            {
+                id: "prefs",
+                order: 20,
+                region: "settings",
+                title: "Parity prefs",
+            },
+        ],
+    };
+
+    /** @type {Record<string, any>} */
+    let registeredWindowType = null;
+    /** @type {Record<string, any>} */
+    let registeredSettingsSection = null;
+    /** @type {Array<() => Promise<boolean> | boolean>} */
+    const hostBeforeCloseGuards = [];
+    /** @type {Array<(event: any) => void>} */
+    const hostExternalDropHandlers = [];
+
+    const hostWindowShell = {
+        close() {},
+        focus() {},
+        getMetrics: () => ({ drawerMode: "docked", height: 600, sizeClass: "wide", width: 900 }),
+        onBeforeClose(guard) {
+            hostBeforeCloseGuards.push(guard);
+            return () => {
+                const idx = hostBeforeCloseGuards.indexOf(guard);
+                if (idx >= 0) {
+                    hostBeforeCloseGuards.splice(idx, 1);
+                }
+            };
+        },
+        onExternalFileDrop(handler) {
+            hostExternalDropHandlers.push(handler);
+            return () => {
+                const idx = hostExternalDropHandlers.indexOf(handler);
+                if (idx >= 0) {
+                    hostExternalDropHandlers.splice(idx, 1);
+                }
+            };
+        },
+        setDirty() {},
+        setExternalDrawerMirror() {},
+        setHeaderActions(elements) {
+            observed.headerActionsRendered = elements;
+        },
+        setHeaderBadge() {},
+        setIcon(iconName) {
+            observed.icons.push(iconName);
+        },
+        setSubtitle(text) {
+            observed.subtitles.push(text);
+        },
+        setTitle() {},
+    };
+
+    const shellListeners = new Map();
+    const registrationDisposers = new Set();
+    const abortController = new AbortController();
+    const activated = activateSandboxedExternalPlugin(
+        {
+            dispatchSandboxShortcut: (shortcut) => observed.shortcuts.push(shortcut),
+            documentObject: doc,
+            fetchPluginAssetText: async () => "export function activate() {}",
+            getFocusedPluginId: () => "ext-parity",
+            getWindowShell: () => hostWindowShell,
+            globalObject: harness.globalObject,
+            isModalOpen: () => false,
+            on: (topic, handler) => {
+                if (!shellListeners.has(topic)) {
+                    shellListeners.set(topic, new Set());
+                }
+                shellListeners.get(topic).add(handler);
+                return () => shellListeners.get(topic).delete(handler);
+            },
+            onSandboxIframeMounted: harness.onSandboxIframeMounted,
+            state: {
+                activeVaultEpoch: 3,
+                disposed: false,
+                pluginDescriptors: new Map([["ext-parity", plugin]]),
+                restoreWorkspaceState: true,
+                transport: {
+                    kind: "tauri",
+                    resolvePluginAssetUrl: (id, asset) => `stratomicon-plugin://localhost/${id}/${asset}`,
+                },
+                vaultSnapshot: { fileCount: 4, vaultName: "Demo", vaultPath: "/demo" },
+            },
+            workspaceStore: {
+                getWindow: () => ({
+                    drawerState: {
+                        activeBottomViewId: null,
+                        activeLeftViewId: "alpha",
+                        activeRightViewId: null,
+                        bottomHeightPx: 156,
+                        bottomOpen: false,
+                        leftOpen: true,
+                        leftWidthPx: 250,
+                        rightOpen: false,
+                        rightWidthPx: 232,
+                    },
+                }),
+                updateWindowDrawerState: (_windowId, patch) => observed.drawerPatches.push(patch),
+            },
+        },
+        plugin,
+        () => ({
+            emit() {},
+            getVaultSnapshot: () => ({ fileCount: 4, vaultName: "Demo", vaultPath: "/demo" }),
+            openEntity: () => true,
+            openVaultFile: () => true,
+            registerSettingsSection(spec) {
+                registeredSettingsSection = spec;
+                return () => {};
+            },
+            registerWindowType(spec) {
+                registeredWindowType = spec;
+                return () => {};
+            },
+        }),
+        registrationDisposers,
+        abortController,
+        () => true
+    );
+
+    try {
+        assert.ok(registeredWindowType && registeredSettingsSection);
+        const unmountWindow = registeredWindowType.mount({
+            container: winContainer,
+            launchParams: { initialFilter: "urgent" },
+            restoredState: { scrollTop: 90 },
+            signal: abortController.signal,
+            windowId: "win-ext-1",
+            windowShell: hostWindowShell,
+            workspaceId: 1,
+        });
+        const unmountSettings = registeredSettingsSection.mount(settingsContainer);
+        await settleSandboxMessages(20);
+
+        // 1. launchParams, restoredState, setIcon, setSubtitle, declarative setHeaderActions.
+        assert.deepEqual(capturedWindowCtx.windowContext.launchParams, { initialFilter: "urgent" });
+        assert.deepEqual(capturedWindowCtx.windowContext.restoredState, { scrollTop: 90 });
+        assert.deepEqual(observed.icons, ["documents"]);
+        assert.deepEqual(observed.subtitles, ["folder/demo.nom"]);
+        assert.equal(observed.headerActionsRendered.length, 1);
+        observed.headerActionsRendered[0].click();
+        await settleSandboxMessages();
+        assert.deepEqual(observed.headerActionClicks, ["reload"]);
+
+        // 2. onBeforeClose async round-trip blocks when guard returns false and allows when true.
+        assert.equal(hostBeforeCloseGuards.length, 1);
+        assert.equal(await hostBeforeCloseGuards[0](), false);
+        observed.beforeCloseAllowed = true;
+        assert.equal(await hostBeforeCloseGuards[0](), true);
+
+        // 3. onExternalFileDrop and onOpenEntity / onOpenVaultFile routing.
+        hostExternalDropHandlers[0]({ paths: ["/vault/a.png"], windowId: "win-ext-1" });
+        registeredWindowType.onOpenEntity({
+            blockId: "b1",
+            entityId: "Entity0001",
+            newWindow: false,
+            windowId: "win-ext-1",
+        });
+        registeredWindowType.onOpenVaultFile({
+            newWindow: false,
+            relativePath: "assets/photo.png",
+            windowId: "win-ext-1",
+        });
+        await settleSandboxMessages();
+        assert.deepEqual(observed.drops, [{ paths: ["/vault/a.png"], windowId: "win-ext-1" }]);
+        assert.equal(observed.openedEntities[0].entityId, "Entity0001");
+        assert.equal(observed.openedVaultFiles[0].relativePath, "assets/photo.png");
+
+        // 4. Drawer keep-alive (switching alpha -> beta -> alpha mounts each once) + drawer persistence.
+        assert.equal(drawerViewMountCounts.alpha, 1);
+        capturedWindowCtx.windowContext.windowShell.activateDrawerView("left", "beta");
+        capturedWindowCtx.windowContext.windowShell.activateDrawerView("left", "alpha");
+        await settleSandboxMessages();
+        assert.deepEqual(drawerViewMountCounts, { alpha: 1, beta: 1 });
+        assert.ok(
+            observed.drawerPatches.some((patch) => patch.activeLeftViewId === "beta"),
+            "external drawer tab changes must persist via workspaceStore.updateWindowDrawerState"
+        );
+
+        // 5. Same-plugin cross-iframe custom shell.emit relay (settings -> window).
+        await capturedSettingsCtx.shell.emit("custom:ping", { ok: true });
+        await settleSandboxMessages();
+        assert.equal(observed.customEvents.length >= 2, true);
+
+        // 6. Alt+ shortcut forwarding from focused iframe to host.
+        const winIframe = winContainer.querySelector("iframe");
+        doc.activeElement = winIframe;
+        const winFrameDoc = harness.frames[0].frameDocument;
+        winFrameDoc.dispatchEvent({
+            altKey: true,
+            code: "KeyP",
+            ctrlKey: false,
+            defaultPrevented: false,
+            isComposing: false,
+            key: "p",
+            metaKey: false,
+            preventDefault() {},
+            shiftKey: false,
+            type: "keydown",
+        });
+        await settleSandboxMessages();
+        assert.equal(observed.shortcuts.length, 1);
+        assert.equal(observed.shortcuts[0].key, "p");
+        assert.equal(observed.shortcuts[0].altKey, true);
+
+        // 7. context.ui.pointerDrag is exposed and frozen inside sandboxed iframes.
+        assert.equal(Object.isFrozen(capturedWindowCtx.ctx.ui.pointerDrag), true);
+        assert.equal(
+            typeof capturedWindowCtx.ctx.ui.pointerDrag.createPointerDragController,
+            "function"
+        );
+        assert.equal("splitWorkspace" in capturedWindowCtx.ctx.ui, false);
+
+        // 8. shell.getVaultSnapshot works over RPC when file:read is granted.
+        const snap = await capturedWindowCtx.ctx.shell.getVaultSnapshot();
+        assert.deepEqual(snap, { fileCount: 4, vaultName: "Demo", vaultPath: "/demo" });
+
+        await unmountWindow();
+        unmountSettings();
+    } finally {
+        activated.dispose();
+        abortController.abort();
     }
 });

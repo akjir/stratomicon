@@ -244,7 +244,7 @@ interface UiInputOptions {
     readOnly?: boolean;
     signal?: AbortSignal;
     title?: string;
-    type?: "email" | "number" | "search" | "text" | "url";
+    type?: "email" | "number" | "password" | "search" | "text" | "url";
     value?: string;
 }
 
@@ -517,152 +517,6 @@ interface UiShortcutManager {
     handleKeyDown: (event: KeyboardEvent) => boolean;
 }
 
-/** Structured location payload accepted and stored by `context.ui.splitWorkspace`. */
-type UiWorkspaceLocationData = Record<string, unknown> | ReadonlyArray<unknown>;
-
-/** Caller input describing a generic tab location for `context.ui.splitWorkspace`. */
-interface UiWorkspaceLocationInput {
-    data?: UiWorkspaceLocationData | null;
-    icon?: string | null;
-    key: string;
-    kind?: string;
-    title?: string;
-    tooltip?: string;
-}
-
-/** Normalized domain-agnostic tab location stored by `context.ui.splitWorkspace`. */
-interface UiWorkspaceLocation {
-    data: UiWorkspaceLocationData | null;
-    icon: string | null;
-    key: string;
-    kind: string;
-    title: string;
-    tooltip: string;
-}
-
-/** Single domain-agnostic workspace tab record with bounded history and plugin-owned state. */
-interface UiWorkspaceTab {
-    history: UiWorkspaceLocation[];
-    historyIndex: number;
-    historyStates: Array<unknown>;
-    id: string;
-    location: UiWorkspaceLocation;
-    state: Record<string, unknown>;
-}
-
-/** Per-pane tab collection state inside `UiSplitWorkspaceState`. */
-interface UiWorkspacePaneTabState {
-    activeTabId: string | null;
-    tabs: UiWorkspaceTab[];
-}
-
-/** Optional configuration and plugin hooks passed to `context.ui.splitWorkspace.createSplitWorkspace`. */
-interface UiSplitWorkspaceOptions {
-    cloneLocationData?: (data: UiWorkspaceLocationData) => UiWorkspaceLocationData | null;
-    cloneTabState?: (
-        state: Record<string, unknown>,
-        location: UiWorkspaceLocation
-    ) => Record<string, unknown>;
-    createTabState?: (location: UiWorkspaceLocation) => Record<string, unknown>;
-    defaultTitle?: string;
-    isSameLocation?: (first: UiWorkspaceLocation, second: UiWorkspaceLocation) => boolean;
-    maxHistoryEntries?: number;
-    maxTabsPerPane?: number;
-    onNavigateTab?: (
-        tab: UiWorkspaceTab,
-        location: UiWorkspaceLocation,
-        reason: "back" | "forward" | "navigate" | "reuse"
-    ) => void;
-    tabIdPrefix?: string;
-}
-
-/** Dual-pane slot identifier used by `context.ui.splitWorkspace`. */
-type ViewportPaneId = "left" | "right";
-
-/** Single tab descriptor produced by `context.ui.splitWorkspace.buildShellTabsPayload`. */
-interface ShellTabEntry {
-    closable?: boolean;
-    dirty?: boolean;
-    icon?: string;
-    id: string;
-    kind?: string;
-    title: string;
-    tooltip?: string;
-}
-
-/** Alias for a tab descriptor used inside tabbed workspace plugins. */
-type ShellTabDescriptor = ShellTabEntry;
-
-/** Single pane tab list and active tab ID inside `ShellTabsState.panes`. */
-interface ShellTabPaneState {
-    activeTabId: string | null;
-    tabs: ShellTabEntry[];
-}
-
-/** Tab move or reorder request payload for `context.ui.splitWorkspace`. */
-interface ShellTabMoveRequest {
-    sourcePaneId: ViewportPaneId;
-    tabId: string;
-    targetIndex: number;
-    targetPaneId: ViewportPaneId;
-}
-
-/** Pane-aware tab bar projection returned by `context.ui.splitWorkspace.buildShellTabsPayload`. */
-interface ShellTabsState {
-    onActivate?: (paneId: ViewportPaneId, tabId: string) => void;
-    onClose?: (paneId: ViewportPaneId, tabId: string) => void;
-    onContextMenu?: (paneId: ViewportPaneId, tabId: string, event: MouseEvent) => void;
-    onMoveTab?: (moveRequest: ShellTabMoveRequest) => void;
-    onNewTab?: (paneId: ViewportPaneId) => void;
-    panes: {
-        left: ShellTabPaneState;
-        right?: ShellTabPaneState | null;
-    };
-}
-
-/** Callbacks and optional tab mapper passed to `buildShellTabsPayload`. */
-interface UiSplitWorkspaceTabCallbacks {
-    defaultTitle?: string;
-    mapTab?: (tab: UiWorkspaceTab, paneId: ViewportPaneId) => Partial<ShellTabEntry>;
-    onActivate: (paneId: ViewportPaneId, tabId: string) => void;
-    onClose: (paneId: ViewportPaneId, tabId: string) => void;
-    onContextMenu?: (paneId: ViewportPaneId, tabId: string, event: MouseEvent) => void;
-    onMoveTab?: (moveRequest: ShellTabMoveRequest) => void;
-    onNewTab: (paneId: ViewportPaneId) => void;
-}
-
-/** Serialized tab record produced by `context.ui.splitWorkspace.serializeSplitWorkspace`. */
-interface UiSerializedWorkspaceTab {
-    history: UiWorkspaceLocation[];
-    historyIndex: number;
-    location: UiWorkspaceLocation;
-    state: Record<string, unknown>;
-}
-
-/** Serialized dual-pane workspace snapshot produced by `context.ui.splitWorkspace.serializeSplitWorkspace`. */
-interface UiSerializedSplitWorkspace {
-    focusedPaneId: ViewportPaneId;
-    panes: {
-        left: { activeTabIndex: number; tabs: UiSerializedWorkspaceTab[] };
-        right: { activeTabIndex: number; tabs: UiSerializedWorkspaceTab[] };
-    };
-    split: boolean;
-    version: 1;
-}
-
-/** Mutable dual-pane split workspace state managed by `context.ui.splitWorkspace`. */
-interface UiSplitWorkspaceState {
-    defaultLocation: UiWorkspaceLocation;
-    focusedPaneId: ViewportPaneId;
-    nextTabNumber: number;
-    panes: {
-        left: UiWorkspacePaneTabState;
-        right: UiWorkspacePaneTabState;
-    };
-    split: boolean;
-    tabIdPrefix: string;
-}
-
 /** Composable safe-DOM `STRAT-UI` component builders exposed at `context.ui.components`. */
 interface StratomiconUiComponentsApi {
     createBadge: (documentObject: Document, options: UiBadgeOptions) => HTMLElement;
@@ -774,96 +628,6 @@ interface StratomiconUiShortcutsApi {
     formatShortcutKey: (keyName: string) => string;
 }
 
-/** Dual-pane split and tab workspace helpers exposed at `context.ui.splitWorkspace`. */
-interface StratomiconUiSplitWorkspaceApi {
-    activateTab: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId,
-        tabId: string
-    ) => boolean;
-    buildShellTabsPayload: (
-        workspace: UiSplitWorkspaceState,
-        callbacks: UiSplitWorkspaceTabCallbacks
-    ) => ShellTabsState;
-    canGoBack: (tab: UiWorkspaceTab | null | undefined) => boolean;
-    canGoForward: (tab: UiWorkspaceTab | null | undefined) => boolean;
-    closeOtherTabs: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId,
-        keepTabId: string
-    ) => boolean;
-    closeSplit: (workspace: UiSplitWorkspaceState, keepPaneId?: ViewportPaneId) => boolean;
-    closeTab: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId,
-        tabId: string,
-        fallbackLocation?: UiWorkspaceLocationInput
-    ) => { closed: boolean; splitChanged: boolean };
-    createSplitWorkspace: (
-        initialLocation: UiWorkspaceLocationInput,
-        options?: UiSplitWorkspaceOptions | null
-    ) => UiSplitWorkspaceState;
-    getActiveTab: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => UiWorkspaceTab | null;
-    getHistoryState: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => unknown;
-    getOppositePaneId: (paneId: ViewportPaneId) => ViewportPaneId;
-    getPane: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId
-    ) => UiWorkspacePaneTabState | null;
-    goBack: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => boolean;
-    goForward: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => boolean;
-    hydrateSplitWorkspace: (
-        rawSnapshot: unknown,
-        defaultLocation: UiWorkspaceLocationInput,
-        options?:
-            | (UiSplitWorkspaceOptions & {
-                  hydrateTabState?: (
-                      rawState: Record<string, unknown>,
-                      location: UiWorkspaceLocation
-                  ) => Record<string, unknown>;
-                  reconcileLocation?: (location: UiWorkspaceLocation) => UiWorkspaceLocation | null;
-              })
-            | null
-    ) => UiSplitWorkspaceState | null;
-    moveTab: (
-        workspace: UiSplitWorkspaceState,
-        moveRequest: ShellTabMoveRequest
-    ) => { moved: boolean; splitChanged: boolean };
-    navigateTab: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId,
-        nextLocation: UiWorkspaceLocationInput,
-        options?: { replaceHistory?: boolean }
-    ) => UiWorkspaceTab | null;
-    openSplit: (
-        workspace: UiSplitWorkspaceState,
-        rightLocation?: UiWorkspaceLocationInput | null
-    ) => boolean;
-    openTab: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId,
-        location?: UiWorkspaceLocationInput | null
-    ) => UiWorkspaceTab;
-    serializeSplitWorkspace: (
-        workspace: UiSplitWorkspaceState,
-        serializeOptions?: {
-            serializeLocationData?: (
-                data: UiWorkspaceLocationData | null,
-                location: UiWorkspaceLocation
-            ) => UiWorkspaceLocationData | null;
-            serializeTabState?: (
-                state: Record<string, unknown>,
-                location: UiWorkspaceLocation
-            ) => Record<string, unknown>;
-        } | null
-    ) => UiSerializedSplitWorkspace;
-    setHistoryState: (
-        workspace: UiSplitWorkspaceState,
-        paneId: ViewportPaneId,
-        nextState: unknown
-    ) => void;
-}
-
 /** `STRAT-UI` theme token catalog, z-index tiers, live token readers, and style scoping exposed at `context.ui.theme`. */
 interface StratomiconUiThemeApi {
     readonly UI_TOKENS: Readonly<UiThemeTokenMap>;
@@ -890,7 +654,6 @@ interface StratomiconUiApi {
     readonly pointerDrag: Readonly<StratomiconUiPointerDragApi>;
     readonly selection: Readonly<StratomiconUiSelectionApi>;
     readonly shortcuts: Readonly<StratomiconUiShortcutsApi>;
-    readonly splitWorkspace: Readonly<StratomiconUiSplitWorkspaceApi>;
     readonly theme: Readonly<StratomiconUiThemeApi>;
     readonly version: string;
 }

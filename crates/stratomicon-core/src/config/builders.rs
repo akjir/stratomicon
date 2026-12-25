@@ -300,7 +300,7 @@ fn build_plugin_policy_sub_block(
     })
 }
 
-/// Returns true when `(scope, key)` encodes an enum stored as a `BareWord` in `STRAT-CONFIG 0.9.0-draft`.
+/// Returns true when `(scope, key)` encodes an enum stored as a `BareWord` in `STRAT-CONFIG 0.9.0`.
 fn is_bare_enum_core_field(scope: &ConfigScope, key: &str) -> bool {
     let ConfigScope::Module(module) = scope else {
         return false;

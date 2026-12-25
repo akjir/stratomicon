@@ -16,14 +16,18 @@ import { dispatchScopedPluginCall } from "./plugin_sandbox_dispatch.js";
 import { createScopedPluginSystemFsApi } from "./plugin_sandbox_system_fs.js";
 import { TransportError } from "./transport_errors.js";
 
-const CORE_OWNED_CONFIG_MODULES = new Map([
-    ["app-base", "editor"],
-    ["app-log", "logging"],
-]);
-
 /** @type {ReadonlyArray<readonly [string, (rawTransport: Record<string, any>, ...args: Array<any>) => Promise<any>]>} */
 const OPTIONAL_FILE_READ_METHODS = Object.freeze([
+    ["getChangeGroup", (rawTransport, changeGroupId) => rawTransport.getChangeGroup(changeGroupId)],
     ["getEntity", (rawTransport, entityId) => rawTransport.getEntity(entityId)],
+    [
+        "getHistorySnapshot",
+        (rawTransport, entryId) => rawTransport.getHistorySnapshot(entryId),
+    ],
+    [
+        "listDocumentHistory",
+        (rawTransport, request = {}) => rawTransport.listDocumentHistory(request),
+    ],
     ["listEntities", (rawTransport, filter = {}) => rawTransport.listEntities(filter)],
     ["listEntitiesPage", (rawTransport, filter = {}) => rawTransport.listEntitiesPage(filter)],
     ["listFolders", (rawTransport) => rawTransport.listFolders()],
@@ -48,36 +52,102 @@ const OPTIONAL_FILE_READ_METHODS = Object.freeze([
 
 /** @type {ReadonlyArray<readonly [string, (rawTransport: Record<string, any>, ...args: Array<any>) => Promise<any>]>} */
 const OPTIONAL_FILE_WRITE_METHODS = Object.freeze([
+    ["appendBlock", (rawTransport, request) => rawTransport.appendBlock(request)],
+    ["beginChangeGroup", (rawTransport, request) => rawTransport.beginChangeGroup(request)],
+    [
+        "cancelChangeGroup",
+        (rawTransport, changeGroupId, reason = null) =>
+            rawTransport.cancelChangeGroup(changeGroupId, reason),
+    ],
     ["createEntity", (rawTransport, request) => rawTransport.createEntity(request)],
     ["createFolder", (rawTransport, relativePath) => rawTransport.createFolder(relativePath)],
+    ["deleteBlock", (rawTransport, request) => rawTransport.deleteBlock(request)],
     [
         "deleteEntity",
-        (rawTransport, entityId, expectedRevision = null) =>
-            expectedRevision === null
+        (rawTransport, entityId, expectedRevision = null, changeGroupId = null) => {
+            if (changeGroupId !== null) {
+                return rawTransport.deleteEntity(entityId, expectedRevision, changeGroupId);
+            }
+            return expectedRevision === null
                 ? rawTransport.deleteEntity(entityId)
-                : rawTransport.deleteEntity(entityId, expectedRevision),
+                : rawTransport.deleteEntity(entityId, expectedRevision);
+        },
     ],
     [
+        "finishChangeGroup",
+        (rawTransport, changeGroupId) => rawTransport.finishChangeGroup(changeGroupId),
+    ],
+    ["insertBlockAfter", (rawTransport, request) => rawTransport.insertBlockAfter(request)],
+    ["moveBlock", (rawTransport, request) => rawTransport.moveBlock(request)],
+    [
         "moveEntity",
-        (rawTransport, entityId, newRelativePath, expectedRevision = null) =>
-            expectedRevision === null
+        (
+            rawTransport,
+            entityId,
+            newRelativePath,
+            expectedRevision = null,
+            changeGroupId = null
+        ) => {
+            if (changeGroupId !== null) {
+                return rawTransport.moveEntity(
+                    entityId,
+                    newRelativePath,
+                    expectedRevision,
+                    changeGroupId
+                );
+            }
+            return expectedRevision === null
                 ? rawTransport.moveEntity(entityId, newRelativePath)
-                : rawTransport.moveEntity(entityId, newRelativePath, expectedRevision),
+                : rawTransport.moveEntity(entityId, newRelativePath, expectedRevision);
+        },
+    ],
+    ["removeEntityField", (rawTransport, request) => rawTransport.removeEntityField(request)],
+    [
+        "restoreDocumentVersion",
+        (rawTransport, request) => rawTransport.restoreDocumentVersion(request),
     ],
     [
         "saveEntity",
-        (rawTransport, file, expectedRevision) => rawTransport.saveEntity(file, expectedRevision),
+        (rawTransport, file, expectedRevision, changeGroupId = null) =>
+            changeGroupId === null
+                ? rawTransport.saveEntity(file, expectedRevision)
+                : rawTransport.saveEntity(file, expectedRevision, changeGroupId),
     ],
     [
         "saveRawNom",
-        (rawTransport, entityId, rawSource, expectedRevision) =>
-            rawTransport.saveRawNom(entityId, rawSource, expectedRevision),
+        (rawTransport, entityId, rawSource, expectedRevision, changeGroupId = null) =>
+            changeGroupId === null
+                ? rawTransport.saveRawNom(entityId, rawSource, expectedRevision)
+                : rawTransport.saveRawNom(entityId, rawSource, expectedRevision, changeGroupId),
     ],
     [
         "saveRawNomFile",
         (rawTransport, relativePath, rawSource, expectedRevision) =>
             rawTransport.saveRawNomFile(relativePath, rawSource, expectedRevision),
     ],
+    ["setEntityField", (rawTransport, request) => rawTransport.setEntityField(request)],
+    ["updateBlock", (rawTransport, request) => rawTransport.updateBlock(request)],
+]);
+
+/** @type {ReadonlyArray<readonly [string, (rawTransport: Record<string, any>, ...args: Array<any>) => Promise<any>]>} */
+const OPTIONAL_CORE_SYNC_MANAGE_METHODS = Object.freeze([
+    [
+        "configureWebdavSync",
+        (rawTransport, request) => rawTransport.configureWebdavSync(request),
+    ],
+    ["getSyncConflict", (rawTransport, conflictId) => rawTransport.getSyncConflict(conflictId)],
+    ["getSyncStatus", (rawTransport) => rawTransport.getSyncStatus()],
+    ["getWebdavSyncConfig", (rawTransport) => rawTransport.getWebdavSyncConfig()],
+    ["listSyncConflicts", (rawTransport) => rawTransport.listSyncConflicts()],
+    [
+        "resolveSyncConflict",
+        (rawTransport, request) => rawTransport.resolveSyncConflict(request),
+    ],
+    [
+        "testWebdavConnection",
+        (rawTransport, request = {}) => rawTransport.testWebdavConnection(request),
+    ],
+    ["triggerSync", (rawTransport) => rawTransport.triggerSync()],
 ]);
 
 export const RESERVED_SHELL_EVENT_TOPICS = new Set([
@@ -90,6 +160,7 @@ export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "session-state:reset",
     "shell:external-file-drop",
     "shell:open-entity",
+    "shell:open-vault-file",
     "theme:changed",
     "vault:opened",
     "window:closed",
@@ -127,6 +198,8 @@ export function createScopedPluginFilesApi(scopedTransport, plugin) {
     return Object.freeze({
         copyVaultFile: (sourceRelativePath, targetRelativePath) =>
             scopedTransport.pluginCopyVaultFile(pluginId, sourceRelativePath, targetRelativePath),
+        createRawTextFile: (relativePath, content = "") =>
+            scopedTransport.pluginCreateRawTextFile(pluginId, relativePath, content),
         deleteFolder: (relativePath, deleteOptions = {}) =>
             scopedTransport.pluginDeleteFolder(
                 pluginId,
@@ -175,7 +248,7 @@ export function createScopedPluginTransport(rawTransport, plugin) {
 
 /**
  * Returns true when `plugin` is authorized to write configuration options inside `scope`.
- * @param {PluginDescriptor | { id: string, origin?: string }} plugin Plugin descriptor.
+ * @param {PluginDescriptor | { configModules?: string[], id: string, origin?: string }} plugin Plugin descriptor.
  * @param {ConfigScope | null | undefined} scope Optional explicit target config scope.
  * @returns {boolean}
  */
@@ -193,7 +266,8 @@ export function isPluginAuthorizedForConfigScope(plugin, scope) {
     if (
         plugin?.origin === "core" &&
         (scope.kind === "module" || scope.kind === "section") &&
-        CORE_OWNED_CONFIG_MODULES.get(pluginId) === scope.name
+        Array.isArray(plugin.configModules) &&
+        plugin.configModules.includes(scope.name)
     ) {
         return true;
     }
@@ -288,6 +362,15 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
     );
 
     if (
+        typeof rawTransport?.pluginCreateRawTextFile === "function" ||
+        typeof rawTransport?.createRawTextFile === "function" ||
+        hasCall
+    ) {
+        scoped.createRawTextFile = async (relativePath, content = "") =>
+            scoped.pluginCreateRawTextFile(pluginId, relativePath, content);
+    }
+
+    if (
         typeof rawTransport?.pluginSaveRawTextFile === "function" ||
         typeof rawTransport?.saveRawTextFile === "function" ||
         hasCall
@@ -305,26 +388,12 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
             scoped.pluginGetSyncRulesFor(pluginId, relativePath);
     }
 
-    if (typeof rawTransport?.listSyncConflicts === "function") {
-        scoped.listSyncConflicts = async () => {
-            requireCorePermission("file:read");
-            return rawTransport.listSyncConflicts();
-        };
-    }
-
-    if (typeof rawTransport?.getSyncConflict === "function") {
-        scoped.getSyncConflict = async (conflictId) => {
-            requireCorePermission("file:read");
-            return rawTransport.getSyncConflict(conflictId);
-        };
-    }
-
-    if (typeof rawTransport?.resolveSyncConflict === "function") {
-        scoped.resolveSyncConflict = async (request) => {
-            requireCorePermission("file:write");
-            return rawTransport.resolveSyncConflict(request);
-        };
-    }
+    attachGuardedMethodTable(
+        scoped,
+        rawRecord,
+        OPTIONAL_CORE_SYNC_MANAGE_METHODS,
+        () => requireCorePermission("sync:manage")
+    );
 }
 
 /**
@@ -403,6 +472,18 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 [pluginId, sourceRelativePath, targetRelativePath],
                 "plugin_copy_vault_file",
                 { pluginId, sourceRelativePath, targetRelativePath }
+            );
+        },
+        async pluginCreateRawTextFile(_ignoredPluginId, relativePath, content = "") {
+            requirePermission("file:write");
+            if (typeof rawTransport?.pluginCreateRawTextFile === "function") {
+                return rawTransport.pluginCreateRawTextFile(pluginId, relativePath, content);
+            }
+            return invokeOptionalRaw(
+                "createRawTextFile",
+                [relativePath, content],
+                "create_raw_text_file",
+                { content, relativePath }
             );
         },
         async pluginDeleteFolder(_ignoredPluginId, relativePath, recursive = false) {

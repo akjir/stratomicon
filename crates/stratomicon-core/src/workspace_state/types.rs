@@ -295,6 +295,26 @@ fn sanitize_plugin_entries(
     sanitized
 }
 
+/// Maps renamed legacy first-party plugin IDs to their canonical successor during state load.
+const LEGACY_PLUGIN_ID_ALIASES: &[(&str, &str)] = &[("app-base", "app-docs")];
+
+/// Resolves any renamed legacy plugin ID to its canonical key when no canonical entry already exists.
+fn canonicalize_loaded_plugin_id<'a>(
+    map: &JsonMap<String, JsonValue>,
+    plugin_id: &'a str,
+) -> Option<&'a str> {
+    for (legacy_id, canonical_id) in LEGACY_PLUGIN_ID_ALIASES {
+        if plugin_id == *legacy_id {
+            return if map.contains_key(*canonical_id) {
+                None
+            } else {
+                Some(*canonical_id)
+            };
+        }
+    }
+    Some(plugin_id)
+}
+
 /// Iterates `map` up to [`MAX_WORKSPACE_STATE_PLUGINS`] and validates each plugin slice individually.
 fn collect_sanitized_plugin_map(
     map: &JsonMap<String, JsonValue>,
@@ -302,20 +322,23 @@ fn collect_sanitized_plugin_map(
     dropped: &mut Vec<String>,
     plugin_quota: &dyn Fn(&str) -> usize,
 ) {
-    for (plugin_id, raw_entry) in map {
+    for (raw_plugin_id, raw_entry) in map {
         if sanitized.len() >= MAX_WORKSPACE_STATE_PLUGINS {
             dropped.push("plugins_cap".to_owned());
             break;
         }
-        if !is_valid_plugin_id(plugin_id) {
+        if !is_valid_plugin_id(raw_plugin_id) {
             dropped.push("invalid_plugin_id".to_owned());
             continue;
         }
-        let max_bytes = plugin_quota(plugin_id);
+        let Some(canonical_id) = canonicalize_loaded_plugin_id(map, raw_plugin_id) else {
+            continue;
+        };
+        let max_bytes = plugin_quota(canonical_id);
         if let Some(entry) = parse_single_entry(raw_entry, max_bytes) {
-            sanitized.insert(plugin_id.clone(), entry);
+            sanitized.insert(canonical_id.to_owned(), entry);
         } else {
-            dropped.push(format!("plugin:{plugin_id}"));
+            dropped.push(format!("plugin:{canonical_id}"));
         }
     }
 }
@@ -395,7 +418,7 @@ mod tests {
                 "data": { "activeViewportId": "nom-workspace" }
             },
             "plugins": {
-                "app-base": {
+                "app-docs": {
                     "version": 1,
                     "data": { "split": false }
                 },
@@ -411,9 +434,59 @@ mod tests {
                 .expect("valid envelope");
 
         assert!(parsed.shell.is_some());
-        assert!(parsed.plugins.contains_key("app-base"));
+        assert!(parsed.plugins.contains_key("app-docs"));
         assert!(!parsed.plugins.contains_key("broken-plugin"));
         assert_eq!(dropped, vec!["plugin:broken-plugin".to_owned()]);
+    }
+
+    #[test]
+    fn parse_and_sanitize_envelope_migrates_legacy_app_base_state_to_app_docs() {
+        let legacy_payload = json!({
+            "schemaVersion": 1,
+            "vaultId": "8pQr2mK4nV",
+            "updatedUtc": "2026-12-25T20:00:00Z",
+            "plugins": {
+                "app-base": {
+                    "version": 3,
+                    "data": { "active": "legacy" }
+                }
+            }
+        });
+        let legacy_bytes = serde_json::to_vec(&legacy_payload).expect("serialize legacy envelope");
+        let (migrated, dropped) =
+            parse_and_sanitize_envelope(&legacy_bytes, "8pQr2mK4nV", &|plugin_id| {
+                if plugin_id == "app-docs" {
+                    MAX_CORE_PLUGIN_STATE_BYTES
+                } else {
+                    MAX_EXTERNAL_PLUGIN_STATE_BYTES
+                }
+            })
+            .expect("legacy envelope must migrate");
+        assert_eq!(dropped, Vec::<String>::new());
+        assert!(!migrated.plugins.contains_key("app-base"));
+        assert_eq!(
+            migrated.plugins.get("app-docs").map(|entry| &entry.data),
+            Some(&json!({ "active": "legacy" }))
+        );
+
+        let both_payload = json!({
+            "schemaVersion": 1,
+            "vaultId": "8pQr2mK4nV",
+            "updatedUtc": "2026-12-25T20:00:00Z",
+            "plugins": {
+                "app-base": { "version": 3, "data": { "active": "old" } },
+                "app-docs": { "version": 3, "data": { "active": "new" } }
+            }
+        });
+        let both_bytes = serde_json::to_vec(&both_payload).expect("serialize both envelope");
+        let (preserved, _) = parse_and_sanitize_envelope(&both_bytes, "8pQr2mK4nV", &|_| {
+            MAX_CORE_PLUGIN_STATE_BYTES
+        })
+        .expect("canonical app-docs must win over legacy alias");
+        assert_eq!(
+            preserved.plugins.get("app-docs").map(|entry| &entry.data),
+            Some(&json!({ "active": "new" }))
+        );
     }
 
     #[test]
@@ -424,7 +497,7 @@ mod tests {
             "vaultId": "8pQr2mK4nV",
             "updatedUtc": "2026-12-21T20:00:00Z",
             "plugins": {
-                "app-base": {
+                "app-docs": {
                     "version": 1,
                     "data": { "blob": medium_blob }
                 },
@@ -436,7 +509,7 @@ mod tests {
         });
         let bytes = serde_json::to_vec(&payload).expect("serialize envelope");
         let quota = |plugin_id: &str| {
-            if plugin_id == "app-base" {
+            if plugin_id == "app-docs" {
                 MAX_CORE_PLUGIN_STATE_BYTES
             } else {
                 MAX_EXTERNAL_PLUGIN_STATE_BYTES
@@ -446,7 +519,7 @@ mod tests {
             parse_and_sanitize_envelope(&bytes, "8pQr2mK4nV", &quota).expect("valid envelope");
 
         assert!(
-            parsed.plugins.contains_key("app-base"),
+            parsed.plugins.contains_key("app-docs"),
             "core plugin entry under 256 KiB must survive load"
         );
         assert!(

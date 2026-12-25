@@ -50,7 +50,7 @@
   <!-- Left Leaf W1 -->
   <rect x="44" y="232" width="144" height="50" rx="6" class="node-leaf" />
   <text x="116" y="253" text-anchor="middle" class="label-md">Leaf: win-1</text>
-  <text x="116" y="270" text-anchor="middle" class="mono-green">app-base Workspace</text>
+  <text x="116" y="270" text-anchor="middle" class="mono-green">app-docs Documents</text>
 
   <!-- Right Nested Split -->
   <rect x="204" y="232" width="164" height="50" rx="6" class="node-split" />

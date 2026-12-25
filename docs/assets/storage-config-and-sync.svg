@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 820" width="1200" height="820" role="img" aria-labelledby="title desc">
   <title id="title">Local-First Storage Boundaries, Three-Tier config.nom, and WebDAV NOM Sync</title>
-  <desc id="desc">Visual diagram distinguishing synced vault files from strictly local device state, illustrating the six-level STRAT-CONFIG 0.9.0-draft precedence cascade with secret rejection, and mapping the five-step hardened RFC 4918 WebDAV and NOM Sync 1.0.0 reconciliation cycle.</desc>
+  <desc id="desc">Visual diagram distinguishing synced vault files from strictly local device state, illustrating the six-level STRAT-CONFIG 0.9.0 precedence cascade with secret rejection, and mapping the five-step hardened RFC 4918 WebDAV and NOM Sync 1.0.0 reconciliation cycle.</desc>
   <defs>
     <style>
       .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
@@ -15,7 +15,7 @@
       .step-green { fill: rgba(70, 190, 138, 0.12); stroke: #46be8a; stroke-width: 1.4; }
       .step-amber { fill: rgba(227, 170, 79, 0.12); stroke: #e3aa4f; stroke-width: 1.4; }
       .step-purple { fill: rgba(181, 137, 255, 0.12); stroke: #b589ff; stroke-width: 1.4; }
-      .sec-bar { fill: #24171b; stroke: #e46868; stroke-width: 1.3; }
+      .sec-bar { fill: #24171b; stroke: #f27474; stroke-width: 1.3; }
       .pipe-blue { stroke: #5e9ff8; stroke-width: 2; fill: none; }
       .pipe-muted { stroke: #64748b; stroke-width: 1.8; fill: none; }
       .title-lg { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 18px; font-weight: 700; fill: #e8edf4; }
@@ -90,7 +90,7 @@
 
   <!-- ================= BAND 2: 6-LEVEL CONFIG PRECEDENCE ================= -->
   <rect x="28" y="346" width="1144" height="114" rx="8" class="panel" />
-  <text x="44" y="370" class="title-md">Configuration Resolution Precedence (STRAT-CONFIG 0.9.0-draft: Highest Priority Left -&gt; Lowest Right)</text>
+  <text x="44" y="370" class="title-md">Configuration Resolution Precedence (STRAT-CONFIG 0.9.0: Highest Priority Left -&gt; Lowest Right)</text>
 
   <rect x="44" y="384" width="144" height="40" rx="6" class="tier-pill" />
   <text x="116" y="402" text-anchor="middle" class="label-md">1. CLI Flags</text>

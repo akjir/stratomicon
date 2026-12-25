@@ -44,6 +44,30 @@ impl CoreApi {
         )
     }
 
+    /// Creates a new non-`.nom` UTF-8 plain-text file atomically inside the open vault without
+    /// overwriting existing targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path targets `.nom` or is unsafe,
+    /// the target already exists, bounds fail, or I/O fails.
+    pub fn create_raw_text_file(
+        &mut self,
+        relative_path: &str,
+        content: &str,
+    ) -> Result<RawTextFileDetail, CoreError> {
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        let sync_rules = self.plugins.sync_rules_for(validated.as_str());
+        let origin = MutationOrigin::from_active_source(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::create_raw_text_file(
+            &mut coordinator,
+            validated.as_str(),
+            content,
+            sync_rules,
+        )
+    }
+
     /// Permanently deletes a `.nom` or non-`.nom` vault file inside the open vault.
     ///
     /// Indexed `.nom` files delegate to [`Self::delete_entity`] so the `SQLite` index stays in sync.
@@ -174,6 +198,33 @@ impl CoreApi {
             source_relative_path,
             target_relative_path,
             tab_width,
+        )
+    }
+
+    /// Creates a new non-`.nom` UTF-8 plain-text file on behalf of `plugin_id` after enforcing
+    /// `file:write` without overwriting existing targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`,
+    /// the path is invalid or already exists, or creation fails.
+    pub fn plugin_create_raw_text_file(
+        &mut self,
+        plugin_id: &str,
+        relative_path: &str,
+        content: &str,
+    ) -> Result<RawTextFileDetail, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        let sync_rules = self.plugins.sync_rules_for(validated.as_str());
+        let origin = MutationOrigin::plugin(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::create_raw_text_file(
+            &mut coordinator,
+            validated.as_str(),
+            content,
+            sync_rules,
         )
     }
 

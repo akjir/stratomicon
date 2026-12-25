@@ -8,17 +8,17 @@ import { createHttpTransport, createTauriTransport } from "../../frontend/transp
 import {
     applyEntityDetailCatalogDelta,
     commitCatalogDeltaUi,
-} from "../../plugins/core/app-base/ui/catalog_store.js";
+} from "../../plugins/core/app-docs/ui/catalog_store.js";
 import {
     DEFAULT_TREE_FOLDER_FILE_PAGE_SIZE,
     renderVaultFileTree,
-} from "../../plugins/core/app-base/ui/file_tree_view.js";
-import { buildSearchPaneDom } from "../../plugins/core/app-base/ui/panel_dom.js";
+} from "../../plugins/core/app-docs/ui/file_tree_view.js";
+import { buildSearchPaneDom } from "../../plugins/core/app-docs/ui/panel_dom.js";
 import {
     SEARCH_PAGE_SIZE,
     applySearchAndFilter,
-} from "../../plugins/core/app-base/ui/search_inspector_controller.js";
-import { buildVaultFileTree } from "../../plugins/core/app-base/ui/workspace_model.js";
+} from "../../plugins/core/app-docs/ui/search_inspector_controller.js";
+import { buildVaultFileTree } from "../../plugins/core/app-docs/ui/workspace_model.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
 
 function makeSummary(index, folder = "") {
@@ -177,11 +177,13 @@ test("Search panel paginates results incrementally and guards against stale vaul
 
     const allSummaries = Array.from({ length: 120 }, (_, index) => makeSummary(index + 1));
     const requestedPages = [];
+    const pane = { activeDetail: null, drawers: { search: searchElements }, paneId: "win-1" };
     const runtime = {
         disposed: false,
         elements: { search: searchElements },
-        getFocusedPane: () => ({ activeDetail: null, drawers: { search: searchElements } }),
-        getVisiblePanes: () => [{ activeDetail: null, drawers: { search: searchElements } }],
+        getFocusedPane: () => pane,
+        getPane: () => pane,
+        getVisiblePanes: () => [pane],
         state: {
             filterDirective: "all",
             searchHasMore: false,

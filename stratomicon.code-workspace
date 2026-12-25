@@ -524,8 +524,10 @@
                 "type": "pickString",
                 "description": "Select a Core plugin directory to pack into dist/plugins/",
                 "options": [
-                    "plugins/core/app-base",
+                    "plugins/core/app-docs",
                     "plugins/core/app-log",
+                    "plugins/core/app-sync",
+                    "plugins/core/image",
                     "plugins/core/mermaid",
                     "plugins/core/pdf"
                 ],

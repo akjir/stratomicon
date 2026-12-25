@@ -1216,7 +1216,6 @@ test("App Shell injects deeply frozen context.ui (stratomicon-ui) into UI plugin
         "pointerDrag",
         "selection",
         "shortcuts",
-        "splitWorkspace",
         "theme",
     ]) {
         assert.equal(
@@ -1225,9 +1224,9 @@ test("App Shell injects deeply frozen context.ui (stratomicon-ui) into UI plugin
             `context.ui.${namespaceKey} must be frozen`
         );
     }
+    assert.equal("splitWorkspace" in capturedContexts.uiPlugin.ui, false);
     assert.equal(typeof capturedContexts.uiPlugin.ui.components.createFramedCard, "function");
     assert.equal(typeof capturedContexts.uiPlugin.ui.theme.createStyleScope, "function");
-    assert.equal(typeof capturedContexts.uiPlugin.ui.splitWorkspace.createSplitWorkspace, "function");
     assert.equal(typeof capturedContexts.uiPlugin.ui.selection.createSelectionState, "function");
     assert.equal(typeof capturedContexts.uiPlugin.ui.pointerDrag.createPointerDragController, "function");
     assert.equal(typeof capturedContexts.uiPlugin.ui.overlays.createOverlayService, "function");

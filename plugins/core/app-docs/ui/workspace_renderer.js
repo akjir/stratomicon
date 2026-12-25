@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Per-window viewport rendering for `.nom` Display/Raw views, document header chrome, and vault file panes.
+ */
+
+import { renderDisplayWorkspace } from "./display_view.js";
+import { DOCUMENT_EVENTS } from "./document_state_machine.js";
+import { findBlockRulesForEntityNode, formatDirectiveLabel } from "./nom_ast_helpers.js";
+import { isRawModeLocked } from "./raw_editor.js";
+import { syncAddBlockBar } from "./workspace_dom.js";
+import {
+    focusAndPlaceCaret,
+    formatErrorMessage,
+    syncWorkspaceScrollFill,
+    updateModeButtons,
+} from "./workspace_helpers.js";
+
+/**
+ * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_model.js").AppBaseDisplayCallbacks} AppBaseDisplayCallbacks
+ * @typedef {import("./workspace_pane_state.js").AppBasePaneRuntimeExtended} AppBasePaneRuntime
+ * @typedef {import("./workspace_model.js").AppBaseRendererController} AppBaseRendererController
+ * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
+ */
+
+/**
+ * Creates the viewport and file-pane renderer controller for an active `app-base` workspace instance.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime state and host handles.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @returns {AppBaseRendererController}
+ */
+export function createWorkspaceRenderer(runtime, controllers) {
+    return {
+        disposeActiveDisplayView: (paneId) => disposeActiveDisplayView(runtime, paneId),
+        disposeActivePluginHost: (paneId) => disposeActivePluginHost(runtime, paneId),
+        renderActiveVaultFilePane: (paneId) => renderActiveVaultFilePane(runtime, controllers, paneId),
+        renderActiveWorkspace: (paneId, optionsObject = {}) =>
+            renderActiveWorkspace(runtime, controllers, paneId, optionsObject),
+        syncEntityChrome: (paneId, syncRawText) =>
+            syncEntityChrome(runtime, controllers, paneId, syncRawText),
+        updateActiveWorkspaceTheme: (paneId, nextTheme) =>
+            updateActiveWorkspaceTheme(runtime, paneId, nextTheme),
+    };
+}
+
+/**
+ * Builds the callback bag passed to `renderDisplayWorkspace` bound to `pane`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @param {EntityDetail} detail Active entity detail record.
+ * @returns {AppBaseDisplayCallbacks}
+ */
+function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
+    const { autocomplete } = runtime;
+    const paneId = pane.paneId;
+    return {
+        onApplyFormat: (inputElement, formatKind) => {
+            autocomplete.applyFormatToField(inputElement, formatKind);
+        },
+        onCancelInline: () => {
+            controllers.inline.cancelInlineEdit(paneId);
+        },
+        onCommitInline: () => {
+            void controllers.inline.commitInlineEdit(paneId);
+        },
+        onCommitInlineTags: (rawTags, fromBlur = false) => {
+            void controllers.inline.commitInlineTags(rawTags, fromBlur, paneId);
+        },
+        onCopyDeepLink: (blockId) => {
+            void controllers.explorer.copyInterlinkToken(
+                `[[${detail.file.entity.id}:${blockId}]]`
+            );
+        },
+        onCopyText: (text, label = "text") => controllers.explorer.copyPlainText(text, label),
+        onCreateFromTemplate: (templateDetail) => {
+            void controllers.explorer.createFromTemplate(templateDetail, paneId);
+        },
+        onDirtyChange: () => {
+            pane.document?.transition({
+                draftFile: pane.draftFile,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                vaultGeneration: runtime.state.vaultGeneration,
+            });
+            controllers.save.scheduleAutoSave(paneId);
+            controllers.navigation.syncWindowShellMeta(paneId);
+        },
+        onDraftTitleChange: (nextValue) => {
+            pane.draftTitle = nextValue;
+            if (pane.document !== null) {
+                pane.document.transition({
+                    sourceViewId: pane.viewId,
+                    type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                    vaultGeneration: runtime.state.vaultGeneration,
+                });
+            }
+        },
+        onInlineFocusOut: (editorRoot, event, commitAction) => {
+            controllers.inline.handleInlineFocusOut(editorRoot, event, commitAction, paneId);
+        },
+        onInputFile: (updatedFile) => {
+            controllers.inline.handleInputFile(updatedFile, paneId);
+        },
+        onMutateBlock: (blockIndex, updatedBlock) =>
+            controllers.inline.handleMutateBlock(blockIndex, updatedBlock, paneId),
+        onMutateFile: (updatedFile) => {
+            void controllers.inline.handleMutateFile(updatedFile, paneId);
+        },
+        onNavigateLink: (targetId, blockId) => {
+            controllers.navigation.handleNavigateLink(targetId, blockId, paneId);
+        },
+        onQuickDuplicateBlock: (blockIndex) => {
+            void controllers.inline.handleQuickDuplicateBlock(blockIndex, paneId);
+        },
+        onQuickMoveBlock: (blockIndex, delta) => {
+            void controllers.inline.handleQuickMoveBlock(blockIndex, delta, paneId);
+        },
+        onQuickRemoveBlock: (blockIndex) => {
+            void controllers.inline.handleQuickRemoveBlock(blockIndex, paneId);
+        },
+        onQuickRemoveTag: (tagToRemove) => {
+            void controllers.inline.handleQuickRemoveTag(tagToRemove, paneId);
+        },
+        onRerender: (nextFocusHint = null) => {
+            if (pane.inlineTarget?.kind === "block") {
+                pane.inlineTarget = {
+                    ...pane.inlineTarget,
+                    focusHint: nextFocusHint,
+                };
+            }
+            renderActiveWorkspace(runtime, controllers, paneId, { focusInlineTarget: true });
+        },
+        onStartBlockDrag: (event, cardElement, sourceIndex) => {
+            pane.blockDragController?.beginDrag(event, {
+                blockIndex: sourceIndex,
+                cardElement,
+                containerElement: pane.viewport.displayBlocks,
+                onReorder: (fromIndex, toIndex) => {
+                    void controllers.inline.handleQuickMoveBlock(
+                        fromIndex,
+                        toIndex - fromIndex,
+                        paneId
+                    );
+                },
+            });
+        },
+        onStartInlineBlock: (blockId, focusHint) => {
+            void controllers.inline.startInlineEdit({ blockId, focusHint, kind: "block" }, paneId);
+        },
+        onStartInlineTags: () => {
+            void controllers.inline.startInlineEdit({ kind: "tags" }, paneId);
+        },
+        onStartInlineTitle: () => {
+            void controllers.inline.startInlineEdit({ kind: "title" }, paneId);
+        },
+        registerInlineField: (inputElement, onValueChange) => {
+            autocomplete.registerField(inputElement, onValueChange);
+        },
+    };
+}
+
+/**
+ * Disposes any mounted `STRAT-PLUGIN` Display Web Component tree for `paneId` (or `"all"`).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string | "all"} [paneId] Target window ID or `"all"`.
+ */
+function disposeActiveDisplayView(runtime, paneId) {
+    if (paneId === "all") {
+        for (const pane of runtime.getVisiblePanes()) {
+            pane.displayRenderSeq += 1;
+            pane.displayRenderPromise = null;
+            if (pane.activeDisplayView !== null) {
+                pane.activeDisplayView.dispose();
+                pane.activeDisplayView = null;
+            }
+        }
+        return;
+    }
+    const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
+    pane.displayRenderSeq += 1;
+    pane.displayRenderPromise = null;
+    if (pane.activeDisplayView !== null) {
+        pane.activeDisplayView.dispose();
+        pane.activeDisplayView = null;
+    }
+}
+
+/**
+ * Disposes any mounted third-party or core file-handler plugin view host for `paneId` (or `"all"`).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string | "all"} [paneId] Target window ID or `"all"`.
+ */
+function disposeActivePluginHost(runtime, paneId) {
+    if (paneId === "all") {
+        for (const pane of runtime.getVisiblePanes()) {
+            const extendedPane = /** @type {AppBasePaneRuntime} */ (pane);
+            extendedPane.pluginHostRenderSeq = (extendedPane.pluginHostRenderSeq ?? 0) + 1;
+            if (pane.activePluginHost !== null) {
+                pane.activePluginHost.dispose();
+                pane.activePluginHost = null;
+            }
+        }
+        return;
+    }
+    const pane = /** @type {AppBasePaneRuntime | null} */ (runtime.getPane(paneId));
+    if (pane === null) {
+        return;
+    }
+    pane.pluginHostRenderSeq = (pane.pluginHostRenderSeq ?? 0) + 1;
+    if (pane.activePluginHost !== null) {
+        pane.activePluginHost.dispose();
+        pane.activePluginHost = null;
+    }
+}
+
+/**
+ * Mounts the appropriate renderer (`raw_text`, `binary_unsupported`, or `plugin_handled`) for `activeFile` inside `pane`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @param {OpenedVaultFile & { alwaysOpenExternally?: boolean }} activeFile Active non-`.nom` vault file descriptor.
+ */
+function mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile) {
+    const { shell, transport } = runtime;
+    const viewport = pane.viewport;
+    const paneId = pane.paneId;
+
+    if (activeFile.kind === "raw_text") {
+        pane.rawTextEditor = shell.fileViews.renderRawTextFileView(
+            viewport.rawTextFilePane,
+            activeFile,
+            {
+                onBlur: () => {
+                    if (pane.rawTextEditor?.isDirty()) {
+                        void controllers.save.saveActiveRawTextFile({ fromAutoSave: true }, paneId);
+                    }
+                },
+                onInput: () => {
+                    pane.document?.transition({
+                        draftRawText: pane.rawTextEditor?.getContent() ?? "",
+                        sourceViewId: pane.viewId,
+                        type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                        vaultGeneration: runtime.state.vaultGeneration,
+                    });
+                    controllers.save.scheduleAutoSave(paneId);
+                    controllers.navigation.syncWindowShellMeta(paneId);
+                },
+                onOpenExternally: (filePath) => {
+                    void controllers.navigation.openExternalVaultFile(filePath);
+                },
+            }
+        );
+        return;
+    }
+    if (activeFile.kind === "binary_unsupported") {
+        const binaryCallbacks = {
+            onOpenExternally: (filePath) => {
+                void controllers.navigation.openExternalVaultFile(filePath);
+            },
+        };
+        if (typeof shell.fileViews.setAlwaysOpenExternally === "function") {
+            binaryCallbacks.onToggleAlwaysOpenExternally = (
+                extension,
+                enabled,
+                checkboxElement
+            ) => {
+                void controllers.navigation.handleToggleAlwaysOpenExternally(
+                    extension,
+                    enabled,
+                    checkboxElement,
+                    paneId
+                );
+            };
+        }
+        shell.fileViews.renderBinaryUnsupportedView(
+            viewport.binaryFallbackPane,
+            activeFile,
+            binaryCallbacks
+        );
+        return;
+    }
+    if (activeFile.kind === "plugin_handled") {
+        const renderSeq = (pane.pluginHostRenderSeq ?? 0) + 1;
+        pane.pluginHostRenderSeq = renderSeq;
+        const capturedGeneration = runtime.state.vaultGeneration;
+        const isCurrentMount = () =>
+            !runtime.disposed &&
+            runtime.state.vaultGeneration === capturedGeneration &&
+            runtime.windows.get(paneId) === pane &&
+            pane.pluginHostRenderSeq === renderSeq &&
+            pane.activeVaultFile === activeFile &&
+            pane.viewport !== null;
+        void shell.fileViews
+            .mountPluginHostView(viewport.pluginHostPane, activeFile, {
+                importModule: runtime.importPluginModule,
+                onOpenExternally: (filePath) => {
+                    void controllers.navigation.openExternalVaultFile(filePath);
+                },
+                transport,
+            })
+            .then((hostHandle) => {
+                if (!isCurrentMount()) {
+                    hostHandle?.dispose?.();
+                    return;
+                }
+                if (pane.activePluginHost !== null && pane.activePluginHost !== hostHandle) {
+                    pane.activePluginHost.dispose();
+                }
+                pane.activePluginHost = hostHandle;
+            })
+            .catch((error) => {
+                if (isCurrentMount()) {
+                    controllers.save?.setNotice?.(formatErrorMessage(error), "error");
+                }
+            });
+    }
+}
+
+/**
+ * Renders the non-`.nom` vault file pane (raw text, binary fallback, or plugin host) in `paneId`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ */
+function renderActiveVaultFilePane(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
+    const activeFile = pane.activeVaultFile;
+    disposeActiveDisplayView(runtime, pane.paneId);
+    disposeActivePluginHost(runtime, pane.paneId);
+    pane.rawTextEditor = null;
+
+    const viewport = pane.viewport;
+    if (!viewport) {
+        return;
+    }
+
+    if (activeFile === null) {
+        viewport.vaultFilePane.hidden = true;
+        viewport.rawTextFilePane.hidden = true;
+        viewport.binaryFallbackPane.hidden = true;
+        viewport.pluginHostPane.hidden = true;
+        syncWorkspaceScrollFill(viewport, false);
+        return;
+    }
+
+    viewport.emptyState.hidden = true;
+    viewport.workspaceBody.hidden = true;
+    viewport.vaultFilePane.hidden = false;
+    syncWorkspaceScrollFill(viewport, activeFile.kind === "raw_text");
+    viewport.viewHeaderEmptyTitle.hidden = false;
+    viewport.viewHeaderEmptyTitle.textContent = activeFile.relativePath;
+    viewport.viewHeaderDocMeta.hidden = true;
+    viewport.viewHeaderActions.hidden = true;
+    viewport.moveFileForm.hidden = true;
+
+    viewport.rawTextFilePane.hidden = activeFile.kind !== "raw_text";
+    viewport.binaryFallbackPane.hidden = activeFile.kind !== "binary_unsupported";
+    viewport.pluginHostPane.hidden = activeFile.kind !== "plugin_handled";
+
+    mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile);
+    controllers.explorer.syncRightPanelViews(pane.paneId);
+    controllers.explorer.renderFileTree(pane.paneId);
+    controllers.navigation.syncWindowShellMeta(pane.paneId);
+    controllers.navigation.refreshHistoryButtons(pane.paneId);
+}
+
+/**
+ * Renders the active `.nom` workspace pane, right-drawer views, explorer selection, and window shell chrome for `paneId`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ * @param {{ focusInlineTarget?: boolean, scrollToError?: boolean, syncRawText?: boolean }} [optionsObject] Render options.
+ */
+function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {}) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
+    const { documentObject, state } = runtime;
+    pane.blockDragController?.cancel();
+    disposeActiveDisplayView(runtime, pane.paneId);
+    const viewport = pane.viewport;
+    if (!viewport) {
+        controllers.explorer.syncRightPanelViews(pane.paneId);
+        controllers.explorer.renderFileTree(pane.paneId);
+        return;
+    }
+    const syncRawText = optionsObject.syncRawText ?? false;
+    syncEntityChrome(runtime, controllers, pane.paneId, syncRawText, {
+        skipRawChrome: true,
+        skipShellMetaSync: true,
+    });
+
+    const detail = pane.activeDetail;
+    const invalidNom = pane.activeInvalidNom;
+    if (detail === null && invalidNom === null) {
+        controllers.explorer.syncRightPanelViews(pane.paneId);
+        controllers.explorer.renderFileTree(pane.paneId);
+        controllers.navigation.syncWindowShellMeta(pane.paneId);
+        return;
+    }
+
+    const rawLocked = isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId));
+    if (rawLocked && !pane.rawMode) {
+        pane.rawMode = true;
+    }
+
+    viewport.displayPane.hidden = pane.rawMode;
+    viewport.rawPane.hidden = !pane.rawMode;
+    viewport.displayPane.classList.toggle("display-pane-readonly", !pane.editMode);
+    viewport.displayPane.dataset.mode = pane.editMode ? "edit" : "display";
+    viewport.rawPane.dataset.mode = pane.editMode ? "edit" : "display";
+
+    const allowedBlockRules =
+        detail !== null
+            ? findBlockRulesForEntityNode(state.activeSchema, pane.draftFile?.entity ?? detail.file.entity)
+            : [];
+    viewport.addBlockBar.hidden =
+        !pane.editMode || detail === null || allowedBlockRules.length === 0;
+    if (!viewport.addBlockBar.hidden) {
+        syncAddBlockBar(documentObject, viewport, allowedBlockRules, (blockDirective) => {
+            void controllers.inline.handleDisplayAddBlock(blockDirective, null, pane.paneId);
+        });
+    }
+
+    syncRawPaneMode(viewport, pane.editMode, rawLocked, countLayer2Diagnostics(pane));
+    if (pane.rawMode || syncRawText) {
+        controllers.save.syncRawEditorVisuals(
+            { scrollToError: Boolean(optionsObject.scrollToError) },
+            pane.paneId
+        );
+    } else {
+        updateModeButtons(viewport, pane.editMode, pane.rawMode, rawLocked);
+    }
+
+    if (!pane.rawMode && detail !== null && pane.draftFile !== null) {
+        const renderSeq = pane.displayRenderSeq;
+        const isStale = () => runtime.disposed || pane.displayRenderSeq !== renderSeq;
+        const displayHandle = renderDisplayWorkspace(
+            {
+                blocksContainer: viewport.displayBlocks,
+                headerMetaContainer: viewport.displayHeaderMetaSlot,
+                titleContainer: viewport.displayTitleSlot,
+                validationContainer: viewport.displayValidationBanner,
+            },
+            detail,
+            pane.draftFile,
+            {
+                activeSchema: state.activeSchema,
+                createIcon:
+                    typeof runtime.shell.createIcon === "function"
+                        ? runtime.shell.createIcon
+                        : null,
+                draftTitle: pane.draftTitle,
+                editingTarget: pane.editMode ? pane.inlineTarget : null,
+                globalObject: runtime.globalObject,
+                highlightedBlockId: pane.highlightedBlockId,
+                isStale,
+                nomViews: runtime.shell.nomViews ?? null,
+                onOpenPluginSettings:
+                    typeof runtime.shell.openSettings === "function"
+                        ? () => runtime.shell.openSettings("plugins")
+                        : null,
+                readOnly: !pane.editMode,
+                theme:
+                    typeof runtime.shell.getTheme === "function"
+                        ? runtime.shell.getTheme()
+                        : "dark",
+                vaultEpoch:
+                    typeof runtime.shell.getVaultEpoch === "function"
+                        ? runtime.shell.getVaultEpoch()
+                        : null,
+            },
+            state.entityLookup,
+            buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail)
+        );
+        pane.activeDisplayView = displayHandle;
+        pane.displayRenderPromise = displayHandle.ready;
+        if (optionsObject.focusInlineTarget) {
+            if (displayHandle.focusTarget !== null) {
+                focusAndPlaceCaret(displayHandle.focusTarget);
+            } else {
+                void displayHandle.ready.then((resolvedTarget) => {
+                    if (!isStale() && resolvedTarget !== null) {
+                        focusAndPlaceCaret(resolvedTarget);
+                    }
+                });
+            }
+        }
+    }
+
+    controllers.explorer.syncRightPanelViews(pane.paneId);
+    controllers.explorer.renderFileTree(pane.paneId);
+    controllers.navigation.syncWindowShellMeta(pane.paneId);
+}
+
+/**
+ * Propagates a color theme change in place to mounted `.nom` plugin handlers inside `paneId`
+ * without tearing down the workspace DOM or disrupting active inline editors.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string | undefined} paneId Target window ID (defaults to focused window).
+ * @param {string} nextTheme Resolved color theme (`"dark"` or `"light"`).
+ */
+function updateActiveWorkspaceTheme(runtime, paneId, nextTheme) {
+    const pane = runtime.getPane(paneId);
+    if (pane !== null && !pane.rawMode && pane.activeDetail !== null) {
+        pane.activeDisplayView?.updateTheme?.(nextTheme);
+    }
+}
+
+/**
+ * Synchronizes viewport header metadata, empty-state visibility, and optional raw `.nom` text buffer for `paneId`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ * @param {boolean} [syncRawText] Whether to overwrite the Raw `.nom` textarea with persisted source.
+ * @param {{ skipRawChrome?: boolean, skipShellMetaSync?: boolean }} [options] Internal deduplication options.
+ */
+function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, options = {}) {
+    const pane = runtime.getPane(paneId);
+    const viewport = pane?.viewport;
+    if (!pane || !viewport) {
+        return;
+    }
+
+    const detail = pane.activeDetail;
+    const invalidNom = pane.activeInvalidNom;
+    const hasEntity = detail !== null || invalidNom !== null;
+    const rawLocked = hasEntity && isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId));
+    if (rawLocked && !pane.rawMode) {
+        pane.rawMode = true;
+    }
+
+    viewport.vaultFilePane.hidden = true;
+    viewport.viewHeaderEmptyTitle.textContent = "No file open";
+    viewport.emptyState.hidden = hasEntity;
+    viewport.workspaceBody.hidden = !hasEntity;
+    syncWorkspaceScrollFill(viewport, hasEntity && pane.rawMode);
+    viewport.viewHeaderEmptyTitle.hidden = hasEntity;
+    viewport.viewHeaderDocMeta.hidden = !hasEntity;
+    viewport.viewHeaderActions.hidden = !hasEntity;
+    controllers.navigation.refreshHistoryButtons(pane.paneId);
+
+    if (!hasEntity) {
+        viewport.moveFileForm.hidden = true;
+        if (!options.skipShellMetaSync) {
+            controllers.navigation.syncWindowShellMeta(pane.paneId);
+        }
+        return;
+    }
+
+    if (detail !== null) {
+        const effectiveDirective = pane.draftFile?.entity.directive ?? detail.file.entity.directive;
+        viewport.docIdBadge.hidden = false;
+        viewport.docIdBadge.textContent = detail.file.entity.id;
+        viewport.docKindBadge.textContent = formatDirectiveLabel(effectiveDirective);
+        viewport.docKindBadge.className =
+            effectiveDirective === "template" ? "pill pill-template" : "pill";
+        viewport.docPathButton.textContent = detail.relativePath;
+        viewport.docPathButton.disabled = !pane.editMode;
+        viewport.docPathButton.classList.toggle("path-chip-readonly", !pane.editMode);
+        viewport.docPathButton.title = pane.editMode
+            ? "Move or rename .nom file"
+            : detail.relativePath;
+        viewport.movePathInput.value = detail.relativePath;
+        viewport.workspaceActions.hidden = false;
+        if (!pane.editMode) {
+            viewport.moveFileForm.hidden = true;
+        }
+        if (syncRawText) {
+            viewport.rawNomEditor.value = detail.rawNom;
+            pane.lastSavedRawSource = detail.rawNom;
+            pane.activeNomDiagnostic = null;
+            pane.activeLayer2Validation = detail.validation ?? null;
+            pane.activeRulesetErrors = detail.rulesetErrors ?? [];
+            controllers.save.refreshRawMetrics(pane.paneId);
+            if (!options.skipRawChrome) {
+                controllers.save.syncRawEditorVisuals({ skipLineNumbers: true }, pane.paneId);
+            }
+        }
+    } else if (invalidNom !== null) {
+        viewport.docIdBadge.hidden = true;
+        viewport.docKindBadge.textContent = "Invalid .nom";
+        viewport.docKindBadge.className = "pill pill-error";
+        viewport.docPathButton.textContent = invalidNom.relativePath;
+        viewport.docPathButton.disabled = true;
+        viewport.docPathButton.classList.add("path-chip-readonly");
+        viewport.docPathButton.title = invalidNom.relativePath;
+        viewport.moveFileForm.hidden = true;
+        viewport.workspaceActions.hidden = true;
+        if (syncRawText) {
+            viewport.rawNomEditor.value = invalidNom.rawNom;
+            pane.lastSavedRawSource = invalidNom.rawNom;
+            pane.activeNomDiagnostic = invalidNom.diagnostic;
+            pane.activeLayer2Validation = null;
+            pane.activeRulesetErrors = [];
+            controllers.save.refreshRawMetrics(pane.paneId);
+            if (!options.skipRawChrome) {
+                controllers.save.syncRawEditorVisuals({ skipLineNumbers: true }, pane.paneId);
+            }
+        }
+    }
+
+    if (!options.skipRawChrome) {
+        const updatedLocked = isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId));
+        syncRawPaneMode(viewport, pane.editMode, updatedLocked, countLayer2Diagnostics(pane));
+        updateModeButtons(viewport, pane.editMode, pane.rawMode, updatedLocked);
+    }
+    if (!options.skipShellMetaSync) {
+        controllers.navigation.syncWindowShellMeta(pane.paneId);
+    }
+}
+
+/**
+ * Counts active Layer 2 validation diagnostics plus `ruleset` authoring compile errors on `pane`.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @returns {number}
+ */
+function countLayer2Diagnostics(pane) {
+    const validationCount = pane.activeLayer2Validation?.diagnostics?.length ?? 0;
+    const rulesetCount = pane.activeRulesetErrors?.length ?? 0;
+    return validationCount + rulesetCount;
+}
+
+/**
+ * Synchronizes the Raw `.nom` textarea read-only attributes and toolbar hint for Display or Edit mode.
+ * @param {Record<string, any>} viewport Viewport DOM references.
+ * @param {boolean} editMode Whether Edit mode is active.
+ * @param {boolean} [rawLocked] Whether Raw mode is locked due to an active Layer 1 `.nom` syntax error.
+ * @param {number} [layer2DiagnosticCount] Non-blocking Layer 2 validation/ruleset diagnostic count.
+ */
+function syncRawPaneMode(viewport, editMode, rawLocked = false, layer2DiagnosticCount = 0) {
+    const readOnly = !editMode;
+    viewport.rawNomEditor.readOnly = readOnly;
+    if (readOnly) {
+        viewport.rawNomEditor.setAttribute("readonly", "");
+    } else {
+        viewport.rawNomEditor.removeAttribute("readonly");
+    }
+    viewport.rawNomEditor.setAttribute("aria-readonly", String(readOnly));
+    viewport.rawNomEditor.setAttribute(
+        "aria-label",
+        readOnly ? "Read-only raw .nom source" : "Raw .nom source"
+    );
+    viewport.rawNomEditor.classList.toggle("raw-nom-editor-readonly", readOnly);
+    viewport.rawEditorFrame?.classList?.toggle("raw-editor-frame-readonly", readOnly);
+    if (viewport.rawEditActions) {
+        viewport.rawEditActions.hidden = readOnly;
+    }
+    if (viewport.rawReadOnlyBadge) {
+        viewport.rawReadOnlyBadge.hidden = !readOnly;
+    }
+    if (viewport.rawAutoFormatIndicator) {
+        viewport.rawAutoFormatIndicator.hidden = readOnly;
+    }
+    if (viewport.rawNote) {
+        if (rawLocked) {
+            viewport.rawNote.textContent = readOnly
+                ? "Invalid .nom syntax. Raw mode is locked until errors are fixed. Switch to Edit mode to repair."
+                : "Invalid .nom syntax. Fix errors or press Save (Ctrl+S) to persist raw text.";
+        } else if (layer2DiagnosticCount > 0) {
+            viewport.rawNote.textContent = readOnly
+                ? `Valid NOM Base syntax with ${layer2DiagnosticCount} schema diagnostic(s). Switch to Edit mode to update.`
+                : `Valid NOM Base syntax with ${layer2DiagnosticCount} schema diagnostic(s). Press Save (Ctrl+S) to write changes.`;
+        } else {
+            viewport.rawNote.textContent = readOnly
+                ? "Read-only .nom source. Switch to Edit mode to make changes."
+                : "Valid .nom source. Press Save (Ctrl+S) to format and write changes.";
+        }
+    }
+}

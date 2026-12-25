@@ -65,6 +65,8 @@ const LIFECYCLE_CORE_EVENTS = new Set([
 ]);
 const MAX_CONCURRENT_PLUGIN_MODALS = 1;
 const MAX_ERROR_MESSAGE_CHARS = 512;
+const MAX_HEADER_ACTIONS = 6;
+const MAX_ICON_NAME_CHARS = 32;
 export const MAX_INFLIGHT_RPC_REQUESTS = 32;
 const MAX_LABEL_CHARS = 80;
 const MAX_MODAL_BODY_CHARS = 2_000;
@@ -151,6 +153,7 @@ export { PLUGIN_BRIDGE_PROTOCOL };
  *   maxRequestsPerSecond?: number,
  *   nomCallbacks?: Record<string, any> | null,
  *   now?: () => number,
+ *   onCustomShellEvent?: (eventName: string, payload: unknown) => void,
  *   plugin: PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> },
  *   rpcTimeoutMs?: number,
  *   scopedConfig: Readonly<PluginConfigApi>,
@@ -161,7 +164,7 @@ export { PLUGIN_BRIDGE_PROTOCOL };
  *   scopedTransport: Readonly<ScopedPluginTransport>,
  *   sharedModalState?: { activeCount: number } | null,
  *   shellApi?: Readonly<ShellPluginApi> | null,
- *   windowShellCallbacks?: { close?: () => void, focus?: () => void, getMetrics?: () => WindowMetrics, setDirty?: (dirty: boolean) => void, setHeaderBadge?: (text: string | null, tone?: string) => void, setTitle?: (title: string) => void, syncDrawers?: (payload: Record<string, any>) => void } | null,
+ *   windowShellCallbacks?: { close?: () => void, focus?: () => void, getMetrics?: () => WindowMetrics, setBeforeCloseGuardActive?: (active: boolean) => void, setDirty?: (dirty: boolean) => void, setHeaderActions?: (actions: WindowHeaderActionDescriptor[]) => void, setHeaderBadge?: (text: string | null, tone?: string) => void, setIcon?: (iconName: string) => void, setSubtitle?: (subtitle: string | null) => void, setTitle?: (title: string) => void, syncDrawers?: (payload: Record<string, any>) => void } | null,
  * }} options Bound host capabilities and limits.
  * @returns {{ beginUnmount: () => void, dispose: () => void, handleRequest: (rawMessage: unknown) => Promise<PluginBridgeResponse>, handleUnmountStateSave: (rawMessage: unknown) => Promise<PluginBridgeResponse> }}
  */
@@ -748,6 +751,7 @@ function buildRpcMethodTable(options, activeModalReleasers) {
         isAuthorizedInteractive: explicitInteractiveCheck = null,
         isModalOpen: explicitModalCheck = null,
         nomCallbacks = null,
+        onCustomShellEvent = null,
         plugin,
         scopedConfig,
         scopedFiles = null,
@@ -880,6 +884,14 @@ function buildRpcMethodTable(options, activeModalReleasers) {
             },
         ],
         [
+            "transport.appendBlock",
+            (params) => invokeOptionalTransport("appendBlock", [params.request ?? params]),
+        ],
+        [
+            "transport.beginChangeGroup",
+            (params) => invokeOptionalTransport("beginChangeGroup", [params.request ?? params]),
+        ],
+        [
             "transport.call",
             (params) => {
                 const command = String(params.command ?? "");
@@ -893,6 +905,14 @@ function buildRpcMethodTable(options, activeModalReleasers) {
             },
         ],
         [
+            "transport.cancelChangeGroup",
+            (params) =>
+                invokeOptionalTransport("cancelChangeGroup", [
+                    params.changeGroupId ?? params.groupId,
+                    params.reason ?? null,
+                ]),
+        ],
+        [
             "transport.createEntity",
             (params) => invokeOptionalTransport("createEntity", [params.request]),
         ],
@@ -901,21 +921,46 @@ function buildRpcMethodTable(options, activeModalReleasers) {
             (params) => invokeOptionalTransport("createFolder", [params.relativePath]),
         ],
         [
+            "transport.deleteBlock",
+            (params) => invokeOptionalTransport("deleteBlock", [params.request ?? params]),
+        ],
+        [
             "transport.deleteEntity",
             (params) =>
                 invokeOptionalTransport("deleteEntity", [
                     params.entityId,
                     params.expectedRevision ?? null,
+                    params.changeGroupId ?? null,
+                ]),
+        ],
+        [
+            "transport.finishChangeGroup",
+            (params) =>
+                invokeOptionalTransport("finishChangeGroup", [
+                    params.changeGroupId ?? params.groupId,
                 ]),
         ],
         ["transport.getActiveSchema", () => invokeOptionalTransport("getActiveSchema", [])],
+        [
+            "transport.getChangeGroup",
+            (params) =>
+                invokeOptionalTransport("getChangeGroup", [params.changeGroupId ?? params.groupId]),
+        ],
         [
             "transport.getEntity",
             (params) => invokeOptionalTransport("getEntity", [params.entityId]),
         ],
         [
+            "transport.getHistorySnapshot",
+            (params) => invokeOptionalTransport("getHistorySnapshot", [params.entryId]),
+        ],
+        [
             "transport.getSyncRulesFor",
             (params) => scopedTransport.pluginGetSyncRulesFor(pluginId, params.relativePath),
+        ],
+        [
+            "transport.insertBlockAfter",
+            (params) => invokeOptionalTransport("insertBlockAfter", [params.request ?? params]),
         ],
         [
             "transport.invokePluginCommand",
@@ -925,6 +970,10 @@ function buildRpcMethodTable(options, activeModalReleasers) {
                     String(params.command ?? ""),
                     params.payload ?? {}
                 ),
+        ],
+        [
+            "transport.listDocumentHistory",
+            (params) => invokeOptionalTransport("listDocumentHistory", [params.request ?? params]),
         ],
         [
             "transport.listEntities",
@@ -941,12 +990,17 @@ function buildRpcMethodTable(options, activeModalReleasers) {
             (params) => invokeOptionalTransport("listVaultFilesPage", [params.filter ?? {}]),
         ],
         [
+            "transport.moveBlock",
+            (params) => invokeOptionalTransport("moveBlock", [params.request ?? params]),
+        ],
+        [
             "transport.moveEntity",
             (params) =>
                 invokeOptionalTransport("moveEntity", [
                     params.entityId,
                     params.newRelativePath,
                     params.expectedRevision ?? null,
+                    params.changeGroupId ?? null,
                 ]),
         ],
         [
@@ -975,9 +1029,22 @@ function buildRpcMethodTable(options, activeModalReleasers) {
             (params) => scopedTransport.pluginReadVaultFileBase64(pluginId, params.relativePath),
         ],
         [
+            "transport.removeEntityField",
+            (params) => invokeOptionalTransport("removeEntityField", [params.request ?? params]),
+        ],
+        [
+            "transport.restoreDocumentVersion",
+            (params) =>
+                invokeOptionalTransport("restoreDocumentVersion", [params.request ?? params]),
+        ],
+        [
             "transport.saveEntity",
             (params) =>
-                invokeOptionalTransport("saveEntity", [params.file, params.expectedRevision]),
+                invokeOptionalTransport("saveEntity", [
+                    params.file,
+                    params.expectedRevision,
+                    params.changeGroupId ?? null,
+                ]),
         ],
         [
             "transport.saveRawNom",
@@ -986,6 +1053,7 @@ function buildRpcMethodTable(options, activeModalReleasers) {
                     params.entityId,
                     params.rawSource,
                     params.expectedRevision,
+                    params.changeGroupId ?? null,
                 ]),
         ],
         [
@@ -1008,6 +1076,14 @@ function buildRpcMethodTable(options, activeModalReleasers) {
                 ),
         ],
         [
+            "transport.setEntityField",
+            (params) => invokeOptionalTransport("setEntityField", [params.request ?? params]),
+        ],
+        [
+            "transport.updateBlock",
+            (params) => invokeOptionalTransport("updateBlock", [params.request ?? params]),
+        ],
+        [
             "transport.validateRawNom",
             (params) =>
                 invokeOptionalTransport("validateRawNom", [
@@ -1020,6 +1096,9 @@ function buildRpcMethodTable(options, activeModalReleasers) {
     if (scopedFiles !== null) {
         table.set("files.copyVaultFile", (params) =>
             scopedFiles.copyVaultFile(params.sourceRelativePath, params.targetRelativePath)
+        );
+        table.set("files.createRawTextFile", (params) =>
+            scopedFiles.createRawTextFile(params.relativePath, params.content ?? "")
         );
         table.set("files.deleteFolder", (params) =>
             scopedFiles.deleteFolder(params.relativePath, { recursive: Boolean(params.recursive) })
@@ -1043,7 +1122,16 @@ function buildRpcMethodTable(options, activeModalReleasers) {
     }
 
     attachSystemFsRpcMethods(table, scopedSystemFs, pluginId);
-    attachShellRpcMethods(table, shellApi, pluginId, isCore, modalState, activeModalReleasers);
+    attachShellRpcMethods(
+        table,
+        shellApi,
+        plugin,
+        pluginId,
+        isCore,
+        modalState,
+        activeModalReleasers,
+        onCustomShellEvent
+    );
     attachWindowShellRpcMethods(table, windowShellCallbacks, isInteractiveAuthorized, isModalOpen);
     attachSurfaceRpcMethods(
         table,
@@ -1058,14 +1146,17 @@ function buildRpcMethodTable(options, activeModalReleasers) {
 function attachShellRpcMethods(
     table,
     shellApi,
+    plugin,
     pluginId,
     isCore,
     modalState,
-    activeModalReleasers
+    activeModalReleasers,
+    onCustomShellEvent
 ) {
     if (shellApi === null) {
         return;
     }
+    const pluginPermissions = resolvePluginEventPermissions(plugin);
     const runInteractiveModal = async (invokeModal) => {
         if (modalState.activeCount >= MAX_CONCURRENT_PLUGIN_MODALS) {
             throw new TransportError(
@@ -1111,6 +1202,9 @@ function attachShellRpcMethods(
             );
         }
         shellApi.emit(String(eventName), params.payload);
+        if (typeof onCustomShellEvent === "function") {
+            onCustomShellEvent(String(eventName), params.payload);
+        }
         return true;
     });
     table.set("shell.focusWindow", (params) => shellApi.focusWindow(String(params.windowId ?? "")));
@@ -1119,6 +1213,25 @@ function attachShellRpcMethods(
     table.set("shell.getPlatformCapabilities", () => shellApi.getPlatformCapabilities());
     table.set("shell.getTheme", () => shellApi.getTheme());
     table.set("shell.getVaultEpoch", () => shellApi.getVaultEpoch());
+    table.set("shell.getVaultSnapshot", () => {
+        if (!isCore && !pluginPermissions.permissions.has("file:read")) {
+            throw new TransportError(
+                "permission_denied",
+                `Plugin ${pluginId} lacks required permission file:read.`,
+                "plugin-bridge/1"
+            );
+        }
+        const snapshot =
+            typeof shellApi.getVaultSnapshot === "function" ? shellApi.getVaultSnapshot() : null;
+        if (!snapshot || typeof snapshot !== "object") {
+            return null;
+        }
+        return {
+            fileCount: Number.isFinite(snapshot.fileCount) ? snapshot.fileCount : 0,
+            vaultName: typeof snapshot.vaultName === "string" ? snapshot.vaultName : "",
+            vaultPath: typeof snapshot.vaultPath === "string" ? snapshot.vaultPath : "",
+        };
+    });
     table.set("shell.notify", (params) => {
         const tone =
             params.tone === "error" || params.tone === "warn" || params.tone === "success"
@@ -1141,6 +1254,14 @@ function attachShellRpcMethods(
         shellApi.openSettings(targetTabId);
         return true;
     });
+    table.set("shell.openVaultFile", (params) =>
+        typeof shellApi.openVaultFile === "function"
+            ? shellApi.openVaultFile(
+                  String(params.relativePath ?? ""),
+                  isPlainObject(params.options) ? params.options : {}
+              )
+            : false
+    );
     table.set("shell.showConfirm", (params) =>
         runInteractiveModal(() =>
             shellApi.showConfirm({
@@ -1196,14 +1317,37 @@ function attachWindowShellRpcMethods(
         return true;
     });
     table.set("windowShell.getMetrics", () => windowShellCallbacks.getMetrics?.() ?? null);
+    table.set("windowShell.setBeforeCloseGuardActive", (params) => {
+        windowShellCallbacks.setBeforeCloseGuardActive?.(Boolean(params.active));
+        return true;
+    });
     table.set("windowShell.setDirty", (params) => {
         windowShellCallbacks.setDirty?.(Boolean(params.dirty));
+        return true;
+    });
+    table.set("windowShell.setHeaderActions", (params) => {
+        windowShellCallbacks.setHeaderActions?.(sanitizeHeaderActionDescriptors(params.actions));
         return true;
     });
     table.set("windowShell.setHeaderBadge", (params) => {
         windowShellCallbacks.setHeaderBadge?.(
             typeof params.text === "string" ? clampString(params.text, MAX_LABEL_CHARS) : null,
             typeof params.tone === "string" ? params.tone : "info"
+        );
+        return true;
+    });
+    table.set("windowShell.setIcon", (params) => {
+        const iconName = sanitizeIconName(params.icon);
+        if (iconName !== null) {
+            windowShellCallbacks.setIcon?.(iconName);
+        }
+        return true;
+    });
+    table.set("windowShell.setSubtitle", (params) => {
+        windowShellCallbacks.setSubtitle?.(
+            typeof params.subtitle === "string"
+                ? clampString(params.subtitle, MAX_TITLE_CHARS)
+                : null
         );
         return true;
     });
@@ -1487,6 +1631,55 @@ function resolvePluginEventPermissions(plugin) {
     };
     PLUGIN_EVENT_PERMISSION_CACHE.set(plugin, entry);
     return entry;
+}
+
+function sanitizeHeaderActionDescriptors(rawActions) {
+    if (!Array.isArray(rawActions)) {
+        return [];
+    }
+    /** @type {WindowHeaderActionDescriptor[]} */
+    const sanitized = [];
+    const seenIds = new Set();
+    for (const item of rawActions) {
+        if (sanitized.length >= MAX_HEADER_ACTIONS) {
+            break;
+        }
+        if (!isPlainObject(item) || typeof item.id !== "string") {
+            continue;
+        }
+        const id = clampString(item.id.trim(), MAX_LABEL_CHARS);
+        if (id.length === 0 || seenIds.has(id)) {
+            continue;
+        }
+        seenIds.add(id);
+        /** @type {WindowHeaderActionDescriptor} */
+        const descriptor = { id };
+        const iconName = sanitizeIconName(item.icon);
+        if (iconName !== null) {
+            descriptor.icon = iconName;
+        }
+        if (typeof item.label === "string" && item.label.trim().length > 0) {
+            descriptor.label = clampString(item.label.trim(), MAX_LABEL_CHARS);
+        }
+        if (typeof item.title === "string" && item.title.trim().length > 0) {
+            descriptor.title = clampString(item.title.trim(), MAX_TITLE_CHARS);
+        }
+        if (typeof item.pressed === "boolean") {
+            descriptor.pressed = item.pressed;
+        }
+        if (descriptor.icon || descriptor.label) {
+            sanitized.push(descriptor);
+        }
+    }
+    return sanitized;
+}
+
+function sanitizeIconName(rawIcon) {
+    if (typeof rawIcon !== "string") {
+        return null;
+    }
+    const trimmed = clampString(rawIcon.trim().toLowerCase(), MAX_ICON_NAME_CHARS);
+    return /^[a-z0-9-]+$/.test(trimmed) ? trimmed : null;
 }
 
 function walkPayloadNode(node, depth, maxBytes, state) {

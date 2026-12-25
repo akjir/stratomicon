@@ -741,100 +741,172 @@ plugin 8eXtReQ001 2026-12-06T00:00:00Z {
 }
 
 #[test]
-fn bundled_core_app_base_plugin_loads_with_required_ui_slots_and_zero_wasm() {
+fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
     use stratomicon_plugin::{SlotPlacement, UiRegion, WindowCapability, WindowMode};
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     let loaded = registry
         .load_core_plugins_dir(&core_plugins_dir())
-        .expect("core plugins dir with app-base and pdf must load");
-    assert!(
-        loaded >= 2,
-        "expected at least app-base and pdf core plugins"
-    );
+        .expect("core plugins dir with app-docs, app-log, app-sync, image, mermaid, pdf must load");
+    assert!(loaded >= 6, "expected all 6 bundled core plugins");
 
     let plugins = registry.list_plugins();
-    let app_base = plugins
+    let app_docs = plugins
         .iter()
-        .find(|entry| entry.id == "app-base")
-        .expect("bundled core app-base plugin must be discovered");
+        .find(|entry| entry.id == "app-docs")
+        .expect("bundled core app-docs plugin must be discovered");
 
-    assert_eq!(app_base.name, "Workspace");
-    assert_eq!(app_base.origin, PluginOrigin::Core);
-    assert!(app_base.required, "app-base must be marked required");
-    assert_eq!(app_base.risk_level, RiskLevel::Medium);
+    assert_eq!(app_docs.name, "Documents");
+    assert_eq!(app_docs.version, "0.10.0");
+    assert_eq!(app_docs.origin, PluginOrigin::Core);
+    assert!(app_docs.required, "app-docs must be marked required");
+    assert_eq!(
+        app_docs.config_modules,
+        vec!["editor".to_owned(), "history".to_owned()]
+    );
+    assert_eq!(app_docs.risk_level, RiskLevel::Medium);
     assert!(
-        !app_base.wasm_declared,
-        "app-base must be purely visual without WASM"
+        !app_docs.wasm_declared,
+        "app-docs must be purely visual without WASM"
     );
     assert_eq!(
-        app_base.ui.as_ref().map(|ui| ui.entry.as_str()),
-        Some("ui/app-base.js")
+        app_docs.ui.as_ref().map(|ui| ui.entry.as_str()),
+        Some("ui/app-docs.js")
     );
     assert_eq!(
-        app_base.ui.as_ref().and_then(|ui| ui.styles.as_deref()),
-        Some("ui/app-base.css")
+        app_docs.ui.as_ref().and_then(|ui| ui.styles.as_deref()),
+        Some("ui/app-docs.css")
     );
-    let window_slots: Vec<_> = app_base
+    let window_slots: Vec<_> = app_docs
         .ui_slots
         .iter()
         .filter(|slot| slot.region == UiRegion::Window)
         .collect();
     assert_eq!(window_slots.len(), 1);
-    assert_eq!(window_slots[0].id, "nom-workspace");
-    assert_eq!(window_slots[0].icon.as_deref(), Some("workspace"));
+    assert_eq!(window_slots[0].id, "documents");
+    assert_eq!(window_slots[0].icon.as_deref(), Some("documents"));
     assert_eq!(window_slots[0].window_mode, Some(WindowMode::Multi));
     assert_eq!(window_slots[0].placement, Some(SlotPlacement::Top));
     assert_eq!(
         window_slots[0].capabilities,
-        vec![WindowCapability::NomEntityHost]
+        vec![
+            WindowCapability::NomEntityHost,
+            WindowCapability::VaultFileHost
+        ]
     );
     assert!(window_slots[0].default);
-    assert!(app_base
-        .ui_slots
-        .iter()
-        .any(|slot| slot.region == UiRegion::TopBar && slot.id == "sync-conflicts"));
     assert!(
-        !app_base
+        !app_docs
             .ui_slots
             .iter()
-            .any(|slot| slot.region == UiRegion::TopBar && slot.id == "vault-stats"),
-        "app-base must not declare removed vault-stats top_bar slot"
+            .any(|slot| slot.region == UiRegion::TopBar),
+        "app-docs must not own sync top_bar slots (owned by app-sync)"
     );
-    assert!(app_base
+    assert!(app_docs
         .ui_slots
         .iter()
-        .any(|slot| slot.region == UiRegion::Settings && slot.id == "editor-settings"));
+        .any(|slot| slot.region == UiRegion::Settings && slot.id == "editor"));
     assert!(registry
-        .read_plugin_asset("app-base", "ui/app-base.js", 4 * 1024 * 1024)
+        .read_plugin_asset("app-docs", "ui/app-docs.js", 4 * 1024 * 1024)
         .is_ok());
     assert!(registry
-        .read_plugin_asset("app-base", "ui/app-base.css", 4 * 1024 * 1024)
+        .read_plugin_asset("app-docs", "ui/app-docs.css", 4 * 1024 * 1024)
         .is_ok());
+
+    let app_sync = plugins
+        .iter()
+        .find(|entry| entry.id == "app-sync")
+        .expect("bundled core app-sync plugin must be discovered");
+    assert!(app_sync.required);
+    assert_eq!(app_sync.version, "0.1.0");
+    assert_eq!(app_sync.config_modules, vec!["sync".to_owned()]);
+    assert!(app_sync.permissions.contains(&PluginPermission::SyncManage));
+    assert!(app_sync
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::TopBar && slot.id == "sync-status"));
+    assert!(app_sync
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::Settings && slot.id == "sync"));
+
+    let image_plugin = plugins
+        .iter()
+        .find(|entry| entry.id == "image")
+        .expect("bundled optional core image plugin must be discovered");
+    assert!(!image_plugin.required);
+    assert!(registry
+        .resolve_file_handler("diagram.png", Some("image/png"))
+        .is_some_and(|handler| handler.plugin_id == "image"));
 }
 
 #[test]
-fn load_core_plugins_dir_excluding_skips_app_base_while_loading_other_core_plugins() {
+fn external_manifest_rejects_core_only_config_modules_and_sync_manage() {
+    let ext_config_modules = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 8eXtCfG001 2026-12-25T00:00:00Z {
+    plugin_spec 0.4.0
+    id ext-config-mod
+    name "External config module"
+    version 0.1.0
+    origin external
+    config_modules editor
+}
+"#,
+    );
+    assert!(matches!(
+        ext_config_modules,
+        Err(PluginError::OriginMismatch)
+    ));
+
+    let ext_sync_manage = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 8eXtSyN001 2026-12-25T00:00:00Z {
+    plugin_spec 0.4.0
+    id ext-sync-manage
+    name "External sync manager"
+    version 0.1.0
+    origin external
+    permissions sync:manage
+}
+"#,
+    );
+    assert!(matches!(ext_sync_manage, Err(PluginError::OriginMismatch)));
+}
+
+#[test]
+fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_tracking_known_core() {
+    use stratomicon_plugin::EXCLUDE_REQUIRED_CORE_PLUGINS;
+
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     let loaded = registry
-        .load_core_plugins_dir_excluding(&core_plugins_dir(), &["app-base"])
-        .expect("excluding app-base must still load remaining core plugins");
+        .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
+        .expect("excluding @required must still load optional core plugins");
     assert!(
-        loaded >= 1,
-        "expected remaining core plugins such as pdf to load"
+        loaded >= 3,
+        "expected optional core plugins (image, mermaid, pdf) to load"
     );
 
     let plugins = registry.list_plugins();
     assert!(
-        !plugins.iter().any(|entry| entry.id == "app-base"),
-        "app-base must be excluded from registered core plugins"
+        !plugins.iter().any(|entry| entry.required),
+        "all required core plugins must be excluded by @required"
+    );
+    assert!(registry.is_known_core_plugin("app-docs"));
+    assert!(registry.is_known_core_plugin("app-log"));
+    assert!(registry.is_known_core_plugin("app-sync"));
+    assert!(
+        !registry.is_known_core_plugin("unknown-external"),
+        "unknown plugin IDs must not receive Core quotas"
     );
     assert!(
         plugins.iter().any(|entry| entry.id == "pdf"),
-        "non-excluded core plugin pdf must remain registered"
+        "non-required core plugin pdf must remain registered"
     );
     assert!(matches!(
-        registry.read_plugin_asset("app-base", "ui/app-base.js", 4 * 1024 * 1024),
+        registry.read_plugin_asset("app-docs", "ui/app-docs.js", 4 * 1024 * 1024),
         Err(PluginError::PluginNotFound)
     ));
 
@@ -844,8 +916,8 @@ fn load_core_plugins_dir_excluding_skips_app_base_while_loading_other_core_plugi
         .expect("unknown excluded ID must not fail loading");
     assert_eq!(
         full_count,
-        loaded + 1,
-        "excluding only an unknown plugin ID must load app-base as well"
+        loaded + 3,
+        "excluding only an unknown plugin ID must load all 3 required core plugins as well"
     );
 }
 
@@ -1214,8 +1286,8 @@ fn disabling_core_pdf_plugin_unloads_runtime_access_while_required_plugins_stay_
         .load_core_plugins_dir(&core_plugins_dir())
         .expect("core plugins must load");
 
-    // Required core plugins (app-base and app-log) cannot be disabled.
-    for required_id in ["app-base", "app-log"] {
+    // Required core plugins (app-docs, app-log, app-sync) cannot be disabled.
+    for required_id in ["app-docs", "app-log", "app-sync"] {
         assert!(
             matches!(
                 registry.set_plugin_enabled(required_id, false),
@@ -1815,7 +1887,7 @@ plugin 2bOaRdVw01 2026-12-06T00:00:00Z {
     );
 }
 
-fn assert_app_base_default_handlers(registry: &PluginRegistry) {
+fn assert_app_docs_default_handlers(registry: &PluginRegistry) {
     assert_eq!(
         registry.resolve_entity_handler("document").map(|handler| (
             handler.plugin_id,
@@ -1823,9 +1895,9 @@ fn assert_app_base_default_handlers(registry: &PluginRegistry) {
             handler.ui_entry
         )),
         Some((
-            "app-base".to_owned(),
+            "app-docs".to_owned(),
             "stratomicon-document-view".to_owned(),
-            "ui/app-base.js".to_owned(),
+            "ui/app-docs.js".to_owned(),
         ))
     );
     assert_eq!(
@@ -1833,7 +1905,7 @@ fn assert_app_base_default_handlers(registry: &PluginRegistry) {
             .resolve_block_handler("document", "text")
             .map(|handler| (handler.plugin_id, handler.tag_name, handler.explicit_match)),
         Some((
-            "app-base".to_owned(),
+            "app-docs".to_owned(),
             "stratomicon-text-block".to_owned(),
             true,
         ))
@@ -1849,7 +1921,7 @@ fn assert_app_base_default_handlers(registry: &PluginRegistry) {
             .resolve_block_handler("document", "code")
             .map(|handler| (handler.plugin_id, handler.tag_name, handler.explicit_match)),
         Some((
-            "app-base".to_owned(),
+            "app-docs".to_owned(),
             "stratomicon-code-block".to_owned(),
             true,
         ))
@@ -1863,13 +1935,13 @@ fn assert_app_base_default_handlers(registry: &PluginRegistry) {
 }
 
 #[test]
-fn strat_plugin_0_3_0_resolves_entity_and_block_handlers_and_core_seeds_deterministically() {
+fn strat_plugin_0_4_0_resolves_entity_and_block_handlers_and_core_seeds_deterministically() {
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     registry
         .load_core_plugins_dir(&core_plugins_dir())
         .expect("bundled core plugins must load under plugin_spec 0.4.0");
 
-    assert_app_base_default_handlers(&registry);
+    assert_app_docs_default_handlers(&registry);
 
     let core_seeds = registry
         .read_active_core_vault_seeds()

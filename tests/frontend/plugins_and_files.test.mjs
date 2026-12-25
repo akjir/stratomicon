@@ -21,7 +21,7 @@ import {
     createWorkspaceState,
     ensureWindowPane,
     openVaultFileInWorkspace,
-} from "../../plugins/core/app-base/ui/workspace_model.js";
+} from "../../plugins/core/app-docs/ui/workspace_model.js";
 import {
     StratomiconPdfViewer,
     disposePluginRuntime as disposePdfPluginRuntime,
@@ -1420,7 +1420,7 @@ test("plugins overview separates auditability from technical isolation and label
             riskLevel: "medium",
             status: "active",
             trustRequirement: "built_in_trusted",
-            ui: { entry: "ui/app-base.js", styles: null, tagName: null },
+            ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
             uiSlots: [{ id: "workspace", region: "viewport", title: "Workspace" }],
             version: "0.1.0",
             wasmDeclared: false,

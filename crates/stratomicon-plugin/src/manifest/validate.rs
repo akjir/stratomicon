@@ -18,12 +18,12 @@ use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
     PluginOrigin, PluginPermission, RulesetDeclSpec, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec,
     ViewDeclSpec, WasmMode, WasmSpec, WindowCapability, MAX_MANIFEST_BLOCK_HANDLERS,
-    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS,
-    MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_NAME_SCALARS,
-    MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_SLOT_CAPABILITIES,
-    MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, MAX_WINDOW_MIN_HEIGHT,
-    MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME,
-    PLUGIN_SPEC_VERSION,
+    MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DESCRIPTION_SCALARS,
+    MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_HANDLER_TARGETS,
+    MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS,
+    MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS,
+    MAX_MANIFEST_VIEWS, MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT,
+    MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
 };
 use crate::sync_contract::SyncHookKind;
 
@@ -90,6 +90,7 @@ impl PluginManifest {
         validate_optional_wasm(self.wasm.as_ref())?;
         validate_rulesets(&self.rulesets)?;
         validate_views(&self.views)?;
+        validate_config_modules(&self.config_modules)?;
         validate_config_sections(&self.config_sections)?;
         validate_vault_seeds(&self.vault_seeds)?;
         if self.required && self.wasm_mode() == WasmMode::Required {
@@ -105,10 +106,22 @@ pub fn is_valid_custom_element_tag(candidate: &str) -> bool {
     library_is_valid_custom_element_tag(candidate)
 }
 
-/// Validates a canonical `STRAT-PLUGIN 0.3.0` plugin ID (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
+/// Validates a canonical `STRAT-PLUGIN 0.4.0` plugin ID (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
 #[must_use]
 pub fn is_valid_plugin_identifier(candidate: &str) -> bool {
     is_valid_plugin_id(candidate)
+}
+
+/// Validates a Core-only `config.nom` module identifier (`[a-z][a-z0-9-]{0,31}`, zero `_`).
+#[must_use]
+pub(crate) fn is_valid_config_module_name(candidate: &str) -> bool {
+    let bytes = candidate.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
 /// Returns true when `directive` is a reserved Layer 1 or meta-schema directive name.
@@ -183,6 +196,7 @@ pub(crate) fn validate_non_empty_text(
 pub(crate) const fn window_capability_bit(capability: WindowCapability) -> u8 {
     match capability {
         WindowCapability::NomEntityHost => 1 << 0,
+        WindowCapability::VaultFileHost => 1 << 1,
     }
 }
 
@@ -227,6 +241,7 @@ const fn permission_bit(permission: PluginPermission) -> u16 {
         PluginPermission::LogManage => 1 << 4,
         PluginPermission::LogRead => 1 << 5,
         PluginPermission::OsLaunch => 1 << 6,
+        PluginPermission::SyncManage => 1 << 12,
         PluginPermission::SyncRules => 1 << 7,
         PluginPermission::SystemFsRead => 1 << 8,
         PluginPermission::SystemFsTrash => 1 << 9,
@@ -297,6 +312,22 @@ fn validate_block_handlers(
             &mut seen_wildcards,
             &mut seen_explicit,
         )?;
+    }
+    Ok(())
+}
+
+/// Validates Core-only `config_modules` bounds, lowercase hyphen syntax, and uniqueness.
+fn validate_config_modules(modules: &[String]) -> Result<(), PluginError> {
+    if modules.len() > MAX_MANIFEST_CONFIG_MODULES {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_CONFIG_MODULES,
+        });
+    }
+    let mut seen = HashSet::with_capacity(modules.len());
+    for module_name in modules {
+        if !is_valid_config_module_name(module_name) || !seen.insert(module_name.as_str()) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
     }
     Ok(())
 }

@@ -57,6 +57,51 @@ import {
  * }} SessionRestoreDeps
  */
 
+const LEGACY_PLUGIN_STATE_SOURCES = Object.freeze(
+    new Map([["app-docs", "app-base"]])
+);
+const LEGACY_WINDOW_PLUGIN_ALIASES = Object.freeze(
+    new Map([["app-base", "app-docs"]])
+);
+const LEGACY_WINDOW_TYPE_ALIASES = Object.freeze(
+    new Map([["app-base:nom-workspace", "app-docs:documents"]])
+);
+
+/**
+ * Rewrites renamed legacy plugin and window type IDs inside a persisted flat `version: 2` shell layout.
+ * @param {Record<string, any>} rawShellData Persisted flat shell layout record.
+ * @returns {Record<string, any>}
+ */
+function migrateLegacyShellLayoutAliases(rawShellData) {
+    if (!Array.isArray(rawShellData?.windows)) {
+        return rawShellData;
+    }
+    let changed = false;
+    const migratedWindows = rawShellData.windows.map((entry) => {
+        if (!isPlainRecord(entry)) {
+            return entry;
+        }
+        const nextTypeId =
+            typeof entry.typeId === "string"
+                ? (LEGACY_WINDOW_TYPE_ALIASES.get(entry.typeId) ?? entry.typeId)
+                : entry.typeId;
+        const nextPluginId =
+            typeof entry.pluginId === "string"
+                ? (LEGACY_WINDOW_PLUGIN_ALIASES.get(entry.pluginId) ?? entry.pluginId)
+                : entry.pluginId;
+        if (nextTypeId === entry.typeId && nextPluginId === entry.pluginId) {
+            return entry;
+        }
+        changed = true;
+        return {
+            ...entry,
+            pluginId: nextPluginId,
+            typeId: nextTypeId,
+        };
+    });
+    return changed ? { ...rawShellData, windows: migratedWindows } : rawShellData;
+}
+
 /**
  * Applies saved flat `version: 2` Tile Shell layout (workspaces, BSP trees, window records,
  * and drawer states) for the open vault, falling back cleanly to a default window when empty,
@@ -78,8 +123,9 @@ export function applyShellLayoutState(runtime, deps) {
                 entry.version === SHELL_WORKSPACE_STATE_VERSION &&
                 isPlainRecord(entry.data)
             ) {
-                savedWindowCount = Array.isArray(entry.data.windows) ? entry.data.windows.length : 0;
-                restored = workspaceStore.hydrateState(entry.data, {
+                const shellData = migrateLegacyShellLayoutAliases(entry.data);
+                savedWindowCount = Array.isArray(shellData.windows) ? shellData.windows.length : 0;
+                restored = workspaceStore.hydrateState(shellData, {
                     isWindowEligible: (_item, typeSpec) =>
                         isPluginLoadedAndActive(state, typeSpec.pluginId),
                     preserveHeaderVisibility: true,
@@ -347,13 +393,19 @@ export async function restoreSessionPlugin(
     provider.restoredVaultEpoch = targetEpoch;
     provider.lastRestoreSucceeded = false;
 
-    const entry =
+    const pluginsMap =
         runtime.enabled &&
         runtime.cachedVaultEpoch === targetEpoch &&
-        runtime.cachedSnapshot?.plugins &&
-        Object.hasOwn(runtime.cachedSnapshot.plugins, pluginId)
-            ? runtime.cachedSnapshot.plugins[pluginId]
+        runtime.cachedSnapshot?.plugins
+            ? runtime.cachedSnapshot.plugins
             : null;
+    const legacyAliasId = LEGACY_PLUGIN_STATE_SOURCES.get(pluginId) ?? null;
+    const entry =
+        pluginsMap && Object.hasOwn(pluginsMap, pluginId)
+            ? pluginsMap[pluginId]
+            : pluginsMap && legacyAliasId !== null && Object.hasOwn(pluginsMap, legacyAliasId)
+              ? pluginsMap[legacyAliasId]
+              : null;
 
     runtime.restoreDepth += 1;
     try {

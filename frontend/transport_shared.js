@@ -114,6 +114,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (relativePath) => ({ relativePath }),
         normalize: normalizeFolderList,
     },
+    createRawTextFile: {
+        buildArgs: (relativePath, content = "") => ({ content, relativePath }),
+        normalize: normalizeRawTextFileDetail,
+    },
     createVault: {
         buildArgs: (parentPath, vaultName, seedIfEmpty = false) => ({
             parentPath,
@@ -276,6 +280,14 @@ const SHARED_RPC_SPECS = Object.freeze({
             targetRelativePath,
         }),
         normalize: normalizeVaultFileEntry,
+    },
+    pluginCreateRawTextFile: {
+        buildArgs: (pluginId, relativePath, content = "") => ({
+            content,
+            pluginId,
+            relativePath,
+        }),
+        normalize: normalizeRawTextFileDetail,
     },
     pluginDeleteFolder: {
         buildArgs: (pluginId, relativePath, recursive = false) => ({

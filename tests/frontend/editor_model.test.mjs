@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import * as editorModel from "../../plugins/core/app-base/ui/editor_model.js";
+import * as editorModel from "../../plugins/core/app-docs/ui/editor_model.js";
 import {
     MAX_HEADING_LEVEL,
     MAX_NUMBERED_HEADING_LEVEL,
@@ -24,13 +24,13 @@ import {
     parseTagsInput,
     validateDraftNomFile,
     validateEntityFilenameTitle,
-} from "../../plugins/core/app-base/ui/editor_model.js";
+} from "../../plugins/core/app-docs/ui/editor_model.js";
 import {
     getBlockFieldBool,
     getBlockFieldInt,
     getBlockFieldString,
     isValidBlockId,
-} from "../../plugins/core/app-base/ui/nom_ast_helpers.js";
+} from "../../plugins/core/app-docs/ui/nom_ast_helpers.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,

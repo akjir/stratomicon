@@ -64,7 +64,7 @@ pub struct ApiContract {
     pub auxiliary_endpoints: Vec<AuxiliaryEndpointContract>,
     /// Complete lexicographically sorted catalog of public RPC commands.
     pub commands: Vec<ApiCommandContract>,
-    /// Semantic contract version aligned with Category 2 governance (for example `"0.3.0-draft"`).
+    /// Semantic contract version aligned with Category 2 governance (for example `"0.3.0"`).
     pub contract_version: String,
     /// Complete catalog of structured wire error codes across core, plugin, protocol, server, and app layers.
     pub error_codes: Vec<ApiErrorCodeContract>,

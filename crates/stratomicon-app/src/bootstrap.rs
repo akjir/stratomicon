@@ -14,6 +14,7 @@ use std::thread;
 
 use stratomicon_core::{
     CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist, CONFIG_FILE_NAME,
+    EXCLUDE_REQUIRED_CORE_PLUGINS,
 };
 #[cfg(not(target_os = "android"))]
 use stratomicon_core::{LogLevel, LogSubsystem};
@@ -36,9 +37,6 @@ use crate::window_state::{
 };
 use crate::CORE_EVENT_IPC_CHANNEL;
 
-/// Prefix pattern excluding all bundled `app-*` Core UI plugins in bare App Shell skeleton mode.
-const APP_PLUGINS_EXCLUSION_PATTERN: &str = "app-*";
-
 /// Environment variable overriding the active `config.nom` file path.
 const CONFIG_PATH_ENV_VAR: &str = "STRATOMICON_CONFIG_PATH";
 
@@ -54,7 +52,7 @@ const DATA_DIR_ENV_VAR: &str = "STRATOMICON_DATA_DIR";
 /// Suffix appended to desktop debug window titles to distinguish development runs from installed builds.
 const DEV_WINDOW_TITLE_SUFFIX: &str = " (Dev)";
 
-/// Environment variable disabling all bundled `app-*` Core plugins to inspect bare App Shell skeleton mode.
+/// Environment variable disabling all mandatory (`required true`) bundled Core plugins to inspect bare App Shell skeleton mode.
 const DISABLE_APP_PLUGINS_ENV_VAR: &str = "STRATOMICON_DISABLE_APP_PLUGINS";
 
 /// Canonical XDG and local application directory name used by installed desktop release builds.
@@ -319,7 +317,7 @@ pub(crate) fn initialize_core_plugins(app_handle: &AppHandle) {
     let state = app_handle.state::<AppState>();
     if !excluded_plugins.is_empty() {
         eprintln!(
-            "[info][plugin] Skipping bundled core plugins matching `{APP_PLUGINS_EXCLUSION_PATTERN}` because {DISABLE_APP_PLUGINS_ENV_VAR} is set."
+            "[info][plugin] Skipping bundled core plugins matching `{EXCLUDE_REQUIRED_CORE_PLUGINS}` because {DISABLE_APP_PLUGINS_ENV_VAR} is set."
         );
     }
     match load_verified_core_plugins(state.inner(), &source, &whitelist, excluded_plugins) {
@@ -535,7 +533,7 @@ fn resolve_excluded_core_plugins(
     disable_app_plugins_value: Option<&str>,
 ) -> &'static [&'static str] {
     if is_truthy_env_flag(disable_app_plugins_value) {
-        &[APP_PLUGINS_EXCLUSION_PATTERN]
+        &[EXCLUDE_REQUIRED_CORE_PLUGINS]
     } else {
         &[]
     }
@@ -957,8 +955,8 @@ mod tests {
             );
             assert_eq!(
                 resolve_excluded_core_plugins(Some(truthy)),
-                &[APP_PLUGINS_EXCLUSION_PATTERN],
-                "truthy flag `{truthy}` must exclude all app-* core plugins"
+                &[EXCLUDE_REQUIRED_CORE_PLUGINS],
+                "truthy flag `{truthy}` must exclude required core plugins"
             );
         }
 
@@ -995,7 +993,7 @@ mod tests {
         ));
         let directory = materialize_embedded_core_plugins(&storage_root, false)
             .expect("materialize embedded bundle");
-        std::fs::write(directory.join("app-base").join("plugin.nom"), b"corrupted")
+        std::fs::write(directory.join("app-docs").join("plugin.nom"), b"corrupted")
             .expect("corrupt cached manifest");
 
         let source = CorePluginsSource::MaterializedBundle {

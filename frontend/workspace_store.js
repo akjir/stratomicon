@@ -82,8 +82,12 @@ export function createWorkspaceStore(options = {}) {
         }
     };
 
-    const pushUndoSnapshot = () => {
-        undoStack.push(captureSerializedState());
+    const pushUndoSnapshot = (restoredStatesByWindowId = null) => {
+        const snapshot = captureSerializedState();
+        if (restoredStatesByWindowId && restoredStatesByWindowId.size > 0) {
+            snapshot.__restoredStates = restoredStatesByWindowId;
+        }
+        undoStack.push(snapshot);
         if (undoStack.length > MAX_UNDO_HISTORY) {
             undoStack.shift();
         }
@@ -121,10 +125,10 @@ export function createWorkspaceStore(options = {}) {
         const windowList = [];
         for (const record of windows.values()) {
             windowList.push({
-                dirty: record.dirty,
                 drawerState: { ...record.drawerState },
                 icon: record.icon,
                 pluginId: record.pluginId,
+                subtitle: typeof record.subtitle === "string" ? record.subtitle : "",
                 title: record.title,
                 typeId: record.typeId,
                 windowId: record.windowId,
@@ -205,9 +209,15 @@ export function createWorkspaceStore(options = {}) {
                 ? windows.get(item.windowId) ?? null
                 : null;
             const preserveLive = liveRecord !== null && liveRecord.typeId === typeSpec.typeId;
+            const restoredStates =
+                rawSnapshot.__restoredStates instanceof Map ? rawSnapshot.__restoredStates : null;
+            const restoredState =
+                !preserveLive && restoredStates?.has(item.windowId)
+                    ? restoredStates.get(item.windowId)
+                    : null;
             nextWindows.set(item.windowId, {
                 badge: preserveLive ? (liveRecord.badge ? { ...liveRecord.badge } : null) : null,
-                dirty: preserveLive ? Boolean(liveRecord.dirty) : Boolean(item.dirty),
+                dirty: preserveLive ? Boolean(liveRecord.dirty) : false,
                 drawerState: preserveLive
                     ? { ...liveRecord.drawerState }
                     : createDefaultDrawerState(item.drawerState),
@@ -216,7 +226,12 @@ export function createWorkspaceStore(options = {}) {
                     : typeof item.icon === "string" && item.icon
                       ? item.icon
                       : typeSpec.icon,
+                launchParams: null,
                 pluginId: typeSpec.pluginId,
+                restoredState,
+                subtitle: preserveLive
+                    ? (liveRecord.subtitle ?? "")
+                    : sanitizeLabel(item.subtitle ?? "", MAX_TITLE_LENGTH, ""),
                 title: preserveLive
                     ? liveRecord.title
                     : sanitizeLabel(item.title, MAX_TITLE_LENGTH, typeSpec.title),
@@ -439,7 +454,11 @@ export function createWorkspaceStore(options = {}) {
                 return false;
             }
             if (closeOptions.recordUndo !== false) {
-                pushUndoSnapshot();
+                const restoredStates =
+                    closeOptions.capturedState !== undefined && closeOptions.capturedState !== null
+                        ? new Map([[windowId, closeOptions.capturedState]])
+                        : null;
+                pushUndoSnapshot(restoredStates);
             }
             const workspace = workspaces.get(record.workspaceId);
             windows.delete(windowId);
@@ -464,6 +483,19 @@ export function createWorkspaceStore(options = {}) {
                 (typeSpec) =>
                     Array.isArray(typeSpec.capabilities) &&
                     typeSpec.capabilities.includes("nom_entity_host")
+            );
+            if (candidates.length === 0) {
+                return null;
+            }
+            candidates.sort(compareWindowTypesForPrecedence);
+            return candidates[0];
+        },
+
+        findVaultFileHostWindowType() {
+            const candidates = [...windowTypes.values()].filter(
+                (typeSpec) =>
+                    Array.isArray(typeSpec.capabilities) &&
+                    typeSpec.capabilities.includes("vault_file_host")
             );
             if (candidates.length === 0) {
                 return null;
@@ -789,7 +821,11 @@ export function createWorkspaceStore(options = {}) {
                 dirty: false,
                 drawerState: createDefaultDrawerState(spawnOptions.drawerState),
                 icon: typeSpec.icon,
+                launchParams:
+                    spawnOptions.launchParams !== undefined ? spawnOptions.launchParams : null,
                 pluginId: typeSpec.pluginId,
+                restoredState: null,
+                subtitle: sanitizeLabel(spawnOptions.subtitle ?? "", MAX_TITLE_LENGTH, ""),
                 title: sanitizeLabel(spawnOptions.title, MAX_TITLE_LENGTH, defaultTitle),
                 typeId: typeSpec.typeId,
                 windowId,
@@ -965,12 +1001,17 @@ export function createWorkspaceStore(options = {}) {
                 typeof patch.title === "string"
                     ? sanitizeLabel(patch.title, MAX_TITLE_LENGTH, record.title)
                     : record.title;
+            const nextSubtitle =
+                typeof patch.subtitle === "string"
+                    ? sanitizeLabel(patch.subtitle, MAX_TITLE_LENGTH, "")
+                    : (record.subtitle ?? "");
             const nextDirty = typeof patch.dirty === "boolean" ? patch.dirty : record.dirty;
             const nextIcon =
                 typeof patch.icon === "string" && patch.icon.length > 0 ? patch.icon : record.icon;
             const nextBadge = "badge" in patch ? (patch.badge ?? null) : record.badge;
             if (
                 nextTitle === record.title &&
+                nextSubtitle === (record.subtitle ?? "") &&
                 nextDirty === record.dirty &&
                 nextIcon === record.icon &&
                 areBadgesEqual(record.badge, nextBadge)
@@ -978,6 +1019,7 @@ export function createWorkspaceStore(options = {}) {
                 return false;
             }
             record.title = nextTitle;
+            record.subtitle = nextSubtitle;
             record.dirty = nextDirty;
             record.icon = nextIcon;
             record.badge = nextBadge;

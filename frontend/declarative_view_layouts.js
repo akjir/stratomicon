@@ -23,7 +23,7 @@ const FALLBACK_BOARD_GROUP_LABEL = "Uncategorized";
  *   mutatingEntityIds: Set<string>,
  *   onFieldAction: (hit: QueryResultItem, action: DeclarativeViewActionSpec) => void,
  *   onNextPage: () => void,
- *   onOpenEntity: (entityId: string, blockId: string | null) => void,
+ *   onOpenEntity: (entityId: string, blockId: string | null, openOptions?: { newWindow?: boolean }) => void,
  *   onPreviousPage: () => void,
  *   onToggleSort: (column: DeclarativeViewColumnSpec) => void,
  * }} DeclarativeLayoutCallbacks
@@ -150,7 +150,12 @@ export function renderListLayout(documentObject, viewSpec, items, callbacks) {
         }
         const row = STRATOMICON_UI.components.createListRow(documentObject, {
             className: "dview-list-row",
-            onClick: target ? () => callbacks.onOpenEntity(target.entityId, target.blockId) : undefined,
+            onClick: target
+                ? (event) =>
+                      callbacks.onOpenEntity(target.entityId, target.blockId, {
+                          newWindow: Boolean(event?.ctrlKey || event?.metaKey),
+                      })
+                : undefined,
             title: titleText,
             trailing: trailingNodes.length > 0 ? trailingNodes : null,
         });
@@ -284,12 +289,16 @@ function buildBoardCard(documentObject, item, primaryColumn, detailColumns, fiel
             if (isInnerInteractiveTarget(event.target, card)) {
                 return;
             }
-            callbacks.onOpenEntity(target.entityId, target.blockId);
+            callbacks.onOpenEntity(target.entityId, target.blockId, {
+                newWindow: Boolean(event.ctrlKey || event.metaKey),
+            });
         });
         card.addEventListener("keydown", (event) => {
             if (event.target === card && (event.key === "Enter" || event.key === " ")) {
                 event.preventDefault();
-                callbacks.onOpenEntity(target.entityId, target.blockId);
+                callbacks.onOpenEntity(target.entityId, target.blockId, {
+                    newWindow: Boolean(event.ctrlKey || event.metaKey),
+                });
             }
         });
     }
@@ -394,12 +403,16 @@ function buildTableBodyRow(documentObject, item, columns, fieldActions, callback
             if (isInnerInteractiveTarget(event.target, tr)) {
                 return;
             }
-            callbacks.onOpenEntity(target.entityId, target.blockId);
+            callbacks.onOpenEntity(target.entityId, target.blockId, {
+                newWindow: Boolean(event.ctrlKey || event.metaKey),
+            });
         });
         tr.addEventListener("keydown", (event) => {
             if (event.target === tr && (event.key === "Enter" || event.key === " ")) {
                 event.preventDefault();
-                callbacks.onOpenEntity(target.entityId, target.blockId);
+                callbacks.onOpenEntity(target.entityId, target.blockId, {
+                    newWindow: Boolean(event.ctrlKey || event.metaKey),
+                });
             }
         });
     }

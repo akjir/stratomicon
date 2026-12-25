@@ -453,7 +453,7 @@ test("vault folder picker availability follows platformCapabilities.folderPicker
 
 test("File handling Settings tab, binary fallback checkbox, and external_open handoff enforce core isolation", async () => {
     const doc = createMockDocumentFromIndexHtml();
-    const appBaseModule = await import("../../plugins/core/app-base/ui/app-base.js");
+    const appBaseModule = await import("../../plugins/core/app-docs/ui/app-docs.js");
     const externalOpenCalls = [];
     const setHandlerCalls = [];
     let failExternalOpen = false;
@@ -523,7 +523,7 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
         },
     };
 
-    const pluginModules = new Map([["mock-plugin://app-base/ui/app-base.js", appBaseModule]]);
+    const pluginModules = new Map([["mock-plugin://app-docs/ui/app-docs.js", appBaseModule]]);
     const harness = createSandboxTestHarness({
         baseGlobal: {
             HTMLElement: MockElement,

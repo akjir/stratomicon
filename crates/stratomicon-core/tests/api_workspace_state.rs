@@ -44,7 +44,7 @@ fn seed_primary_and_secondary_vault_states(
         }),
     };
     batch.plugins.insert(
-        "app-base".to_owned(),
+        "app-docs".to_owned(),
         Some(WorkspaceStatePayload {
             data: json!({ "split": true, "focusedPaneId": "right" }),
             version: 1,
@@ -64,7 +64,7 @@ fn seed_primary_and_secondary_vault_states(
         .clone()
         .ok_or(CoreError::VaultNotFound)?;
     let _ = core.plugin_save_workspace_state(
-        "app-base",
+        "app-docs",
         1,
         json!({ "split": false, "tabCount": 3 }),
         Some(secondary_snapshot.vault_epoch),
@@ -158,7 +158,7 @@ fn per_vault_restore_option_persists_independently_and_deletes_only_target_vault
     assert_eq!(
         reloaded_secondary
             .plugins
-            .get("app-base")
+            .get("app-docs")
             .map(|entry| &entry.data),
         Some(&json!({ "split": false, "tabCount": 3 }))
     );
@@ -193,7 +193,7 @@ fn workspace_state_survives_vault_rename_and_cleans_up_on_remove_from_list() {
     let initial = core.get_workspace_state();
     let vault_id = initial.vault_id.expect("vault id");
     core.plugin_save_workspace_state(
-        "app-base",
+        "app-docs",
         1,
         json!({ "activeTab": "note-1" }),
         Some(initial.vault_epoch),
@@ -209,7 +209,7 @@ fn workspace_state_survives_vault_rename_and_cleans_up_on_remove_from_list() {
     assert_eq!(
         after_rename
             .plugins
-            .get("app-base")
+            .get("app-docs")
             .map(|entry| &entry.data),
         Some(&json!({ "activeTab": "note-1" }))
     );
@@ -349,7 +349,7 @@ fn removing_open_vault_detaches_local_storage_without_recreating_deleted_state()
         }),
     };
     batch.plugins.insert(
-        "app-base".to_owned(),
+        "app-docs".to_owned(),
         Some(WorkspaceStatePayload {
             data: json!({ "split": true }),
             version: 1,
@@ -405,7 +405,7 @@ fn load_enforces_external_64kib_quota_and_disable_logs_clear_failure() {
         "vaultId": vault_id,
         "updatedUtc": "2026-12-21T20:00:00Z",
         "plugins": {
-            "app-base": { "version": 1, "data": { "blob": seventy_kib } },
+            "app-docs": { "version": 1, "data": { "blob": seventy_kib } },
             "sample-ext": { "version": 1, "data": { "blob": seventy_kib } }
         }
     });
@@ -419,7 +419,7 @@ fn load_enforces_external_64kib_quota_and_disable_logs_clear_failure() {
         .expect("reopen vault with oversized external state on disk");
     let loaded = core.get_workspace_state();
     assert!(
-        loaded.plugins.contains_key("app-base"),
+        loaded.plugins.contains_key("app-docs"),
         "core plugin entry under 256 KiB must load"
     );
     assert!(

@@ -14,6 +14,11 @@ const TRAILING_SLASH_PATTERN = /\/+$/;
 
 /** @type {Map<string, (adapter: StratomiconTransport, parameters: Record<string, any>) => Promise<unknown>>} */
 const TRANSPORT_CALL_HANDLERS = new Map([
+    [
+        "create_raw_text_file",
+        (adapter, parameters) =>
+            adapter.createRawTextFile(parameters.relativePath, parameters.content ?? ""),
+    ],
     ["get_active_schema", (adapter) => adapter.getActiveSchema()],
     ["get_sync_rules_for", (adapter, parameters) => adapter.getSyncRulesFor(parameters.relativePath)],
     [
@@ -53,6 +58,15 @@ const TRANSPORT_CALL_HANDLERS = new Map([
                 parameters.pluginId,
                 parameters.sourceRelativePath,
                 parameters.targetRelativePath
+            ),
+    ],
+    [
+        "plugin_create_raw_text_file",
+        (adapter, parameters) =>
+            adapter.pluginCreateRawTextFile(
+                parameters.pluginId,
+                parameters.relativePath,
+                parameters.content ?? ""
             ),
     ],
     [

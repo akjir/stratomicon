@@ -2,7 +2,7 @@
 
 This practical guide shows plugin authors how to build safe, responsive, Stratomicon-native user interfaces using the built-in `stratomicon-ui` library (`context.ui` v`1.0.0`) inside both **verified Core Tile Windows** and **isolated External `<iframe sandbox="allow-scripts">` Tile Windows**.
 
-For normative rules, see [`docs/specs/strat-ui-kit-spec-0.1.0-draft.md`](../specs/strat-ui-kit-spec-0.1.0-draft.md), [`docs/specs/strat-ui-design-spec-0.1.0-draft.md`](../specs/strat-ui-design-spec-0.1.0-draft.md), and [`docs/specs/strat-ui-framework-spec-0.2.0-draft.md`](../specs/strat-ui-framework-spec-0.2.0-draft.md). For the exact signature of every function across all Shell and Plugin APIs, see [Shell and Plugin API Reference](shell-and-plugin-api-reference.md).
+For normative rules, see [`docs/specs/strat-ui-kit-spec-0.1.0.md`](../specs/strat-ui-kit-spec-0.1.0.md), [`docs/specs/strat-ui-design-spec-0.1.0.md`](../specs/strat-ui-design-spec-0.1.0.md), and [`docs/specs/strat-ui-framework-spec-0.2.0.md`](../specs/strat-ui-framework-spec-0.2.0.md). For the exact signature of every function across all Shell and Plugin APIs, see [Shell and Plugin API Reference](shell-and-plugin-api-reference.md).
 
 ## 1. Visual Overview: How `context.ui` Fits Inside a Tile Window
 
@@ -18,8 +18,7 @@ Every plugin entrypoint receives a deeply frozen `context.ui` namespace (`ShellP
 | `context.ui.overlays` | Core, External iframe, Handlers | `confirm`, `prompt`, multi-action `choose`, `showCustomModal`, `showShortcutsModal`, and anchored `showPopover` (delegating `confirm`/`prompt` to host `shell` when present, or rendering safe-DOM local overlays inside the window). |
 | `context.ui.selection` | Core, External iframe, Handlers | Single click, `Shift` range, `Ctrl` toggle, keyboard cursor navigation, marquee hit-testing, and ordered selected-ID extraction. |
 | `context.ui.shortcuts` | Core, External iframe, Handlers | Shadow-DOM-safe (`composedPath()[0]`) window- and modal-guarded keyboard shortcuts that export formatted sections for `overlays.showShortcutsModal`. |
-| `context.ui.pointerDrag` | Core, Handlers | Pointer-capture drag-and-drop with ghost pill, vertical/horizontal edge auto-scroll, `Escape` cancel, click suppression, and opt-in `Ctrl` copy mode. |
-| `context.ui.splitWorkspace` | Core, Handlers | Optional domain-agnostic internal tab and navigation-history state machine inside a plugin window's central surface. |
+| `context.ui.pointerDrag` | Core, External iframe, Handlers | Pointer-capture drag-and-drop with ghost pill, vertical/horizontal edge auto-scroll, `Escape` cancel, click suppression, and opt-in `Ctrl` copy mode. |
 
 ## 2. Quickstart: Building a Container-Responsive Tile Window
 
@@ -200,18 +199,14 @@ function drawChart(canvas, documentObject, globalObject, ui) {
 }
 ```
 
-## 4. In-Window Tabbed State (`context.ui.splitWorkspace`)
-
-Because outer window tiling is managed by the Tile Shell, plugins no longer project tabs into a global Titlebar. When a plugin wants internal tabs inside its own central surface (for example document tabs inside a workspace window), `context.ui.splitWorkspace` provides a pure, domain-agnostic tab and history state machine storing only generic `{ key, kind, title, tooltip, icon, data }` locations plus serialization helpers (`serializeSplitWorkspace` / `hydrateSplitWorkspace`).
-
-## 5. Multi-Selection and Generalized Pointer Drag
+## 4. Multi-Selection and Generalized Pointer Drag
 
 - **Reorder-only drag (default):** Leave `enableCopyMode` unset (`false`). Holding `Control` does not toggle copy mode, and the ghost stays minimal unless your `resolveDropTarget` returns a `label`.
 - **Move/Copy drag (opt-in):** Pass `enableCopyMode: true` (plus optional `modeLabels: { move: "Move", copy: "Copy" }`) to enable live `Control` toggling and `.skit-drag-ghost-copy` feedback.
 - **Arbitrary zones:** Pass any `sourceZone` identifier (such as `"lane-todo"`, `"left"`, or `"sidebar"`).
 - **Ordered selected IDs:** Call `ui.selection.getSelectedIds(selectionState, visibleIds)` to extract selected IDs in display order when starting a multi-item drag.
 
-## 6. Security and Lifecycle Checklist
+## 5. Security and Lifecycle Checklist
 
 Before publishing a plugin built on `context.ui`:
 

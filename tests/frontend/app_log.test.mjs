@@ -251,6 +251,7 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
             ],
         },
         {
+            configModules: ["logging"],
             id: "app-log",
             name: "Diagnostic logs",
             origin: "core",
@@ -660,6 +661,7 @@ test("app-log virtualizes large log histories with bounded DOM rows, updates on 
 
     const plugins = [
         {
+            configModules: ["logging"],
             id: "app-log",
             name: "Diagnostic logs",
             origin: "core",

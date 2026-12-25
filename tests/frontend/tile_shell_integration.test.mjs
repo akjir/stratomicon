@@ -30,6 +30,7 @@ function createAppLogDescriptor() {
     return {
         active: true,
         blockHandlers: [],
+        configModules: ["logging"],
         description: "Core diagnostic log viewer.",
         enabled: true,
         entityHandlers: [],
@@ -61,10 +62,10 @@ function createAppLogDescriptor() {
                 windowMode: "single",
             },
             {
-                id: "logging-settings",
+                id: "diagnostics",
                 order: 35,
                 region: "settings",
-                title: "Logging",
+                title: "Diagnostics",
             },
         ],
         vaultSeeds: [],
@@ -387,19 +388,19 @@ test("production 3-region Tile Shell boots with fixed workspaces 1..5, multi/sin
 
         // Primary default app-base window is already mounted in Workspace 1.
         assert.equal(
-            stage.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]').length,
+            stage.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
             1
         );
 
         // Launch a second app-base window (multi-window plugin) from the Ribbon.
         const appBaseRibbonBtn = documentObject.querySelector(
-            '.tile-ribbon-btn[data-type-id="app-base:nom-workspace"]'
+            '.tile-ribbon-btn[data-type-id="app-docs:documents"]'
         );
         assert.ok(appBaseRibbonBtn);
         appBaseRibbonBtn.click();
         await flushMicrotasks();
         assert.equal(
-            stage.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]').length,
+            stage.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
             2,
             "Multi-window app-base plugin spawns a second tiled window"
         );

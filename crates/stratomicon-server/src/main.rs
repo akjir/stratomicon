@@ -110,7 +110,7 @@ async fn try_run() -> Result<(), ServerError> {
     if let Some(core_plugins_dir) = resolve_core_plugins_dir(config.core_plugins_dir.as_deref()) {
         if !config.excluded_core_plugins.is_empty() {
             eprintln!(
-                "[info][plugin] Skipping bundled core plugins matching `app-*` because STRATOMICON_DISABLE_APP_PLUGINS is set."
+                "[info][plugin] Skipping mandatory bundled core plugins because STRATOMICON_DISABLE_APP_PLUGINS is set."
             );
         }
         match state

@@ -12,7 +12,7 @@ import {
     createElement,
 } from "./dom_helpers.js";
 
-const ALLOWED_INPUT_TYPES = new Set(["email", "number", "search", "text", "url"]);
+const ALLOWED_INPUT_TYPES = new Set(["email", "number", "password", "search", "text", "url"]);
 const BUTTON_VARIANT_CLASSES = Object.freeze({
     danger: "skit-btn-danger",
     "danger-solid": "skit-btn-danger-solid",

@@ -1,0 +1,31 @@
+NOM 1.0.0
+
+plugin 7iMaG3v1eW 2026-12-25T00:00:00Z {
+    plugin_spec 0.4.0
+    id image
+    name "Image viewer"
+    version 0.1.0
+    description "Displays vault image files with zoom, fit-to-view, background toggle, and image dimension metadata."
+    origin core
+    permissions file:read
+
+    file_handler fh-image 2026-12-25T00:00:00Z {
+        extensions ".png" ".jpg" ".jpeg" ".webp" ".gif" ".bmp" ".avif" ".svg"
+        mime_types "image/png" "image/jpeg" "image/webp" "image/gif" "image/bmp" "image/avif" "image/svg+xml"
+        priority 100
+        mode view
+    }
+
+    ui ui-main 2026-12-25T00:00:00Z {
+        entry "ui/image-viewer.js"
+        tag_name stratomicon-image-viewer
+        styles "ui/image-viewer.css"
+    }
+
+    sync sync-main 2026-12-25T00:00:00Z {
+        strategy binary_atomic
+        on_conflict keep_both
+        watch_external_changes reload
+        memory_authority disk_first
+    }
+}

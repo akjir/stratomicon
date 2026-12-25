@@ -18,7 +18,7 @@ import { createWindowShell } from "./window_shell.js";
 
 /**
  * Creates the Region C Tiling Stage renderer and mounted-window lifecycle registry.
- * @param {{ container: HTMLElement, documentObject: Document, globalObject: StratomiconGlobalObject, onFocusWindow: (windowId: string) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onResetSplitRatio: (splitId: string) => void, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, globalObject: StratomiconGlobalObject, onFocusWindow: (windowId: string) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onResetSplitRatio: (splitId: string) => void, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
  */
 export function createTilingStage(options) {
     const {
@@ -328,7 +328,11 @@ export function createTilingStage(options) {
         });
         mountedShells.set(record.windowId, shell);
         windowsLayer.appendChild(shell.root);
-        shell.mountPlugin(typeSpec, record.workspaceId);
+        const launchParams = record.launchParams ?? null;
+        const restoredState = record.restoredState ?? null;
+        record.launchParams = null;
+        record.restoredState = null;
+        shell.mountPlugin(typeSpec, record.workspaceId, { launchParams, restoredState });
 
         const iframes = shell.root.querySelectorAll?.("iframe") ?? [];
         for (const iframe of iframes) {
@@ -731,6 +735,17 @@ export function createTilingStage(options) {
     };
 
     return {
+        async canCloseAllWindows() {
+            for (const shell of [...mountedShells.values()]) {
+                if (typeof shell.canClose === "function") {
+                    const allowed = await shell.canClose();
+                    if (!allowed) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        },
         closeActionMenu: () => closeActionMenu(false),
         dispose() {
             closeActionMenu(false);

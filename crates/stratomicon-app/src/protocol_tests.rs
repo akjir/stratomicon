@@ -617,19 +617,26 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
     let state = AppState::new(RuntimeMode::LocalVault);
     let count = state
         .core()
-        .configure_core_plugins_dir_excluding(&core_plugins, &["app-*"])
-        .expect("core plugins must load with app-* excluded");
+        .configure_core_plugins_dir_excluding(
+            &core_plugins,
+            &[stratomicon_core::EXCLUDE_REQUIRED_CORE_PLUGINS],
+        )
+        .expect("core plugins must load with required plugins excluded");
     assert!(count >= 1);
 
     let plugins = state.core().list_plugins().expect("list plugins");
-    assert!(!plugins.iter().any(|entry| entry.id.starts_with("app-")));
+    assert!(!plugins.iter().any(|entry| entry.required));
     assert!(plugins.iter().any(|entry| entry.id == "pdf"));
+    assert!(plugins.iter().any(|entry| entry.id == "image"));
 
-    let excluded_base = resolve_protocol_response(&state, "/plugins/app-base/ui/app-base.js");
-    assert_eq!(excluded_base.status_code, 404);
+    let excluded_docs = resolve_protocol_response(&state, "/plugins/app-docs/ui/app-docs.js");
+    assert_eq!(excluded_docs.status_code, 404);
 
     let excluded_log = resolve_protocol_response(&state, "/plugins/app-log/ui/app-log.js");
     assert_eq!(excluded_log.status_code, 404);
+
+    let excluded_sync = resolve_protocol_response(&state, "/plugins/app-sync/ui/app-sync.js");
+    assert_eq!(excluded_sync.status_code, 404);
 
     let pdf_asset = resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js");
     assert_eq!(pdf_asset.status_code, 200);

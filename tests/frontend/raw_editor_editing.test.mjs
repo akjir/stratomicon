@@ -16,7 +16,7 @@ import {
     normalizeEditorConfig,
     normalizeTabWidth,
     resolvePreservedCursorOffset,
-} from "../../plugins/core/app-base/ui/raw_editor_editing.js";
+} from "../../plugins/core/app-docs/ui/raw_editor_editing.js";
 
 test("normalizeEditorConfig and normalizeTabWidth enforce safe defaults and 1..8 bounds", () => {
     assert.equal(DEFAULT_EDITOR_TAB_WIDTH, 4);

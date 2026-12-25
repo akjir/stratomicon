@@ -26,8 +26,8 @@ const SANDBOX_BASE_STYLES = [
     "    --on-accent: #0f1318;",
     "    --success: #46be8a;",
     "    --success-soft: rgba(70, 190, 138, 0.14);",
-    "    --danger: #e46868;",
-    "    --danger-soft: rgba(228, 104, 104, 0.15);",
+    "    --danger: #f27474;",
+    "    --danger-soft: rgba(242, 116, 116, 0.15);",
     "    --on-danger: #0f1318;",
     "    --warn: #e3aa4f;",
     "    --warn-soft: rgba(227, 170, 79, 0.15);",
@@ -55,13 +55,13 @@ const SANDBOX_BASE_STYLES = [
     "    --accent: #2260c4;",
     "    --accent-soft: rgba(34, 96, 196, 0.11);",
     "    --on-accent: #ffffff;",
-    "    --success: #1b8755;",
-    "    --success-soft: rgba(27, 135, 85, 0.11);",
+    "    --success: #157347;",
+    "    --success-soft: rgba(21, 115, 71, 0.11);",
     "    --danger: #c63939;",
     "    --danger-soft: rgba(198, 57, 57, 0.11);",
     "    --on-danger: #ffffff;",
-    "    --warn: #9f6713;",
-    "    --warn-soft: rgba(159, 103, 19, 0.12);",
+    "    --warn: #8f5808;",
+    "    --warn-soft: rgba(143, 88, 8, 0.12);",
     "    --template: #6942bf;",
     "    --template-soft: rgba(105, 66, 191, 0.11);",
     "    --shadow-popover: 0 10px 26px rgba(15, 23, 42, 0.14);",
@@ -88,16 +88,23 @@ const SANDBOX_BASE_STYLES = [
     ".tile-sandbox-center { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }",
     ".tile-sandbox-surface { flex: 1; min-width: 0; min-height: 0; overflow: auto; }",
     ".tile-sandbox-drawer { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--chrome-bg); overflow: hidden; }",
-    ".tile-sandbox-drawer-left { width: 224px; flex-shrink: 0; border-right: 1px solid var(--border); }",
-    ".tile-sandbox-drawer-right { width: 232px; flex-shrink: 0; border-left: 1px solid var(--border); }",
-    ".tile-sandbox-drawer-bottom { height: 156px; flex-shrink: 0; border-top: 1px solid var(--border); }",
-    ".tile-sandbox-window-body[data-drawer-mode=\"overlay\"] .tile-sandbox-drawer-left { position: absolute; top: 0; bottom: 0; left: 0; z-index: 10; width: min(224px, 84%); box-shadow: var(--shadow-popover); }",
-    ".tile-sandbox-window-body[data-drawer-mode=\"overlay\"] .tile-sandbox-drawer-right { position: absolute; top: 0; bottom: 0; right: 0; z-index: 10; width: min(232px, 84%); box-shadow: var(--shadow-popover); }",
+    ".tile-sandbox-drawer-left { width: var(--tile-sandbox-left-width, 224px); flex-shrink: 0; border-right: 1px solid var(--border); }",
+    ".tile-sandbox-drawer-right { width: var(--tile-sandbox-right-width, 232px); flex-shrink: 0; border-left: 1px solid var(--border); }",
+    ".tile-sandbox-drawer-bottom { height: var(--tile-sandbox-bottom-height, 156px); flex-shrink: 0; border-top: 1px solid var(--border); }",
+    ".tile-sandbox-drawer-resize { flex-shrink: 0; background: transparent; transition: background-color 120ms ease; }",
+    ".tile-sandbox-drawer-resize-left, .tile-sandbox-drawer-resize-right { width: 5px; cursor: col-resize; }",
+    ".tile-sandbox-drawer-resize-bottom { height: 5px; cursor: row-resize; }",
+    ".tile-sandbox-drawer-resize:hover { background: var(--accent-soft); }",
+    ".tile-sandbox-window-body[data-drawer-mode=\"overlay\"] .tile-sandbox-drawer-left { position: absolute; top: 0; bottom: 0; left: 0; z-index: 10; width: min(var(--tile-sandbox-left-width, 224px), 84%); box-shadow: var(--shadow-popover); }",
+    ".tile-sandbox-window-body[data-drawer-mode=\"overlay\"] .tile-sandbox-drawer-right { position: absolute; top: 0; bottom: 0; right: 0; z-index: 10; width: min(var(--tile-sandbox-right-width, 232px), 84%); box-shadow: var(--shadow-popover); }",
+    ".tile-sandbox-window-body[data-drawer-mode=\"overlay\"] .tile-sandbox-drawer-resize-left, .tile-sandbox-window-body[data-drawer-mode=\"overlay\"] .tile-sandbox-drawer-resize-right { display: none; }",
     ".tile-sandbox-scrim { position: absolute; inset: 0; z-index: 9; background: rgba(0, 0, 0, 0.34); }",
     ".tile-sandbox-drawer-tabs { display: flex; gap: 2px; padding: 5px 6px; border-bottom: 1px solid var(--border-subtle); background: var(--surface); flex-shrink: 0; overflow-x: auto; }",
-    ".tile-sandbox-drawer-tab { padding: 3px 8px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--text-muted); font: inherit; font-size: 11.5px; cursor: pointer; }",
+    ".tile-sandbox-drawer-tab { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--text-muted); font: inherit; font-size: 11.5px; cursor: pointer; }",
     ".tile-sandbox-drawer-tab[aria-selected=\"true\"] { background: var(--accent-soft); color: var(--accent); }",
+    ".tile-sandbox-drawer-tab-icon { display: inline-block; width: 6px; height: 6px; border-radius: 999px; background: currentColor; opacity: 0.7; flex-shrink: 0; }",
     ".tile-sandbox-drawer-body { flex: 1; min-height: 0; overflow: auto; padding: 8px; }",
+    ".tile-sandbox-drawer-pane { height: 100%; display: flex; flex-direction: column; min-height: 0; }",
     ".btn {",
     "    display: inline-flex; align-items: center; justify-content: center; gap: 6px;",
     "    border: 1px solid var(--border); border-radius: var(--radius-sm);",
@@ -394,8 +401,11 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
     const eventListeners = new Map();
     const slotActivateHandlers = [];
     const slotActionHandlers = [];
+    const windowOpenEntityHandlers = [];
+    const windowOpenVaultFileHandlers = [];
     const mountedCleanups = [];
     const stateProviders = [];
+    const activeLocalOverlayServices = new Set();
 
     const emitLocalEvent = (topic, payload) => {
         const listeners = eventListeners.get(topic);
@@ -3020,7 +3030,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     width: "lg",
                 });
 
-            return {
+            const serviceHandle = {
                 choose,
                 closeAll() {
                     closeActivePopover();
@@ -3030,6 +3040,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 confirm,
                 dispose() {
                     overlayDisposed = true;
+                    activeLocalOverlayServices.delete(serviceHandle);
                     closeActivePopover();
                     closeAllModals();
                 },
@@ -3042,16 +3053,324 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 showPopover,
                 showShortcutsModal,
             };
+            activeLocalOverlayServices.add(serviceHandle);
+            return serviceHandle;
         };
 
         const overlays = Object.freeze({
             createOverlayService,
         });
 
+        const createPointerDragController = (dragConfig) => {
+            const doc = dragConfig?.documentObject ?? documentObject;
+            const win = dragConfig?.globalObject ?? windowObject;
+            const enableCopyMode = Boolean(dragConfig?.enableCopyMode);
+            const showModeBadge =
+                typeof dragConfig?.showModeBadge === "boolean"
+                    ? dragConfig.showModeBadge
+                    : enableCopyMode;
+            const copyModeLabel =
+                typeof dragConfig?.modeLabels?.copy === "string" &&
+                dragConfig.modeLabels.copy.length > 0
+                    ? dragConfig.modeLabels.copy
+                    : "Copy";
+            const moveModeLabel =
+                typeof dragConfig?.modeLabels?.move === "string" &&
+                dragConfig.modeLabels.move.length > 0
+                    ? dragConfig.modeLabels.move
+                    : "Move";
+            const nowFn = typeof dragConfig?.now === "function" ? dragConfig.now : () => Date.now();
+            const resolveDropTarget =
+                typeof dragConfig?.resolveDropTarget === "function"
+                    ? dragConfig.resolveDropTarget
+                    : () => null;
+            const onDrop = typeof dragConfig?.onDrop === "function" ? dragConfig.onDrop : () => {};
+            const onDragStateChange =
+                typeof dragConfig?.onDragStateChange === "function"
+                    ? dragConfig.onDragStateChange
+                    : null;
+
+            let session = null;
+            let controllerDisposed = false;
+            let suppressClickUntil = 0;
+
+            const clearSuppressedClick = () => {
+                suppressClickUntil = 0;
+                doc?.removeEventListener?.("click", handleSuppressedClick, true);
+            };
+            const handleSuppressedClick = (event) => {
+                const suppress = nowFn() <= suppressClickUntil;
+                clearSuppressedClick();
+                if (suppress) {
+                    event.preventDefault?.();
+                    event.stopPropagation?.();
+                }
+            };
+            const armClickSuppression = () => {
+                if (controllerDisposed) {
+                    return;
+                }
+                clearSuppressedClick();
+                suppressClickUntil = nowFn() + 250;
+                doc?.addEventListener?.("click", handleSuppressedClick, true);
+            };
+
+            const positionGhost = (ghost, pointerX, pointerY) => {
+                if (ghost?.style) {
+                    ghost.style.transform = `translate3d(${Math.round(pointerX + 14)}px, ${Math.round(pointerY + 12)}px, 0)`;
+                }
+            };
+
+            const teardownSession = () => {
+                doc?.removeEventListener?.("pointermove", handlePointerMove);
+                doc?.removeEventListener?.("pointerup", handlePointerUp);
+                doc?.removeEventListener?.("pointercancel", handlePointerCancel);
+                doc?.removeEventListener?.("keydown", handleKeyDown);
+                win?.removeEventListener?.("blur", handleCancel);
+                if (!session) {
+                    return false;
+                }
+                const wasActive = session.active;
+                if (session.highlightedElement) {
+                    session.highlightedElement.classList?.remove?.("skit-drop-target");
+                }
+                if (session.ghostElement) {
+                    session.ghostElement.remove?.();
+                }
+                session.sourceElement?.classList?.remove?.("skit-dragging-source");
+                doc?.body?.classList?.remove?.("skit-is-dragging");
+                try {
+                    if (
+                        session.pointerId !== null &&
+                        typeof session.captureTarget?.releasePointerCapture === "function"
+                    ) {
+                        session.captureTarget.releasePointerCapture(session.pointerId);
+                    }
+                } catch {
+                    // Ignore pointer capture release errors in synthetic environments.
+                }
+                session = null;
+                if (wasActive && onDragStateChange) {
+                    onDragStateChange(false);
+                }
+                return wasActive;
+            };
+
+            const syncSessionTarget = (pointerX, pointerY) => {
+                if (!session) {
+                    return;
+                }
+                positionGhost(session.ghostElement, pointerX, pointerY);
+                const resolved = resolveDropTarget(pointerX, pointerY, {
+                    items: [...session.items],
+                    mode: session.mode,
+                    sourceZone: session.sourceZone,
+                });
+                if (!session) {
+                    return;
+                }
+                const nextEl = resolved?.element ?? null;
+                if (session.highlightedElement !== nextEl) {
+                    session.highlightedElement?.classList?.remove?.("skit-drop-target");
+                    if (nextEl) {
+                        nextEl.classList?.add?.("skit-drop-target");
+                    }
+                    session.highlightedElement = nextEl;
+                }
+                session.resolvedTarget = resolved ?? null;
+                if (session.ghostModeBadge && showModeBadge) {
+                    const nextModeText = session.mode === "copy" ? copyModeLabel : moveModeLabel;
+                    session.ghostModeBadge.textContent = nextModeText;
+                    session.ghostModeBadge.hidden = nextModeText.length === 0;
+                    session.ghostElement?.classList?.toggle?.(
+                        "skit-drag-ghost-copy",
+                        session.mode === "copy"
+                    );
+                }
+            };
+
+            const matchesPointer = (event) =>
+                session !== null &&
+                (session.pointerId === null ||
+                    !Number.isFinite(event?.pointerId) ||
+                    event.pointerId === session.pointerId);
+
+            const handlePointerMove = (event) => {
+                if (!matchesPointer(event)) {
+                    return;
+                }
+                const pointerX = Number.isFinite(event?.clientX) ? event.clientX : null;
+                const pointerY = Number.isFinite(event?.clientY) ? event.clientY : null;
+                if (pointerX === null || pointerY === null) {
+                    return;
+                }
+                session.mode = enableCopyMode && event.ctrlKey ? "copy" : "move";
+                if (!session.active) {
+                    const dist = Math.hypot(
+                        pointerX - session.startPointerX,
+                        pointerY - session.startPointerY
+                    );
+                    if (dist < 6) {
+                        return;
+                    }
+                    session.active = true;
+                    try {
+                        if (
+                            session.pointerId !== null &&
+                            typeof session.captureTarget?.setPointerCapture === "function"
+                        ) {
+                            session.captureTarget.setPointerCapture(session.pointerId);
+                        }
+                    } catch {
+                        // Ignore pointer capture restrictions.
+                    }
+                    session.sourceElement?.classList?.add?.("skit-dragging-source");
+                    doc?.body?.classList?.add?.("skit-is-dragging");
+                    const ghost = createSafeElement(doc, "div", { className: "skit-drag-ghost" });
+                    ghost.style.left = "0px";
+                    ghost.style.top = "0px";
+                    ghost.appendChild(
+                        createSafeElement(doc, "span", {
+                            className: "skit-drag-ghost-label",
+                            textContent: session.label,
+                        })
+                    );
+                    const badge = createSafeElement(doc, "span", {
+                        className: "skit-drag-ghost-mode",
+                        textContent: showModeBadge
+                            ? session.mode === "copy"
+                                ? copyModeLabel
+                                : moveModeLabel
+                            : "",
+                    });
+                    badge.hidden = !showModeBadge;
+                    ghost.appendChild(badge);
+                    doc?.body?.appendChild?.(ghost);
+                    session.ghostElement = ghost;
+                    session.ghostModeBadge = badge;
+                    onDragStateChange?.(true);
+                    if (!session) {
+                        return;
+                    }
+                }
+                syncSessionTarget(pointerX, pointerY);
+            };
+
+            const handlePointerUp = (event) => {
+                if (!matchesPointer(event)) {
+                    return;
+                }
+                if (
+                    session.active &&
+                    Number.isFinite(event?.clientX) &&
+                    Number.isFinite(event?.clientY)
+                ) {
+                    session.mode = enableCopyMode && event.ctrlKey ? "copy" : "move";
+                    syncSessionTarget(event.clientX, event.clientY);
+                }
+                const payload = session
+                    ? {
+                          items: [...session.items],
+                          mode: session.mode,
+                          sourceZone: session.sourceZone,
+                          target: session.resolvedTarget ? session.resolvedTarget.target : null,
+                      }
+                    : null;
+                const wasActive = teardownSession();
+                if (wasActive) {
+                    armClickSuppression();
+                    if (payload !== null && payload.target !== null) {
+                        onDrop(payload);
+                    }
+                }
+            };
+
+            const handleCancel = () => {
+                const wasActive = teardownSession();
+                if (wasActive) {
+                    armClickSuppression();
+                }
+            };
+            const handlePointerCancel = (event) => {
+                if (matchesPointer(event)) {
+                    handleCancel();
+                }
+            };
+            const handleKeyDown = (event) => {
+                if (event?.key === "Escape") {
+                    event.preventDefault?.();
+                    handleCancel();
+                }
+            };
+
+            return {
+                cancel: () => {
+                    teardownSession();
+                },
+                dispose: () => {
+                    controllerDisposed = true;
+                    clearSuppressedClick();
+                    teardownSession();
+                },
+                isDragging: () => Boolean(session && session.active),
+                startDrag(event, startOptions) {
+                    if (controllerDisposed || event?.button !== 0) {
+                        return false;
+                    }
+                    const startX = Number.isFinite(event?.clientX) ? event.clientX : null;
+                    const startY = Number.isFinite(event?.clientY) ? event.clientY : null;
+                    if (
+                        startX === null ||
+                        startY === null ||
+                        !Array.isArray(startOptions?.items) ||
+                        startOptions.items.length === 0
+                    ) {
+                        return false;
+                    }
+                    teardownSession();
+                    session = {
+                        active: false,
+                        captureTarget: event?.currentTarget ?? event?.target ?? null,
+                        ghostElement: null,
+                        ghostModeBadge: null,
+                        highlightedElement: null,
+                        items: [...startOptions.items],
+                        label:
+                            typeof startOptions.label === "string" && startOptions.label.length > 0
+                                ? startOptions.label
+                                : startOptions.items.length === 1
+                                  ? "1 item"
+                                  : `${startOptions.items.length} items`,
+                        mode: enableCopyMode && event.ctrlKey ? "copy" : "move",
+                        pointerId: Number.isFinite(event?.pointerId) ? event.pointerId : null,
+                        resolvedTarget: null,
+                        sourceElement: startOptions.sourceElement ?? null,
+                        sourceZone:
+                            typeof startOptions.sourceZone === "string"
+                                ? startOptions.sourceZone
+                                : null,
+                        startPointerX: startX,
+                        startPointerY: startY,
+                    };
+                    doc?.addEventListener?.("pointermove", handlePointerMove);
+                    doc?.addEventListener?.("pointerup", handlePointerUp);
+                    doc?.addEventListener?.("pointercancel", handlePointerCancel);
+                    doc?.addEventListener?.("keydown", handleKeyDown);
+                    win?.addEventListener?.("blur", handleCancel);
+                    return true;
+                },
+            };
+        };
+
+        const pointerDrag = Object.freeze({
+            createPointerDragController,
+        });
+
         return Object.freeze({
             components,
             dom,
             overlays,
+            pointerDrag,
             selection,
             shortcuts,
             theme,
@@ -3059,7 +3378,18 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         });
     };
 
-    const buildInIframeWindowController = (rootElement) => {
+    const buildInIframeWindowController = (rootElement, initialDrawerState = null) => {
+        const DRAWER_MIN_WIDTH = 180;
+        const DRAWER_MAX_WIDTH = 420;
+        const DRAWER_MIN_HEIGHT = 100;
+        const DRAWER_MAX_HEIGHT = 340;
+        const clampRange = (value, min, max, fallback) => {
+            if (typeof value !== "number" || !Number.isFinite(value)) {
+                return fallback;
+            }
+            return Math.min(max, Math.max(min, Math.round(value)));
+        };
+
         const body = documentObject.createElement("div");
         body.className = "tile-sandbox-window-body";
         body.dataset.drawerMode = activeWidthPx < 520 ? "overlay" : "docked";
@@ -3077,38 +3407,81 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             return { body: content, root, tabs };
         };
 
+        const makeResizeHandle = (side) => {
+            const handle = documentObject.createElement("div");
+            handle.className = `tile-sandbox-drawer-resize tile-sandbox-drawer-resize-${side}`;
+            handle.dataset.drawerResizeSide = side;
+            handle.hidden = true;
+            return handle;
+        };
+
         const leftDrawer = makeDrawer("left");
+        const leftResize = makeResizeHandle("left");
         const center = documentObject.createElement("div");
         center.className = "tile-sandbox-center";
         const surface = documentObject.createElement("div");
         surface.className = "tile-sandbox-surface";
+        const bottomResize = makeResizeHandle("bottom");
         const bottomDrawer = makeDrawer("bottom");
-        center.append(surface, bottomDrawer.root);
+        center.append(surface, bottomResize, bottomDrawer.root);
+        const rightResize = makeResizeHandle("right");
         const rightDrawer = makeDrawer("right");
         const scrim = documentObject.createElement("div");
         scrim.className = "tile-sandbox-scrim";
         scrim.hidden = true;
 
-        body.append(leftDrawer.root, center, rightDrawer.root, scrim);
+        body.append(leftDrawer.root, leftResize, center, rightResize, rightDrawer.root, scrim);
         rootElement.replaceChildren(body);
 
         const drawerViews = { bottom: [], left: [], right: [] };
-        const mountedDrawerCleanups = { bottom: null, left: null, right: null };
-        const mountedViewIds = { bottom: null, left: null, right: null };
+        const mountedPanesBySide = { bottom: new Map(), left: new Map(), right: new Map() };
+        const beforeCloseGuards = new Set();
+        const externalFileDropHandlers = new Set();
+        const captureCloseStateHandlers = new Set();
+        const headerActionHandlers = new Map();
+        const initial =
+            initialDrawerState && typeof initialDrawerState === "object" ? initialDrawerState : {};
         const drawerState = {
-            activeBottomViewId: null,
-            activeLeftViewId: null,
-            activeRightViewId: null,
-            bottomOpen: false,
-            leftOpen: false,
-            rightOpen: false,
+            activeBottomViewId:
+                typeof initial.activeBottomViewId === "string" ? initial.activeBottomViewId : null,
+            activeLeftViewId:
+                typeof initial.activeLeftViewId === "string" ? initial.activeLeftViewId : null,
+            activeRightViewId:
+                typeof initial.activeRightViewId === "string" ? initial.activeRightViewId : null,
+            bottomHeightPx: clampRange(
+                initial.bottomHeightPx,
+                DRAWER_MIN_HEIGHT,
+                DRAWER_MAX_HEIGHT,
+                156
+            ),
+            bottomOpen: Boolean(initial.bottomOpen),
+            leftOpen: Boolean(initial.leftOpen),
+            leftWidthPx: clampRange(initial.leftWidthPx, DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH, 224),
+            rightOpen: Boolean(initial.rightOpen),
+            rightWidthPx: clampRange(initial.rightWidthPx, DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH, 232),
         };
         const drawersBySide = { bottom: bottomDrawer, left: leftDrawer, right: rightDrawer };
-        const explicitActiveSide = { bottom: false, left: false, right: false };
+        const explicitActiveSide = {
+            bottom: drawerState.activeBottomViewId !== null,
+            left: drawerState.activeLeftViewId !== null,
+            right: drawerState.activeRightViewId !== null,
+        };
         const lastTabSignatures = { bottom: "", left: "", right: "" };
+        const activeRenderedViewIds = { bottom: null, left: null, right: null };
         let lastSyncedSignature = "";
+        let activeResizeCleanups = [];
         const isValidSide = (side) =>
             typeof side === "string" && Object.hasOwn(drawersBySide, side);
+
+        const applyDrawerDimensionVars = () => {
+            body.style?.setProperty?.("--tile-sandbox-left-width", `${drawerState.leftWidthPx}px`);
+            body.style?.setProperty?.("--tile-sandbox-right-width", `${drawerState.rightWidthPx}px`);
+            body.style?.setProperty?.(
+                "--tile-sandbox-bottom-height",
+                `${drawerState.bottomHeightPx}px`
+            );
+        };
+        applyDrawerDimensionVars();
 
         const computeOverlayMode = (leftOpen, rightOpen) =>
             activeWidthPx < 520 || (leftOpen && rightOpen && activeWidthPx < 760);
@@ -3120,12 +3493,18 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 right: drawerViews.right.length > 0,
             };
             const stateSnapshot = {
+                activeBottomViewId: drawerState.activeBottomViewId,
+                activeLeftViewId: drawerState.activeLeftViewId,
+                activeRightViewId: drawerState.activeRightViewId,
+                bottomHeightPx: drawerState.bottomHeightPx,
                 bottomOpen: availability.bottom && drawerState.bottomOpen,
                 leftOpen: availability.left && drawerState.leftOpen,
+                leftWidthPx: drawerState.leftWidthPx,
                 rightOpen: availability.right && drawerState.rightOpen,
+                rightWidthPx: drawerState.rightWidthPx,
             };
             const drawerMode = body.dataset.drawerMode === "overlay" ? "overlay" : "docked";
-            const signature = `${availability.left ? 1 : 0}${availability.right ? 1 : 0}${availability.bottom ? 1 : 0}|${stateSnapshot.leftOpen ? 1 : 0}${stateSnapshot.rightOpen ? 1 : 0}${stateSnapshot.bottomOpen ? 1 : 0}|${drawerMode}`;
+            const signature = JSON.stringify({ availability, drawerMode, stateSnapshot });
             if (signature === lastSyncedSignature) {
                 return;
             }
@@ -3137,19 +3516,34 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             }).catch(() => {});
         };
 
-        const disposeDrawer = (side) => {
-            if (!isValidSide(side)) {
+        const disposeDrawerView = (side, viewId) => {
+            const paneMap = mountedPanesBySide[side];
+            const entry = paneMap?.get(viewId);
+            if (!entry) {
                 return;
             }
-            if (typeof mountedDrawerCleanups[side] === "function") {
+            paneMap.delete(viewId);
+            if (typeof entry.cleanup === "function") {
                 try {
-                    mountedDrawerCleanups[side]();
+                    entry.cleanup();
                 } catch {
                     // Isolate drawer cleanup errors.
                 }
             }
-            mountedDrawerCleanups[side] = null;
-            mountedViewIds[side] = null;
+            entry.container?.remove?.();
+            if (activeRenderedViewIds[side] === viewId) {
+                activeRenderedViewIds[side] = null;
+            }
+        };
+
+        const disposeAllDrawersForSide = (side) => {
+            if (!isValidSide(side)) {
+                return;
+            }
+            const paneMap = mountedPanesBySide[side];
+            for (const viewId of [...paneMap.keys()]) {
+                disposeDrawerView(side, viewId);
+            }
             drawersBySide[side].body.replaceChildren();
         };
 
@@ -3159,6 +3553,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             }
             const list = drawerViews[side];
             const dom = drawersBySide[side];
+            const paneMap = mountedPanesBySide[side];
             const activeKey =
                 side === "left"
                     ? "activeLeftViewId"
@@ -3175,7 +3570,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             const tabSignature =
                 list.length <= 1
                     ? "single"
-                    : `${activeId ?? ""}|${list.map((view) => `${view.id}:${view.title}`).join("\u001f")}`;
+                    : `${activeId ?? ""}|${list.map((view) => `${view.id}:${view.icon}:${view.title}`).join("\u001f")}`;
             if (lastTabSignatures[side] !== tabSignature) {
                 lastTabSignatures[side] = tabSignature;
                 dom.tabs.hidden = list.length <= 1;
@@ -3187,7 +3582,17 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                         btn.className = "tile-sandbox-drawer-tab";
                         btn.setAttribute("role", "tab");
                         btn.setAttribute("aria-selected", String(view.id === activeId));
-                        btn.textContent = view.title;
+                        btn.setAttribute("data-drawer-view-id", view.id);
+                        if (typeof view.icon === "string" && view.icon.length > 0) {
+                            const iconDot = documentObject.createElement("span");
+                            iconDot.className = "tile-sandbox-drawer-tab-icon";
+                            iconDot.setAttribute("data-icon", view.icon);
+                            iconDot.setAttribute("aria-hidden", "true");
+                            btn.appendChild(iconDot);
+                        }
+                        const labelEl = documentObject.createElement("span");
+                        labelEl.textContent = view.title;
+                        btn.appendChild(labelEl);
                         btn.addEventListener("click", () => {
                             explicitActiveSide[side] = true;
                             drawerState[activeKey] = view.id;
@@ -3201,25 +3606,38 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 }
             }
             if (!isOpen || activeId === null) {
+                activeRenderedViewIds[side] = null;
+                for (const entry of paneMap.values()) {
+                    entry.container.hidden = true;
+                }
                 return;
             }
-            if (mountedViewIds[side] === activeId) {
-                return;
-            }
-            disposeDrawer(side);
             const spec = list.find((view) => view.id === activeId);
             if (!spec) {
                 return;
             }
-            mountedViewIds[side] = activeId;
-            const cleanup = spec.mount(dom.body, { signal: lifecycleController.signal });
-            mountedDrawerCleanups[side] =
-                typeof cleanup === "function"
-                    ? cleanup
-                    : cleanup && typeof cleanup.dispose === "function"
-                      ? () => cleanup.dispose()
-                      : null;
-            if (typeof spec.onActivate === "function") {
+            const alreadyActive = activeRenderedViewIds[side] === activeId;
+            activeRenderedViewIds[side] = activeId;
+            for (const [entryId, entry] of paneMap.entries()) {
+                entry.container.hidden = entryId !== activeId;
+            }
+            if (!paneMap.has(activeId)) {
+                const pane = documentObject.createElement("div");
+                pane.className = "tile-sandbox-drawer-pane";
+                pane.setAttribute("data-drawer-view-id", activeId);
+                dom.body.appendChild(pane);
+                const cleanup = spec.mount(pane, { signal: lifecycleController.signal });
+                paneMap.set(activeId, {
+                    cleanup:
+                        typeof cleanup === "function"
+                            ? cleanup
+                            : cleanup && typeof cleanup.dispose === "function"
+                              ? () => cleanup.dispose()
+                              : null,
+                    container: pane,
+                });
+            }
+            if (!alreadyActive && typeof spec.onActivate === "function") {
                 try {
                     spec.onActivate();
                 } catch (error) {
@@ -3234,15 +3652,80 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             const bottomOpen = drawerViews.bottom.length > 0 && drawerState.bottomOpen;
             const overlay = computeOverlayMode(leftOpen, rightOpen);
             body.dataset.drawerMode = overlay ? "overlay" : "docked";
+            applyDrawerDimensionVars();
             leftDrawer.root.hidden = !leftOpen;
             rightDrawer.root.hidden = !rightOpen;
             bottomDrawer.root.hidden = !bottomOpen;
+            leftResize.hidden = !leftOpen || overlay;
+            rightResize.hidden = !rightOpen || overlay;
+            bottomResize.hidden = !bottomOpen;
             scrim.hidden = !(overlay && (leftOpen || rightOpen));
             renderSide("left", leftOpen);
             renderSide("right", rightOpen);
             renderSide("bottom", bottomOpen);
             syncToHost();
         };
+
+        const bindDrawerResize = (handleElement, side) => {
+            const onPointerDown = (startEvent) => {
+                if (startEvent?.button !== 0) {
+                    return;
+                }
+                startEvent.preventDefault?.();
+                const startX = Number(startEvent.clientX) || 0;
+                const startY = Number(startEvent.clientY) || 0;
+                const startSize =
+                    side === "left"
+                        ? drawerState.leftWidthPx
+                        : side === "right"
+                          ? drawerState.rightWidthPx
+                          : drawerState.bottomHeightPx;
+                const onMove = (moveEvent) => {
+                    const deltaX = (Number(moveEvent.clientX) || 0) - startX;
+                    const deltaY = (Number(moveEvent.clientY) || 0) - startY;
+                    if (side === "left") {
+                        drawerState.leftWidthPx = clampRange(
+                            startSize + deltaX,
+                            DRAWER_MIN_WIDTH,
+                            DRAWER_MAX_WIDTH,
+                            224
+                        );
+                    } else if (side === "right") {
+                        drawerState.rightWidthPx = clampRange(
+                            startSize - deltaX,
+                            DRAWER_MIN_WIDTH,
+                            DRAWER_MAX_WIDTH,
+                            232
+                        );
+                    } else {
+                        drawerState.bottomHeightPx = clampRange(
+                            startSize - deltaY,
+                            DRAWER_MIN_HEIGHT,
+                            DRAWER_MAX_HEIGHT,
+                            156
+                        );
+                    }
+                    applyDrawerDimensionVars();
+                };
+                const onEnd = () => {
+                    documentObject?.removeEventListener?.("pointermove", onMove);
+                    documentObject?.removeEventListener?.("pointerup", onEnd);
+                    documentObject?.removeEventListener?.("pointercancel", onEnd);
+                    syncToHost();
+                };
+                documentObject?.addEventListener?.("pointermove", onMove);
+                documentObject?.addEventListener?.("pointerup", onEnd);
+                documentObject?.addEventListener?.("pointercancel", onEnd);
+                activeResizeCleanups.push(onEnd);
+            };
+            handleElement.addEventListener("pointerdown", onPointerDown);
+            activeResizeCleanups.push(() =>
+                handleElement.removeEventListener("pointerdown", onPointerDown)
+            );
+        };
+        bindDrawerResize(leftResize, "left");
+        bindDrawerResize(rightResize, "right");
+        bindDrawerResize(bottomResize, "bottom");
 
         const toggleSide = (side, explicitOpen = null) => {
             if (!isValidSide(side) || drawerViews[side].length === 0) {
@@ -3274,6 +3757,12 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             syncDrawersLayout();
         });
 
+        const notifyBeforeCloseGuardState = () => {
+            void sendRpcRequest("windowShell.setBeforeCloseGuardActive", {
+                active: beforeCloseGuards.size > 0,
+            }).catch(() => {});
+        };
+
         const windowShellApi = Object.freeze({
             activateDrawerView(side, viewId) {
                 if (!isValidSide(side)) {
@@ -3298,8 +3787,40 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     activeWidthPx >= 760 ? "wide" : activeWidthPx >= 520 ? "medium" : "compact",
                 width: activeWidthPx,
             }),
-            onBeforeClose: () => () => {},
-            onExternalFileDrop: () => () => {},
+            onBeforeClose(guard) {
+                if (typeof guard !== "function") {
+                    return () => {};
+                }
+                const wasEmpty = beforeCloseGuards.size === 0;
+                beforeCloseGuards.add(guard);
+                if (wasEmpty) {
+                    notifyBeforeCloseGuardState();
+                }
+                return () => {
+                    const removed = beforeCloseGuards.delete(guard);
+                    if (removed && beforeCloseGuards.size === 0) {
+                        notifyBeforeCloseGuardState();
+                    }
+                };
+            },
+            onCaptureCloseState(handler) {
+                if (typeof handler !== "function") {
+                    return () => {};
+                }
+                captureCloseStateHandlers.add(handler);
+                return () => {
+                    captureCloseStateHandlers.delete(handler);
+                };
+            },
+            onExternalFileDrop(handler) {
+                if (typeof handler !== "function") {
+                    return () => {};
+                }
+                externalFileDropHandlers.add(handler);
+                return () => {
+                    externalFileDropHandlers.delete(handler);
+                };
+            },
             registerDrawerView(side, spec) {
                 if (
                     !isValidSide(side) ||
@@ -3331,28 +3852,98 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     const index = list.findIndex((entry) => entry.id === spec.id);
                     if (index >= 0) {
                         list.splice(index, 1);
-                        if (mountedViewIds[side] === spec.id) {
-                            disposeDrawer(side);
-                        }
+                        disposeDrawerView(side, spec.id);
                         syncDrawersLayout();
                     }
                 };
             },
             setDirty: (dirty) => sendRpcRequest("windowShell.setDirty", { dirty: Boolean(dirty) }),
             setDrawerOpen: (side, open) => toggleSide(side, Boolean(open)),
-            setHeaderActions: () => {},
+            setHeaderActions(actions) {
+                headerActionHandlers.clear();
+                const descriptors = [];
+                if (Array.isArray(actions)) {
+                    for (const item of actions) {
+                        if (!item || typeof item !== "object" || typeof item.id !== "string") {
+                            continue;
+                        }
+                        const id = item.id.trim();
+                        if (id.length === 0) {
+                            continue;
+                        }
+                        if (typeof item.onClick === "function") {
+                            headerActionHandlers.set(id, item.onClick);
+                        }
+                        const descriptor = { id };
+                        if (typeof item.icon === "string" && item.icon.length > 0) {
+                            descriptor.icon = item.icon;
+                        }
+                        if (typeof item.label === "string" && item.label.length > 0) {
+                            descriptor.label = item.label;
+                        }
+                        if (typeof item.title === "string" && item.title.length > 0) {
+                            descriptor.title = item.title;
+                        }
+                        if (typeof item.pressed === "boolean") {
+                            descriptor.pressed = item.pressed;
+                        }
+                        descriptors.push(descriptor);
+                    }
+                }
+                return sendRpcRequest("windowShell.setHeaderActions", { actions: descriptors });
+            },
             setHeaderBadge: (text, tone = "info") =>
                 sendRpcRequest("windowShell.setHeaderBadge", { text, tone }),
+            setIcon: (icon) => sendRpcRequest("windowShell.setIcon", { icon: String(icon ?? "") }),
+            setSubtitle: (subtitle) =>
+                sendRpcRequest("windowShell.setSubtitle", {
+                    subtitle: typeof subtitle === "string" ? subtitle : null,
+                }),
             setTitle: (title) => sendRpcRequest("windowShell.setTitle", { title: String(title ?? "") }),
         });
 
         mountedCleanups.push(() => {
-            disposeDrawer("left");
-            disposeDrawer("right");
-            disposeDrawer("bottom");
+            for (const cleanupResize of [...activeResizeCleanups]) {
+                try {
+                    cleanupResize();
+                } catch {
+                    // Ignore resize teardown errors.
+                }
+            }
+            activeResizeCleanups = [];
+            beforeCloseGuards.clear();
+            externalFileDropHandlers.clear();
+            captureCloseStateHandlers.clear();
+            headerActionHandlers.clear();
+            disposeAllDrawersForSide("left");
+            disposeAllDrawersForSide("right");
+            disposeAllDrawersForSide("bottom");
         });
 
         return {
+            async checkBeforeClose() {
+                for (const guard of [...beforeCloseGuards]) {
+                    try {
+                        const allowed = await guard();
+                        if (allowed === false) {
+                            return false;
+                        }
+                    } catch (error) {
+                        reportPluginError(error, false);
+                        return false;
+                    }
+                }
+                return true;
+            },
+            deliverExternalFileDrop(payload) {
+                for (const handler of [...externalFileDropHandlers]) {
+                    try {
+                        handler(payload);
+                    } catch (error) {
+                        reportPluginError(error, false);
+                    }
+                }
+            },
             handleDrawerCommand(command) {
                 if (!command || typeof command !== "object") {
                     return;
@@ -3369,6 +3960,16 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 syncDrawersLayout();
             },
             surface,
+            triggerHeaderAction(actionId) {
+                const handler = headerActionHandlers.get(actionId);
+                if (typeof handler === "function") {
+                    try {
+                        handler();
+                    } catch (error) {
+                        reportPluginError(error, false);
+                    }
+                }
+            },
             windowShellApi,
         };
     };
@@ -3440,6 +4041,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         const files = Object.freeze({
             copyVaultFile: (sourceRelativePath, targetRelativePath) =>
                 sendRpcRequest("files.copyVaultFile", { sourceRelativePath, targetRelativePath }),
+            createRawTextFile: (relativePath, content = "") =>
+                sendRpcRequest("files.createRawTextFile", { content, relativePath }),
             deleteFolder: (relativePath, deleteOptions = {}) =>
                 sendRpcRequest("files.deleteFolder", {
                     recursive:
@@ -3583,19 +4186,37 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             },
         });
         const transport = Object.freeze({
+            appendBlock: (request) => sendRpcRequest("transport.appendBlock", { request }),
+            beginChangeGroup: (request) => sendRpcRequest("transport.beginChangeGroup", { request }),
             call: (command, args = {}) => sendRpcRequest("transport.call", { args, command }),
+            cancelChangeGroup: (changeGroupId, reason = null) =>
+                sendRpcRequest("transport.cancelChangeGroup", { changeGroupId, reason }),
             createEntity: (request) => sendRpcRequest("transport.createEntity", { request }),
             createFolder: (relativePath) =>
                 sendRpcRequest("transport.createFolder", { relativePath }),
-            deleteEntity: (entityId, expectedRevision = null) =>
-                sendRpcRequest("transport.deleteEntity", { entityId, expectedRevision }),
+            deleteBlock: (request) => sendRpcRequest("transport.deleteBlock", { request }),
+            deleteEntity: (entityId, expectedRevision = null, changeGroupId = null) =>
+                sendRpcRequest("transport.deleteEntity", {
+                    changeGroupId,
+                    entityId,
+                    expectedRevision,
+                }),
+            finishChangeGroup: (changeGroupId) =>
+                sendRpcRequest("transport.finishChangeGroup", { changeGroupId }),
             getActiveSchema: () => sendRpcRequest("transport.getActiveSchema", {}),
+            getChangeGroup: (changeGroupId) =>
+                sendRpcRequest("transport.getChangeGroup", { changeGroupId }),
             getEntity: (entityId) => sendRpcRequest("transport.getEntity", { entityId }),
+            getHistorySnapshot: (entryId) =>
+                sendRpcRequest("transport.getHistorySnapshot", { entryId }),
             getSyncRulesFor: (relativePath) =>
                 sendRpcRequest("transport.getSyncRulesFor", { relativePath }),
+            insertBlockAfter: (request) => sendRpcRequest("transport.insertBlockAfter", { request }),
             invokePluginCommand: (_ignored, command, payload = {}) =>
                 sendRpcRequest("transport.invokePluginCommand", { command, payload }),
             kind: "plugin-bridge/1",
+            listDocumentHistory: (request = {}) =>
+                sendRpcRequest("transport.listDocumentHistory", { request }),
             listEntities: (filter = {}) => sendRpcRequest("transport.listEntities", { filter }),
             listEntitiesPage: (filter = {}) =>
                 sendRpcRequest("transport.listEntitiesPage", { filter }),
@@ -3603,8 +4224,15 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             listVaultFiles: () => sendRpcRequest("transport.listVaultFiles", {}),
             listVaultFilesPage: (filter = {}) =>
                 sendRpcRequest("transport.listVaultFilesPage", { filter }),
-            moveEntity: (entityId, newRelativePath, expectedRevision = null) =>
+            moveBlock: (request) => sendRpcRequest("transport.moveBlock", { request }),
+            moveEntity: (
+                entityId,
+                newRelativePath,
+                expectedRevision = null,
+                changeGroupId = null
+            ) =>
                 sendRpcRequest("transport.moveEntity", {
+                    changeGroupId,
                     entityId,
                     expectedRevision,
                     newRelativePath,
@@ -3629,10 +4257,19 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             queryVault: (query = {}) => sendRpcRequest("transport.queryVault", { query }),
             readVaultFileBase64: (relativePath) =>
                 sendRpcRequest("transport.readVaultFileBase64", { relativePath }),
-            saveEntity: (file, expectedRevision) =>
-                sendRpcRequest("transport.saveEntity", { expectedRevision, file }),
-            saveRawNom: (entityId, rawSource, expectedRevision) =>
-                sendRpcRequest("transport.saveRawNom", { entityId, expectedRevision, rawSource }),
+            removeEntityField: (request) =>
+                sendRpcRequest("transport.removeEntityField", { request }),
+            restoreDocumentVersion: (request) =>
+                sendRpcRequest("transport.restoreDocumentVersion", { request }),
+            saveEntity: (file, expectedRevision, changeGroupId = null) =>
+                sendRpcRequest("transport.saveEntity", { changeGroupId, expectedRevision, file }),
+            saveRawNom: (entityId, rawSource, expectedRevision, changeGroupId = null) =>
+                sendRpcRequest("transport.saveRawNom", {
+                    changeGroupId,
+                    entityId,
+                    expectedRevision,
+                    rawSource,
+                }),
             saveRawNomFile: (relativePath, rawSource, expectedRevision) =>
                 sendRpcRequest("transport.saveRawNomFile", {
                     expectedRevision,
@@ -3645,6 +4282,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     expectedRevision,
                     relativePath,
                 }),
+            setEntityField: (request) => sendRpcRequest("transport.setEntityField", { request }),
+            updateBlock: (request) => sendRpcRequest("transport.updateBlock", { request }),
             validateRawNom: (rawSource, relativePath = null) =>
                 sendRpcRequest("transport.validateRawNom", { rawSource, relativePath }),
         });
@@ -3714,11 +4353,14 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             getPlatformCapabilities: () => sendRpcRequest("shell.getPlatformCapabilities", {}),
             getTheme: () => activeTheme,
             getVaultEpoch: () => activeVaultEpoch,
+            getVaultSnapshot: () => sendRpcRequest("shell.getVaultSnapshot", {}),
             notify: (message, tone = "info") => sendRpcRequest("shell.notify", { message, tone }),
             on: onLocal,
             openEntity: (entityId, blockId = null, options = {}) =>
                 sendRpcRequest("shell.openEntity", { blockId, entityId, options }),
             openSettings: (tabId) => sendRpcRequest("shell.openSettings", { tabId }),
+            openVaultFile: (relativePath, options = {}) =>
+                sendRpcRequest("shell.openVaultFile", { options, relativePath }),
             registerRibbonAction: (spec) => {
                 if (typeof spec?.onClick !== "function") {
                     return () => {};
@@ -3769,16 +4411,51 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     return () => {};
                 }
                 if (activeWindowController === null && rootElement) {
-                    activeWindowController = buildInIframeWindowController(rootElement);
+                    activeWindowController = buildInIframeWindowController(
+                        rootElement,
+                        initPayload.initialDrawerState ?? null
+                    );
+                }
+                const openEntityHandler =
+                    typeof spec?.onOpenEntity === "function" ? spec.onOpenEntity : null;
+                if (openEntityHandler !== null) {
+                    windowOpenEntityHandlers.push(openEntityHandler);
+                }
+                const openVaultFileHandler =
+                    typeof spec?.onOpenVaultFile === "function" ? spec.onOpenVaultFile : null;
+                if (openVaultFileHandler !== null) {
+                    windowOpenVaultFileHandlers.push(openVaultFileHandler);
                 }
                 const windowContext = Object.freeze({
                     container: activeWindowController?.surface ?? rootElement,
+                    launchParams: initPayload.launchParams ?? null,
+                    restoredState: initPayload.restoredState ?? null,
                     signal: lifecycleController.signal,
                     windowId: activeWindowId,
                     windowShell: activeWindowController?.windowShellApi ?? null,
                     workspaceId: activeWorkspaceId,
                 });
-                return runSurfaceMount(spec?.mount, windowContext);
+                const disposeMount = runSurfaceMount(spec?.mount, windowContext);
+                let removed = false;
+                return () => {
+                    if (removed) {
+                        return;
+                    }
+                    removed = true;
+                    if (openEntityHandler !== null) {
+                        const idx = windowOpenEntityHandlers.indexOf(openEntityHandler);
+                        if (idx >= 0) {
+                            windowOpenEntityHandlers.splice(idx, 1);
+                        }
+                    }
+                    if (openVaultFileHandler !== null) {
+                        const idx = windowOpenVaultFileHandlers.indexOf(openVaultFileHandler);
+                        if (idx >= 0) {
+                            windowOpenVaultFileHandlers.splice(idx, 1);
+                        }
+                    }
+                    disposeMount();
+                };
             },
             showConfirm: (spec) => sendRpcRequest("shell.showConfirm", spec ?? {}),
             showPrompt: (spec) => sendRpcRequest("shell.showPrompt", spec ?? {}),
@@ -3847,6 +4524,98 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         notifyHostFocus();
     };
 
+    const hasOpenLocalOverlay = () => {
+        for (const service of activeLocalOverlayServices) {
+            if (service.isModalOpen() || service.isPopoverOpen()) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const isForwardableShellAltChord = (event) => {
+        const key = String(event?.key ?? "");
+        const lower = key.toLowerCase();
+        const code = String(event?.code ?? "");
+        if (/^[1-9]$/.test(key) || /^Digit[1-9]$/.test(code)) {
+            return true;
+        }
+        if (
+            key === "ArrowLeft" ||
+            key === "ArrowRight" ||
+            key === "ArrowUp" ||
+            key === "ArrowDown"
+        ) {
+            return true;
+        }
+        return (
+            lower === "p" ||
+            lower === "m" ||
+            lower === "h" ||
+            lower === "r" ||
+            lower === "b" ||
+            lower === "q" ||
+            lower === "z" ||
+            key === "\\" ||
+            code === "Backslash" ||
+            key === "[" ||
+            key === "]" ||
+            key === "/"
+        );
+    };
+
+    const onSandboxKeyDown = (event) => {
+        if (
+            disposed ||
+            activePort === null ||
+            !event ||
+            event.defaultPrevented ||
+            event.isComposing ||
+            event.key === "Process" ||
+            event.ctrlKey ||
+            event.metaKey
+        ) {
+            return;
+        }
+        if (event.key === "Escape") {
+            if (hasOpenLocalOverlay()) {
+                return;
+            }
+            try {
+                activePort.postMessage({
+                    altKey: false,
+                    code: "Escape",
+                    ctrlKey: false,
+                    key: "Escape",
+                    metaKey: false,
+                    protocol: PROTOCOL,
+                    shiftKey: false,
+                    type: "sandbox:shortcut",
+                });
+            } catch {
+                // Ignore closed port errors.
+            }
+            return;
+        }
+        if (event.altKey && isForwardableShellAltChord(event)) {
+            event.preventDefault?.();
+            try {
+                activePort.postMessage({
+                    altKey: true,
+                    code: String(event.code ?? ""),
+                    ctrlKey: false,
+                    key: String(event.key ?? ""),
+                    metaKey: false,
+                    protocol: PROTOCOL,
+                    shiftKey: Boolean(event.shiftKey),
+                    type: "sandbox:shortcut",
+                });
+            } catch {
+                // Ignore closed port errors.
+            }
+        }
+    };
+
     const performUnmount = (unmountOptions = {}) => {
         if (disposed) {
             return;
@@ -3866,6 +4635,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         windowObject.removeEventListener?.("unhandledrejection", onUnhandledRejection);
         documentObject?.removeEventListener?.("pointerdown", onInteractionFocus, true);
         documentObject?.removeEventListener?.("focusin", onInteractionFocus);
+        documentObject?.removeEventListener?.("keydown", onSandboxKeyDown);
         try {
             lifecycleController.abort();
         } catch {
@@ -3890,6 +4660,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         mountedCleanups.length = 0;
         slotActionHandlers.length = 0;
         slotActivateHandlers.length = 0;
+        windowOpenEntityHandlers.length = 0;
+        windowOpenVaultFileHandlers.length = 0;
+        activeLocalOverlayServices.clear();
         activeWindowController = null;
         if (mountedElement && typeof mountedElement.disconnectedCallback === "function") {
             try {
@@ -3951,6 +4724,44 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             pending.reject(err);
             return;
         }
+        if (message.type === "host:before-close-check") {
+            const requestId = message.requestId;
+            Promise.resolve()
+                .then(() =>
+                    activeWindowController
+                        ? activeWindowController.checkBeforeClose()
+                        : true
+                )
+                .then((allowed) => {
+                    if (!disposed && activePort !== null) {
+                        try {
+                            activePort.postMessage({
+                                allowed: allowed !== false,
+                                protocol: PROTOCOL,
+                                requestId,
+                                type: "sandbox:before-close-result",
+                            });
+                        } catch {
+                            // Ignore closed port errors.
+                        }
+                    }
+                })
+                .catch(() => {
+                    if (!disposed && activePort !== null) {
+                        try {
+                            activePort.postMessage({
+                                allowed: false,
+                                protocol: PROTOCOL,
+                                requestId,
+                                type: "sandbox:before-close-result",
+                            });
+                        } catch {
+                            // Ignore closed port errors.
+                        }
+                    }
+                });
+            return;
+        }
         if (message.type !== "host:event") {
             return;
         }
@@ -3988,6 +4799,45 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         }
         if (message.event === "window:drawer-command") {
             activeWindowController?.handleDrawerCommand(message.payload);
+            return;
+        }
+        if (message.event === "window:header-action") {
+            if (typeof message.payload?.id === "string") {
+                activeWindowController?.triggerHeaderAction(message.payload.id);
+            }
+            return;
+        }
+        if (message.event === "window:external-file-drop") {
+            activeWindowController?.deliverExternalFileDrop(message.payload);
+            emitLocalEvent("window:external-file-drop", message.payload);
+            return;
+        }
+        if (message.event === "plugin:custom-event") {
+            if (typeof message.payload?.eventName === "string") {
+                emitLocalEvent(message.payload.eventName, message.payload.payload);
+            }
+            return;
+        }
+        if (message.event === "shell:open-entity") {
+            for (const handler of [...windowOpenEntityHandlers]) {
+                try {
+                    handler(message.payload);
+                } catch (error) {
+                    reportPluginError(error, false);
+                }
+            }
+            emitLocalEvent("shell:open-entity", message.payload);
+            return;
+        }
+        if (message.event === "shell:open-vault-file") {
+            for (const handler of [...windowOpenVaultFileHandlers]) {
+                try {
+                    handler(message.payload);
+                } catch (error) {
+                    reportPluginError(error, false);
+                }
+            }
+            emitLocalEvent("shell:open-vault-file", message.payload);
             return;
         }
         if (message.event === "slot:activate") {
@@ -4274,6 +5124,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         windowObject.addEventListener?.("unhandledrejection", onUnhandledRejection);
         documentObject?.addEventListener?.("pointerdown", onInteractionFocus, true);
         documentObject?.addEventListener?.("focusin", onInteractionFocus);
+        documentObject?.addEventListener?.("keydown", onSandboxKeyDown);
         void loadAndMountPlugin(event.data).catch((error) => {
             reportPluginError(error, true);
         });

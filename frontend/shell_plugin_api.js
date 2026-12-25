@@ -60,6 +60,7 @@ export function createShellApiForPlugin(
         notify,
         on,
         openEntity,
+        openVaultFile,
         openVaultPath,
         overlayController,
         setTheme,
@@ -237,6 +238,25 @@ export function createShellApiForPlugin(
             }
             return openEntity(entityId.trim(), blockId ?? null, openOptions);
         },
+        openVaultFile(relativePath, openOptions = {}) {
+            if (
+                !isAlive() ||
+                typeof openVaultFile !== "function" ||
+                typeof relativePath !== "string" ||
+                relativePath.trim().length === 0
+            ) {
+                return false;
+            }
+            if (
+                !isCore &&
+                (!isAuthorizedInteractive() ||
+                    !Array.isArray(plugin.permissions) ||
+                    !plugin.permissions.includes("file:read"))
+            ) {
+                return false;
+            }
+            return openVaultFile(relativePath.trim(), openOptions);
+        },
         openSettings(tabId) {
             if (!isAuthorizedInteractive()) {
                 return;
@@ -272,6 +292,21 @@ export function createShellApiForPlugin(
             }
             const rawId = typeof spec?.id === "string" ? spec.id.trim() : "";
             const resolvedId = rawId.length > 0 ? rawId : pluginId;
+            if (isCore && Array.isArray(plugin?.uiSlots)) {
+                const declaredSettingsSlots = plugin.uiSlots.filter(
+                    (slot) => slot?.region === "settings"
+                );
+                if (
+                    declaredSettingsSlots.length > 0 &&
+                    !declaredSettingsSlots.some(
+                        (slot) => slot.id === resolvedId || `${pluginId}:${slot.id}` === resolvedId
+                    )
+                ) {
+                    throw new Error(
+                        `Core settings section ID "${resolvedId}" is not declared in plugin.nom for ${pluginId}.`
+                    );
+                }
+            }
             const disposeSection = settingsController.registerPluginSection(pluginId, spec, {
                 isCore,
             });
@@ -726,6 +761,20 @@ function sanitizeExternalSpawnOptions(spawnOptions, pluginId, workspaceStore) {
     }
     if (spawnOptions.drawerState && typeof spawnOptions.drawerState === "object") {
         sanitized.drawerState = { ...spawnOptions.drawerState };
+    }
+    if (
+        spawnOptions.launchParams &&
+        typeof spawnOptions.launchParams === "object" &&
+        !Array.isArray(spawnOptions.launchParams)
+    ) {
+        try {
+            const encoded = JSON.stringify(spawnOptions.launchParams);
+            if (typeof encoded === "string" && encoded.length <= 16_384) {
+                sanitized.launchParams = JSON.parse(encoded);
+            }
+        } catch {
+            // Drop unserializable launchParams cleanly.
+        }
     }
     if (typeof spawnOptions.placement === "string") {
         sanitized.placement = spawnOptions.placement;

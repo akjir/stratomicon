@@ -249,6 +249,7 @@ interface StratomiconTransport {
     ) => Promise<VaultFileEntry>;
     createEntity: (request: CreateEntityRequest) => Promise<EntityDetail>;
     createFolder: (relativePath: string) => Promise<string[]>;
+    createRawTextFile?: (relativePath: string, content?: string) => Promise<RawTextFileDetail>;
     createVault: (
         parentPath: string,
         vaultName: string,
@@ -337,6 +338,11 @@ interface StratomiconTransport {
         sourceRelativePath: string,
         targetRelativePath: string
     ) => Promise<VaultFileEntry>;
+    pluginCreateRawTextFile?: (
+        pluginId: string,
+        relativePath: string,
+        content?: string
+    ) => Promise<RawTextFileDetail>;
     pluginDeleteFolder?: (
         pluginId: string,
         relativePath: string,
@@ -575,21 +581,41 @@ interface StratomiconTransport {
 
 /** Capability-scoped transport proxy exposed to UI plugins and file-handler Web Components. */
 interface ScopedPluginTransport {
+    appendBlock?: (request: AppendBlockRequest) => Promise<EntityMutationResult>;
+    beginChangeGroup?: (request: BeginChangeGroupRequest) => Promise<ChangeGroupSummary>;
     call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
+    cancelChangeGroup?: (
+        changeGroupId: string,
+        reason?: string | null
+    ) => Promise<ChangeGroupSummary>;
+    configureWebdavSync?: (request: ConfigureWebDavSyncRequest) => Promise<WebDavSyncConfig>;
     createEntity?: (request: CreateEntityRequest) => Promise<EntityDetail>;
     createFolder?: (relativePath: string) => Promise<string[]>;
-    deleteEntity?: (entityId: string, expectedRevision?: string | null) => Promise<IndexStats>;
+    createRawTextFile?: (relativePath: string, content?: string) => Promise<RawTextFileDetail>;
+    deleteBlock?: (request: DeleteBlockRequest) => Promise<EntityMutationResult>;
+    deleteEntity?: (
+        entityId: string,
+        expectedRevision?: string | null,
+        changeGroupId?: string | null
+    ) => Promise<IndexStats>;
+    finishChangeGroup?: (changeGroupId: string) => Promise<ChangeGroupSummary>;
     getActiveSchema?: () => Promise<ActiveSchema>;
+    getChangeGroup?: (changeGroupId: string) => Promise<ChangeGroupSummary>;
     getEntity?: (entityId: string) => Promise<EntityDetail>;
+    getHistorySnapshot?: (entryId: string) => Promise<HistorySnapshot>;
     getSyncConflict?: (conflictId: string) => Promise<SyncConflictDetail>;
     getSyncRulesFor?: (relativePath: string) => Promise<ResolvedSyncRules>;
+    getSyncStatus?: () => Promise<SyncStatus>;
+    getWebdavSyncConfig?: () => Promise<WebDavSyncConfig>;
     hasEventStream?: boolean;
+    insertBlockAfter?: (request: InsertBlockAfterRequest) => Promise<EntityMutationResult>;
     invokePluginCommand: (
         pluginId: string,
         command: string,
         payload?: Record<string, unknown>
     ) => Promise<unknown>;
     kind: "http" | "tauri" | string;
+    listDocumentHistory?: (request?: ListDocumentHistoryRequest) => Promise<DocumentHistoryList>;
     listEntities?: (filter?: EntityFilter) => Promise<EntitySummary[]>;
     listEntitiesPage?: (filter?: EntityFilter) => Promise<EntityPage>;
     listFolders?: () => Promise<string[]>;
@@ -597,10 +623,12 @@ interface ScopedPluginTransport {
     listSyncConflicts?: () => Promise<SyncConflictReport[]>;
     listVaultFiles?: () => Promise<VaultFileEntry[]>;
     listVaultFilesPage?: (filter?: VaultFileFilter) => Promise<VaultFilePage>;
+    moveBlock?: (request: MoveBlockRequest) => Promise<EntityMutationResult>;
     moveEntity?: (
         entityId: string,
         newRelativePath: string,
-        expectedRevision?: string | null
+        expectedRevision?: string | null,
+        changeGroupId?: string | null
     ) => Promise<EntityDetail>;
     openFileExternally?: (relativePath: string) => Promise<null>;
     openVaultFile?: (relativePath: string, mimeType?: string | null) => Promise<OpenedVaultFile>;
@@ -614,6 +642,11 @@ interface ScopedPluginTransport {
         sourceRelativePath: string,
         targetRelativePath: string
     ) => Promise<VaultFileEntry>;
+    pluginCreateRawTextFile: (
+        pluginId: string,
+        relativePath: string,
+        content?: string
+    ) => Promise<RawTextFileDetail>;
     pluginDeleteFolder: (
         pluginId: string,
         relativePath: string,
@@ -682,17 +715,26 @@ interface ScopedPluginTransport {
     ) => Promise<unknown>;
     queryVault?: (query?: VaultQuery) => Promise<QueryResult>;
     readVaultFileBase64?: (relativePath: string) => Promise<VaultBinaryFile>;
+    removeEntityField?: (request: RemoveEntityFieldRequest) => Promise<EntityMutationResult>;
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
     resolveSyncConflict?: (
         request: ResolveSyncConflictRequest
     ) => Promise<ResolveSyncConflictResult>;
     resolveVaultFileUrl?: (relativePath: string) => string | null;
+    restoreDocumentVersion?: (
+        request: RestoreDocumentVersionRequest
+    ) => Promise<RestoreDocumentVersionResult>;
     revealFileInExplorer?: (relativePath: string) => Promise<null>;
-    saveEntity?: (file: NomFile, expectedRevision: string) => Promise<EntityDetail>;
+    saveEntity?: (
+        file: NomFile,
+        expectedRevision: string,
+        changeGroupId?: string | null
+    ) => Promise<EntityDetail>;
     saveRawNom?: (
         entityId: string,
         rawSource: string,
-        expectedRevision: string
+        expectedRevision: string,
+        changeGroupId?: string | null
     ) => Promise<EntityDetail>;
     saveRawNomFile?: (
         relativePath: string,
@@ -704,6 +746,12 @@ interface ScopedPluginTransport {
         content: string,
         expectedRevision: string
     ) => Promise<RawTextFileDetail>;
+    setEntityField?: (request: SetEntityFieldRequest) => Promise<EntityMutationResult>;
+    testWebdavConnection?: (
+        request?: TestWebDavConnectionRequest
+    ) => Promise<WebDavConnectionTestResult>;
+    triggerSync?: () => Promise<SyncCycleSummary>;
+    updateBlock?: (request: UpdateBlockRequest) => Promise<EntityMutationResult>;
     validateRawNom?: (
         rawSource: string,
         relativePath?: string | null

@@ -233,12 +233,18 @@ export function createTileDragController(options) {
             if (!shell) {
                 return;
             }
-            const delta = session.lastX - session.startX;
+            if (session.side === "bottom") {
+                const deltaY = session.startY - session.lastY;
+                const nextHeight = session.initialSize + deltaY;
+                session.latestSize = shell.setDrawerHeightLive(nextHeight);
+                return;
+            }
+            const deltaX = session.lastX - session.startX;
             const nextWidth =
                 session.side === "left"
-                    ? session.initialWidth + delta
-                    : session.initialWidth - delta;
-            session.latestWidth = shell.setDrawerWidthLive(session.side, nextWidth);
+                    ? session.initialSize + deltaX
+                    : session.initialSize - deltaX;
+            session.latestSize = shell.setDrawerWidthLive(session.side, nextWidth);
         }
     };
 
@@ -279,7 +285,12 @@ export function createTileDragController(options) {
                         : "tile-is-resizing-column"
                 );
             } else if (activeSession.kind === "drawer") {
-                documentObject.body?.classList.add("tile-is-dragging", "tile-is-resizing-row");
+                documentObject.body?.classList.add(
+                    "tile-is-dragging",
+                    activeSession.side === "bottom"
+                        ? "tile-is-resizing-column"
+                        : "tile-is-resizing-row"
+                );
             }
         }
 
@@ -320,8 +331,8 @@ export function createTileDragController(options) {
             onDropWindow(session.windowId, session.currentTarget);
         } else if (session.kind === "gutter" && Number.isFinite(session.latestRatio)) {
             onCommitSplitRatio(session.splitId, session.latestRatio, session.workspaceId);
-        } else if (session.kind === "drawer" && Number.isFinite(session.latestWidth)) {
-            onCommitDrawerWidth(session.windowId, session.side, session.latestWidth);
+        } else if (session.kind === "drawer" && Number.isFinite(session.latestSize)) {
+            onCommitDrawerWidth(session.windowId, session.side, session.latestSize);
         }
     };
 
@@ -337,11 +348,13 @@ export function createTileDragController(options) {
             store.getActiveWorkspaceId() === session.workspaceId
         ) {
             onLiveSplitRatio(session.splitId, session.initialRatio, session.workspaceId);
-        } else if (session.kind === "drawer" && Number.isFinite(session.initialWidth)) {
-            getWindowShell(session.windowId)?.setDrawerWidthLive(
-                session.side,
-                session.initialWidth
-            );
+        } else if (session.kind === "drawer" && Number.isFinite(session.initialSize)) {
+            const shell = getWindowShell(session.windowId);
+            if (session.side === "bottom") {
+                shell?.setDrawerHeightLive(session.initialSize);
+            } else {
+                shell?.setDrawerWidthLive(session.side, session.initialSize);
+            }
         }
     };
 
@@ -397,17 +410,21 @@ export function createTileDragController(options) {
             }
             clearSuppressedClick();
             const drawerState = shell.getDrawerState();
-            const initialWidth =
-                side === "left" ? drawerState.leftWidthPx : drawerState.rightWidthPx;
+            const initialSize =
+                side === "left"
+                    ? drawerState.leftWidthPx
+                    : side === "right"
+                      ? drawerState.rightWidthPx
+                      : drawerState.bottomHeightPx;
             const captureElement = tryCapturePointer(resolveCaptureElement(event), event.pointerId);
             activeSession = {
                 activated: true,
                 captureElement,
-                initialWidth,
+                initialSize,
                 kind: "drawer",
                 lastX: event.clientX,
                 lastY: event.clientY,
-                latestWidth: initialWidth,
+                latestSize: initialSize,
                 pointerId: event.pointerId,
                 rafId: null,
                 side,
@@ -415,7 +432,10 @@ export function createTileDragController(options) {
                 startY: event.clientY,
                 windowId,
             };
-            documentObject.body?.classList.add("tile-is-dragging", "tile-is-resizing-row");
+            documentObject.body?.classList.add(
+                "tile-is-dragging",
+                side === "bottom" ? "tile-is-resizing-column" : "tile-is-resizing-row"
+            );
             attachSessionListeners();
         },
 

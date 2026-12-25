@@ -1,0 +1,106 @@
+.image-viewer-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    height: 100%;
+    min-height: 240px;
+}
+
+.image-viewer-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+}
+
+.image-viewer-toolbar-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.image-viewer-zoom-readout {
+    min-width: 44px;
+    text-align: center;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.image-viewer-btn.is-active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.image-viewer-meta {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+}
+
+.image-viewer-status {
+    padding: 8px 12px;
+    border: 1px solid var(--danger);
+    border-radius: var(--radius-sm);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-size: 12px;
+}
+
+.image-viewer-stage {
+    flex: 1;
+    min-height: 200px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: auto;
+    padding: 16px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-alt);
+}
+
+.image-viewer-stage[data-checkerboard="true"] {
+    background-color: var(--surface);
+    background-image:
+        linear-gradient(45deg, var(--border-subtle) 25%, transparent 25%),
+        linear-gradient(-45deg, var(--border-subtle) 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, var(--border-subtle) 75%),
+        linear-gradient(-45deg, transparent 75%, var(--border-subtle) 75%);
+    background-size: 16px 16px;
+    background-position:
+        0 0,
+        0 8px,
+        8px -8px,
+        -8px 0;
+}
+
+.image-viewer-img {
+    display: block;
+    user-select: none;
+    border-radius: 2px;
+}
+
+.image-viewer-img-fit {
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .image-viewer-shell *,
+    .image-viewer-shell *::before,
+    .image-viewer-shell *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+    }
+}

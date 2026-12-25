@@ -170,7 +170,7 @@ mod tests {
     fn embedded_api_contract_loads_and_satisfies_all_invariants() {
         let contract = load_api_contract().expect("api-contract.json must parse");
         assert_eq!(contract.schema_version, "1.0.0");
-        assert_eq!(contract.contract_version, "0.3.0-draft");
+        assert_eq!(contract.contract_version, "0.3.0");
         assert_eq!(contract.mcp_protocol_version, "2026-07-28");
         assert!(
             contract.commands.len() >= 100,

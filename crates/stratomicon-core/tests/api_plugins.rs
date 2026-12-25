@@ -285,38 +285,50 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
 
     let plugins = core.list_plugins();
     assert!(
-        !plugins.iter().any(|entry| entry.id.starts_with("app-")),
-        "app-base and app-log must be absent from CoreApi plugin list"
+        !plugins.iter().any(|entry| entry.required),
+        "mandatory Core plugins (app-docs, app-log, app-sync) must be absent from CoreApi plugin list"
     );
     assert!(
         plugins.iter().any(|entry| entry.id == "pdf"),
         "pdf core plugin must remain available"
     );
     assert!(
+        plugins.iter().any(|entry| entry.id == "image"),
+        "image core plugin must remain available"
+    );
+    assert!(
         plugins.iter().any(|entry| entry.id == "custom-note-tool"),
-        "external vault plugins must still load when app-* core plugins are excluded"
+        "external vault plugins must still load when mandatory core plugins are excluded"
     );
     assert!(matches!(
-        core.read_plugin_asset("app-base", "ui/app-base.js"),
+        core.read_plugin_asset("app-docs", "ui/app-docs.js"),
         Err(CoreError::Plugin(PluginError::PluginNotFound))
     ));
     assert!(matches!(
         core.read_plugin_asset("app-log", "ui/app-log.js"),
         Err(CoreError::Plugin(PluginError::PluginNotFound))
     ));
+    assert!(matches!(
+        core.read_plugin_asset("app-sync", "ui/app-sync.js"),
+        Err(CoreError::Plugin(PluginError::PluginNotFound))
+    ));
 
     let restored_count = core
         .configure_core_plugins_dir(&core_plugins_dir)
-        .expect("reloading core plugins without exclusions must restore app-* plugins");
-    assert_eq!(restored_count, core_count + 2);
+        .expect("reloading core plugins without exclusions must restore mandatory plugins");
+    assert_eq!(restored_count, core_count + 3);
     assert!(core
         .list_plugins()
         .iter()
-        .any(|entry| entry.id == "app-base"));
+        .any(|entry| entry.id == "app-docs"));
     assert!(core
         .list_plugins()
         .iter()
         .any(|entry| entry.id == "app-log"));
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-sync"));
 
     let _ = fs::remove_dir_all(&temp_vault);
 }
@@ -360,7 +372,7 @@ fn core_api_persists_plugin_enablement_external_policy_and_wasm_mode_in_config_n
         .open_vault(vault_dir.to_str().expect("utf8 path"), true)
         .expect("vault must open");
 
-    for required_id in ["app-base", "app-log"] {
+    for required_id in ["app-docs", "app-log", "app-sync"] {
         assert!(matches!(
             core.set_plugin_enabled(required_id, false),
             Err(CoreError::Plugin(
@@ -586,9 +598,9 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
         repo_root
             .join("docs")
             .join("specs")
-            .join("strat-plugin-spec-0.4.0-draft.md"),
+            .join("strat-plugin-spec-0.4.0.md"),
     )
-    .expect("read strat-plugin-spec-0.4.0-draft.md");
+    .expect("read strat-plugin-spec-0.4.0.md");
 
     let section_marker = "### B.4 Core `plugin` Manifest Ruleset (`STRAT-RULESET 0.5.0`)";
     let section_start = spec_text
@@ -611,8 +623,10 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
             .expect("Appendix B.4 ruleset must compile cleanly under STRAT-RULESET 0.5.0");
 
     let manifest_paths = [
-        repo_root.join("plugins/core/app-base/plugin.nom"),
+        repo_root.join("plugins/core/app-docs/plugin.nom"),
         repo_root.join("plugins/core/app-log/plugin.nom"),
+        repo_root.join("plugins/core/app-sync/plugin.nom"),
+        repo_root.join("plugins/core/image/plugin.nom"),
         repo_root.join("plugins/core/mermaid/plugin.nom"),
         repo_root.join("plugins/core/pdf/plugin.nom"),
         repo_root.join("plugins/examples/mock-external/plugin.nom"),
@@ -1256,18 +1270,18 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
             .expect("plugin must be listed")
     };
 
-    let app_base = find("app-base");
+    let app_docs = find("app-docs");
     assert_eq!(
-        app_base.execution_model,
+        app_docs.execution_model,
         PluginExecutionModel::CoreIntegrated
     );
-    assert_eq!(app_base.isolation_level, PluginIsolationLevel::None);
+    assert_eq!(app_docs.isolation_level, PluginIsolationLevel::None);
     assert_eq!(
-        app_base.code_auditability,
+        app_docs.code_auditability,
         PluginCodeAuditability::InspectableScript
     );
     assert_eq!(
-        app_base.trust_requirement,
+        app_docs.trust_requirement,
         PluginTrustRequirement::BuiltInTrusted
     );
 

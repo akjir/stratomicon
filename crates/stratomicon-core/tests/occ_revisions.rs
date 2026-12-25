@@ -274,7 +274,7 @@ fn external_disk_edit_and_deletion_are_rejected_across_structured_raw_nom_and_ra
         Some(&txt_rev2),
     );
     assert_revision_conflict(
-        core.plugin_save_raw_text_file("app-base", "notes.txt", "stale plugin\n", &txt_rev1),
+        core.plugin_save_raw_text_file("app-docs", "notes.txt", "stale plugin\n", &txt_rev1),
         "notes.txt",
         &txt_rev1,
         Some(&txt_rev2),

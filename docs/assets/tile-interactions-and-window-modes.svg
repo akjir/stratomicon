@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-labelledby="title desc">
   <title id="title">Tile Interactions: 6-Zone Drag-and-Drop, Window Cardinality, and Entity-Blind Routing</title>
-  <desc id="desc">Visual explanation of Stratomicon's six-zone tile drag-and-drop and 16px outer root perimeter docking, side-by-side comparison of plugin window_mode multi versus window_mode single behavior, and entity-blind shell.openEntity routing through the nom_entity_host capability without hardcoding app-base.</desc>
+  <desc id="desc">Visual explanation of Stratomicon's six-zone tile drag-and-drop and 16px outer root perimeter docking, side-by-side comparison of plugin window_mode multi versus window_mode single behavior, and entity-blind shell.openEntity routing through the nom_entity_host capability without hardcoding app-docs.</desc>
   <defs>
     <style>
       .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
@@ -115,7 +115,7 @@
   <!-- Multi Card -->
   <rect x="628" y="116" width="258" height="302" rx="7" class="card-multi" />
   <text x="642" y="140" class="title-sm">window_mode multi (Default)</text>
-  <text x="642" y="158" class="mono">app-base, task-tracker, mock-external</text>
+  <text x="642" y="158" class="mono">app-docs, task-tracker, mock-external</text>
   <line x1="642" y1="168" x2="872" y2="168" stroke="#2c4461" />
 
   <rect x="642" y="180" width="230" height="34" rx="5" class="sub-card" />
@@ -131,7 +131,7 @@
   <text x="654" y="326" class="label-muted">• Own drawers &amp; active view</text>
   <text x="654" y="344" class="label-muted">• Tile 2 notes or boards side</text>
   <text x="654" y="360" class="label-muted">  by side effortlessly</text>
-  <text x="654" y="380" class="mono">• app-base shares DocumentStore</text>
+  <text x="654" y="380" class="mono">• app-docs shares DocumentStore</text>
   <text x="654" y="394" class="mono">  live across open windows</text>
 
   <!-- Single Card -->
@@ -158,7 +158,7 @@
 
   <!-- ================= RIGHT BOTTOM: ENTITY-BLIND ROUTING ================= -->
   <rect x="612" y="450" width="560" height="242" rx="8" class="panel" />
-  <text x="628" y="476" class="title-md">3. Entity-Blind Routing (Zero Hardcoded "app-base" Hooks)</text>
+  <text x="628" y="476" class="title-md">3. Entity-Blind Routing (Zero Hardcoded "app-docs" Hooks)</text>
   <text x="628" y="494" class="label-muted">Any plugin or declarative view opens a .nom note through capability discovery, never by plugin ID.</text>
 
   <!-- Step A -->
@@ -184,13 +184,13 @@
   <!-- Step C -->
   <rect x="1002" y="512" width="154" height="106" rx="6" class="card-multi" />
   <text x="1014" y="534" class="title-sm">Target Window</text>
-  <text x="1014" y="552" class="mono">e.g. app-base</text>
+  <text x="1014" y="552" class="mono">e.g. app-docs</text>
   <text x="1014" y="574" class="label-muted">Focus open host or</text>
   <text x="1014" y="590" class="label-muted">spawn default -&gt;</text>
   <text x="1014" y="606" class="mono">onOpenEntity(...)</text>
 
   <!-- Bare shell guarantee -->
   <rect x="628" y="632" width="528" height="44" rx="6" class="sub-card" />
-  <text x="642" y="650" class="mono">STRATOMICON_DISABLE_APP_PLUGINS=1 removes app-base &amp; app-log cleanly:</text>
+  <text x="642" y="650" class="mono">STRATOMICON_DISABLE_APP_PLUGINS=1 removes app-docs, app-sync &amp; app-log:</text>
   <text x="642" y="666" class="label-muted">bare Tile Shell still operates Workspaces 1..9, Settings, Vaults, and External plugins.</text>
 </svg>

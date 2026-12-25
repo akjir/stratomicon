@@ -12,6 +12,11 @@ import { TransportError } from "./transport_errors.js";
 const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
     /** @type {Array<[string, ScopedPluginCallHandler]>} */ ([
     [
+        "create_raw_text_file",
+        (scoped, parameters) =>
+            scoped.pluginCreateRawTextFile(null, parameters.relativePath, parameters.content ?? ""),
+    ],
+    [
         "get_active_schema",
         (scoped, _parameters, transportKind) =>
             invokeOptionalScoped(scoped, "getActiveSchema", [], transportKind),
@@ -109,6 +114,11 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
                 parameters.sourceRelativePath,
                 parameters.targetRelativePath
             ),
+    ],
+    [
+        "plugin_create_raw_text_file",
+        (scoped, parameters) =>
+            scoped.pluginCreateRawTextFile(null, parameters.relativePath, parameters.content ?? ""),
     ],
     [
         "plugin_delete_folder",

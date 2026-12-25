@@ -13,8 +13,8 @@ import {
     getBlockFieldInt,
     getBlockFieldString,
     getBlockFieldsByName,
-} from "../../plugins/core/app-base/ui/nom_ast_helpers.js";
-import { autoSizeTextarea } from "../../plugins/core/app-base/ui/views.js";
+} from "../../plugins/core/app-docs/ui/nom_ast_helpers.js";
+import { autoSizeTextarea } from "../../plugins/core/app-docs/ui/views.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
@@ -404,7 +404,7 @@ test("workspace-scroll-fill toggles cleanly across Display, Raw .nom, raw text f
             .find((item) => item.textContent === "New window")
             .dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const emptyWin = documentObject.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]')[1];
+        const emptyWin = documentObject.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]')[1];
         assert.ok(emptyWin, "New window action must spawn an empty tiled window");
         assert.equal(
             documentObject.getElementById(`${emptyWin.dataset.windowId}-workspace-scroll`).classList.contains("workspace-scroll-fill"),
@@ -971,7 +971,7 @@ test("resting checklist optimistic toggle reverts checkbox state when app-base s
 
 test("renderBlockOutline memoizes unchanged block lists in place while updating highlight and latest callback", async () => {
     const { renderBlockOutline } = await import(
-        "../../plugins/core/app-base/ui/inspector_views.js"
+        "../../plugins/core/app-docs/ui/inspector_views.js"
     );
     const { createMockDocument } = await import("./helpers/mock_dom.mjs");
     const documentObject = createMockDocument();

@@ -5,7 +5,7 @@
 //! exclusion filtering, whitelist verification, and registration staging.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Error as IoError, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -25,9 +25,14 @@ use crate::registry::types::{
     StagedExternalPlugins, MAX_DISCOVERED_PACKAGES, MAX_REGISTERED_PLUGINS,
 };
 
+/// Exclusion sentinel matching every mandatory (`origin core`, `required true`) Core plugin
+/// without coupling bare App Shell skeleton mode to plugin ID string prefixes.
+pub const EXCLUDE_REQUIRED_CORE_PLUGINS: &str = "@required";
+
 /// Scans `directory` for Core plugin packages and loads only candidates verified against `whitelist`.
 pub(crate) fn load_core_plugins_dir_verified(
     plugins: &mut BTreeMap<String, RegisteredPlugin>,
+    excluded_core_ids: &mut BTreeSet<String>,
     directory: &Path,
     whitelist: &CorePluginWhitelist,
     excluded_ids: &[&str],
@@ -38,6 +43,7 @@ pub(crate) fn load_core_plugins_dir_verified(
 
     let winners = discover_winning_packages(
         plugins,
+        Some(excluded_core_ids),
         directory,
         PluginOrigin::Core,
         excluded_ids,
@@ -108,7 +114,7 @@ pub(crate) fn load_external_plugins_dir_resilient(
             || "<unknown>".to_owned(),
             |name| name.to_string_lossy().into_owned(),
         );
-        match discover_plugin_candidate(&path, PluginOrigin::External, &[], true) {
+        match discover_plugin_candidate(&path, PluginOrigin::External, &[], None, true) {
             Ok(Some(candidate)) => {
                 if plugins.contains_key(&candidate.manifest.id) {
                     skipped.push(SkippedPluginCandidate {
@@ -188,6 +194,7 @@ pub(crate) fn load_external_plugins_dir_resilient(
 /// Scans direct child folders and `.nomp` archives in `directory`, resolves versions, and inserts winners.
 pub(crate) fn load_plugins_from_dir(
     plugins: &mut BTreeMap<String, RegisteredPlugin>,
+    excluded_core_ids: Option<&mut BTreeSet<String>>,
     directory: &Path,
     origin: PluginOrigin,
     excluded_ids: &[&str],
@@ -196,7 +203,15 @@ pub(crate) fn load_plugins_from_dir(
         return Ok(0);
     }
 
-    let winners = discover_winning_packages(plugins, directory, origin, excluded_ids, None, true)?;
+    let winners = discover_winning_packages(
+        plugins,
+        excluded_core_ids,
+        directory,
+        origin,
+        excluded_ids,
+        None,
+        true,
+    )?;
     if plugins.len().saturating_add(winners.len()) > MAX_REGISTERED_PLUGINS {
         return Err(PluginError::RegistryLimitExceeded {
             max_plugins: MAX_REGISTERED_PLUGINS,
@@ -236,6 +251,7 @@ pub(crate) fn prepare_external_plugins_reload(
 
     let winners = discover_winning_packages(
         plugins,
+        None,
         directory,
         PluginOrigin::External,
         &[],
@@ -354,6 +370,7 @@ fn discover_plugin_candidate(
     candidate_path: &Path,
     origin: PluginOrigin,
     excluded_ids: &[&str],
+    excluded_core_ids: Option<&mut BTreeSet<String>>,
     strict_origin_match: bool,
 ) -> Result<Option<DiscoveredPlugin>, PluginError> {
     let link_metadata = fs::symlink_metadata(candidate_path)?;
@@ -362,7 +379,13 @@ fn discover_plugin_candidate(
     }
 
     if link_metadata.is_dir() {
-        return load_directory_candidate(candidate_path, origin, excluded_ids, strict_origin_match);
+        return load_directory_candidate(
+            candidate_path,
+            origin,
+            excluded_ids,
+            excluded_core_ids,
+            strict_origin_match,
+        );
     }
 
     if link_metadata.is_file() {
@@ -374,6 +397,7 @@ fn discover_plugin_candidate(
                 candidate_path,
                 origin,
                 excluded_ids,
+                excluded_core_ids,
                 strict_origin_match,
             );
         }
@@ -386,6 +410,7 @@ fn discover_plugin_candidate(
 /// (optionally ignoring existing entries with `replacing_origin` during atomic reload staging).
 fn discover_winning_packages(
     existing_plugins: &BTreeMap<String, RegisteredPlugin>,
+    mut excluded_core_ids: Option<&mut BTreeSet<String>>,
     directory: &Path,
     origin: PluginOrigin,
     excluded_ids: &[&str],
@@ -395,8 +420,13 @@ fn discover_winning_packages(
     let child_paths = collect_sorted_child_paths(directory)?;
     let mut grouped: BTreeMap<String, Vec<DiscoveredPlugin>> = BTreeMap::new();
     for path in child_paths {
-        let Some(candidate) =
-            discover_plugin_candidate(&path, origin, excluded_ids, strict_origin_match)?
+        let Some(candidate) = discover_plugin_candidate(
+            &path,
+            origin,
+            excluded_ids,
+            excluded_core_ids.as_deref_mut(),
+            strict_origin_match,
+        )?
         else {
             continue;
         };
@@ -419,13 +449,15 @@ fn discover_winning_packages(
     Ok(winners)
 }
 
-/// Returns true when `plugin_id` matches an exact ID or trailing-`*` prefix pattern in `excluded_ids`.
-fn is_excluded_plugin_id(plugin_id: &str, excluded_ids: &[&str]) -> bool {
+/// Returns true when `manifest` matches [`EXCLUDE_REQUIRED_CORE_PLUGINS`], an exact ID, or a trailing-`*` prefix pattern.
+fn is_excluded_manifest(manifest: &PluginManifest, excluded_ids: &[&str]) -> bool {
     excluded_ids.iter().any(|pattern| {
-        if let Some(prefix) = pattern.strip_suffix('*') {
-            !prefix.is_empty() && plugin_id.starts_with(prefix)
+        if *pattern == EXCLUDE_REQUIRED_CORE_PLUGINS {
+            manifest.origin == PluginOrigin::Core && manifest.required
+        } else if let Some(prefix) = pattern.strip_suffix('*') {
+            !prefix.is_empty() && manifest.id.starts_with(prefix)
         } else {
-            *pattern == plugin_id
+            *pattern == manifest.id
         }
     })
 }
@@ -435,6 +467,7 @@ fn load_archive_candidate(
     archive_path: &Path,
     origin: PluginOrigin,
     excluded_ids: &[&str],
+    excluded_core_ids: Option<&mut BTreeSet<String>>,
     strict_origin_match: bool,
 ) -> Result<Option<DiscoveredPlugin>, PluginError> {
     let archive = NompArchive::open(archive_path)?;
@@ -453,6 +486,7 @@ fn load_archive_candidate(
         &source,
         origin,
         excluded_ids,
+        excluded_core_ids,
         strict_origin_match,
         PluginPackageSource::Archive(Arc::new(archive)),
     )
@@ -463,6 +497,7 @@ fn load_directory_candidate(
     plugin_directory: &Path,
     origin: PluginOrigin,
     excluded_ids: &[&str],
+    excluded_core_ids: Option<&mut BTreeSet<String>>,
     strict_origin_match: bool,
 ) -> Result<Option<DiscoveredPlugin>, PluginError> {
     let manifest_path = plugin_directory.join(PLUGIN_MANIFEST_FILE_NAME);
@@ -516,6 +551,7 @@ fn load_directory_candidate(
         &source,
         origin,
         excluded_ids,
+        excluded_core_ids,
         strict_origin_match,
         PluginPackageSource::Directory(canonical_root),
     )
@@ -526,6 +562,7 @@ fn parse_discovered_manifest(
     source: &str,
     origin: PluginOrigin,
     excluded_ids: &[&str],
+    excluded_core_ids: Option<&mut BTreeSet<String>>,
     strict_origin_match: bool,
     package_source: PluginPackageSource,
 ) -> Result<Option<DiscoveredPlugin>, PluginError> {
@@ -538,7 +575,12 @@ fn parse_discovered_manifest(
     if strict_origin_match && manifest.origin != origin {
         return Err(PluginError::OriginMismatch);
     }
-    if is_excluded_plugin_id(&manifest.id, excluded_ids) {
+    if is_excluded_manifest(&manifest, excluded_ids) {
+        if origin == PluginOrigin::Core && manifest.origin == PluginOrigin::Core {
+            if let Some(tracked) = excluded_core_ids {
+                tracked.insert(manifest.id);
+            }
+        }
         return Ok(None);
     }
     assets::verify_package_rulesets(&manifest, &package_source)?;

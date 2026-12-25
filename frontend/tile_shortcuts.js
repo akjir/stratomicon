@@ -37,6 +37,7 @@ export const SHORTCUT_CHEAT_SHEET = Object.freeze([
         items: [
             { description: "Toggle focused window left drawer", keys: ["Alt+["] },
             { description: "Toggle focused window right drawer", keys: ["Alt+]"] },
+            { description: "Toggle focused window bottom drawer", keys: ["Alt+/"] },
             { description: "Toggle pinned vs hover-reveal window headers", keys: ["Alt+H"] },
             { description: "Close focused window", keys: ["Alt+Q"] },
             { description: "Undo last layout or close action", keys: ["Alt+Z"] },
@@ -49,7 +50,7 @@ export const SHORTCUT_CHEAT_SHEET = Object.freeze([
 /**
  * Attaches global keyboard shortcuts with editable-target, IME, and modal guards.
  * @param {{ actions: Record<string, Function>, documentObject: Document, isModalOpen: () => boolean }} options Shortcut configuration.
- * @returns {{ dispose: () => void }}
+ * @returns {{ dispatchSyntheticKeyDown: (shortcut: SandboxShortcutPayload) => boolean, dispose: () => void }}
  */
 export function bindTileShortcuts(options) {
     const { actions, documentObject, isModalOpen } = options;
@@ -158,14 +159,43 @@ export function bindTileShortcuts(options) {
             return;
         }
 
+        if (event.key === "/") {
+            event.preventDefault();
+            actions.toggleFocusedDrawer("bottom");
+            return;
+        }
+
         if (!event.shiftKey && lowerKey === "z") {
             event.preventDefault();
             actions.undoLayout();
         }
     };
 
+    const dispatchSyntheticKeyDown = (shortcut) => {
+        if (!shortcut || typeof shortcut !== "object" || typeof shortcut.key !== "string") {
+            return false;
+        }
+        let prevented = false;
+        handleKeyDown({
+            altKey: Boolean(shortcut.altKey),
+            code: typeof shortcut.code === "string" ? shortcut.code : "",
+            ctrlKey: Boolean(shortcut.ctrlKey),
+            defaultPrevented: false,
+            isComposing: false,
+            key: shortcut.key,
+            metaKey: Boolean(shortcut.metaKey),
+            preventDefault() {
+                prevented = true;
+            },
+            shiftKey: Boolean(shortcut.shiftKey),
+            target: null,
+        });
+        return prevented;
+    };
+
     documentObject.addEventListener("keydown", handleKeyDown);
     return {
+        dispatchSyntheticKeyDown,
         dispose() {
             documentObject.removeEventListener("keydown", handleKeyDown);
         },

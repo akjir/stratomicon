@@ -11,9 +11,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { registerCoreNomComponents } from "../../plugins/core/app-base/ui/block_components.js";
-import { validateNomStringControl } from "../../plugins/core/app-base/ui/block_ui_helpers.js";
-import { validateDraftNomFile } from "../../plugins/core/app-base/ui/editor_model.js";
+import { registerCoreNomComponents } from "../../plugins/core/app-docs/ui/block_components.js";
+import { validateNomStringControl } from "../../plugins/core/app-docs/ui/block_ui_helpers.js";
+import { validateDraftNomFile } from "../../plugins/core/app-docs/ui/editor_model.js";
 import {
     allocateBase62BlockId,
     defaultArgTokenForSlot,
@@ -27,12 +27,12 @@ import {
     isValidBlockId,
     scaffoldBlockFromRule,
     scaffoldEntityRequest,
-} from "../../plugins/core/app-base/ui/nom_ast_helpers.js";
-import { resolveContextMenuItems } from "../../plugins/core/app-base/ui/context_menu_items.js";
+} from "../../plugins/core/app-docs/ui/nom_ast_helpers.js";
+import { resolveContextMenuItems } from "../../plugins/core/app-docs/ui/context_menu_items.js";
 import {
     renderGenericBlockView,
     renderGenericEntityView,
-} from "../../plugins/core/app-base/ui/schema_form_view.js";
+} from "../../plugins/core/app-docs/ui/schema_form_view.js";
 import {
     TASK_TEMPLATE_ENTITY_ID,
     WELCOME_ENTITY_ID,
@@ -1742,7 +1742,7 @@ test("interaction and accessibility guards suppress edit on text selection and s
 
 test("app-base.css enforces STRAT-UI-005 tokens, STRAT-UI-007 LTR raw editor isolation, and STRAT-UI-009 popover shadow", () => {
     const cssText = readFileSync(
-        new URL("../../plugins/core/app-base/ui/app-base.css", import.meta.url),
+        new URL("../../plugins/core/app-docs/ui/app-docs.css", import.meta.url),
         "utf8"
     );
 
@@ -1778,7 +1778,7 @@ test("app-base.css enforces STRAT-UI-005 tokens, STRAT-UI-007 LTR raw editor iso
 
 test("renderDisplayWorkspace hoists entities array once and pre-groups per-block diagnostics via Map", async () => {
     const { renderDisplayWorkspace } = await import(
-        "../../plugins/core/app-base/ui/display_view.js"
+        "../../plugins/core/app-docs/ui/display_view.js"
     );
     const documentObject = createMockDocument();
     const blocksContainer = documentObject.createElement("div");

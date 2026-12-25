@@ -112,8 +112,8 @@ export function createShellHost(options) {
         onModalStateChange: syncAppShellInert,
     });
     const toastController = createShellToastController({
-        container: elements.toastHost,
         documentObject,
+        hostElement: elements.toastHost,
     });
     shortcutsModal = createShortcutsModal(documentObject, {
         onModalStateChange: syncAppShellInert,
@@ -503,7 +503,8 @@ export function createShellHost(options) {
                     return false;
                 }
             }
-            const closed = workspaceStore.closeWindow(windowId);
+            const capturedState = shell?.captureCloseState?.() ?? null;
+            const closed = workspaceStore.closeWindow(windowId, { capturedState });
             if (closed) {
                 notify(`Closed "${record.title}".`, "info", () => {
                     if (workspaceStore.undoLastLayoutAction()) {
@@ -572,6 +573,60 @@ export function createShellHost(options) {
             }
         }
         emit("shell:open-entity", payload);
+        return true;
+    };
+
+    const openVaultFile = (relativePath, openOptions = {}) => {
+        if (typeof relativePath !== "string" || relativePath.trim().length === 0) {
+            return false;
+        }
+        const hostType = workspaceStore.findVaultFileHostWindowType();
+        if (!hostType) {
+            return false;
+        }
+        const openInNewWindow = Boolean(openOptions?.newWindow);
+        let targetRecord = null;
+        if (!openInNewWindow) {
+            const activeWorkspace = workspaceStore.getActiveWorkspace();
+            const focused = activeWorkspace?.focusedWindowId
+                ? workspaceStore.getWindow(activeWorkspace.focusedWindowId)
+                : null;
+            if (focused?.typeId === hostType.typeId) {
+                targetRecord = focused;
+            } else {
+                targetRecord =
+                    workspaceStore
+                        .getWorkspaceWindows(workspaceStore.getActiveWorkspaceId())
+                        .find((entry) => entry.typeId === hostType.typeId) ??
+                    workspaceStore
+                        .getAllWindows()
+                        .find((entry) => entry.typeId === hostType.typeId) ??
+                    null;
+            }
+        }
+        if (targetRecord) {
+            workspaceStore.focusWindow(targetRecord.windowId, { switchWorkspace: true });
+        } else {
+            targetRecord = spawnWindowByType(hostType.typeId, {
+                placement: openOptions?.placement ?? "auto",
+            });
+        }
+        if (!targetRecord) {
+            return false;
+        }
+        const payload = {
+            newWindow: openInNewWindow,
+            relativePath: relativePath.trim(),
+            windowId: targetRecord.windowId,
+        };
+        if (typeof hostType.onOpenVaultFile === "function") {
+            try {
+                hostType.onOpenVaultFile(payload);
+            } catch (error) {
+                logShellListenerError(state, "shell:open-vault-file", error);
+            }
+        }
+        emit("shell:open-vault-file", payload);
         return true;
     };
 
@@ -716,10 +771,14 @@ export function createShellHost(options) {
         getStageElement: () => elements.stage,
         getWindowShell: (windowId) => tilingStage.getWindowShell(windowId),
         globalObject,
-        onCommitDrawerWidth: (windowId, side, widthPx) => {
+        onCommitDrawerWidth: (windowId, side, sizePx) => {
             workspaceStore.updateWindowDrawerState(
                 windowId,
-                side === "left" ? { leftWidthPx: widthPx } : { rightWidthPx: widthPx }
+                side === "left"
+                    ? { leftWidthPx: sizePx }
+                    : side === "right"
+                      ? { rightWidthPx: sizePx }
+                      : { bottomHeightPx: sizePx }
             );
         },
         onCommitSplitRatio: (splitId, ratio, workspaceId = workspaceStore.getActiveWorkspaceId()) => {
@@ -874,6 +933,7 @@ export function createShellHost(options) {
         getPluginManager: () => pluginManager,
         getSessionStateController: () => sessionStateController,
         getSettingsController: () => settingsController,
+        getTilingStage: () => tilingStage,
         getVaultController: () => vaultController,
         notify,
         state,
@@ -991,8 +1051,7 @@ export function createShellHost(options) {
     });
     disposers.push(
         unsubscribeStore,
-        on("config:changed", () => renderRibbon()),
-        on("logging:changed", () => renderRibbon())
+        on("config:changed", () => renderRibbon())
     );
 
     vaultController = createVaultViewController({
@@ -1034,6 +1093,7 @@ export function createShellHost(options) {
         closeWindowById,
         contextMenu,
         copyText,
+        dispatchSandboxShortcut: (shortcut) => shortcutsBinding.dispatchSyntheticKeyDown(shortcut),
         documentObject,
         elements,
         emit,
@@ -1055,6 +1115,7 @@ export function createShellHost(options) {
         on,
         onSandboxIframeMounted: options.onSandboxIframeMounted,
         openEntity,
+        openVaultFile,
         openVaultPath: vaultLifecycle.openVaultPath,
         overlayController,
         reconcileShellView,

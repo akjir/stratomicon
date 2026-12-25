@@ -27,6 +27,7 @@ mod dispatch;
 mod store;
 pub(crate) mod types;
 
+pub use self::discovery::EXCLUDE_REQUIRED_CORE_PLUGINS;
 pub use self::store::PluginRegistry;
 pub use self::types::{
     ActiveCoreVaultSeed, ActivePluginRuleset, ExternalPluginLoadReport, PluginDescriptor,

@@ -21,7 +21,7 @@ import {
     applyFolderRenamedCatalogDelta,
     applyInvalidNomCatalogDelta,
     syncCatalogIndexes,
-} from "../../plugins/core/app-base/ui/catalog_store.js";
+} from "../../plugins/core/app-docs/ui/catalog_store.js";
 import {
     WELCOME_ENTITY_ID,
     computeFakeRevision,

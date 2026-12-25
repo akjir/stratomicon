@@ -69,6 +69,7 @@ pub(crate) fn describe_plugin(
         approved_host_permissions,
         block_handlers: entry.manifest.block_handlers.clone(),
         code_auditability: profile.code_auditability,
+        config_modules: entry.manifest.config_modules.clone(),
         config_sections: entry.manifest.config_sections.clone(),
         declarative_view_diagnostics: entry.declarative_view_diagnostics.clone(),
         declarative_views: entry.declarative_views.clone(),

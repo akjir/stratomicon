@@ -24,18 +24,18 @@ import {
     SHELL_WORKSPACE_STATE_VERSION,
 } from "../../frontend/shell_session_state.js";
 import { createShellVaultLifecycle } from "../../frontend/shell_vault_lifecycle.js";
-import * as appBasePluginModule from "../../plugins/core/app-base/ui/app-base.js";
+import * as appBasePluginModule from "../../plugins/core/app-docs/ui/app-docs.js";
 import {
     createWorkspaceState,
     ensureWindowPane,
     navigateWindowHistory,
     openEntityInWorkspace,
     openVaultFileInWorkspace,
-} from "../../plugins/core/app-base/ui/workspace_model.js";
+} from "../../plugins/core/app-docs/ui/workspace_model.js";
 import {
     APP_BASE_STATE_VERSION,
     reconcileAppBaseWorkspaceState,
-} from "../../plugins/core/app-base/ui/workspace_session_state.js";
+} from "../../plugins/core/app-docs/ui/workspace_session_state.js";
 import * as appLogPluginModule from "../../plugins/core/app-log/ui/app-log.js";
 import { createLogViewerController } from "../../plugins/core/app-log/ui/log_viewer.js";
 import {
@@ -137,7 +137,7 @@ function createV2SingleWindowShellEntry({
     icon = "workspace",
     pluginId = "app-base",
     title = "Workspace",
-    typeId = "app-base:nom-workspace",
+    typeId = "app-docs:documents",
     windowId = "win-1",
     workspaceId = 1,
 } = {}) {
@@ -545,7 +545,7 @@ function mountFullSession(transport, extraModules = {}, mountOverrides = {}) {
         documentObject: doc,
         globalObject,
         importPluginModule: async (url) => {
-            if (url.endsWith("/app-base/ui/app-base.js")) {
+            if (url.endsWith("/app-docs/ui/app-docs.js")) {
                 return appBasePluginModule;
             }
             if (url.endsWith("/app-log/ui/app-log.js")) {
@@ -593,7 +593,7 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
         await flushMicrotasks();
 
         // Resize Window 1 Left drawer via pointer drag (+70px: 228 -> 298px).
-        const winOne = doc.querySelector('.tile-window[data-type-id="app-base:nom-workspace"]');
+        const winOne = doc.querySelector('.tile-window[data-type-id="app-docs:documents"]');
         const leftHandle = winOne.querySelector(".tile-drawer-resize-left");
         leftHandle.dispatchEvent({ button: 0, clientX: 280, clientY: 200, pointerId: 1, type: "pointerdown" });
         globalOne.dispatchEvent({ clientX: 350, clientY: 200, pointerId: 1, type: "pointermove" });
@@ -603,7 +603,7 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
         // Split by spawning a second tiled app-base window, resize BSP gutter from 0.5 to 0.6.
         doc.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const appBaseWindows = doc.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]');
+        const appBaseWindows = doc.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]');
         assert.equal(appBaseWindows.length, 2, "splitting workspace must tile a second app-base window");
 
         const gutter = doc.querySelector(".tile-split-gutter");
@@ -627,7 +627,9 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
         assert.ok(outlineTab, "Window 2 Right drawer must expose blocks-outline tab");
         outlineTab.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const outlineFilter = winTwo.querySelector(".tile-drawer-right input");
+        const outlineFilter = winTwo.querySelector(
+            '.tile-drawer-view-pane[data-drawer-view-id="blocks-outline"] input'
+        );
         outlineFilter.value = "checklist";
         outlineFilter.dispatchEvent({ type: "input" });
         await flushMicrotasks();
@@ -657,7 +659,7 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
 
     const savedVaultA = transport.vaults.get("/tmp/vault-a").state;
     assert.equal(savedVaultA.shell?.version, SHELL_WORKSPACE_STATE_VERSION);
-    assert.equal(savedVaultA.plugins["app-base"]?.version, APP_BASE_STATE_VERSION);
+    assert.equal(savedVaultA.plugins["app-docs"]?.version, APP_BASE_STATE_VERSION);
     assert.ok(savedVaultA.plugins["app-log"], "app-log filter state must be persisted");
     const savedSplitNode = savedVaultA.shell.data.workspaces
         .find((ws) => ws.id === 1)
@@ -671,7 +673,7 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
         await flushMicrotasks();
         const doc = sessionTwo.doc;
 
-        const restoredWindows = doc.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]');
+        const restoredWindows = doc.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]');
         assert.equal(restoredWindows.length, 2, "both tiled app-base windows must restore");
         assert.equal(
             doc.querySelector(".tile-split-gutter").getAttribute("aria-valuenow"),
@@ -718,7 +720,9 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
             "Window 2 Right drawer open state must restore"
         );
         assert.equal(
-            winTwo.querySelector(".tile-drawer-right input").value,
+            winTwo.querySelector(
+                '.tile-drawer-view-pane[data-drawer-view-id="blocks-outline"] input'
+            )?.value,
             "checklist",
             "Window 2 Right drawer outline filter must restore"
         );
@@ -770,7 +774,7 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
         await flushMicrotasks();
 
         // Vault A saved state must exist; Vault B starts fresh with default drawer width and 1 window.
-        assert.ok(transport.vaults.get("/tmp/vault-a").state.plugins["app-base"]);
+        assert.ok(transport.vaults.get("/tmp/vault-a").state.plugins["app-docs"]);
         assert.equal(
             doc.querySelector(".tile-window").style.getPropertyValue("--tile-left-drawer-width"),
             "228px",
@@ -792,7 +796,7 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
         );
         vaultAItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(doc.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]').length, 2);
+        assert.equal(doc.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length, 2);
         assert.equal(
             doc.querySelector(".tile-window").style.getPropertyValue("--tile-left-drawer-width"),
             "308px"
@@ -812,7 +816,7 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
             "disabling must delete Vault A saved state immediately"
         );
         assert.ok(
-            transport.vaults.get("/tmp/vault-b").state.plugins["app-base"],
+            transport.vaults.get("/tmp/vault-b").state.plugins["app-docs"],
             "disabling Vault A must never affect Vault B saved state"
         );
     } finally {
@@ -831,7 +835,7 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
             false
         );
         assert.equal(
-            doc.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]').length,
+            doc.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
             1,
             "disabled vault must start with default single window"
         );
@@ -849,7 +853,7 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
             transport.vaults.get("/tmp/vault-a").state.shell,
             "re-enabling must immediately capture and save current workspace state"
         );
-        assert.ok(transport.vaults.get("/tmp/vault-a").state.plugins["app-base"]);
+        assert.ok(transport.vaults.get("/tmp/vault-a").state.plugins["app-docs"]);
     } finally {
         restart.app.dispose();
     }
@@ -1043,7 +1047,7 @@ test("missing/disabled active window plugin and canRestore=false fall back clean
         await sessionTwo.app.ready;
         await flushMicrotasks();
         assert.ok(
-            sessionTwo.doc.querySelector('.tile-window[data-type-id="app-base:nom-workspace"]'),
+            sessionTwo.doc.querySelector('.tile-window[data-type-id="app-docs:documents"]'),
             "Shell must fall back cleanly to default app-base window"
         );
         assert.ok(
@@ -1083,7 +1087,7 @@ test("missing/disabled active window plugin and canRestore=false fall back clean
         await sessionThree.app.ready;
         await flushMicrotasks();
         assert.equal(sessionThree.doc.getElementById("app-log-viewer"), null);
-        assert.ok(sessionThree.doc.querySelector('.tile-window[data-type-id="app-base:nom-workspace"]'));
+        assert.ok(sessionThree.doc.querySelector('.tile-window[data-type-id="app-docs:documents"]'));
     } finally {
         sessionThree.app.dispose();
     }
@@ -1257,7 +1261,7 @@ test("late app-base activation against an open vault restores saved window view 
     const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: false });
     transport.vaults.get("/tmp/vault-a").state = {
         plugins: {
-            "app-base": {
+            "app-docs": {
                 data: {
                     collapsedFolders: [],
                     explorer: { filterDirective: "all", searchQuery: "" },
@@ -1284,14 +1288,14 @@ test("late app-base activation against an open vault restores saved window view 
         shell: createV2SingleWindowShellEntry(),
     };
 
-    // Simulate reload of app-base while vault-a is already open by bumping packageSha256 via core:plugins:changed.
+    // Simulate reload of app-docs while vault-a is already open by bumping packageSha256 via core:plugins:changed.
     let appBaseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let eventHandler = null;
     const baseListPlugins = transport.listPlugins.bind(transport);
     transport.listPlugins = async () => {
         const list = await baseListPlugins();
         return list.map((plugin) =>
-            plugin.id === "app-base" ? { ...plugin, packageSha256: appBaseSha } : plugin
+            plugin.id === "app-docs" ? { ...plugin, packageSha256: appBaseSha } : plugin
         );
     };
     transport.subscribeEvents = (handler) => {
@@ -1303,7 +1307,7 @@ test("late app-base activation against an open vault restores saved window view 
 
     const session = mountFullSession(transport, {}, {
         importPluginModule: async (url) => {
-            if (url.startsWith("mock-plugin://app-base/ui/app-base.js")) {
+            if (url.startsWith("mock-plugin://app-docs/ui/app-docs.js")) {
                 return appBasePluginModule;
             }
             if (url.startsWith("mock-plugin://app-log/ui/app-log.js")) {
@@ -1330,8 +1334,8 @@ test("late app-base activation against an open vault restores saved window view 
         await flushMicrotasks();
 
         assert.ok(
-            transport.vaults.get("/tmp/vault-a").state.plugins["app-base"],
-            "late app-base activation must not delete its own saved state on disk"
+            transport.vaults.get("/tmp/vault-a").state.plugins["app-docs"],
+            "late app-docs activation must not delete its own saved state on disk"
         );
         assert.equal(
             session.doc.getElementById("doc-id-badge")?.textContent,
@@ -1855,7 +1859,7 @@ test("reset saved state resets active providers, windows, and default layout wit
             "reset saved state must close custom window and restore default Core window"
         );
         assert.ok(
-            session.doc.querySelector('.tile-window[data-type-id="app-base:nom-workspace"]'),
+            session.doc.querySelector('.tile-window[data-type-id="app-docs:documents"]'),
             "reset saved state must open default app-base window"
         );
         assert.equal(
@@ -1993,7 +1997,7 @@ test("shell restores plugin providers and awaits app-log vault:opened before fin
             "awaited app-log vault:opened reload must close app-log window when disabled"
         );
         assert.ok(
-            logSession.doc.querySelector('.tile-window[data-type-id="app-base:nom-workspace"]'),
+            logSession.doc.querySelector('.tile-window[data-type-id="app-docs:documents"]'),
             "closing last window during vault:opened must fall back to default app-base window"
         );
     } finally {
