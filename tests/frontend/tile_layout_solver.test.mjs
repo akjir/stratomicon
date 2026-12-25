@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createLeaf, insertLeaf, setSplitRatio } from "../../frontend/bsp_tree.js";
+import { createLeaf, insertLeaf, setSplitRatio } from "../../frontend/tiling/bsp_tree.js";
 import {
     chooseDwindleAxis,
     clampSplitRatioForBounds,
@@ -12,7 +12,7 @@ import {
     computeSubtreeMinSize,
     findSpatialNeighbor,
     resolveDropZone,
-} from "../../frontend/layout_solver.js";
+} from "../../frontend/tiling/layout_solver.js";
 
 test("chooseDwindleAxis picks row on wide rects and column on tall rects with multiplier", () => {
     assert.equal(chooseDwindleAxis({ height: 600, width: 900 }, 1.0), "row");

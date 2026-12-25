@@ -681,7 +681,7 @@ interface WindowMountContext {
     workspaceId: number;
 }
 
-/** Mounted per-window mini-shell controller owned by `tiling_stage.js`. */
+/** Mounted per-window mini-shell controller owned by `tiling/stage.js`. */
 interface MountedWindowShell {
     applyGeometry: (
         rect: TileRect,

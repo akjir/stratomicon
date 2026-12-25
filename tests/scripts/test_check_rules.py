@@ -214,5 +214,159 @@ run_cross_clippy_checks() {
         self.assertEqual(errors, [], f"expected no errors, got: {errors}")
 
 
+class FrontendLayerBoundaryTests(unittest.TestCase):
+    """Verifies check_frontend_layer_boundaries enforces the frontend folder DAG."""
+
+    def _run_layer_check(self, file_map: dict[str, str]) -> list[str]:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-fe-layers-test-") as temp_dir:
+            root = pathlib.Path(temp_dir)
+            paths: list[pathlib.Path] = []
+            for rel_path, content in file_map.items():
+                target = root / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                paths.append(target)
+            errors: list[str] = []
+            CHECK_RULES.check_frontend_layer_boundaries(paths, errors, root=root)
+            return errors
+
+    def test_rejects_flat_js_file_outside_app_js_at_frontend_root(self) -> None:
+        errors = self._run_layer_check(
+            {
+                "frontend/app.js": 'import { ok } from "./shell/host.js";\nexport { ok };\n',
+                "frontend/orphan.js": "export const value = 1;\n",
+                "frontend/shell/host.js": "export const ok = true;\n",
+            }
+        )
+        self.assertEqual(len(errors), 1, f"expected 1 error, got: {errors}")
+        self.assertIn("frontend/orphan.js", errors[0])
+
+    def test_rejects_undeclared_frontend_subdirectory(self) -> None:
+        errors = self._run_layer_check(
+            {
+                "frontend/misc/helper.js": "export const value = 1;\n",
+            }
+        )
+        self.assertEqual(len(errors), 1, f"expected 1 error, got: {errors}")
+        self.assertIn("frontend/misc/helper.js", errors[0])
+
+    def test_rejects_forbidden_cross_layer_static_and_dynamic_imports(self) -> None:
+        errors = self._run_layer_check(
+            {
+                "frontend/transport/shared.js": (
+                    'import { x } from "../shared/clipboard.js";\nexport { x };\n'
+                ),
+                "frontend/shared/clipboard.js": "export const x = 1;\n",
+                "frontend/stratomicon-ui/index.js": (
+                    'import { x } from "../shared/clipboard.js";\nexport { x };\n'
+                ),
+                "frontend/tiling/stage.js": (
+                    'export async function load() { return import("../shell/host.js"); }\n'
+                ),
+                "frontend/views/vault.js": (
+                    'import { load } from "../tiling/stage.js";\nexport { load };\n'
+                ),
+                "frontend/shell/host.js": "export const ok = true;\n",
+            }
+        )
+        self.assertEqual(len(errors), 4, f"expected 4 errors, got: {errors}")
+        joined = "\n".join(errors)
+        self.assertIn("frontend/transport/shared.js", joined)
+        self.assertIn("frontend/stratomicon-ui/index.js", joined)
+        self.assertIn("frontend/tiling/stage.js", joined)
+        self.assertIn("frontend/views/vault.js", joined)
+
+    def test_rejects_imports_escaping_frontend_root(self) -> None:
+        errors = self._run_layer_check(
+            {
+                "frontend/shell/host.js": (
+                    'import { boot } from "../../plugins/core/app-docs/ui/app-docs.js";\n'
+                    "export { boot };\n"
+                ),
+                "plugins/core/app-docs/ui/app-docs.js": "export const boot = true;\n",
+            }
+        )
+        self.assertEqual(len(errors), 1, f"expected 1 error, got: {errors}")
+        self.assertIn("escaping frontend/", errors[0])
+
+    def test_rejects_broken_relative_import_target(self) -> None:
+        errors = self._run_layer_check(
+            {
+                "frontend/shell/host.js": 'import { missing } from "./does_not_exist.js";\nexport { missing };\n',
+            }
+        )
+        self.assertEqual(len(errors), 1, f"expected 1 error, got: {errors}")
+        self.assertIn("missing target", errors[0])
+
+    def test_rejects_direct_shell_to_transport_import(self) -> None:
+        errors = self._run_layer_check(
+            {
+                "frontend/shell/host.js": 'import { createTransport } from "../transport/index.js";\nexport { createTransport };\n',
+                "frontend/transport/index.js": "export const createTransport = () => ({});\n",
+            }
+        )
+        self.assertEqual(len(errors), 1, f"expected 1 error, got: {errors}")
+        self.assertIn("shell -> transport", errors[0])
+
+    def test_ignores_import_examples_inside_comments(self) -> None:
+        errors = self._run_layer_check(
+            {
+                "frontend/tiling/stage.js": (
+                    "/**\n"
+                    ' * Example: import { host } from "../shell/host.js";\n'
+                    ' * Dynamic: import("../shell/host.js");\n'
+                    " */\n"
+                    '// import { nope } from "../../plugins/core/app-docs/ui/app-docs.js";\n'
+                    'import { dom } from "../shared/dom.js";\n'
+                    "export const ok = dom;\n"
+                ),
+                "frontend/shared/dom.js": "export const dom = 1;\n",
+            }
+        )
+        self.assertEqual(errors, [], f"expected no errors, got: {errors}")
+
+    def test_accepts_valid_layered_frontend_dag(self) -> None:
+        errors = self._run_layer_check(
+            {
+                "frontend/app.js": (
+                    'import { host } from "./shell/host.js";\n'
+                    'import { createTransport } from "./transport/index.js";\n'
+                    "export { createTransport, host };\n"
+                ),
+                "frontend/stratomicon-ui/index.js": "export const ui = 1;\n",
+                "frontend/transport/clipboard.js": "export const ok = true;\n",
+                "frontend/transport/index.js": (
+                    'import { ok } from "./clipboard.js";\nexport const createTransport = () => ok;\n'
+                ),
+                "frontend/shared/dom.js": (
+                    'import { createTransport } from "../transport/index.js";\nexport { createTransport };\n'
+                ),
+                "frontend/declarative/controller.js": (
+                    'import { ui } from "../stratomicon-ui/index.js";\nexport { ui };\n'
+                ),
+                "frontend/tiling/stage.js": (
+                    'import { createTransport } from "../shared/dom.js";\nexport { createTransport };\n'
+                ),
+                "frontend/plugin-host/sandbox.js": (
+                    'import { createTransport } from "../shared/dom.js";\n'
+                    'import { ui } from "../stratomicon-ui/index.js";\n'
+                    'import { ok } from "../transport/clipboard.js";\n'
+                    "export { createTransport, ok, ui };\n"
+                ),
+                "frontend/views/vault.js": (
+                    'import { createTransport } from "../shared/dom.js";\nexport { createTransport };\n'
+                ),
+                "frontend/shell/host.js": (
+                    'import { ui } from "../declarative/controller.js";\n'
+                    'import { ok } from "../plugin-host/sandbox.js";\n'
+                    'import { createTransport } from "../tiling/stage.js";\n'
+                    'import { createTransport as v } from "../views/vault.js";\n'
+                    "export const host = { createTransport, ok, ui, v };\n"
+                ),
+            }
+        )
+        self.assertEqual(errors, [], f"expected no errors, got: {errors}")
+
+
 if __name__ == "__main__":
     unittest.main()

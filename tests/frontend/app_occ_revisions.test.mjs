@@ -4,11 +4,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { TransportError } from "../../frontend/transport_errors.js";
-import { createWorkspacePaneRuntime } from "../../plugins/core/app-docs/ui/workspace_pane_state.js";
+import { TransportError } from "../../frontend/transport/errors.js";
 import { createSaveController } from "../../plugins/core/app-docs/ui/save_controller.js";
 import { buildViewportDom } from "../../plugins/core/app-docs/ui/workspace_dom.js";
 import { createWorkspaceState } from "../../plugins/core/app-docs/ui/workspace_model.js";
+import { createWorkspacePaneRuntime } from "../../plugins/core/app-docs/ui/workspace_pane_state.js";
 import {
     WELCOME_ENTITY_ID,
     computeFakeRevision,

@@ -6,7 +6,7 @@
  * elements to real `runSandboxBootstrap` instances over real Node `MessageChannel` pairs.
  */
 
-import { runSandboxBootstrap } from "../../../frontend/plugin_sandbox_bootstrap.js";
+import { runSandboxBootstrap } from "../../../frontend/plugin-host/sandbox_bootstrap.js";
 import { createMockDocument, MockElement } from "./mock_dom.mjs";
 
 /**

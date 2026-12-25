@@ -17,7 +17,7 @@ import { mountApp } from "../../frontend/app.js";
 import {
     disposeAllLazyPluginRuntimes,
     getTrackedLazyPluginIds,
-} from "../../frontend/lazy_plugin_runtime.js";
+} from "../../frontend/plugin-host/lazy_runtime.js";
 import * as mermaidBlockModule from "../../plugins/core/mermaid/ui/mermaid-block.js";
 import {
     acquireMermaidMount,

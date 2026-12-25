@@ -4,12 +4,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createScopedPluginTransport } from "../../frontend/plugin_sandbox.js";
+import { createScopedPluginTransport } from "../../frontend/plugin-host/sandbox.js";
 import {
     TransportError,
     createHttpTransport,
     createTauriTransport,
-} from "../../frontend/transport.js";
+} from "../../frontend/transport/index.js";
 
 const SAMPLE_ENTITY_RESULT = {
     hasMore: true,

@@ -20,7 +20,7 @@ Trigger: `/release <X.Y.Z>` or `/release v<X.Y.Z>`. Invoking `/release` is the e
 ## 2. Version Alignment
 1. `Cargo.toml`: set `[workspace.package]` `version = "<VERSION>"`.
 2. `crates/stratomicon-app/tauri.conf.json`: set `"version": "<VERSION>"`.
-3. `frontend/index.html` (`#vault-manager-version`) and `frontend/vault_view.js` (`coreVersion` fallback): align fallback version strings to `<VERSION>`.
+3. `frontend/index.html` (`#vault-manager-version`) and `frontend/views/vault.js` (`coreVersion` fallback): align fallback version strings to `<VERSION>`.
 4. `README.md`: update the development status or version note if it references a specific version.
 5. Run `cargo check --workspace` to refresh local `Cargo.lock` (gitignored unless explicitly tracked).
 6. Confirm with the user before bumping `plugins/core/*/plugin.nom`, `plugins/core/pdf/wasm/Cargo.toml`, or `plugins/core/pdf/wasm/src/lib.rs` (run `scripts/build-plugin-wasm.sh` if the PDF WASM crate changes so `plugins/core/pdf/pdf_inspector.wasm` stays in sync).

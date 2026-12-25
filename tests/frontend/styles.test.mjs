@@ -17,7 +17,7 @@ const APP_LOG_CSS_URL = new URL("../../plugins/core/app-log/ui/app-log.css", imp
 const APP_SYNC_CSS_URL = new URL("../../plugins/core/app-sync/ui/app-sync.css", import.meta.url);
 const APP_IMAGES_CSS_URL = new URL("../../plugins/core/app-images/ui/app-images.css", import.meta.url);
 const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
-const SANDBOX_BOOTSTRAP_URL = new URL("../../frontend/plugin_sandbox_bootstrap.js", import.meta.url);
+const SANDBOX_BOOTSTRAP_URL = new URL("../../frontend/plugin-host/sandbox_bootstrap.js", import.meta.url);
 
 const BLOCK_CARD_RULE_PATTERN = /(?:^|\n)\.block-card\s*\{([^}]*)\}/;
 const BLOCK_DRAG_GUTTER_RULE_PATTERN = /(?:^|\n)\.block-drag-gutter\s*\{([^}]*)\}/;

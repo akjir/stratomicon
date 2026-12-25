@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { resolvePresentationPolicy } from "../../frontend/responsive_policy.js";
+import { resolvePresentationPolicy } from "../../frontend/tiling/responsive_policy.js";
 
 test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow mobile breakpoints", () => {
     const defaultDesktop = resolvePresentationPolicy({

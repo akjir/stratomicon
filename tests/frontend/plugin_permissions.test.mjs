@@ -11,18 +11,18 @@ import fs from "node:fs";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { mountPluginHostView } from "../../frontend/file_views.js";
+import { mountPluginHostView } from "../../frontend/plugin-host/file_views.js";
+import { createPluginLogApi } from "../../frontend/plugin-host/helpers.js";
+import { createPluginBridgeRpcDispatcher } from "../../frontend/plugin-host/iframe_rpc.js";
 import {
     createScopedPluginConfigApi,
     createScopedPluginFilesApi,
     createScopedPluginTransport,
     dispatchScopedPluginCall,
-} from "../../frontend/plugin_sandbox.js";
-import { createPluginBridgeRpcDispatcher } from "../../frontend/plugin_iframe_rpc.js";
-import { PLUGIN_BRIDGE_PROTOCOL } from "../../frontend/plugin_sandbox_bootstrap.js";
-import { createPluginLogApi } from "../../frontend/shell_dom.js";
-import { createHttpTransport, createTauriTransport } from "../../frontend/transport.js";
-import { TransportError } from "../../frontend/transport_normalizers.js";
+} from "../../frontend/plugin-host/sandbox.js";
+import { PLUGIN_BRIDGE_PROTOCOL } from "../../frontend/plugin-host/sandbox_bootstrap.js";
+import { createHttpTransport, createTauriTransport } from "../../frontend/transport/index.js";
+import { TransportError } from "../../frontend/transport/normalizers.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
@@ -1014,7 +1014,7 @@ test("createBinaryVaultFile enforces file:write and pluginId pinning while impor
 
     // External iframe bootstrap script must expose `transport.createBinaryVaultFile`.
     const bootstrapSource = fs.readFileSync(
-        new URL("../../frontend/plugin_sandbox_bootstrap.js", import.meta.url),
+        new URL("../../frontend/plugin-host/sandbox_bootstrap.js", import.meta.url),
         "utf8"
     );
     assert.ok(
@@ -1123,7 +1123,7 @@ test("app-log 0.10.0 permissions: Core-only log/telemetry/reveal routes stay blo
     assert.equal(rawCalls[rawCalls.length - 1].pluginId, "ext-demo");
 
     // createPluginLogApi supports withContext, batch, field coercion, and never rejects on transport failure.
-    const { createPluginLogApi } = await import("../../frontend/shell_dom.js");
+    const { createPluginLogApi } = await import("../../frontend/plugin-host/helpers.js");
     const logApi = createPluginLogApi(externalScoped, "ext-demo");
     const childLog = logApi.withContext({ component: "editor", retry: 2 });
     await childLog.info("ext.child", { ok: true }, "done");

@@ -11,20 +11,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { createContextMenu } from "../../frontend/context_menu.js";
-import { mountSandboxedPluginIframe } from "../../frontend/plugin_iframe_host.js";
+import { mountSandboxedPluginIframe } from "../../frontend/plugin-host/iframe_host.js";
 import {
     createScopedPluginFilesApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
-} from "../../frontend/plugin_sandbox.js";
-import { renderPluginsOverview } from "../../frontend/plugins_view.js";
-import { createShellEventController } from "../../frontend/shell_events.js";
-import { createShellIcon } from "../../frontend/shell_icons.js";
-import { createShellOverlayController } from "../../frontend/shell_overlays.js";
-import { createHttpTransport } from "../../frontend/transport_http.js";
-import { TransportError } from "../../frontend/transport_normalizers.js";
-import { createTauriTransport } from "../../frontend/transport_tauri.js";
+} from "../../frontend/plugin-host/sandbox.js";
+import { createContextMenu } from "../../frontend/shared/context_menu.js";
+import { createShellIcon } from "../../frontend/shared/icons.js";
+import { createShellEventController } from "../../frontend/shell/events.js";
+import { createShellOverlayController } from "../../frontend/shell/overlays.js";
+import { createHttpTransport } from "../../frontend/transport/http.js";
+import { TransportError } from "../../frontend/transport/normalizers.js";
+import { createTauriTransport } from "../../frontend/transport/tauri.js";
+import { renderPluginsOverview } from "../../frontend/views/plugins.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createEmptyVaultStats, createSkeletonTransport } from "./helpers/shell_harness.mjs";

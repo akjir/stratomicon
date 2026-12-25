@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Unit and integration tests for `frontend/shell_clipboard.js` and App Shell `shell.copyText`
+ * Unit and integration tests for `frontend/shared/clipboard.js`, `frontend/transport/clipboard.js`,
+ * and App Shell `shell.copyText`
  * (Tauri native IPC -> navigator.clipboard -> execCommand fallback chain and plugin owner guards).
  */
 
@@ -14,7 +15,7 @@ import {
     MAX_CLIPBOARD_TEXT_BYTES,
     validateClipboardText,
     writeClipboardTextWithFallback,
-} from "../../frontend/shell_clipboard.js";
+} from "../../frontend/shared/clipboard.js";
 import {
     createMockDocument,
     createMockDocumentFromIndexHtml,

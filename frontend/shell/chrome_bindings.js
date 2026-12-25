@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Static Tile App Shell desktop window chrome bindings, external OS file drop hit-testing,
+ * platform capability synchronization, and defensive shell listener/IPC error reporting.
+ */
+
+import {
+    createDefaultWindowState,
+    formatShellError,
+    isInteractiveTopBarTarget,
+    syncWindowChromeAttributes,
+} from "./dom.js";
+
+/**
+ * Registers desktop window chrome controls (minimize, maximize/restore, close) and Top Bar
+ * frameless OS window dragging with defensive IPC error reporting.
+ * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, elements: Record<string, any>, onRequestCloseWindow?: () => Promise<void>, state: ShellHostState & { disposed?: boolean }, syncWindowChrome: () => void }} context Shell chrome binding context.
+ */
+export function bindShellChromeListeners(context) {
+    const { addListener, elements, onRequestCloseWindow, state, syncWindowChrome } = context;
+
+    const toggleWindowMaximize = () => {
+        if (typeof state.transport?.toggleMaximizeWindow !== "function") {
+            return;
+        }
+        void state.transport
+            .toggleMaximizeWindow()
+            .then((updated) => {
+                if (updated && !state.disposed) {
+                    state.windowState = updated;
+                    syncWindowChrome();
+                }
+            })
+            .catch((error) => {
+                logWindowIpcError(state, "toggleMaximizeWindow", error);
+            });
+    };
+
+    addListener(elements.windowMinimizeButton, "click", () => {
+        if (typeof state.transport?.minimizeWindow === "function") {
+            void state.transport.minimizeWindow().catch((error) => {
+                logWindowIpcError(state, "minimizeWindow", error);
+            });
+        }
+    });
+    addListener(elements.windowMaximizeButton, "click", toggleWindowMaximize);
+    addListener(elements.windowCloseButton, "click", () => {
+        if (typeof onRequestCloseWindow === "function") {
+            void onRequestCloseWindow().catch((error) => {
+                logWindowIpcError(state, "closeWindow", error);
+            });
+            return;
+        }
+        if (typeof state.transport?.closeWindow === "function") {
+            void state.transport.closeWindow().catch((error) => {
+                logWindowIpcError(state, "closeWindow", error);
+            });
+        }
+    });
+    addListener(elements.topBar, "mousedown", (event) => {
+        if (
+            event.button !== 0 ||
+            !state.windowState.available ||
+            state.windowState.frameMode !== "custom" ||
+            isInteractiveTopBarTarget(event.target)
+        ) {
+            return;
+        }
+        const clickCount =
+            typeof event.detail === "number" && Number.isFinite(event.detail) ? event.detail : 1;
+        if (clickCount === 2) {
+            event.preventDefault?.();
+            toggleWindowMaximize();
+            return;
+        }
+        if (clickCount === 1 && typeof state.transport?.startWindowDragging === "function") {
+            void state.transport.startWindowDragging().catch((error) => {
+                logWindowIpcError(state, "startWindowDragging", error);
+            });
+        }
+    });
+}
+
+/**
+ * Creates the external OS drag-and-drop highlight and per-window delivery controller.
+ * @param {{ emit: (eventName: string, payload?: unknown) => void, getStageClientRect?: () => DOMRect | null, getWindowShell: (windowId: string) => MountedWindowShell | null, isModalOpen: () => boolean, resolveWindowAtPoint: (clientX: number, clientY: number, getCachedStageClientRect?: () => DOMRect | null) => string | null }} context External drop routing context.
+ * @returns {{ clearHighlight: () => void, handleEvent: (eventPayload: any) => void }}
+ */
+export function createExternalFileDropHandler(context) {
+    const { emit, getStageClientRect, getWindowShell, isModalOpen, resolveWindowAtPoint } = context;
+    /** @type {string | null} */
+    let highlightedWindowId = null;
+    /** @type {DOMRect | null} */
+    let cachedStageClientRect = null;
+    let hasCachedStageClientRect = false;
+
+    const resetCachedStageClientRect = () => {
+        cachedStageClientRect = null;
+        hasCachedStageClientRect = false;
+    };
+
+    const readCachedStageClientRect = () => {
+        if (!hasCachedStageClientRect) {
+            cachedStageClientRect =
+                typeof getStageClientRect === "function" ? getStageClientRect() : null;
+            hasCachedStageClientRect = true;
+        }
+        return cachedStageClientRect;
+    };
+
+    const clearHighlight = () => {
+        resetCachedStageClientRect();
+        if (highlightedWindowId !== null) {
+            getWindowShell(highlightedWindowId)?.root?.classList?.remove("is-external-drag-over");
+            highlightedWindowId = null;
+        }
+    };
+
+    const handleEvent = (eventPayload) => {
+        if (!eventPayload || isModalOpen()) {
+            clearHighlight();
+            return;
+        }
+        if (eventPayload.type === "enter") {
+            resetCachedStageClientRect();
+        }
+        const clientX = Number.isFinite(eventPayload.clientX) ? eventPayload.clientX : 0;
+        const clientY = Number.isFinite(eventPayload.clientY) ? eventPayload.clientY : 0;
+        const windowId = resolveWindowAtPoint(
+            clientX,
+            clientY,
+            typeof getStageClientRect === "function" ? readCachedStageClientRect : undefined
+        );
+        if (eventPayload.type === "enter" || eventPayload.type === "over") {
+            if (highlightedWindowId !== windowId) {
+                if (highlightedWindowId !== null) {
+                    getWindowShell(highlightedWindowId)?.root?.classList?.remove(
+                        "is-external-drag-over"
+                    );
+                    highlightedWindowId = null;
+                }
+                if (windowId !== null) {
+                    getWindowShell(windowId)?.root?.classList?.add("is-external-drag-over");
+                    highlightedWindowId = windowId;
+                }
+            }
+            return;
+        }
+        clearHighlight();
+        if (eventPayload.type !== "drop") {
+            return;
+        }
+        const paths = Array.isArray(eventPayload.paths)
+            ? eventPayload.paths.filter((entry) => typeof entry === "string" && entry.length > 0)
+            : [];
+        if (paths.length === 0) {
+            return;
+        }
+        const frozenPaths = /** @type {string[]} */ (Object.freeze(paths));
+        /** @type {ExternalFileDropEvent} */
+        const payload = Object.freeze({ clientX, clientY, paths: frozenPaths, windowId });
+        if (windowId !== null) {
+            getWindowShell(windowId)?.deliverExternalFileDrop(payload);
+        }
+        emit("shell:external-file-drop", payload);
+    };
+
+    return { clearHighlight, handleEvent };
+}
+
+/**
+ * Creates desktop window chrome and platform capability synchronization helpers.
+ * @param {{ documentObject: Document, getSettingsController: () => ShellSettingsController, getVaultController: () => ShellVaultController, notify: (message: string, tone?: string) => void, onWindowStateSynced?: () => void, state: ShellHostState & { disposed?: boolean } }} context Window chrome context.
+ * @returns {{ handleWindowFrameChange: (frameMode: string) => Promise<void>, refreshPlatformCapabilities: () => Promise<PlatformCapabilities | null>, refreshWindowState: () => Promise<WindowState>, syncWindowChrome: () => void }}
+ */
+export function createWindowChromeController(context) {
+    const {
+        documentObject,
+        getSettingsController,
+        getVaultController,
+        notify,
+        onWindowStateSynced,
+        state,
+    } = context;
+
+    const syncFolderPickerCapability = () => {
+        const folderPickerSupported =
+            state.platformCapabilities !== null
+                ? Boolean(state.platformCapabilities.folderPickerSupported)
+                : Boolean(state.windowState.available);
+        getVaultController().setFolderPickerAvailable(folderPickerSupported);
+    };
+
+    const syncWindowChrome = () => {
+        syncWindowChromeAttributes(documentObject, state.windowState);
+        getSettingsController().setWindowState(state.windowState);
+        syncFolderPickerCapability();
+        onWindowStateSynced?.();
+    };
+
+    const refreshPlatformCapabilities = async () => {
+        if (typeof state.transport?.getPlatformCapabilities !== "function") {
+            state.platformCapabilities = null;
+            syncFolderPickerCapability();
+            return null;
+        }
+        try {
+            const capabilities = await state.transport.getPlatformCapabilities();
+            if (state.disposed) {
+                return null;
+            }
+            state.platformCapabilities = capabilities;
+        } catch {
+            state.platformCapabilities = null;
+        }
+        if (!state.disposed) {
+            syncFolderPickerCapability();
+        }
+        return state.platformCapabilities;
+    };
+
+    const refreshWindowState = async () => {
+        if (typeof state.transport?.getWindowState !== "function") {
+            state.windowState = createDefaultWindowState();
+            syncWindowChrome();
+            return state.windowState;
+        }
+        try {
+            const windowState = await state.transport.getWindowState();
+            if (state.disposed) {
+                return state.windowState;
+            }
+            state.windowState = windowState;
+        } catch {
+            state.windowState = createDefaultWindowState();
+        }
+        if (!state.disposed) {
+            syncWindowChrome();
+        }
+        return state.windowState;
+    };
+
+    const handleWindowFrameChange = async (frameMode) => {
+        const normalized = frameMode === "native" ? "native" : "custom";
+        if (typeof state.transport?.setConfigOption !== "function") {
+            return;
+        }
+        try {
+            await state.transport.setConfigOption(
+                { kind: "module", name: "app" },
+                "window_frame",
+                normalized
+            );
+            await refreshWindowState();
+            notify(
+                normalized === "native"
+                    ? "Switched to native OS window frame in config.nom."
+                    : "Switched to custom titlebar frame in config.nom.",
+                "success"
+            );
+        } catch (error) {
+            notify(formatShellError(error), "error");
+        }
+    };
+
+    return {
+        handleWindowFrameChange,
+        refreshPlatformCapabilities,
+        refreshWindowState,
+        syncWindowChrome,
+    };
+}
+
+/**
+ * Logs a failing shell event listener error defensively without re-throwing into the event loop.
+ * @param {ShellHostState} state Shared shell host state.
+ * @param {string} eventName Event topic whose listener threw or rejected.
+ * @param {unknown} error Caught listener error.
+ */
+export function logShellListenerError(state, eventName, error) {
+    if (typeof state.transport?.logEvent !== "function") {
+        return;
+    }
+    void state.transport
+        .logEvent(
+            "warn",
+            "ui",
+            "shell.event_listener_failed",
+            { error: formatShellError(error), eventName: String(eventName ?? "") },
+            null
+        )
+        .catch(() => {});
+}
+
+/**
+ * Logs a failing desktop window IPC call defensively without leaking unhandled promise rejections.
+ * @param {ShellHostState} state Shared shell host state.
+ * @param {string} action Desktop window action name.
+ * @param {unknown} error Caught IPC rejection.
+ */
+export function logWindowIpcError(state, action, error) {
+    if (typeof state.transport?.logEvent !== "function") {
+        return;
+    }
+    void state.transport
+        .logEvent(
+            "warn",
+            "ui",
+            "shell.window_ipc_failed",
+            { action, error: formatShellError(error) },
+            null
+        )
+        .catch(() => {});
+}

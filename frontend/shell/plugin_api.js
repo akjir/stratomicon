@@ -1,0 +1,808 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Per-plugin frozen Tile App Shell capability API builder
+ * (`shell`, `shell.fileViews`, `shell.nomViews`).
+ */
+
+import {
+    extractVaultFolderPath,
+    formatVaultFileSize,
+    mountPluginHostView,
+    renderBinaryUnsupportedView,
+    renderRawTextFileView,
+} from "../plugin-host/file_views.js";
+import { isPluginActive } from "../plugin-host/helpers.js";
+import {
+    mountNomPluginElement,
+    resolveBlockHandler,
+    resolveEntityHandler,
+    resolveInactiveBlockHandler,
+    resolveInactiveEntityHandler,
+} from "../plugin-host/nom_views.js";
+import { isReservedShellEventTopic } from "../plugin-host/sandbox.js";
+import { createShellIcon } from "../shared/icons.js";
+import {
+    createRibbonActionRegistrar,
+    createTopBarStatusItemRegistrar,
+    createWindowTypeRegistrar,
+} from "./plugin_registrars.js";
+
+const MAX_WINDOWS_PER_EXTERNAL_PLUGIN = 8;
+
+/**
+ * Builds the frozen per-plugin `context.shell` API surface with revocation, Core privilege gates,
+ * entity-blind `openEntity` routing, and automatic host-tracked disposer cleanup.
+ * @param {ShellPluginManagerContext} context Shell plugin manager context.
+ * @param {PluginDescriptor} plugin Verified plugin descriptor.
+ * @param {Set<(() => void) & { isRevocation?: boolean }>} [registrationDisposers] Tracked disposer bucket.
+ * @param {AbortSignal | null} [signal] Per-activation abort signal.
+ * @returns {Readonly<ShellPluginApi>}
+ */
+export function createShellApiForPlugin(
+    context,
+    plugin,
+    registrationDisposers = new Set(),
+    signal = null
+) {
+    const {
+        closeWindowById,
+        contextMenu,
+        copyText,
+        documentObject,
+        emit,
+        focusWindowById,
+        getFocusedPluginId,
+        globalObject,
+        isModalOpen,
+        isPluginSettingsTabActive,
+        notify,
+        on,
+        openEntity,
+        openVaultFile,
+        openVaultPath,
+        overlayController,
+        setTheme,
+        settingsController,
+        spawnWindowByType,
+        state,
+        toggleTheme,
+        triggerRebuildIndex,
+        vaultController,
+        workspaceStore,
+    } = context;
+
+    const pluginId = plugin.id;
+    const isCore = plugin.origin === "core";
+    const ownedSettingsSectionIds = new Set();
+    const {
+        isAlive,
+        isAuthorizedInteractive,
+        isSettingsTabActive,
+        requireCoreShellAction,
+        trackDisposer,
+    } = createCapabilityGuards(
+        plugin,
+        registrationDisposers,
+        signal,
+        getFocusedPluginId,
+        isModalOpen,
+        isPluginSettingsTabActive
+    );
+
+    const registerRibbonAction = createRibbonActionRegistrar(context, plugin);
+    const registerTopBarStatusItem = createTopBarStatusItemRegistrar(context, pluginId);
+    const registerWindowType = createWindowTypeRegistrar(context, plugin);
+
+    return Object.freeze({
+        closeSettings() {
+            if (!isAlive()) {
+                return;
+            }
+            if (isCore || isSettingsTabActive()) {
+                settingsController.closeSettings();
+            }
+        },
+        closeWindow(windowId) {
+            if (!isAlive() || typeof windowId !== "string") {
+                return Promise.resolve(false);
+            }
+            const record = workspaceStore.getWindow(windowId);
+            if (!record || (!isCore && record.pluginId !== pluginId)) {
+                return Promise.resolve(false);
+            }
+            return closeWindowById(windowId);
+        },
+        copyText(text) {
+            if (!isAuthorizedInteractive() || typeof copyText !== "function") {
+                return Promise.resolve(false);
+            }
+            const userActivation = globalObject?.navigator?.userActivation;
+            if (!isCore && userActivation && !userActivation.isActive) {
+                return Promise.resolve(false);
+            }
+            return copyText(text);
+        },
+        createIcon: (iconName, extraClass = "") =>
+            createShellIcon(documentObject, iconName, extraClass),
+        emit(eventName, payload) {
+            if (!isAlive()) {
+                return;
+            }
+            if (isReservedShellEventTopic(eventName)) {
+                throw new Error(
+                    `Plugins may not emit reserved shell event topic ${String(eventName)}.`
+                );
+            }
+            emit(eventName, payload);
+        },
+        fileViews: buildFileViewsApi(plugin, context, isAlive, isAuthorizedInteractive),
+        focusWindow(windowId) {
+            if (!isAlive() || typeof windowId !== "string") {
+                return false;
+            }
+            if (!isCore && !isAuthorizedInteractive()) {
+                return false;
+            }
+            const record = workspaceStore.getWindow(windowId);
+            if (!record || (!isCore && record.pluginId !== pluginId)) {
+                return false;
+            }
+            return focusWindowById(windowId);
+        },
+        getFocusedWindowId() {
+            if (!isAlive()) {
+                return null;
+            }
+            const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+            if (focusedId === null || isCore) {
+                return focusedId;
+            }
+            const record = workspaceStore.getWindow(focusedId);
+            return record?.pluginId === pluginId ? focusedId : null;
+        },
+        getOpenWindows() {
+            if (!isAlive()) {
+                return Object.freeze([]);
+            }
+            const all = workspaceStore.getAllWindows();
+            const visible = isCore ? all : all.filter((entry) => entry.pluginId === pluginId);
+            return Object.freeze(
+                visible.map((entry) =>
+                    Object.freeze({
+                        dirty: entry.dirty,
+                        icon: entry.icon,
+                        pluginId: entry.pluginId,
+                        title: entry.title,
+                        typeId: entry.typeId,
+                        windowId: entry.windowId,
+                        workspaceId: entry.workspaceId,
+                    })
+                )
+            );
+        },
+        getPlatformCapabilities: () =>
+            state.platformCapabilities ? { ...state.platformCapabilities } : null,
+        getTheme: () => state.theme,
+        getVaultEpoch: () => state.activeVaultEpoch,
+        getVaultSnapshot() {
+            if (!isAlive()) {
+                return null;
+            }
+            if (
+                !isCore &&
+                (!Array.isArray(plugin.permissions) || !plugin.permissions.includes("file:read"))
+            ) {
+                return null;
+            }
+            return state.vaultSnapshot ? Object.freeze({ ...state.vaultSnapshot }) : null;
+        },
+        isContextMenuOpen: () => contextMenu.isOpen(),
+        isModalOpen: () => (typeof isModalOpen === "function" ? Boolean(isModalOpen()) : false),
+        isNodeInContextMenu: (node) => contextMenu.containsNode(node),
+        nomViews: buildNomViewsApi(context, plugin, isAlive, isAuthorizedInteractive),
+        notify(message, tone = "info", undoHandler = null) {
+            if (!isAuthorizedInteractive()) {
+                return;
+            }
+            const safeUndoHandler =
+                typeof undoHandler === "function"
+                    ? () => {
+                          if (!isAlive()) {
+                              return;
+                          }
+                          try {
+                              undoHandler();
+                          } catch {
+                              // Isolate plugin undo handler errors from the host toast click handler.
+                          }
+                      }
+                    : null;
+            notify(message, tone, safeUndoHandler);
+        },
+        on(eventName, handler) {
+            return isAlive() ? trackDisposer(on(eventName, handler)) : () => {};
+        },
+        openEntity(entityId, blockId = null, openOptions = {}) {
+            if (!isAlive() || typeof entityId !== "string" || entityId.trim().length === 0) {
+                return false;
+            }
+            if (
+                !isCore &&
+                (!isAuthorizedInteractive() ||
+                    !Array.isArray(plugin.permissions) ||
+                    !plugin.permissions.includes("file:read"))
+            ) {
+                return false;
+            }
+            return openEntity(entityId.trim(), blockId ?? null, openOptions);
+        },
+        openVaultFile(relativePath, openOptions = {}) {
+            if (
+                !isAlive() ||
+                typeof openVaultFile !== "function" ||
+                typeof relativePath !== "string" ||
+                relativePath.trim().length === 0
+            ) {
+                return false;
+            }
+            if (
+                !isCore &&
+                (!isAuthorizedInteractive() ||
+                    !Array.isArray(plugin.permissions) ||
+                    !plugin.permissions.includes("file:read"))
+            ) {
+                return false;
+            }
+            return openVaultFile(relativePath.trim(), openOptions);
+        },
+        openSettings(tabId) {
+            if (!isAuthorizedInteractive()) {
+                return;
+            }
+            if (tabId !== undefined && !isCore && !ownedSettingsSectionIds.has(tabId)) {
+                return;
+            }
+            settingsController.openSettings(tabId);
+        },
+        openVault(rawPath, openOptions) {
+            requireCoreShellAction("openVault");
+            return openVaultPath(rawPath, openOptions);
+        },
+        openVaultSwitcher() {
+            requireCoreShellAction("openVaultSwitcher");
+            vaultController.openQuickSwitcher();
+        },
+        rebuildIndex() {
+            requireCoreShellAction("rebuildIndex");
+            return triggerRebuildIndex();
+        },
+        refreshRibbon() {
+            if (isAlive()) {
+                context.renderRibbon?.();
+            }
+        },
+        registerRibbonAction(spec) {
+            return isAlive() ? trackDisposer(registerRibbonAction(spec)) : () => {};
+        },
+        registerSettingsSection(spec) {
+            if (!isAlive()) {
+                return () => {};
+            }
+            const rawId = typeof spec?.id === "string" ? spec.id.trim() : "";
+            const resolvedId = rawId.length > 0 ? rawId : pluginId;
+            if (isCore && Array.isArray(plugin?.uiSlots)) {
+                const declaredSettingsSlots = plugin.uiSlots.filter(
+                    (slot) => slot?.region === "settings"
+                );
+                if (
+                    declaredSettingsSlots.length > 0 &&
+                    !declaredSettingsSlots.some(
+                        (slot) => slot.id === resolvedId || `${pluginId}:${slot.id}` === resolvedId
+                    )
+                ) {
+                    throw new Error(
+                        `Core settings section ID "${resolvedId}" is not declared in plugin.nom for ${pluginId}.`
+                    );
+                }
+            }
+            const disposeSection = settingsController.registerPluginSection(pluginId, spec, {
+                isCore,
+            });
+            ownedSettingsSectionIds.add(resolvedId);
+            return trackDisposer(() => {
+                ownedSettingsSectionIds.delete(resolvedId);
+                disposeSection();
+            });
+        },
+        registerTopBarStatusItem(spec) {
+            return isAlive() ? trackDisposer(registerTopBarStatusItem(spec)) : () => {};
+        },
+        registerWindowType(spec) {
+            return isAlive() ? trackDisposer(registerWindowType(spec)) : () => {};
+        },
+        setTheme(nextTheme) {
+            requireCoreShellAction("setTheme");
+            setTheme(nextTheme);
+        },
+        showConfirm(spec) {
+            if (!isAuthorizedInteractive() || !overlayController) {
+                return Promise.resolve(false);
+            }
+            return overlayController.showConfirm(spec, pluginId);
+        },
+        showContextMenu(clientX, clientY, items) {
+            if (isAuthorizedInteractive()) {
+                contextMenu.open(clientX, clientY, items, pluginId);
+            }
+        },
+        showDialog(spec) {
+            if (!isAuthorizedInteractive() || !overlayController) {
+                return { close() {} };
+            }
+            return overlayController.showDialog(spec, pluginId);
+        },
+        showPopover(spec) {
+            if (!isAuthorizedInteractive() || !overlayController) {
+                return { close() {} };
+            }
+            return overlayController.showPopover(spec, pluginId);
+        },
+        showPrompt(spec) {
+            if (!isAuthorizedInteractive() || !overlayController) {
+                return Promise.resolve(null);
+            }
+            return overlayController.showPrompt(spec, pluginId);
+        },
+        spawnWindow(typeId, spawnOptions = {}) {
+            if (!isAlive() || typeof typeId !== "string") {
+                return null;
+            }
+            if (!isCore && !isAuthorizedInteractive()) {
+                return null;
+            }
+            const typeSpec = workspaceStore.getWindowType(typeId);
+            if (!typeSpec || (!isCore && typeSpec.pluginId !== pluginId)) {
+                return null;
+            }
+            if (isCore) {
+                const record = spawnWindowByType(typeId, spawnOptions);
+                return record ? record.windowId : null;
+            }
+            const allWindows = workspaceStore.getAllWindows();
+            const isFocusingExistingSingleton =
+                typeSpec.singleton && allWindows.some((entry) => entry.typeId === typeId);
+            const existingOwnedCount = allWindows.filter(
+                (entry) => entry.pluginId === pluginId
+            ).length;
+            if (!isFocusingExistingSingleton && existingOwnedCount >= MAX_WINDOWS_PER_EXTERNAL_PLUGIN) {
+                return null;
+            }
+            const sanitizedOptions = sanitizeExternalSpawnOptions(
+                spawnOptions,
+                pluginId,
+                workspaceStore
+            );
+            const record = spawnWindowByType(typeId, sanitizedOptions);
+            return record ? record.windowId : null;
+        },
+        toggleTheme() {
+            requireCoreShellAction("toggleTheme");
+            toggleTheme();
+        },
+    });
+}
+
+function buildFileViewsApi(plugin, context, isAlive, isAuthorizedInteractive) {
+    const { documentObject, emit, importPluginModule, settingsController, state } = context;
+    const isCore = plugin.origin === "core";
+    /** @type {ShellFileViewsApi} */
+    const fileViewsApi = {
+        extractVaultFolderPath,
+        formatVaultFileSize,
+        mountPluginHostView(container, openedFile, mountOptions) {
+            if (!isAuthorizedInteractive() || !isGenuineHostContainer(container, documentObject)) {
+                return Promise.resolve({ dispose() {} });
+            }
+            const rawPluginId = openedFile?.pluginId;
+            const targetPluginId = typeof rawPluginId === "string" ? rawPluginId : "";
+            const targetDescriptor = state.pluginDescriptors.get(targetPluginId) ?? null;
+            const hasDeclaredFileHandlers =
+                Array.isArray(targetDescriptor?.fileHandlers) &&
+                targetDescriptor.fileHandlers.length > 0;
+            if (
+                !isPluginActive(targetDescriptor) ||
+                !hasDeclaredFileHandlers ||
+                (!isCore && targetDescriptor.origin === "core")
+            ) {
+                return Promise.resolve({ dispose() {} });
+            }
+            const verifiedOpenedFile = buildVerifiedOpenedFileSnapshot(
+                openedFile,
+                targetDescriptor
+            );
+            const capturedEpoch = state.activeVaultEpoch;
+            return mountPluginHostView(container, verifiedOpenedFile, {
+                fetchAssetText: context.fetchPluginAssetText,
+                globalObject: context.globalObject,
+                importModule: isCore
+                    ? (mountOptions?.importModule ?? importPluginModule)
+                    : importPluginModule,
+                isCurrentEpoch: () => isAlive() && state.activeVaultEpoch === capturedEpoch,
+                isPluginActive: (id) => isPluginActive(state.pluginDescriptors.get(id)),
+                onIframeMounted: context.onSandboxIframeMounted,
+                onOpenExternally: mountOptions?.onOpenExternally,
+                onShellEvent: context.on,
+                plugin: targetDescriptor,
+                transport: state.transport ?? (isCore ? mountOptions?.transport : null),
+                vaultEpoch: capturedEpoch,
+            });
+        },
+        renderBinaryUnsupportedView(container, openedFile, callbacks) {
+            if (!isAlive() || !isGenuineHostContainer(container, documentObject)) {
+                return;
+            }
+            renderBinaryUnsupportedView(container, openedFile, callbacks);
+        },
+        renderRawTextFileView(container, openedFile, callbacks) {
+            if (!isAlive() || !isGenuineHostContainer(container, documentObject)) {
+                return null;
+            }
+            return renderRawTextFileView(container, openedFile, callbacks);
+        },
+    };
+    if (isCore) {
+        fileViewsApi.setAlwaysOpenExternally = async (extension, enabled) => {
+            if (!isAuthorizedInteractive()) {
+                return [];
+            }
+            if (!state.transport || typeof state.transport.setFileHandler !== "function") {
+                throw new Error("File handling preferences are unavailable.");
+            }
+            const epochBefore = state.activeVaultEpoch;
+            const nextHandler = enabled ? "external" : "auto";
+            const updatedHandlers = await state.transport.setFileHandler(extension, nextHandler);
+            if (!isAlive() || state.disposed || state.activeVaultEpoch !== epochBefore) {
+                return [];
+            }
+            settingsController.setFileHandlers(updatedHandlers);
+            emit("file-handlers:changed", { handlers: updatedHandlers });
+            return updatedHandlers;
+        };
+    }
+    return Object.freeze(fileViewsApi);
+}
+
+function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractive) {
+    const { documentObject, globalObject, importPluginModule, state } = context;
+    const callerIsCore = callerPlugin.origin === "core";
+
+    const getActivePlugins = () => state.pluginDescriptors.values();
+    const isPluginActiveNow = (targetPluginId) =>
+        isPluginActive(state.pluginDescriptors.get(targetPluginId));
+
+    const mountResolvedMatch = (container, match, nomContext, mountOptions) => {
+        if (
+            match === null ||
+            !isAuthorizedInteractive() ||
+            !isGenuineHostContainer(container, documentObject)
+        ) {
+            return Promise.resolve(null);
+        }
+        if (!callerIsCore && match.plugin.origin === "core") {
+            return Promise.resolve(null);
+        }
+        const sanitizeNomContext =
+            match.plugin.origin === "core" ? null : stripCorePrivilegedNomCallbacks;
+        const sanitizedNomContext = sanitizeNomContext
+            ? sanitizeNomContext(nomContext)
+            : nomContext;
+        const capturedEpoch = Number.isFinite(sanitizedNomContext?.vaultEpoch)
+            ? sanitizedNomContext.vaultEpoch
+            : state.activeVaultEpoch;
+        const callerIsCurrent =
+            typeof mountOptions?.isCurrentEpoch === "function"
+                ? mountOptions.isCurrentEpoch
+                : null;
+        return mountNomPluginElement(container, match, sanitizedNomContext, {
+            fetchAssetText: callerIsCore
+                ? (mountOptions?.fetchAssetText ?? context.fetchPluginAssetText)
+                : context.fetchPluginAssetText,
+            globalObject: callerIsCore ? (mountOptions?.globalObject ?? globalObject) : globalObject,
+            importModule: callerIsCore
+                ? (mountOptions?.importModule ?? importPluginModule)
+                : importPluginModule,
+            isCurrentEpoch: () =>
+                isAlive() &&
+                state.activeVaultEpoch === capturedEpoch &&
+                (callerIsCurrent === null || Boolean(callerIsCurrent())),
+            isPluginActive: isPluginActiveNow,
+            onIframeMounted: callerIsCore
+                ? (mountOptions?.onIframeMounted ?? context.onSandboxIframeMounted)
+                : context.onSandboxIframeMounted,
+            onShellEvent: callerIsCore ? (mountOptions?.onShellEvent ?? context.on) : context.on,
+            sanitizeNomContext,
+            transport: state.transport ?? (callerIsCore ? mountOptions?.transport : null),
+            vaultEpoch: capturedEpoch,
+        });
+    };
+
+    return Object.freeze({
+        mountBlockView(container, entityDirective, blockDirective, nomContext, mountOptions = {}) {
+            const match = resolveBlockHandler(getActivePlugins(), entityDirective, blockDirective);
+            return mountResolvedMatch(container, match, nomContext, mountOptions);
+        },
+        mountEntityView(container, entityDirective, nomContext, mountOptions = {}) {
+            const match = resolveEntityHandler(getActivePlugins(), entityDirective);
+            return mountResolvedMatch(container, match, nomContext, mountOptions);
+        },
+        resolveBlockHandler(entityDirective, blockDirective) {
+            if (!isAlive()) {
+                return null;
+            }
+            const match = resolveBlockHandler(getActivePlugins(), entityDirective, blockDirective);
+            if (match === null) {
+                return null;
+            }
+            return Object.freeze({
+                handler: /** @type {Readonly<BlockHandlerSpec>} */ (
+                    freezeNomHandlerSpec(match.handler)
+                ),
+                matchedWildcard: match.matchedWildcard,
+                origin: match.plugin.origin,
+                pluginId: match.plugin.id,
+            });
+        },
+        resolveEntityHandler(entityDirective) {
+            if (!isAlive()) {
+                return null;
+            }
+            const match = resolveEntityHandler(getActivePlugins(), entityDirective);
+            if (match === null) {
+                return null;
+            }
+            return Object.freeze({
+                handler: /** @type {Readonly<EntityHandlerSpec>} */ (
+                    freezeNomHandlerSpec(match.handler)
+                ),
+                origin: match.plugin.origin,
+                pluginId: match.plugin.id,
+            });
+        },
+        resolveInactiveBlockHandler(entityDirective, blockDirective) {
+            if (!isAlive()) {
+                return null;
+            }
+            const match = resolveInactiveBlockHandler(
+                getActivePlugins(),
+                entityDirective,
+                blockDirective
+            );
+            if (match === null) {
+                return null;
+            }
+            return Object.freeze({
+                handler: freezeNomHandlerSpec(match.handler),
+                matchedWildcard: match.matchedWildcard,
+                origin: match.plugin.origin,
+                pluginId: match.plugin.id,
+                pluginName: match.plugin.name || match.plugin.id,
+                status: match.plugin.status ?? "disabled",
+            });
+        },
+        resolveInactiveEntityHandler(entityDirective) {
+            if (!isAlive()) {
+                return null;
+            }
+            const match = resolveInactiveEntityHandler(getActivePlugins(), entityDirective);
+            if (match === null) {
+                return null;
+            }
+            return Object.freeze({
+                handler: freezeNomHandlerSpec(match.handler),
+                origin: match.plugin.origin,
+                pluginId: match.plugin.id,
+                pluginName: match.plugin.name || match.plugin.id,
+                status: match.plugin.status ?? "disabled",
+            });
+        },
+    });
+}
+
+function buildVerifiedOpenedFileSnapshot(openedFile, targetDescriptor) {
+    const rawHandler = openedFile?.handler;
+    const isHandlerObject = Boolean(rawHandler && typeof rawHandler === "object");
+    const sourceHandler = isHandlerObject ? rawHandler : targetDescriptor.fileHandlers[0];
+    const handler = Object.freeze({
+        extensions: Object.freeze(
+            Array.isArray(sourceHandler?.extensions) ? [...sourceHandler.extensions] : []
+        ),
+        mimeTypes: Object.freeze(
+            Array.isArray(sourceHandler?.mimeTypes) ? [...sourceHandler.mimeTypes] : []
+        ),
+        mode: String(sourceHandler?.mode ?? "view"),
+        priority: Number.isFinite(sourceHandler?.priority) ? sourceHandler.priority : 100,
+    });
+    const rawFileName = openedFile?.fileName;
+    const rawRelativePath = openedFile?.relativePath;
+    const rawSizeBytes = openedFile?.sizeBytes;
+    const rawSyncRules = openedFile?.syncRules ?? null;
+    const hasWasm = Boolean(
+        targetDescriptor.wasmDeclared ||
+            (typeof targetDescriptor.wasmMode === "string" && targetDescriptor.wasmMode !== "none")
+    );
+    const wasmEnabled = Boolean(targetDescriptor.wasmEnabled);
+    return /** @type {Readonly<OpenedPluginHandledFile>} */ (
+        Object.freeze({
+            fileName: typeof rawFileName === "string" ? rawFileName : "",
+            handler,
+            hasWasm,
+            kind: "plugin_handled",
+            pluginId: targetDescriptor.id,
+            relativePath: typeof rawRelativePath === "string" ? rawRelativePath : "",
+            sizeBytes: Number.isFinite(rawSizeBytes) ? rawSizeBytes : 0,
+            syncRules: rawSyncRules,
+            uiEntry:
+                typeof targetDescriptor.ui?.entry === "string" ? targetDescriptor.ui.entry : null,
+            uiStyles:
+                typeof targetDescriptor.ui?.styles === "string" ? targetDescriptor.ui.styles : null,
+            uiTagName:
+                typeof targetDescriptor.ui?.tagName === "string"
+                    ? targetDescriptor.ui.tagName
+                    : null,
+            wasmEnabled,
+        })
+    );
+}
+
+function createCapabilityGuards(
+    plugin,
+    registrationDisposers,
+    signal,
+    getFocusedPluginId,
+    isModalOpen,
+    isPluginSettingsTabActive
+) {
+    const pluginId = plugin.id;
+    const isCore = plugin.origin === "core";
+    let revoked = false;
+    const revokeCapability = () => {
+        revoked = true;
+    };
+    /** @type {(() => void) & { isRevocation?: boolean }} */ (revokeCapability).isRevocation = true;
+    registrationDisposers.add(revokeCapability);
+
+    const isAlive = () => !revoked && !signal?.aborted;
+    const isSettingsTabActive = () =>
+        typeof isPluginSettingsTabActive === "function" &&
+        Boolean(isPluginSettingsTabActive(pluginId));
+    const isAnyModalOpen = () => typeof isModalOpen === "function" && Boolean(isModalOpen());
+    const isAuthorizedInteractive = () => {
+        if (!isAlive()) {
+            return false;
+        }
+        if (isCore || isSettingsTabActive()) {
+            return true;
+        }
+        if (isAnyModalOpen()) {
+            return false;
+        }
+        return getFocusedPluginId() === pluginId;
+    };
+    const requireCoreShellAction = (actionName) => {
+        if (!isAlive() || !isCore) {
+            throw new Error(
+                `Only verified Core plugins may invoke host shell action ${actionName}.`
+            );
+        }
+    };
+    const trackDisposer = (disposer) => {
+        if (typeof disposer !== "function") {
+            return () => {};
+        }
+        let disposed = false;
+        const wrapped = () => {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
+            registrationDisposers.delete(wrapped);
+            disposer();
+        };
+        registrationDisposers.add(wrapped);
+        return wrapped;
+    };
+    return {
+        isAlive,
+        isAuthorizedInteractive,
+        isSettingsTabActive,
+        requireCoreShellAction,
+        trackDisposer,
+    };
+}
+
+function freezeNomHandlerSpec(handler) {
+    if ("appliesTo" in handler) {
+        return Object.freeze({
+            ...handler,
+            appliesTo: Object.freeze(Array.isArray(handler.appliesTo) ? [...handler.appliesTo] : []),
+        });
+    }
+    return Object.freeze({ ...handler });
+}
+
+function isGenuineHostContainer(container, documentObject) {
+    if (!container || typeof container !== "object") {
+        return false;
+    }
+    const candidate = /** @type {HTMLElement} */ (container);
+    if (candidate.nodeType !== 1 || candidate.ownerDocument !== documentObject) {
+        return false;
+    }
+    if (Object.hasOwn(candidate, "replaceChildren") || Object.hasOwn(candidate, "removeChild")) {
+        return false;
+    }
+    const elementConstructor = documentObject?.defaultView?.Element;
+    if (typeof elementConstructor === "function" && !(candidate instanceof elementConstructor)) {
+        return false;
+    }
+    return true;
+}
+
+function sanitizeExternalSpawnOptions(spawnOptions, pluginId, workspaceStore) {
+    if (!spawnOptions || typeof spawnOptions !== "object") {
+        return {};
+    }
+    /** @type {Record<string, unknown>} */
+    const sanitized = {};
+    if (typeof spawnOptions.axis === "string") {
+        sanitized.axis = spawnOptions.axis;
+    }
+    if (spawnOptions.drawerState && typeof spawnOptions.drawerState === "object") {
+        sanitized.drawerState = { ...spawnOptions.drawerState };
+    }
+    if (
+        spawnOptions.launchParams &&
+        typeof spawnOptions.launchParams === "object" &&
+        !Array.isArray(spawnOptions.launchParams)
+    ) {
+        try {
+            const encoded = JSON.stringify(spawnOptions.launchParams);
+            if (typeof encoded === "string" && encoded.length <= 16_384) {
+                sanitized.launchParams = JSON.parse(encoded);
+            }
+        } catch {
+            // Drop unserializable launchParams cleanly.
+        }
+    }
+    if (typeof spawnOptions.placement === "string") {
+        sanitized.placement = spawnOptions.placement;
+    }
+    if (typeof spawnOptions.targetWindowId === "string") {
+        const targetRecord = workspaceStore.getWindow(spawnOptions.targetWindowId);
+        if (targetRecord && targetRecord.pluginId === pluginId) {
+            sanitized.targetWindowId = spawnOptions.targetWindowId;
+        }
+    }
+    if (typeof spawnOptions.title === "string") {
+        sanitized.title = spawnOptions.title;
+    }
+    return sanitized;
+}
+
+function stripCorePrivilegedNomCallbacks(nomContext) {
+    if (
+        !nomContext ||
+        typeof nomContext !== "object" ||
+        (!("onCopyText" in nomContext) && !("onOpenPluginSettings" in nomContext))
+    ) {
+        return nomContext;
+    }
+    const {
+        onCopyText: _strippedCopyText,
+        onOpenPluginSettings: _strippedOpenPluginSettings,
+        ...sanitized
+    } = nomContext;
+    return sanitized;
+}

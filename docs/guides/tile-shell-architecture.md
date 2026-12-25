@@ -57,8 +57,8 @@ Stratomicon prevents this completely using **Zero-Reparent Flat DOM Projection**
 
 ![Logical BSP tree projected onto a flat zero-reparent DOM stage](../assets/bsp-flat-dom-projection.svg)
 
-1. The split tree lives only in pure JavaScript memory (`bsp_tree.js` + `workspace_store.js`).
-2. `layout_solver.js` calculates exact integer pixel boxes `(left, top, width, height)` for the active workspace.
+1. The split tree lives only in pure JavaScript memory (`tiling/bsp_tree.js` + `tiling/workspace_store.js`).
+2. `tiling/layout_solver.js` calculates exact integer pixel boxes `(left, top, width, height)` for the active workspace.
 3. Every open window across all workspaces sits as a **flat direct child** inside `.tile-stage-windows`. Background workspace windows (and hidden windows in Maximum Mode) simply receive `visibility: hidden` and `inert = true`.
 4. When you drag, swap, split, maximize, or switch workspaces, **no DOM node changes parent**. Only CSS coordinates update, so editors preserve caret/scroll position and sandboxed external `<iframe>` plugins never reload.
 5. On disk (`workspace_state.json`, `version: 2`), the BSP tree saves as flat arrays (`nodes[]` and `windows[]`), keeping JSON nesting depth constant (`<= 8`) regardless of how deeply you split tiles.

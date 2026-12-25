@@ -22,8 +22,8 @@ import { mountApp as mountShellApp } from "../../frontend/app.js";
 import {
     createShellSessionStateController,
     SHELL_WORKSPACE_STATE_VERSION,
-} from "../../frontend/shell_session_state.js";
-import { createShellVaultLifecycle } from "../../frontend/shell_vault_lifecycle.js";
+} from "../../frontend/shell/session_state.js";
+import { createShellVaultLifecycle } from "../../frontend/shell/vault_lifecycle.js";
 import * as appBasePluginModule from "../../plugins/core/app-docs/ui/app-docs.js";
 import {
     createWorkspaceState,

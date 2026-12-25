@@ -6,8 +6,8 @@
  * active UI plugins.
  */
 
-import { createShellHost } from "./shell_host.js";
-import { createTransport } from "./transport.js";
+import { createShellHost } from "./shell/host.js";
+import { createTransport } from "./transport/index.js";
 
 /**
  * Mounts the Stratomicon App Shell skeleton, connects transport, and activates discovered UI plugins.

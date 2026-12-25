@@ -18,9 +18,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { TransportError } from "../../frontend/transport_errors.js";
-import { createHttpTransport } from "../../frontend/transport_http.js";
-import { createTauriTransport } from "../../frontend/transport_tauri.js";
+import { TransportError } from "../../frontend/transport/errors.js";
+import { createHttpTransport } from "../../frontend/transport/http.js";
+import { createTauriTransport } from "../../frontend/transport/tauri.js";
 import * as appSyncPluginModule from "../../plugins/core/app-sync/ui/app-sync.js";
 import {
     WELCOME_ENTITY_ID,

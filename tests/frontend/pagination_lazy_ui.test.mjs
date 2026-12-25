@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createHttpTransport, createTauriTransport } from "../../frontend/transport.js";
+import { createHttpTransport, createTauriTransport } from "../../frontend/transport/index.js";
 import {
     applyEntityDetailCatalogDelta,
     commitCatalogDeltaUi,

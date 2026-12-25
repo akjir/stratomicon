@@ -9,12 +9,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { createShellApiForPlugin } from "../../frontend/shell_plugin_api.js";
+import { createShellApiForPlugin } from "../../frontend/shell/plugin_api.js";
 import {
     createRibbonActionRegistrar,
     createTopBarStatusItemRegistrar,
     createWindowTypeRegistrar,
-} from "../../frontend/shell_plugin_registrars.js";
+} from "../../frontend/shell/plugin_registrars.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";

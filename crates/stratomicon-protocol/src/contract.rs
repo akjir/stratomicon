@@ -238,9 +238,9 @@ pub struct CoreBridgeContract {
 pub struct FrontendTransportContract {
     /// Exact `camelCase` method name on `StratomiconTransport` (`frontend/types/runtime_transport.d.ts`).
     pub method: String,
-    /// True when registered in `SHARED_RPC_SPECS` (`frontend/transport_shared.js`).
+    /// True when registered in `SHARED_RPC_SPECS` (`frontend/transport/shared.js`).
     pub shared_rpc: bool,
-    /// True when routable via plugin-safe `transport.call(command, args)` (`frontend/transport_errors.js`).
+    /// True when routable via plugin-safe `transport.call(command, args)` (`frontend/transport/errors.js`).
     pub transport_call: bool,
 }
 

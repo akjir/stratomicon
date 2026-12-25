@@ -9,8 +9,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { createShellSettingsController } from "../../frontend/settings_view.js";
-import { createVaultViewController } from "../../frontend/vault_view.js";
+import { createShellSettingsController } from "../../frontend/views/settings.js";
+import { createVaultViewController } from "../../frontend/views/vault.js";
 import {
     WELCOME_ENTITY_ID,
     createAppBasePluginDescriptor,

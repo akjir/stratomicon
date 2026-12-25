@@ -496,7 +496,7 @@ function openLocalConfirm(documentObject, spec, openLocalModal) {
 }
 
 /**
- * Runs the safe-DOM fallback anchored popover matching `shell_overlays.js` `"bottom"` default placement.
+ * Runs the safe-DOM fallback anchored popover matching `shell/overlays.js` `"bottom"` default placement.
  * @param {Document} documentObject DOM document factory.
  * @param {Record<string, any>} globalObject Global viewport metrics object.
  * @param {ShellPopoverSpec} spec Popover specification.

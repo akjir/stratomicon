@@ -20,8 +20,8 @@ import {
     swapLeaves,
     toggleSplitAxis,
     wrapRootWithLeaf,
-} from "../../frontend/bsp_tree.js";
-import { MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO } from "../../frontend/tile_types.js";
+} from "../../frontend/tiling/bsp_tree.js";
+import { MAX_SPLIT_DEPTH, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO } from "../../frontend/tiling/types.js";
 
 test("insertLeaf splits target leaf along requested axis and placement", () => {
     const root = createLeaf("win-1", "lf-1");

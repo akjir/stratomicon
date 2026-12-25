@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { createHttpTransport, createTauriTransport } from "../../frontend/transport.js";
+import { createHttpTransport, createTauriTransport } from "../../frontend/transport/index.js";
 
 const TEST_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY_ROOT = path.resolve(TEST_DIRECTORY, "..", "..");

@@ -4,6 +4,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { renderVaultFileTree } from "../../plugins/core/app-docs/ui/file_tree_view.js";
+import {
+    normalizeVaultRelativePath,
+    uncollapseAncestorFolders,
+    validateVaultFileNameStem,
+    validateVaultFolderName,
+} from "../../plugins/core/app-docs/ui/workspace_helpers.js";
 import {
     allocateUntitledEntityPath,
     buildVaultFileTree,
@@ -25,13 +32,6 @@ import {
     setActiveViewRawMode,
     setFocusedPane,
 } from "../../plugins/core/app-docs/ui/workspace_model.js";
-import { renderVaultFileTree } from "../../plugins/core/app-docs/ui/file_tree_view.js";
-import {
-    normalizeVaultRelativePath,
-    uncollapseAncestorFolders,
-    validateVaultFileNameStem,
-    validateVaultFolderName,
-} from "../../plugins/core/app-docs/ui/workspace_helpers.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     TASK_TEMPLATE_ENTITY_ID,

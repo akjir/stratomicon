@@ -81,12 +81,29 @@ JS_FORBIDDEN_SINKS = (
     (re.compile(r"\bconsole\.(?:log|info)\s*\("), "forbidden console.log/console.info"),
 )
 JS_TRANSPORT_LEAKS = (
-    (re.compile(r"__TAURI(?:_INTERNALS)?__"), "direct Tauri global outside frontend/transport*.js"),
-    (re.compile(r"(?<![.\w])fetch\s*\("), "direct fetch() outside frontend/transport*.js"),
+    (re.compile(r"__TAURI(?:_INTERNALS)?__"), "direct Tauri global outside frontend/transport/"),
+    (re.compile(r"(?<![.\w])fetch\s*\("), "direct fetch() outside frontend/transport/"),
 )
 JS_IMPORT_RE = re.compile(
     r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]"""
 )
+JS_DYNAMIC_IMPORT_RE = re.compile(
+    r"""\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)"""
+)
+FRONTEND_ROOT_ALLOWED_JS = frozenset({"app.js"})
+FRONTEND_LAYER_ALLOWED_DEPS: dict[str, frozenset[str]] = {
+    "": frozenset({"shell", "transport"}),
+    "declarative": frozenset({"stratomicon-ui"}),
+    "plugin-host": frozenset({"shared", "stratomicon-ui", "transport"}),
+    "shared": frozenset({"transport"}),
+    "shell": frozenset(
+        {"declarative", "plugin-host", "shared", "stratomicon-ui", "tiling", "views"}
+    ),
+    "stratomicon-ui": frozenset(),
+    "tiling": frozenset({"shared"}),
+    "transport": frozenset(),
+    "views": frozenset({"shared"}),
+}
 TAURI_COMMAND_RE = re.compile(
     r"#\[tauri::command\][\s\S]{0,240}?(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?fn\s+(\w+)\s*\("
 )
@@ -1012,8 +1029,103 @@ def check_rust_module_cycles(files: list[pathlib.Path], errors: list[str]) -> No
         find_cycles(graph, errors, "Rust module")
 
 
+def strip_js_comments(text: str) -> str:
+    """Blanks JS `//` and `/* ... */` comments outside string literals while preserving newlines."""
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        nxt = text[index + 1] if index + 1 < length else ""
+        if ch in {"'", '"', "`"}:
+            quote = ch
+            out.append(ch)
+            index += 1
+            while index < length:
+                cur = text[index]
+                out.append(cur)
+                if cur == "\\" and index + 1 < length:
+                    index += 1
+                    out.append(text[index])
+                elif cur == quote:
+                    index += 1
+                    break
+                index += 1
+            continue
+        if ch == "/" and nxt == "/":
+            index += 2
+            while index < length and text[index] != "\n":
+                index += 1
+            continue
+        if ch == "/" and nxt == "*":
+            index += 2
+            while index + 1 < length and not (text[index] == "*" and text[index + 1] == "/"):
+                if text[index] == "\n":
+                    out.append("\n")
+                index += 1
+            index = min(length, index + 2)
+            continue
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
+def check_frontend_layer_boundaries(
+    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+) -> None:
+    """Enforces the frontend domain folder layout and unidirectional layer DAG."""
+    frontend_root = (root / "frontend").resolve()
+    for path in files:
+        if path.suffix != ".js":
+            continue
+        rel = path.relative_to(root).as_posix()
+        if not rel.startswith("frontend/"):
+            continue
+        rel_parts = path.relative_to(root / "frontend").parts
+        if len(rel_parts) == 1:
+            if rel_parts[0] not in FRONTEND_ROOT_ALLOWED_JS:
+                errors.append(
+                    f"{rel}: flat JS module at frontend/ root (only app.js stays at root; move into a domain folder)"
+                )
+            src_layer = ""
+        else:
+            src_layer = rel_parts[0]
+            if src_layer not in FRONTEND_LAYER_ALLOWED_DEPS:
+                errors.append(
+                    f"{rel}: undeclared frontend JS folder '{src_layer}' "
+                    f"(allowed: {', '.join(sorted(k for k in FRONTEND_LAYER_ALLOWED_DEPS if k))})"
+                )
+                continue
+
+        allowed_targets = FRONTEND_LAYER_ALLOWED_DEPS[src_layer]
+        code_text = strip_js_comments(path.read_text(encoding="utf-8"))
+        specifiers = [
+            match.group(1)
+            for pattern in (JS_IMPORT_RE, JS_DYNAMIC_IMPORT_RE)
+            for match in pattern.finditer(code_text)
+        ]
+        for spec in specifiers:
+            target = (path.parent / spec).resolve()
+            if frontend_root not in target.parents:
+                errors.append(f"{rel}: forbidden import escaping frontend/ '{spec}'")
+                continue
+            if not target.is_file():
+                errors.append(f"{rel}: broken relative import '{spec}' (missing target)")
+                continue
+            dst_parts = target.relative_to(frontend_root).parts
+            dst_layer = "" if len(dst_parts) == 1 else dst_parts[0]
+            if dst_layer == src_layer:
+                continue
+            if dst_layer not in allowed_targets:
+                src_label = src_layer or "frontend/<root>"
+                dst_label = dst_layer or "frontend/<root>"
+                errors.append(
+                    f"{rel}: forbidden cross-layer import '{spec}' ({src_label} -> {dst_label})"
+                )
+
+
 def check_js_rules(files: list[pathlib.Path], errors: list[str], advisories: list[str]) -> None:
-    """Checks JS security sinks, transport isolation, circular ES imports, and sizes."""
+    """Checks JS security sinks, transport isolation, frontend layer DAG, circular ES imports, and sizes."""
     js_prod_files = [
         p
         for p in files
@@ -1032,7 +1144,7 @@ def check_js_rules(files: list[pathlib.Path], errors: list[str], advisories: lis
         lines = text.splitlines()
         if len(lines) > ADVISORY_PROD_LINE_LIMIT:
             advisories.append(f"{rel}: {len(lines)} lines (> {ADVISORY_PROD_LINE_LIMIT})")
-        is_transport = rel.startswith("frontend/transport")
+        is_transport = rel.startswith("frontend/transport/")
         for idx, line in enumerate(lines, 1):
             stripped = line.lstrip()
             if stripped.startswith(("*", "//", "/*")):
@@ -1045,11 +1157,14 @@ def check_js_rules(files: list[pathlib.Path], errors: list[str], advisories: lis
                 for pattern, reason in JS_TRANSPORT_LEAKS:
                     if pattern.search(code):
                         errors.append(f"{rel}:{idx}: {reason}")
-        for match in JS_IMPORT_RE.finditer(text):
-            target = (path.parent / match.group(1)).resolve()
-            if target.exists():
-                graph[path.resolve()].append(target)
+        stripped_text = strip_js_comments(text)
+        for pattern in (JS_IMPORT_RE, JS_DYNAMIC_IMPORT_RE):
+            for match in pattern.finditer(stripped_text):
+                target = (path.parent / match.group(1)).resolve()
+                if target.exists():
+                    graph[path.resolve()].append(target)
 
+    check_frontend_layer_boundaries(js_prod_files, errors)
     find_cycles(graph, errors, "JS ES-module")
 
 
@@ -1378,10 +1493,10 @@ def check_contract_tauri_and_bridge_parity(
     tauri_invokes: set[str] = set()
     for path in files:
         rel = path.relative_to(root).as_posix()
-        if rel.startswith("frontend/transport_tauri") and path.suffix == ".js":
+        if rel.startswith("frontend/transport/tauri") and path.suffix == ".js":
             for match in TRANSPORT_INVOKE_CMD_RE.finditer(path.read_text(encoding="utf-8")):
                 tauri_invokes.add(match.group(1))
-    report_set_diff("frontend/transport_tauri*.js invoke()", tauri_invokes, contract_tauri, errors)
+    report_set_diff("frontend/transport/tauri*.js invoke()", tauri_invokes, contract_tauri, errors)
 
     bridge_methods: set[str] = set()
     for path in files:
@@ -1426,7 +1541,7 @@ def check_contract_http_and_mcp_parity(
                 server_routes.add((method.upper(), route_path))
     report_set_diff("stratomicon-server axum routes", server_routes, contract_http_routes, errors)
 
-    http_js_path = root / "frontend" / "transport_http.js"
+    http_js_path = root / "frontend" / "transport" / "http.js"
     if http_js_path.is_file():
         executors_block = extract_brace_block(
             http_js_path.read_text(encoding="utf-8"), "function createHttpCoreExecutors("
@@ -1447,7 +1562,7 @@ def check_contract_http_and_mcp_parity(
             if cmd["transports"]["http"]["enabled"]
         }
         report_set_diff(
-            "frontend/transport_http.js executors",
+            "frontend/transport/http.js executors",
             set(js_http_map.items()),
             set(contract_http_map.items()),
             errors,
@@ -1482,22 +1597,22 @@ def check_contract_frontend_and_overview_parity(
     contract_shared = {
         str(cmd["frontend"]["method"]) for cmd in commands if cmd["frontend"]["sharedRpc"]
     }
-    shared_js = root / "frontend" / "transport_shared.js"
+    shared_js = root / "frontend" / "transport" / "shared.js"
     if shared_js.is_file():
         specs_block = extract_brace_block(
             shared_js.read_text(encoding="utf-8"), "const SHARED_RPC_SPECS = Object.freeze("
         )
         shared_keys = set(JS_TOP_OBJECT_KEY_RE.findall(specs_block))
-        report_set_diff("frontend/transport_shared.js SHARED_RPC_SPECS", shared_keys, contract_shared, errors)
+        report_set_diff("frontend/transport/shared.js SHARED_RPC_SPECS", shared_keys, contract_shared, errors)
 
-    tauri_js = root / "frontend" / "transport_tauri.js"
+    tauri_js = root / "frontend" / "transport" / "tauri.js"
     if tauri_js.is_file():
         executors_block = extract_brace_block(
             tauri_js.read_text(encoding="utf-8"), "function createTauriCoreExecutors("
         )
         tauri_shared_keys = set(JS_OBJECT_KEY_RE.findall(executors_block))
         report_set_diff(
-            "frontend/transport_tauri.js createTauriCoreExecutors",
+            "frontend/transport/tauri.js createTauriCoreExecutors",
             tauri_shared_keys,
             contract_shared,
             errors,
@@ -1506,7 +1621,7 @@ def check_contract_frontend_and_overview_parity(
     contract_transport_calls = {
         str(cmd["id"]) for cmd in commands if cmd["frontend"]["transportCall"]
     }
-    errors_js = root / "frontend" / "transport_errors.js"
+    errors_js = root / "frontend" / "transport" / "errors.js"
     if errors_js.is_file():
         errors_text = errors_js.read_text(encoding="utf-8")
         map_start = errors_text.find("const TRANSPORT_CALL_HANDLERS = new Map([")
@@ -1514,7 +1629,7 @@ def check_contract_frontend_and_overview_parity(
         map_body = errors_text[map_start:map_end] if map_end > map_start else ""
         call_keys = set(JS_TRANSPORT_CALL_KEY_RE.findall(map_body))
         report_set_diff(
-            "frontend/transport_errors.js TRANSPORT_CALL_HANDLERS",
+            "frontend/transport/errors.js TRANSPORT_CALL_HANDLERS",
             call_keys,
             contract_transport_calls,
             errors,

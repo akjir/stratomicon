@@ -258,7 +258,7 @@ Every interactive control MUST express distinct, predictable state transitions s
    - **Interactive (`100ms` to `120ms ease`):** Buttons, icon buttons, tabs, filter pills, drag-handle reveals, inline-editable targets, and quiet add-block triggers.
    - **Container / State (`140ms ease`):** Block card border/background transitions, toggle-switch thumb travel, and stale live-preview dimming (`opacity: 0.45`).
    - Routine interactive transitions SHOULD NOT exceed `160ms`. Both Theme Host stylesheets (`frontend/styles/tokens.css`) and built-in UI kit components (`.skit-*`), as well as any non-essential animated transitions introduced in new views, MUST respect `@media (prefers-reduced-motion: reduce)`.
-2. **Monochrome Stroke Iconography:** All UI icons MUST be created via `shell.createIcon(name, extraClass)` (defined in `frontend/shell_icons.js`), `context.ui.dom.createSvgIcon`, or match their exact stroke geometry:
+2. **Monochrome Stroke Iconography:** All UI icons MUST be created via `shell.createIcon(name, extraClass)` (defined in `frontend/shared/icons.js`), `context.ui.dom.createSvgIcon`, or match their exact stroke geometry:
    - `viewBox="0 0 24 24"`, `fill="none"`, `stroke="currentColor"`, `stroke-width="1.8"`, `stroke-linecap="round"`, `stroke-linejoin="round"` (dotted reorder grips MAY use `fill="currentColor"` with `stroke="none"`).
    - Standard optical sizes: `16px x 16px` (`.ui-icon` default toolbar, ribbon, and menu size), `14px x 14px` (`.ui-icon-xs` compact metadata and drag grips), and `13px x 13px` (framed block header action icons).
    - Multi-color icon packs MUST NOT be used inside workspace chrome; multi-tone geometry is reserved exclusively for the Host application emblem.

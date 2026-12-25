@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { subscribeHttpCoreEvents } from "../../frontend/transport_http_sse.js";
+import { subscribeHttpCoreEvents } from "../../frontend/transport/http_sse.js";
 import {
     applyEntityCreatedCatalogDelta,
     applyEntityDeletedCatalogDelta,

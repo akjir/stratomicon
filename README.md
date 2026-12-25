@@ -10,7 +10,7 @@ Stratomicon is a local-first knowledge management system built around plain-text
 - **Plain-text `.nom` vault:** Human-readable, semicolon-free brace-block `NOM 1.0.0` files act as the single source of truth, with filename-stem titles, path-independent 10-character Base62 IDs, structured `document` and `template` entities (`STRAT-DOCUMENT 0.2.0`) delivered via `app-docs` rulesets, canonical `[[<entity_id>[:<block_id>]*[|<label>]]]` interlinks, six `app-docs` core blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`), and the core `image` embed block (`app-images`).
 - **Entity-blind core and disposable `SQLite` cache:** `stratomicon-core` and `stratomicon-protocol` are 100% blind to domain entity and block types; local search (`FTS5` trigram), backlinks, outgoing links, and tag/field indexing rebuild deterministically from `.nom` files into a rule-blind `SQLite` v6 cache in parallel via `rayon`.
 - **Modular plugin runtime:** `NOM 1.0.0` `plugin.nom` manifests (`STRAT-PLUGIN 0.4.0` with `entity_handler`, `block_handler`, declarative views, `config_modules`, and Core-only `vault_seed`), active-plugin `STRAT-RULESET 0.5.0` schema delivery, unpacked directory and `.nomp` archive packaging, compile-time SHA-256 Core plugin whitelisting (`app-docs`, `app-images`, `app-log`, `app-sync`, `mermaid`, `pdf`), risk classification, vanilla Web Component UI with built-in frozen `stratomicon-ui` (`context.ui`), sandboxed external iframes, and `wasmi` ABI v2 WebAssembly execution.
-- **Vanilla Tile App Shell:** Three-region interface (Ribbon, Top Bar, flat zero-reparent BSP Tiling Stage with per-window `WindowShell` drawers) in vanilla HTML, modular CSS (`frontend/styles/*.css`), and ES-module JavaScript with zero frontend build step, decoupled from Tauri IPC via `frontend/transport.js`.
+- **Vanilla Tile App Shell:** Three-region interface (Ribbon, Top Bar, flat zero-reparent BSP Tiling Stage with per-window `WindowShell` drawers) in vanilla HTML, modular CSS (`frontend/styles/*.css`), and layered ES-module JavaScript with zero frontend build step, decoupled from Tauri IPC via `frontend/transport/`.
 - **Local HTTP/SSE API and MCP server:** `stratomicon-server` exposes `/api/*`, `/api/events`, and stateless MCP `2026-07-28` JSON-RPC 2.0 over Streamable HTTP (`/mcp`) and `stdio` (`--stdio`) for local AI clients and desktop in-app embedding.
 
 ## Supported Platforms
@@ -34,7 +34,7 @@ The Rust workspace enforces a unidirectional crate DAG:
 - `crates/stratomicon-protocol`: Shared wire DTOs and `CoreBridge` adapter enforcing compile-time parity between desktop/mobile and HTTP/MCP transports.
 - `crates/stratomicon-server`: `axum` HTTP/SSE API and stateless MCP `2026-07-28` JSON-RPC 2.0 server (`Standalone` and desktop `Embedded` modes).
 - `crates/stratomicon-app`: Tauri v2 shell for Linux, Windows, and Android.
-- `frontend/`: Vanilla three-region Tile App Shell, built-in `stratomicon-ui` kit, and transport abstraction (`frontend/transport.js`).
+- `frontend/`: Vanilla three-region Tile App Shell organized into layered domain folders (`stratomicon-ui/`, `transport/`, `shared/`, `declarative/`, `tiling/`, `plugin-host/`, `views/`, `shell/` with root `app.js`).
 - `plugins/core/`: Bundled first-party plugins (`app-docs`, `app-images`, `app-log`, `app-sync`, `mermaid`, `pdf`).
 - `platforms/android/`: Tracked Android source overlay synced into Tauri's generated project during APK builds.
 

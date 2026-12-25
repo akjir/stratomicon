@@ -12,7 +12,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { createShellHost } from "../../frontend/shell_host.js";
+import { createShellHost } from "../../frontend/shell/host.js";
 import {
     createMockDocumentFromIndexHtml,
     flushMicrotasks,

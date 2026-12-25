@@ -378,7 +378,7 @@ impl From<CoreEvent> for CoreEventDto {
     }
 }
 
-/// Serializable camelCase event envelope shared across Tauri IPC, HTTP SSE, and `transport.js`.
+/// Serializable camelCase event envelope shared across Tauri IPC, HTTP SSE, and `frontend/transport/`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoreEventEnvelopeDto {

@@ -13,6 +13,7 @@ import test from "node:test";
 
 import { registerCoreNomComponents } from "../../plugins/core/app-docs/ui/block_components.js";
 import { validateNomStringControl } from "../../plugins/core/app-docs/ui/block_ui_helpers.js";
+import { resolveContextMenuItems } from "../../plugins/core/app-docs/ui/context_menu_items.js";
 import { validateDraftNomFile } from "../../plugins/core/app-docs/ui/editor_model.js";
 import {
     allocateBase62BlockId,
@@ -28,7 +29,6 @@ import {
     scaffoldBlockFromRule,
     scaffoldEntityRequest,
 } from "../../plugins/core/app-docs/ui/nom_ast_helpers.js";
-import { resolveContextMenuItems } from "../../plugins/core/app-docs/ui/context_menu_items.js";
 import {
     renderGenericBlockView,
     renderGenericEntityView,

@@ -6,44 +6,44 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { mountPluginHostView } from "../../frontend/file_views.js";
-import { disposeAllLazyPluginRuntimes } from "../../frontend/lazy_plugin_runtime.js";
-import { mountNomPluginElement, resolveBlockHandler, resolveEntityHandler } from "../../frontend/nom_plugin_views.js";
+import { mountPluginHostView } from "../../frontend/plugin-host/file_views.js";
+import { createPluginLogApi } from "../../frontend/plugin-host/helpers.js";
 import {
     SANDBOX_IFRAME_ATTRIBUTE,
     activateSandboxedExternalPlugin,
     mountSandboxedPluginIframe,
     serializeNomContextSnapshot,
-} from "../../frontend/plugin_iframe_host.js";
+} from "../../frontend/plugin-host/iframe_host.js";
 import {
     MAX_RPC_PAYLOAD_NODES,
     createPluginBridgeRpcDispatcher,
     filterCoreEventForPlugin,
     inspectUntrustedPayloadBounds,
     validatePluginBridgeRequest,
-} from "../../frontend/plugin_iframe_rpc.js";
-import { createTilingStage } from "../../frontend/tiling_stage.js";
-import { createWindowShell } from "../../frontend/window_shell.js";
-import { createWorkspaceStore } from "../../frontend/workspace_store.js";
+} from "../../frontend/plugin-host/iframe_rpc.js";
+import { disposeAllLazyPluginRuntimes } from "../../frontend/plugin-host/lazy_runtime.js";
+import { mountNomPluginElement, resolveBlockHandler, resolveEntityHandler } from "../../frontend/plugin-host/nom_views.js";
 import {
     createScopedPluginConfigApi,
     createScopedPluginFilesApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
-} from "../../frontend/plugin_sandbox.js";
+} from "../../frontend/plugin-host/sandbox.js";
 import {
     PLUGIN_BRIDGE_PROTOCOL,
     buildSandboxFrameDocument,
     computeSha256Base64,
-} from "../../frontend/plugin_sandbox_bootstrap.js";
-import { createPluginLogApi } from "../../frontend/shell_dom.js";
-import { createShellSessionStateController } from "../../frontend/shell_session_state.js";
-import { TransportError } from "../../frontend/transport_errors.js";
+} from "../../frontend/plugin-host/sandbox_bootstrap.js";
+import { createShellSessionStateController } from "../../frontend/shell/session_state.js";
+import { createTilingStage } from "../../frontend/tiling/stage.js";
+import { createWindowShell } from "../../frontend/tiling/window_shell.js";
+import { createWorkspaceStore } from "../../frontend/tiling/workspace_store.js";
+import { TransportError } from "../../frontend/transport/errors.js";
 import {
     fetchPluginAssetText,
     fetchUiKitStylesText,
     validatePluginSandboxAssetUrl,
-} from "../../frontend/transport_plugin_assets.js";
+} from "../../frontend/transport/plugin_assets.js";
 import {
     createMockDocument,
     createMockDocumentFromIndexHtml,
@@ -4462,7 +4462,7 @@ test("sandbox iframe context.log supports batch, withContext, scalar normalizati
         },
     };
     const scopedTransport = createScopedPluginTransport(rawTransport, plugin);
-    const { createPluginLogApi } = await import("../../frontend/shell_dom.js");
+    const { createPluginLogApi } = await import("../../frontend/plugin-host/helpers.js");
     const scopedLog = createPluginLogApi(scopedTransport, plugin.id);
 
     const dispatcher = createPluginBridgeRpcDispatcher({

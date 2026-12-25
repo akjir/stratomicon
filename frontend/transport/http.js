@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * HTTP and SSE frontend-to-core transport adapter for embedded or standalone `stratomicon-server`.
+ */
+
+import {
+    TransportError,
+    dispatchTransportCall,
+    normalizeBaseUrl,
+    normalizeTimeoutMs,
+    normalizeTransportError,
+} from "./errors.js";
+import { subscribeHttpCoreEvents } from "./http_sse.js";
+import {
+    assertValidClipboardText,
+    bindSharedRpcMethods,
+    resolvePluginAssetUrl,
+    resolveVaultFileUrl,
+} from "./shared.js";
+
+const BROWSER_PLATFORM_CAPABILITIES = Object.freeze({
+    externalOpenSupported: false,
+    fileChooserSupported: false,
+    folderPickerSupported: false,
+    iosArchitectedUntested: true,
+    platform: "browser",
+    revealInExplorerSupported: false,
+});
+const BROWSER_SYSTEM_FS_CAPABILITIES = Object.freeze({
+    canChmod: false,
+    canCompress: false,
+    canOpenTerminal: false,
+    canOpenWith: false,
+    canRead: false,
+    canRecents: false,
+    canTrash: false,
+    canWatch: false,
+    canWrite: false,
+    pathSeparator: "/",
+    platform: "browser",
+});
+const BROWSER_WINDOW_STATE = Object.freeze({
+    available: false,
+    decorated: true,
+    frameMode: "native",
+    maximized: false,
+    platform: "browser",
+});
+const BINARY_UPLOAD_DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_HTTP_KEEPALIVE_BODY_BYTES = 60_000;
+const UTF8_ENCODER = new TextEncoder();
+
+/**
+ * Creates an HTTP transport adapter compatible with the core runtime, vault, and plugin contract.
+ * @param {{ baseUrl: string, fetchImpl?: typeof fetch, timeoutMs?: number }} configuration Adapter configuration.
+ * @returns {StratomiconTransport}
+ */
+export function createHttpTransport(configuration) {
+    const normalizedBaseUrl = normalizeBaseUrl(configuration?.baseUrl);
+    const timeoutMs = normalizeTimeoutMs(configuration?.timeoutMs);
+    const rawFetchFunction = configuration?.fetchImpl ?? globalThis.fetch;
+    if (typeof rawFetchFunction !== "function") {
+        throw new TransportError(
+            "fetch_unavailable",
+            "HTTP fetch implementation is unavailable.",
+            "http"
+        );
+    }
+    const fetchFunction =
+        configuration?.fetchImpl === undefined
+            ? rawFetchFunction.bind(globalThis)
+            : rawFetchFunction;
+
+    const hasExplicitTimeout = configuration?.timeoutMs !== undefined;
+    const sendJson = (method, routePath, body, requestOptions = null) =>
+        requestHttpJson({
+            body,
+            fetchFunction,
+            keepalive: Boolean(requestOptions?.keepalive),
+            method,
+            timeoutMs:
+                !hasExplicitTimeout && typeof requestOptions?.minTimeoutMs === "number"
+                    ? Math.max(timeoutMs, requestOptions.minTimeoutMs)
+                    : timeoutMs,
+            url: `${normalizedBaseUrl}${routePath}`,
+        });
+
+    const sharedMethods = bindSharedRpcMethods("http", createHttpCoreExecutors(sendJson));
+
+    /** @type {StratomiconTransport} */
+    const adapter = /** @type {StratomiconTransport} */ ({
+        ...sharedMethods,
+        call(command, argumentsObject = {}) {
+            return dispatchTransportCall(adapter, command, argumentsObject, "http");
+        },
+        async closeWindow() {
+            return null;
+        },
+        async getPlatformCapabilities() {
+            return { ...BROWSER_PLATFORM_CAPABILITIES };
+        },
+        async getWindowState() {
+            return { ...BROWSER_WINDOW_STATE };
+        },
+        kind: "http",
+        async minimizeWindow() {
+            return null;
+        },
+        async pickFile() {
+            return null;
+        },
+        async pickFiles() {
+            return [];
+        },
+        async pickFolder() {
+            return null;
+        },
+        async pluginImportVaultFile() {
+            throw new TransportError(
+                "external_open_unsupported",
+                "Importing host filesystem paths is not supported in browser mode.",
+                "http"
+            );
+        },
+        async pluginSystemFsGetCapabilities() {
+            return { ...BROWSER_SYSTEM_FS_CAPABILITIES };
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return resolvePluginAssetUrl(
+                `${normalizedBaseUrl}/api/plugins`,
+                "/assets",
+                pluginId,
+                assetPath,
+                "http"
+            );
+        },
+        resolveVaultFileUrl(relativePath) {
+            return resolveVaultFileUrl(`${normalizedBaseUrl}/api/files/raw`, relativePath);
+        },
+        async saveFile() {
+            return null;
+        },
+        async startWindowDragging() {
+            return null;
+        },
+        subscribeEvents(handler, subscribeOptions = {}) {
+            return subscribeHttpCoreEvents({
+                baseUrl: normalizedBaseUrl,
+                fetchFunction,
+                handler,
+                options: subscribeOptions,
+            });
+        },
+        subscribeExternalFileDrop() {
+            return () => {};
+        },
+        subscribeWindowCloseRequested() {
+            return () => {};
+        },
+        subscribeWindowStateChanged() {
+            return () => {};
+        },
+        async toggleMaximizeWindow() {
+            return { ...BROWSER_WINDOW_STATE };
+        },
+        async writeClipboardText(text) {
+            assertValidClipboardText(text, "http");
+            return false;
+        },
+    });
+
+    return Object.freeze(adapter);
+}
+
+/**
+ * Maps every shared RPC method name onto its HTTP JSON endpoint invocation.
+ * @param {(method: string, routePath: string, body?: object, requestOptions?: { keepalive?: boolean, minTimeoutMs?: number } | null) => Promise<unknown>} sendJson Bound JSON request helper.
+ * @returns {Record<string, (args: any, requestOptions: { keepalive?: boolean } | null) => Promise<unknown>>}
+ */
+function createHttpCoreExecutors(sendJson) {
+    return {
+        appendBlock: (args) => sendJson("POST", "/api/entities/blocks/append", args),
+        beginChangeGroup: (args) => sendJson("POST", "/api/change-groups/begin", args),
+        cancelChangeGroup: (args) => sendJson("POST", "/api/change-groups/cancel", args),
+        clearLogs: () => sendJson("POST", "/api/logs/clear", {}),
+        clearWorkspaceState: () => sendJson("POST", "/api/workspace-state/clear", {}),
+        closeVault: () => sendJson("POST", "/api/vault/close", {}),
+        configureWebdavSync: (args) => sendJson("POST", "/api/sync/webdav/config/set", args),
+        copyVaultFile: (args) => sendJson("POST", "/api/files/copy", args),
+        createBinaryVaultFile: (args) =>
+            sendJson("POST", "/api/files/create-binary", args, {
+                minTimeoutMs: BINARY_UPLOAD_DEFAULT_TIMEOUT_MS,
+            }),
+        createEntity: (args) => sendJson("POST", "/api/entities/create", args),
+        createFolder: (args) => sendJson("POST", "/api/folders/create", args),
+        createRawTextFile: (args) => sendJson("POST", "/api/files/create-raw-text", args),
+        createVault: (args) => sendJson("POST", "/api/vaults/create", args),
+        deleteBlock: (args) => sendJson("POST", "/api/entities/blocks/delete", args),
+        deleteEntity: (args) => sendJson("POST", "/api/entities/delete", args),
+        deleteFolder: (args) => sendJson("POST", "/api/folders/delete", args),
+        deleteVaultFile: (args) => sendJson("POST", "/api/files/delete", args),
+        finishChangeGroup: (args) => sendJson("POST", "/api/change-groups/finish", args),
+        getActiveSchema: () => sendJson("GET", "/api/schema"),
+        getChangeGroup: (args) => sendJson("POST", "/api/change-groups/get", args),
+        getConfig: () => sendJson("GET", "/api/config"),
+        getEntity: (args) =>
+            sendJson("GET", `/api/entities/${encodeURIComponent(String(args.entityId ?? ""))}`),
+        getHistorySnapshot: (args) => sendJson("POST", "/api/history/snapshot", args),
+        getIndexHealth: () => sendJson("GET", "/api/index/health"),
+        getLockTelemetry: () => sendJson("GET", "/api/diagnostics/lock-telemetry"),
+        getLogs: () => sendJson("GET", "/api/logs"),
+        getRuntimeStatus: () => sendJson("GET", "/api/runtime/status"),
+        getServerStatus: () => sendJson("GET", "/api/server/status"),
+        getSyncConflict: (args) => sendJson("POST", "/api/sync/conflicts/get", args),
+        getSyncRulesFor: (args) => sendJson("POST", "/api/plugins/sync-rules", args),
+        getSyncStatus: () => sendJson("GET", "/api/sync/status"),
+        getWebdavSyncConfig: () => sendJson("GET", "/api/sync/webdav/config"),
+        getWorkspaceState: () => sendJson("GET", "/api/workspace-state"),
+        insertBlockAfter: (args) => sendJson("POST", "/api/entities/blocks/insert-after", args),
+        invokePluginCommand: (args) => sendJson("POST", "/api/plugins/invoke", args),
+        listDocumentHistory: (args) => sendJson("POST", "/api/history/list", args),
+        listEntities: (args) => sendJson("POST", "/api/entities/list", args),
+        listEntitiesPage: (args) => sendJson("POST", "/api/entities/page", args),
+        listFileHandlers: () => sendJson("GET", "/api/file-handlers"),
+        listFolders: () => sendJson("GET", "/api/folders"),
+        listPlugins: () => sendJson("GET", "/api/plugins"),
+        listSyncConflicts: () => sendJson("GET", "/api/sync/conflicts"),
+        listVaultFiles: () => sendJson("GET", "/api/files"),
+        listVaultFilesPage: (args) => sendJson("POST", "/api/files/page", args),
+        listVaults: () => sendJson("GET", "/api/vaults"),
+        logEvent: (args) => sendJson("POST", "/api/logs/event", args),
+        moveBlock: (args) => sendJson("POST", "/api/entities/blocks/move", args),
+        moveEntity: (args) => sendJson("POST", "/api/entities/move", args),
+        moveFolder: (args) => sendJson("POST", "/api/folders/move", args),
+        moveVault: (args) => sendJson("POST", "/api/vaults/move", args),
+        moveVaultFile: (args) => sendJson("POST", "/api/files/move", args),
+        openFileExternally: (args) => sendJson("POST", "/api/files/open-externally", args),
+        openVault: (args) => sendJson("POST", "/api/vault/open", args),
+        openVaultFile: (args) => sendJson("POST", "/api/files/open", args),
+        pluginClearLogs: (args) => sendJson("POST", "/api/plugins/logs/clear", args),
+        pluginClearWorkspaceState: (args) =>
+            sendJson("POST", "/api/plugins/workspace-state/clear", args),
+        pluginCopyVaultFile: (args) => sendJson("POST", "/api/plugins/files/copy", args),
+        pluginCreateBinaryVaultFile: (args) =>
+            sendJson("POST", "/api/plugins/files/create-binary", args, {
+                minTimeoutMs: BINARY_UPLOAD_DEFAULT_TIMEOUT_MS,
+            }),
+        pluginCreateRawTextFile: (args) =>
+            sendJson("POST", "/api/plugins/files/create-raw-text", args),
+        pluginDeleteFolder: (args) => sendJson("POST", "/api/plugins/folders/delete", args),
+        pluginDeleteVaultFile: (args) => sendJson("POST", "/api/plugins/files/delete", args),
+        pluginGetConfig: (args) => sendJson("POST", "/api/plugins/config/get", args),
+        pluginGetLockTelemetry: (args) =>
+            sendJson("POST", "/api/plugins/diagnostics/lock-telemetry", args),
+        pluginGetLogs: (args) => sendJson("POST", "/api/plugins/logs/get", args),
+        pluginGetLogsSince: (args) => sendJson("POST", "/api/plugins/logs/since", args),
+        pluginGetSyncRulesFor: (args) => sendJson("POST", "/api/plugins/sync-rules", args),
+        pluginGetWorkspaceState: (args) =>
+            sendJson("POST", "/api/plugins/workspace-state/get", args),
+        pluginListLogFiles: (args) => sendJson("POST", "/api/plugins/logs/files", args),
+        pluginLogBatch: (args) => sendJson("POST", "/api/plugins/logs/batch", args),
+        pluginLogEvent: (args) => sendJson("POST", "/api/plugins/logs/emit", args),
+        pluginMoveFolder: (args) => sendJson("POST", "/api/plugins/folders/move", args),
+        pluginMoveVaultFile: (args) => sendJson("POST", "/api/plugins/files/move", args),
+        pluginReadLogFile: (args) => sendJson("POST", "/api/plugins/logs/read-file", args),
+        pluginReadVaultFileBase64: (args) =>
+            sendJson("POST", "/api/plugins/files/read-base64", args),
+        pluginRemoveConfigOption: (args) => sendJson("POST", "/api/plugins/config/remove", args),
+        pluginRenameFolder: (args) => sendJson("POST", "/api/plugins/folders/rename", args),
+        pluginResetLockTelemetry: (args) =>
+            sendJson("POST", "/api/plugins/diagnostics/lock-telemetry/reset", args),
+        pluginRevealLogsDirectory: (args) => sendJson("POST", "/api/plugins/logs/reveal-dir", args),
+        pluginSaveRawTextFile: (args) =>
+            sendJson("POST", "/api/plugins/files/save-raw-text", args),
+        pluginSaveWorkspaceState: (args, requestOptions) =>
+            sendJson("POST", "/api/plugins/workspace-state/save", args, requestOptions),
+        pluginSetConfigOption: (args) => sendJson("POST", "/api/plugins/config/set", args),
+        purgeDocumentHistory: (args) => sendJson("POST", "/api/history/purge-document", args),
+        purgeVaultHistory: () => sendJson("POST", "/api/history/purge-vault", {}),
+        queryVault: (args) => sendJson("POST", "/api/query", args),
+        readVaultFileBase64: (args) => sendJson("POST", "/api/files/read-base64", args),
+        rebuildIndex: () => sendJson("POST", "/api/index/rebuild", {}),
+        removeConfigOption: (args) => sendJson("POST", "/api/config/remove", args),
+        removeEntityField: (args) => sendJson("POST", "/api/entities/fields/remove", args),
+        removeVaultFromList: (args) => sendJson("POST", "/api/vaults/remove", args),
+        renameFolder: (args) => sendJson("POST", "/api/folders/rename", args),
+        renameVault: (args) => sendJson("POST", "/api/vaults/rename", args),
+        repairIndex: (args) => sendJson("POST", "/api/index/repair", args),
+        resetLockTelemetry: () => sendJson("POST", "/api/diagnostics/lock-telemetry/reset", {}),
+        resolveSyncConflict: (args) => sendJson("POST", "/api/sync/conflicts/resolve", args),
+        restoreDocumentVersion: (args) => sendJson("POST", "/api/history/restore", args),
+        revealFileInExplorer: (args) => sendJson("POST", "/api/files/reveal", args),
+        revealVaultInExplorer: (args) => sendJson("POST", "/api/vaults/reveal", args),
+        saveEntity: (args) => sendJson("POST", "/api/entities/save", args),
+        saveRawConfigNom: (args) => sendJson("POST", "/api/config/save-raw", args),
+        saveRawNom: (args) => sendJson("POST", "/api/entities/save-raw", args),
+        saveRawNomFile: (args) => sendJson("POST", "/api/entities/save-raw-file", args),
+        saveRawTextFile: (args) => sendJson("POST", "/api/files/save-raw-text", args),
+        saveShellWorkspaceState: (args, requestOptions) =>
+            sendJson("POST", "/api/workspace-state/shell", args, requestOptions),
+        saveWorkspaceStateBatch: (args, requestOptions) =>
+            sendJson("POST", "/api/workspace-state/batch", args, requestOptions),
+        setAllowExternalPlugins: (args) => sendJson("POST", "/api/plugins/external-allowed", args),
+        setConfigOption: (args) => sendJson("POST", "/api/config/set", args),
+        setEntityField: (args) => sendJson("POST", "/api/entities/fields/set", args),
+        setFileHandler: (args) => sendJson("POST", "/api/file-handlers/set", args),
+        setGlobalWasmEnabled: (args) => sendJson("POST", "/api/plugins/wasm-enabled", args),
+        setPluginEnabled: (args) => sendJson("POST", "/api/plugins/enabled", args),
+        setPluginHostPermissions: (args) => sendJson("POST", "/api/plugins/host-permissions", args),
+        setPluginWasmApproval: (args) => sendJson("POST", "/api/plugins/wasm-approval", args),
+        setVaultPath: (args) => sendJson("POST", "/api/runtime/vault-path", args),
+        startServer: () => sendJson("POST", "/api/server/start", {}),
+        stopServer: () => sendJson("POST", "/api/server/stop", {}),
+        testWebdavConnection: (args) => sendJson("POST", "/api/sync/webdav/test", args),
+        triggerSync: () => sendJson("POST", "/api/sync/trigger", {}),
+        trimMemory: () => sendJson("POST", "/api/runtime/trim-memory", {}),
+        updateBlock: (args) => sendJson("POST", "/api/entities/blocks/update", args),
+        validateRawNom: (args) => sendJson("POST", "/api/entities/validate-raw", args),
+    };
+}
+
+/**
+ * Safely parses a JSON response body without throwing on malformed payloads.
+ * @param {Response} response Fetch response object.
+ * @returns {Promise<unknown>}
+ */
+async function parseJsonSafely(response) {
+    try {
+        return await response.json();
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Sends a bounded JSON HTTP request with an abort timeout and optional unload `keepalive` flag.
+ * @param {{ body?: object, fetchFunction: typeof fetch, keepalive?: boolean, method: string, timeoutMs: number, url: string }} request Request parameters.
+ * @returns {Promise<unknown>}
+ */
+async function requestHttpJson(request) {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timerId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, request.timeoutMs);
+
+    try {
+        /** @type {RequestInit} */
+        const init = {
+            headers: {
+                accept: "application/json",
+            },
+            method: request.method,
+            signal: controller.signal,
+        };
+        if (request.body !== undefined) {
+            init.headers["content-type"] = "application/json";
+            init.body = JSON.stringify(request.body);
+        }
+        if (
+            request.keepalive &&
+            (typeof init.body !== "string" ||
+                UTF8_ENCODER.encode(init.body).byteLength <= MAX_HTTP_KEEPALIVE_BODY_BYTES)
+        ) {
+            init.keepalive = true;
+        }
+
+        const { fetchFunction } = request;
+        const response = await fetchFunction(request.url, init);
+        const payload = await parseJsonSafely(response);
+        if (!response.ok) {
+            throw normalizeHttpStatusError(payload, response.status);
+        }
+        return payload;
+    } catch (error) {
+        if (timedOut || (typeof error === "object" && error !== null && error.name === "AbortError")) {
+            throw new TransportError("request_timeout", "HTTP request timed out.", "http");
+        }
+        throw normalizeTransportError(error, "http");
+    } finally {
+        clearTimeout(timerId);
+    }
+}
+
+/**
+ * Normalizes a non-2xx HTTP response payload while preserving standard status-code fallbacks
+ * when an intermediate response body is non-JSON or lacks a structured `code`.
+ * @param {unknown} payload Parsed JSON body or null.
+ * @param {number} status HTTP status code.
+ * @returns {TransportError}
+ */
+function normalizeHttpStatusError(payload, status) {
+    if (
+        typeof payload === "object" &&
+        payload !== null &&
+        typeof (/** @type {Record<string, unknown>} */ (payload).code) === "string" &&
+        /** @type {string} */ (/** @type {Record<string, unknown>} */ (payload).code).length > 0
+    ) {
+        return normalizeTransportError(payload, "http");
+    }
+    if (status === 413) {
+        return new TransportError("payload_too_large", "HTTP request payload is too large.", "http");
+    }
+    if (status === 408) {
+        return new TransportError("request_timeout", "HTTP request timed out.", "http");
+    }
+    if (status === 400) {
+        return new TransportError("invalid_request", "HTTP request was rejected.", "http");
+    }
+    return normalizeTransportError(payload, "http");
+}

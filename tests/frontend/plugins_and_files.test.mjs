@@ -4,18 +4,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { renderFileHandlingOverview } from "../../frontend/file_handling_view.js";
 import {
     extractVaultFolderPath,
     mountPluginHostView,
     renderBinaryUnsupportedView,
     renderRawTextFileView,
-} from "../../frontend/file_views.js";
+} from "../../frontend/plugin-host/file_views.js";
 import {
     disposeAllLazyPluginRuntimes,
-} from "../../frontend/lazy_plugin_runtime.js";
-import { renderPluginsOverview } from "../../frontend/plugins_view.js";
-import { createShellSettingsController } from "../../frontend/settings_view.js";
+} from "../../frontend/plugin-host/lazy_runtime.js";
+import { renderFileHandlingOverview } from "../../frontend/views/file_handling.js";
+import { renderPluginsOverview } from "../../frontend/views/plugins.js";
+import { createShellSettingsController } from "../../frontend/views/settings.js";
 import {
     buildVaultFileTree,
     createWorkspaceState,

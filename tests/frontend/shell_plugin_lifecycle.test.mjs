@@ -9,14 +9,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { mountPluginHostView } from "../../frontend/file_views.js";
+import { mountPluginHostView } from "../../frontend/plugin-host/file_views.js";
 import {
     disposeAllLazyPluginRuntimes,
     disposeExternalLazyPluginRuntimes,
     getTrackedLazyPluginIds,
-} from "../../frontend/lazy_plugin_runtime.js";
-import { mountNomPluginElement, resolveBlockHandler } from "../../frontend/nom_plugin_views.js";
-import { createShellPluginManager } from "../../frontend/shell_plugins.js";
+} from "../../frontend/plugin-host/lazy_runtime.js";
+import { mountNomPluginElement, resolveBlockHandler } from "../../frontend/plugin-host/nom_views.js";
+import { createShellPluginManager } from "../../frontend/shell/plugins.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks, MockElement } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";

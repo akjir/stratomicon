@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { createShellEventController } from "../../frontend/shell_events.js";
+import { createShellEventController } from "../../frontend/shell/events.js";
 import {
     WELCOME_ENTITY_ID,
     createAppBasePluginDescriptor,

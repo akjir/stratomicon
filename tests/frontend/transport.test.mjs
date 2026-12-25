@@ -9,19 +9,19 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
-    MAX_IDENTIFIER_BYTES,
-    MAX_INLINE_SPANS,
-    isValidIdentifier,
-    parseInline,
-} from "../../plugins/core/app-docs/ui/inline.js";
-import {
     TransportError,
     createHttpTransport,
     createTauriTransport,
     createTransport,
     detectTransportKind,
-} from "../../frontend/transport.js";
-import { normalizeIndexStats } from "../../frontend/transport_normalizers.js";
+} from "../../frontend/transport/index.js";
+import { normalizeIndexStats } from "../../frontend/transport/normalizers.js";
+import {
+    MAX_IDENTIFIER_BYTES,
+    MAX_INLINE_SPANS,
+    isValidIdentifier,
+    parseInline,
+} from "../../plugins/core/app-docs/ui/inline.js";
 import {
     WELCOME_ENTITY_ID,
     computeFakeRevision,
@@ -1448,17 +1448,23 @@ test("inline parser handles minimal formatting, all interlink forms, and adversa
 
 test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, console logs, and direct Tauri leaks", () => {
     const frontendDirectory = path.join(REPOSITORY_ROOT, "frontend");
-    const uiKitDirectory = path.join(frontendDirectory, "stratomicon-ui");
     const appBaseDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-docs", "ui");
     const mermaidDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "mermaid", "ui");
-    const javascriptFiles = fs
-        .readdirSync(frontendDirectory)
-        .filter((fileName) => fileName.endsWith(".js"))
-        .sort();
-    const uiKitFiles = fs
-        .readdirSync(uiKitDirectory)
-        .filter((fileName) => fileName.endsWith(".js"))
-        .sort();
+    /** @param {string} directory @param {string} [prefix] @returns {Array<string>} */
+    const collectJsFilesRecursive = (directory, prefix = "") => {
+        /** @type {Array<string>} */
+        const collected = [];
+        for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+            const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+            if (entry.isDirectory()) {
+                collected.push(...collectJsFilesRecursive(path.join(directory, entry.name), relativePath));
+            } else if (entry.isFile() && entry.name.endsWith(".js")) {
+                collected.push(relativePath);
+            }
+        }
+        return collected.sort();
+    };
+    const frontendJavascriptFiles = collectJsFilesRecursive(frontendDirectory);
     const appBaseFiles = fs
         .readdirSync(appBaseDirectory)
         .filter((fileName) => fileName.endsWith(".js"))
@@ -1468,23 +1474,25 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
         .filter((fileName) => fileName.endsWith(".js"))
         .sort();
 
-    assert.ok(javascriptFiles.includes("transport.js"));
-    assert.ok(javascriptFiles.includes("shell_host.js"));
-    assert.ok(javascriptFiles.includes("shell_icons.js"));
-    assert.ok(javascriptFiles.includes("bsp_tree.js"));
-    assert.ok(javascriptFiles.includes("layout_solver.js"));
-    assert.ok(javascriptFiles.includes("tiling_stage.js"));
-    assert.ok(javascriptFiles.includes("window_shell.js"));
-    assert.ok(javascriptFiles.includes("tile_drag_controller.js"));
-    assert.ok(javascriptFiles.includes("settings_view.js"));
-    assert.ok(javascriptFiles.includes("context_menu.js"));
-    assert.ok(javascriptFiles.includes("file_views.js"));
-    assert.ok(javascriptFiles.includes("plugins_view.js"));
-    assert.ok(javascriptFiles.includes("vault_view.js"));
-    assert.ok(javascriptFiles.includes("app.js"));
-    assert.ok(uiKitFiles.includes("index.js"));
-    assert.ok(uiKitFiles.includes("components.js"));
-    assert.ok(uiKitFiles.includes("theme_helpers.js"));
+    assert.ok(frontendJavascriptFiles.includes("app.js"));
+    assert.ok(frontendJavascriptFiles.includes("transport/index.js"));
+    assert.ok(frontendJavascriptFiles.includes("transport/clipboard.js"));
+    assert.ok(frontendJavascriptFiles.includes("shell/host.js"));
+    assert.ok(frontendJavascriptFiles.includes("shared/icons.js"));
+    assert.ok(frontendJavascriptFiles.includes("shared/context_menu.js"));
+    assert.ok(frontendJavascriptFiles.includes("tiling/bsp_tree.js"));
+    assert.ok(frontendJavascriptFiles.includes("tiling/layout_solver.js"));
+    assert.ok(frontendJavascriptFiles.includes("tiling/stage.js"));
+    assert.ok(frontendJavascriptFiles.includes("tiling/window_shell.js"));
+    assert.ok(frontendJavascriptFiles.includes("tiling/drag_controller.js"));
+    assert.ok(frontendJavascriptFiles.includes("declarative/controller.js"));
+    assert.ok(frontendJavascriptFiles.includes("plugin-host/file_views.js"));
+    assert.ok(frontendJavascriptFiles.includes("views/settings.js"));
+    assert.ok(frontendJavascriptFiles.includes("views/plugins.js"));
+    assert.ok(frontendJavascriptFiles.includes("views/vault.js"));
+    assert.ok(frontendJavascriptFiles.includes("stratomicon-ui/index.js"));
+    assert.ok(frontendJavascriptFiles.includes("stratomicon-ui/components.js"));
+    assert.ok(frontendJavascriptFiles.includes("stratomicon-ui/theme_helpers.js"));
 
     assert.ok(appBaseFiles.includes("app-docs.js"));
     assert.ok(appBaseFiles.includes("block_drag.js"));
@@ -1498,15 +1506,11 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
         .filter((fileName) => fileName.endsWith(".js"));
 
     const allCheckedScripts = [
-        ...javascriptFiles.map((fileName) => ({
-            allowTauri: fileName === "transport.js" || fileName === "transport_tauri.js",
-            label: `frontend/${fileName}`,
-            path: path.join(frontendDirectory, fileName),
-        })),
-        ...uiKitFiles.map((fileName) => ({
-            allowTauri: false,
-            label: `frontend/stratomicon-ui/${fileName}`,
-            path: path.join(uiKitDirectory, fileName),
+        ...frontendJavascriptFiles.map((relativePath) => ({
+            allowTauri:
+                relativePath === "transport/index.js" || relativePath === "transport/tauri.js",
+            label: `frontend/${relativePath}`,
+            path: path.join(frontendDirectory, relativePath),
         })),
         ...appBaseFiles.map((fileName) => ({
             allowTauri: false,

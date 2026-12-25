@@ -13,7 +13,7 @@ For visual design tokens, contrast, radii, stacking tiers, and `.nom` block arch
 1. **Three-Region Outer Skeleton:** The App Shell owns only three structural regions (**Region A: Ribbon**, **Region B: Top Bar**, **Region C: Tiling Stage**) plus Shell-owned overlays (Vault switcher/manager, Settings modal, Fast Switcher, context menus, confirmation/prompt/custom dialogs, and bottom-right Undo toasts). The legacy seven-region shell (`Status bar`, global `Left panel`, global `Right panel`, global `Bottom panel`, global `Titlebar` tabs, single-active `Viewport`) is discarded.
 2. **100% Pure Core Plugins and Zero Shell Hardcodes:** `frontend/` contains zero hardcoded Core plugin routing or domain entity/block assumptions (retaining only a one-way legacy session-state alias table migrating saved `app-base` entries into `app-docs` on upgrade). `plugins/core/app-docs/`, `plugins/core/app-images/`, `plugins/core/app-sync/`, and `plugins/core/app-log/` register exclusively through the same public `context.shell`, `windowContext.windowShell`, `context.ui`, and `context.state` abstractions exposed to every plugin. No Core-only DOM ID injection (`paneElementId`, `tabElementId`, `elementId`) exists.
 3. **Bare Skeleton Independence (`STRATOMICON_DISABLE_APP_PLUGINS=1`):** Excluding mandatory `required true` Core shell plugins yields a fully functional bare Tile Shell where Workspaces `1..9`, Vault creation/switching/management, Settings, External plugins, Declarative views, and Top Bar chrome continue operating without errors.
-4. **Zero-Reparent Flat DOM Projection:** Logical BSP split trees live strictly in JavaScript state (`bsp_tree.js`, `layout_solver.js`). Every live `WindowShell` mounts as a direct flat child of `.tile-stage-windows` positioned via integer-exact coordinates. Background workspaces and non-focused windows in Maximum Mode remain mounted with `visibility: hidden; pointer-events: none; inert = true; aria-hidden = "true"`. Splitting, dragging, swapping, moving across workspaces, or maximizing NEVER reparents DOM nodes and NEVER reloads sandboxed external `<iframe>` plugins.
+4. **Zero-Reparent Flat DOM Projection:** Logical BSP split trees live strictly in JavaScript state (`tiling/bsp_tree.js`, `tiling/layout_solver.js`). Every live `WindowShell` mounts as a direct flat child of `.tile-stage-windows` positioned via integer-exact coordinates. Background workspaces and non-focused windows in Maximum Mode remain mounted with `visibility: hidden; pointer-events: none; inert = true; aria-hidden = "true"`. Splitting, dragging, swapping, moving across workspaces, or maximizing NEVER reparents DOM nodes and NEVER reloads sandboxed external `<iframe>` plugins.
 5. **Single Active View per Tile Window (No Internal Tabs):** Each BSP leaf hosts exactly one window instance with one active view plus per-window Back/Forward navigation history (no Shell-level window tab stacking and no internal document tab bar inside `app-docs`). Opening multiple documents side-by-side spawns additional tiled windows. Dropping a dragged window onto a tile's center zone (`0.24..0.76`) swaps the two windows.
 6. **Isolation with Freedom:** External JS UI plugins execute strictly inside `<iframe sandbox="allow-scripts">` (opaque `"null"` origin, SHA-256-pinned CSP, `connect-src 'none'`, zero host DOM/token/Tauri access) over authenticated `plugin-bridge/1` `MessageChannel` RPC, while still receiving host-injected `stratomicon-ui.css`, safe-DOM `context.ui`, and full `windowShell` header and drawer coordination. Verified Core plugins (`origin core`, compile-time SHA-256 whitelisted) execute directly in the App Shell realm (`CoreIntegrated`) for zero-latency editing while obeying the exact same public plugin abstractions. Declarative-only plugins execute zero JavaScript (`DataModelOnly`).
 
@@ -21,11 +21,11 @@ For visual design tokens, contrast, radii, stacking tiers, and `.nom` block arch
 
 ![Tile App Shell three-region layout and per-window mini-shell](../assets/app-shell-layout.svg)
 
-### 2.1 Region A: Ribbon (`frontend/ribbon_bar.js`)
+### 2.1 Region A: Ribbon (`frontend/tiling/ribbon_bar.js`)
 
 - **Desktop / Tablet (`>= 640px`):** Fixed far-left vertical launcher rail (`44px` wide, `data-ribbon-placement="left"`).
 - **Mobile (`< 640px`):** Automatically relocates into a `54px` **Bottom Navigation Bar** (`data-ribbon-placement="bottom"`) with compact text labels and a dedicated Fast Switcher trigger, reclaiming reading width and improving thumb reach.
-- **Top Launcher List:** Sorted deterministically by `(order, id)`. Renders one launcher per registered `window` type (with `placement == "top"`) and `ribbon_action`, plus every active zero-code declarative `.nom` view (`shell_declarative_views.js`). Multi-window launchers display an open-window counter badge (`2`, `3`, ...) and active-workspace focus accent; single-window launchers display an active highlight dot/bar when open.
+- **Top Launcher List:** Sorted deterministically by `(order, id)`. Renders one launcher per registered `window` type (with `placement == "top"`) and `ribbon_action`, plus every active zero-code declarative `.nom` view (`shell/declarative_views.js`). Multi-window launchers display an open-window counter badge (`2`, `3`, ...) and active-workspace focus accent; single-window launchers display an active highlight dot/bar when open.
 - **Ribbon Launch Policy (`1A`):**
   - `window_mode: "multi"` (`singleton: false`): Click spawns a new independent window instance in the active workspace (splitting the focused tile along its longest axis). `Shift+Click` also spawns a new instance.
   - `window_mode: "single"` (`singleton: true`): Hard cap of at most 1 live instance across all workspaces (`1..9`). Click (and `Shift+Click` / `spawnWindow`) focuses the existing instance, switching to its workspace if needed; spawns the single instance only when none exists.
@@ -34,7 +34,7 @@ For visual design tokens, contrast, radii, stacking tiers, and `.nom` block arch
   - Desktop Balance splits button (`Alt+B`) resets all split ratios in the active workspace to `0.5`.
 - **Anchored Shell Footer (Always Present):** Vault switcher button (`Vault`, opening the Vault switcher popover and Vault manager) and Settings button (`Settings`, opening the Settings modal).
 
-### 2.2 Region B: Top Bar (`frontend/top_bar.js`)
+### 2.2 Region B: Top Bar (`frontend/tiling/top_bar.js`)
 
 Single compact horizontal bar (`38px` desktop, `44px` mobile):
 
@@ -53,7 +53,7 @@ Single compact horizontal bar (`38px` desktop, `44px` mobile):
    - **Shortcuts (`?`)** and **Theme toggle (Dark / Light)**.
    - **Pinned Desktop OS Window Controls (`114px` = `3 x 38px`):** Minimize, Maximize/Restore, and Close controls displayed only on desktop Tauri with `app.window_frame == "custom"` (hidden in native frame mode, browser debug mode, and Android).
 
-### 2.3 Region C: Tiling Stage & Transient Toasts (`frontend/tiling_stage.js`, `frontend/shell_toasts.js`)
+### 2.3 Region C: Tiling Stage & Transient Toasts (`frontend/tiling/stage.js`, `frontend/tiling/toasts.js`)
 
 - **Flat Window Layer (`.tile-stage-windows`):** Direct flat container holding all live `WindowShell` root elements across all workspaces.
 - **Interactive Split Gutters (`.tile-stage-gutters`):** Projected from internal BSP split nodes (`6px` desktop gap, `8px` wide `>= 1600px`). Dragging a gutter updates that split node's ratio clamped to `[0.15, 0.85]` while enforcing child minimum dimensions. Double-clicking a gutter resets its ratio to `0.5`.
@@ -66,7 +66,7 @@ Single compact horizontal bar (`38px` desktop, `44px` mobile):
 - **Bottom-Right Floating Toast Host (`.tile-toast-host`, `8A`):** Replaces the removed global Status bar for transient operation notices (`info`, `success`, `warn`, `error`) with optional inline `Undo` actions (for example after closing or moving a window or balancing splits).
 - **External OS File Drop (`tauri://drag-*`):** Host Tauri drag listeners hit-test `(clientX, clientY)` against active visible `leafRects` to highlight the target tile and forward dropped paths cleanly to the owning window or vault import handler.
 
-## 3. Per-Window Container-Responsive Mini-Shell (`frontend/window_shell.js`)
+## 3. Per-Window Container-Responsive Mini-Shell (`frontend/tiling/window_shell.js`)
 
 Every tiled window instance wraps plugin content in a standardized `WindowShell` with `isolation: isolate` and CSS container queries (`container-name: tile-window-frame` on the outer frame, `container-name: tile-window-body` on the body):
 
@@ -81,7 +81,7 @@ Every tiled window instance wraps plugin content in a standardized `WindowShell`
 2. **Opt-In Per-Window Drawers (`left`, `right`, `bottom`):**
    - Plugins opt into drawers dynamically per window via `windowShell.registerDrawerView("left" | "right" | "bottom", { id, title, icon, order, default, mount(container, drawerCtx) })`. Mounted drawer views remain alive across tab switches (`hidden = true` when inactive) to preserve input and scroll state.
    - Multi-view drawers automatically render a compact icon/tab switcher header inside the drawer.
-   - **Container-Responsive Docked vs Overlay Switching (`window_shell.js` + `responsive_policy.js`):**
+   - **Container-Responsive Docked vs Overlay Switching (`tiling/window_shell.js` + `tiling/responsive_policy.js`):**
      - Tile width `>= 760px`: both Left and Right drawers may dock inline simultaneously (clamped so the central `.tile-window-surface` preserves `>= 250px`).
      - Tile width `520px..759px`: at most one side drawer docks inline at a time; opening the opposite side closes the first.
      - Tile width `< 520px`: Left and Right drawers automatically convert to **window-scoped slide-over overlays** (`position: absolute; z-index: 10`) dimmed by a local `.tile-drawer-scrim` scoped strictly to that single window (never dimming sibling tiles!).
@@ -110,8 +110,8 @@ All plugins (Core and External) interact strictly through frozen capability abst
 | `notify(message, tone?, undoHandler?)` | Active plugin | Displays a transient bottom-right toast (`tone: "info" \| "success" \| "warn" \| "error"`, optional `undoHandler` callback enabling the inline `Undo` button). |
 | `showContextMenu(x, y, items)` / `showConfirm` / `showPrompt` / `showDialog` / `showPopover` | Focused window owner or active user intent | Renders Tier 4 Shell-managed overlays (`z-index: 1300..1350`). |
 | `openSettings(tabId?)` / `closeSettings()` | Own section IDs for External | Opens or closes the Settings modal. |
-| `copyText(text)` | User activation required for non-Core | Copies plain text via `shell_clipboard.js` (Tauri clipboard -> browser clipboard -> fallback). |
-| `createIcon(name, extraClass?)` | All plugins | Creates safe monochrome `24x24` `1.8`-stroke SVG icons from the unified icon catalog (`frontend/shell_icons.js`). |
+| `copyText(text)` | User activation required for non-Core | Copies plain text via `shared/clipboard.js` (Tauri clipboard -> browser clipboard -> fallback). |
+| `createIcon(name, extraClass?)` | All plugins | Creates safe monochrome `24x24` `1.8`-stroke SVG icons from the unified icon catalog (`frontend/shared/icons.js`). |
 | `on(topic, fn)` / `emit(topic, payload)` | Reserved `core:*` / `vault:*` / `window:*` / `theme:changed` / `plugins:changed` read-only for plugins | Subscribes to reactive events and emits plugin-scoped custom topics. |
 | `nomViews` / `fileViews` | Capability-checked | Entity-blind `.nom` entity/block Web Component host and non-`.nom` file-handler mount services. |
 
@@ -127,7 +127,7 @@ Passed into `mount(windowContext)` alongside `{ container, launchParams, signal,
 - `focus()`, `close()`
 - `onBeforeClose(async () => boolean)` -> disposer, `onCaptureCloseState(() => unknown)` -> disposer, `onExternalFileDrop(handler)` -> disposer
 
-For sandboxed External JS UI plugins (`STRAT-PLUGIN-022`), `plugin_sandbox_bootstrap.js` provides the exact same `windowContext.windowShell` interface inside the `<iframe sandbox="allow-scripts">`, rendering opt-in drawers inside the iframe's local `.tile-window-body` (sharing in-memory JS state with its central canvas) while synchronizing header titles, subtitles, icons, badges, drawer toggle buttons, close/drop hooks, and open/close commands with the host `WindowShell` over `plugin-bridge/1`.
+For sandboxed External JS UI plugins (`STRAT-PLUGIN-022`), `plugin-host/sandbox_bootstrap.js` provides the exact same `windowContext.windowShell` interface inside the `<iframe sandbox="allow-scripts">`, rendering opt-in drawers inside the iframe's local `.tile-window-body` (sharing in-memory JS state with its central canvas) while synchronizing header titles, subtitles, icons, badges, drawer toggle buttons, close/drop hooks, and open/close commands with the host `WindowShell` over `plugin-bridge/1`.
 
 ## 5. First-Party Core Plugins and Declarative Views on the Tile Shell
 
@@ -146,7 +146,7 @@ For sandboxed External JS UI plugins (`STRAT-PLUGIN-022`), `plugin_sandbox_boots
    - Renders its virtualized diagnostic console in the central surface, a Left filter drawer (`Filter`), and a Bottom structured event detail drawer (`Event detail`).
 5. **Optional Core Plugins (`mermaid`, `pdf`):**
    - `mermaid` renders fenced/structured diagrams via hidden iframe + vendored `mermaid@12.4.1`; `pdf` renders PDFs with optional WASM metadata inspection.
-6. **Zero-Code Declarative `.nom` Views (`shell_declarative_views.js`):**
+6. **Zero-Code Declarative `.nom` Views (`shell/declarative_views.js`):**
    - Every validated `DeclarativeViewSpec` (`table`, `list`, `board`) from active plugins automatically registers as a `window_mode: "multi"` Tile Window Type (`declarative-view:<pluginId>:<viewId>`).
    - Clicking `open_entity` actions calls entity-blind `shell.openEntity(entityId, blockId)` without naming `app-docs`.
 

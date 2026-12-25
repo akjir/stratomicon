@@ -14,13 +14,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { mountDeclarativeView } from "../../frontend/declarative_view_controller.js";
+import { mountDeclarativeView } from "../../frontend/declarative/controller.js";
 import {
     compileDeclarativeViewQuery,
     isCoreEventRelevantToView,
-} from "../../frontend/declarative_view_query.js";
-import { createShellDeclarativeViewsManager } from "../../frontend/shell_declarative_views.js";
-import { createShellHost } from "../../frontend/shell_host.js";
+} from "../../frontend/declarative/query.js";
+import { createShellDeclarativeViewsManager } from "../../frontend/shell/declarative_views.js";
+import { createShellHost } from "../../frontend/shell/host.js";
 import {
     createMockDocument,
     createMockDocumentFromIndexHtml,

@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Shell Host DOM queries, lifecycle state initialization, plugin activation sorting, and desktop
+ * window chrome helpers for the 3-Region Tile App Shell.
+ */
+
+import { isPluginActive } from "../plugin-host/helpers.js";
+
+const INTERACTIVE_TOPBAR_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]);
+const TRAILING_PATH_SEPARATORS_PATTERN = /[/\\]+$/;
+
+/**
+ * Increments and returns the monotonic vault transition generation token on `state`.
+ * @param {ShellHostState & { vaultTransitionGeneration?: number }} state Shared shell host state.
+ * @returns {number}
+ */
+export function advanceVaultTransitionGeneration(state) {
+    const next = Number.isFinite(state.vaultTransitionGeneration)
+        ? state.vaultTransitionGeneration + 1
+        : 1;
+    state.vaultTransitionGeneration = next;
+    return next;
+}
+
+/**
+ * Returns true when `plugin` is a verified Core plugin declaring a `placement bottom` slot.
+ * @param {PluginDescriptor | null | undefined} plugin Plugin descriptor DTO.
+ * @returns {boolean}
+ */
+export function canUseCoreBottomPlacement(plugin) {
+    if (!plugin || plugin.origin !== "core" || !Array.isArray(plugin.uiSlots)) {
+        return false;
+    }
+    return plugin.uiSlots.some(
+        (slot) =>
+            (slot?.region === "window" || slot?.region === "ribbon_action") &&
+            slot?.placement === "bottom"
+    );
+}
+
+/**
+ * Returns the default browser-mode fallback window state object.
+ * @returns {WindowState}
+ */
+export function createDefaultWindowState() {
+    return {
+        available: false,
+        decorated: true,
+        frameMode: "native",
+        maximized: false,
+        platform: "browser",
+    };
+}
+
+/**
+ * Creates the monomorphic initial state object owned by `createShellHost`.
+ * @param {Document} documentObject DOM document root.
+ * @returns {ShellHostState}
+ */
+export function createInitialShellState(documentObject) {
+    return {
+        activeVaultEpoch: 0,
+        coreEventUnsubscribe: null,
+        disposed: false,
+        eventListeners: new Map(),
+        externalFileDropUnsubscribe: null,
+        externalPluginSessionGeneration: 0,
+        lastCoreEventSeq: 0,
+        loadedPlugins: new Map(),
+        loadingPlugins: new Set(),
+        openingVaultPath: null,
+        openingVaultToken: null,
+        platformCapabilities: null,
+        pluginDescriptors: new Map(),
+        pluginSessionGeneration: 0,
+        restoreWorkspaceState: true,
+        ribbonActions: [],
+        ribbonBottomActions: [],
+        theme: documentObject.documentElement?.dataset?.theme ?? "dark",
+        topBarItems: [],
+        transport: null,
+        vaultSnapshot: null,
+        vaultTransitionGeneration: 0,
+        windowCloseRequestedUnsubscribe: null,
+        windowHeaderMode: "pinned",
+        windowState: createDefaultWindowState(),
+        windowStateChangedUnsubscribe: null,
+    };
+}
+
+/**
+ * Performs standard browser ES-module dynamic import.
+ * @param {string} moduleUrl Resolved plugin script URL.
+ * @returns {Promise<unknown>}
+ */
+export function defaultDynamicImport(moduleUrl) {
+    return import(moduleUrl);
+}
+
+/**
+ * Computes the canonical `<vault>/.stratomicon/plugins` path from a normalized vault root string.
+ * @param {string | null | undefined} vaultPath Normalized local vault directory path.
+ * @returns {string | null}
+ */
+export function deriveExternalPluginsPath(vaultPath) {
+    if (typeof vaultPath !== "string") {
+        return null;
+    }
+    const trimmed = vaultPath.trim().replace(TRAILING_PATH_SEPARATORS_PATTERN, "");
+    if (trimmed.length === 0) {
+        return null;
+    }
+    return `${trimmed}/.stratomicon/plugins`;
+}
+
+/**
+ * Formats an unknown error into a concise Sentence-case message.
+ * @param {unknown} error Caught rejection or error.
+ * @returns {string}
+ */
+export function formatShellError(error) {
+    if (error instanceof Error && error.message.length > 0) {
+        return error.message;
+    }
+    return "Operation failed.";
+}
+
+/**
+ * Returns true when `target` is inside an interactive control inside the Top Bar.
+ * @param {EventTarget | Node | null | undefined} target Event target node.
+ * @returns {boolean}
+ */
+export function isInteractiveTopBarTarget(target) {
+    let current = /** @type {Node | null} */ (target ?? null);
+    while (current !== null && current !== undefined) {
+        if (current.nodeType === 1) {
+            const element = /** @type {Element} */ (current);
+            if (
+                INTERACTIVE_TOPBAR_TAGS.has(element.tagName) ||
+                element.getAttribute?.("role") === "button" ||
+                element.getAttribute?.("role") === "tab"
+            ) {
+                return true;
+            }
+        }
+        current = current.parentNode ?? null;
+    }
+    return false;
+}
+
+/**
+ * Returns true when the shell host is disposed or `transitionGeneration` has been superseded.
+ * @param {ShellHostState & { disposed?: boolean, vaultTransitionGeneration?: number }} state Shared shell host state.
+ * @param {number} transitionGeneration Captured monotonic vault transition generation.
+ * @returns {boolean}
+ */
+export function isStaleVaultTransition(state, transitionGeneration) {
+    return Boolean(state.disposed) || state.vaultTransitionGeneration !== transitionGeneration;
+}
+
+/**
+ * Resolves all static skeleton DOM nodes declared in `frontend/index.html`.
+ * @param {Document} documentObject DOM document root.
+ * @returns {Record<string, any>}
+ */
+export function queryShellElements(documentObject) {
+    return {
+        appShell: documentObject.getElementById("app-shell"),
+        externalPluginsWarningCancel: documentObject.getElementById(
+            "external-plugins-warning-cancel"
+        ),
+        externalPluginsWarningConfirm: documentObject.getElementById(
+            "external-plugins-warning-confirm"
+        ),
+        externalPluginsWarningModal: documentObject.getElementById("external-plugins-warning-modal"),
+        externalPluginsWarningPath: documentObject.getElementById("external-plugins-warning-path"),
+        fileHandlingListContainer: documentObject.getElementById("file-handling-list-container"),
+        pluginsListContainer: documentObject.getElementById("plugins-list-container"),
+        ribbon: documentObject.getElementById("tile-ribbon"),
+        ribbonSettingsButton: documentObject.getElementById("ribbon-settings-button"),
+        ribbonVaultButton: documentObject.getElementById("ribbon-vault-button"),
+        serverAutoStartCheckbox: documentObject.getElementById("server-autostart-checkbox"),
+        serverBindForm: documentObject.getElementById("server-bind-form"),
+        serverBindInput: documentObject.getElementById("server-bind-input"),
+        serverControlsSection: documentObject.getElementById("server-controls-section"),
+        serverMcpUrlLabel: documentObject.getElementById("server-mcp-url-label"),
+        serverRemoteVaultSwitchCheckbox: documentObject.getElementById(
+            "server-remote-vault-switch-checkbox"
+        ),
+        serverRemoteVaultSwitchRow: documentObject.getElementById(
+            "server-remote-vault-switch-row"
+        ),
+        serverStatusBadge: documentObject.getElementById("server-status-badge"),
+        serverToggleButton: documentObject.getElementById("server-toggle-button"),
+        serverUnavailableNote: documentObject.getElementById("server-unavailable-note"),
+        settingsActiveTitle: documentObject.getElementById("settings-active-title"),
+        settingsCloseButton: documentObject.getElementById("settings-close-button"),
+        settingsCoreNavList: documentObject.getElementById("settings-core-nav-list"),
+        settingsModal: documentObject.getElementById("settings-modal"),
+        settingsPaneAppearance: documentObject.getElementById("settings-pane-appearance"),
+        settingsPaneFileHandling: documentObject.getElementById("settings-pane-file-handling"),
+        settingsPanePlugins: documentObject.getElementById("settings-pane-plugins"),
+        settingsPaneServer: documentObject.getElementById("settings-pane-server"),
+        settingsPluginNavList: documentObject.getElementById("settings-plugin-nav-list"),
+        settingsPluginNavSection: documentObject.getElementById("settings-plugin-nav-section"),
+        settingsPluginPanes: documentObject.getElementById("settings-plugin-panes"),
+        settingsResetWorkspaceStateButton: documentObject.getElementById(
+            "settings-reset-workspace-state-button"
+        ),
+        settingsRestoreWorkspaceStateCheckbox: documentObject.getElementById(
+            "settings-restore-workspace-state-checkbox"
+        ),
+        settingsTabAppearance: documentObject.getElementById("settings-tab-appearance"),
+        settingsTabFileHandling: documentObject.getElementById("settings-tab-file-handling"),
+        settingsTabPlugins: documentObject.getElementById("settings-tab-plugins"),
+        settingsTabServer: documentObject.getElementById("settings-tab-server"),
+        settingsThemeSelect: documentObject.getElementById("settings-theme-select"),
+        settingsWindowFrameRow: documentObject.getElementById("settings-window-frame-row"),
+        settingsWindowFrameSelect: documentObject.getElementById("settings-window-frame-select"),
+        settingsWindowHeaderModeSelect: documentObject.getElementById(
+            "settings-window-header-mode-select"
+        ),
+        stage: documentObject.getElementById("tile-stage"),
+        toastHost: documentObject.getElementById("tile-toast-host"),
+        topBar: documentObject.getElementById("tile-topbar"),
+        vaultCreateOpenButton: documentObject.getElementById("vault-create-open-button"),
+        vaultLanguageSelect: documentObject.getElementById("vault-language-select"),
+        vaultLogoHost: documentObject.getElementById("vault-logo-host"),
+        vaultManagerList: documentObject.getElementById("vault-manager-list"),
+        vaultManagerOverview: documentObject.getElementById("vault-manager-overview"),
+        vaultManagerSubview: documentObject.getElementById("vault-manager-subview"),
+        vaultManagerVersion: documentObject.getElementById("vault-manager-version"),
+        vaultModal: documentObject.getElementById("vault-modal"),
+        vaultOpenFolderButton: documentObject.getElementById("vault-open-folder-button"),
+        vaultSwitcherPopover: documentObject.getElementById("vault-switcher-popover"),
+        windowCloseButton: documentObject.getElementById("window-close-button"),
+        windowControls: documentObject.getElementById("window-controls"),
+        windowMaximizeButton: documentObject.getElementById("window-maximize-button"),
+        windowMinimizeButton: documentObject.getElementById("window-minimize-button"),
+    };
+}
+
+/**
+ * Removes orphan `<link data-plugin-style="...">` elements belonging to unloaded or inactive plugins.
+ * @param {Document} documentObject DOM document root.
+ * @param {Set<string>} activePluginIds Currently active plugin identifiers.
+ */
+export function removeOrphanPluginStylesheets(documentObject, activePluginIds) {
+    const links = documentObject.head?.querySelectorAll?.("link[data-plugin-style]");
+    if (!links) {
+        return;
+    }
+    for (const link of [...links]) {
+        const ownerId = link.getAttribute("data-plugin-style") ?? "";
+        if (!activePluginIds.has(ownerId) && link.parentNode) {
+            link.parentNode.removeChild(link);
+        }
+    }
+}
+
+/**
+ * Safely invokes a plugin cleanup function or `{ dispose }` handle.
+ * @param {unknown} handle Cleanup callback or disposable handle.
+ */
+export function runCleanup(handle) {
+    if (typeof handle === "function") {
+        handle();
+    } else if (
+        typeof handle === "object" &&
+        handle !== null &&
+        typeof (/** @type {{ dispose?: unknown }} */ (handle).dispose) === "function"
+    ) {
+        /** @type {{ dispose: () => void }} */ (handle).dispose();
+    }
+}
+
+/**
+ * Invokes a slot mount callback cleanly and returns its optional teardown handle.
+ * @param {((container: HTMLElement) => unknown) | undefined} mountFunction Mount function.
+ * @param {HTMLElement} container Destination container node.
+ * @returns {unknown}
+ */
+export function runMount(mountFunction, container) {
+    if (typeof mountFunction === "function") {
+        return mountFunction(container);
+    }
+    return null;
+}
+
+/**
+ * Returns true when a plugin descriptor defines a shell UI entry module that should activate at startup.
+ * Handler-only Web Component plugins (`fileHandlers`, `entityHandlers`, or `blockHandlers` with no
+ * `uiSlots` and not `required`) stay lazy until a matching file, entity, or block opens.
+ * @param {PluginDescriptor} plugin Plugin descriptor DTO.
+ * @returns {boolean}
+ */
+export function shouldActivateUiPlugin(plugin) {
+    if (!isPluginActive(plugin)) {
+        return false;
+    }
+    if (typeof plugin.ui?.entry !== "string" || plugin.ui.entry.length === 0) {
+        return false;
+    }
+    if (Boolean(plugin.required) || (Array.isArray(plugin.uiSlots) && plugin.uiSlots.length > 0)) {
+        return true;
+    }
+    const hasFileHandlers =
+        Array.isArray(plugin.fileHandlers) &&
+        plugin.fileHandlers.length > 0 &&
+        typeof plugin.ui.tagName === "string" &&
+        plugin.ui.tagName.length > 0;
+    const hasNomHandlers =
+        (Array.isArray(plugin.entityHandlers) && plugin.entityHandlers.length > 0) ||
+        (Array.isArray(plugin.blockHandlers) && plugin.blockHandlers.length > 0);
+    return !hasFileHandlers && !hasNomHandlers;
+}
+
+/**
+ * Sorts discovered plugins so required Core plugins activate first, followed by other Core then External plugins.
+ * @param {Array<PluginDescriptor>} plugins Plugin descriptor list.
+ * @returns {Array<PluginDescriptor>}
+ */
+export function sortPluginsForLoad(plugins) {
+    return [...(plugins ?? [])].sort((left, right) => {
+        const leftRequired = left.required ? 0 : 1;
+        const rightRequired = right.required ? 0 : 1;
+        if (leftRequired !== rightRequired) {
+            return leftRequired - rightRequired;
+        }
+        const leftOrigin = left.origin === "core" ? 0 : 1;
+        const rightOrigin = right.origin === "core" ? 0 : 1;
+        if (leftOrigin !== rightOrigin) {
+            return leftOrigin - rightOrigin;
+        }
+        return String(left.id ?? "").localeCompare(String(right.id ?? ""));
+    });
+}
+
+/**
+ * Synchronizes document root frame/platform attributes with the current desktop `WindowState`.
+ * @param {Document} documentObject DOM document root.
+ * @param {WindowState} windowState Current desktop window state.
+ */
+export function syncWindowChromeAttributes(documentObject, windowState) {
+    const showCustomControls = Boolean(
+        windowState?.available && windowState?.frameMode === "custom"
+    );
+    const rootElement = documentObject.documentElement;
+    if (rootElement?.dataset) {
+        rootElement.dataset.windowFrame = showCustomControls ? "custom" : "native";
+        rootElement.dataset.platform = windowState?.platform ?? "browser";
+        rootElement.dataset.windowMaximized = windowState?.maximized ? "true" : "false";
+    }
+}

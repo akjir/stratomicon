@@ -6,26 +6,26 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
-import { getTreeDepth } from "../../frontend/bsp_tree.js";
-import { createContextMenu } from "../../frontend/context_menu.js";
-import { createFastSwitcher } from "../../frontend/fast_switcher.js";
-import { createRibbonBar } from "../../frontend/ribbon_bar.js";
-import { createShellSettingsController } from "../../frontend/settings_view.js";
-import { createExternalFileDropHandler } from "../../frontend/shell_chrome_bindings.js";
-import { reconcileElementChildren } from "../../frontend/shell_dom.js";
-import { createShellOverlayController } from "../../frontend/shell_overlays.js";
-import { createShellToastController } from "../../frontend/shell_toasts.js";
-import { createTileDragController } from "../../frontend/tile_drag_controller.js";
+import { createContextMenu } from "../../frontend/shared/context_menu.js";
+import { reconcileElementChildren } from "../../frontend/shared/dom.js";
+import { createExternalFileDropHandler } from "../../frontend/shell/chrome_bindings.js";
+import { createShellOverlayController } from "../../frontend/shell/overlays.js";
+import { getTreeDepth } from "../../frontend/tiling/bsp_tree.js";
+import { createTileDragController } from "../../frontend/tiling/drag_controller.js";
+import { createFastSwitcher } from "../../frontend/tiling/fast_switcher.js";
+import { createRibbonBar } from "../../frontend/tiling/ribbon_bar.js";
 import {
     SHORTCUT_CHEAT_SHEET,
     bindTileShortcuts,
     createShortcutsModal,
-} from "../../frontend/tile_shortcuts.js";
-import { MAX_SPLIT_DEPTH, createDefaultDrawerState } from "../../frontend/tile_types.js";
-import { createTilingStage } from "../../frontend/tiling_stage.js";
-import { createTopBar } from "../../frontend/top_bar.js";
-import { createWindowShell } from "../../frontend/window_shell.js";
-import { createWorkspaceStore } from "../../frontend/workspace_store.js";
+} from "../../frontend/tiling/shortcuts.js";
+import { createTilingStage } from "../../frontend/tiling/stage.js";
+import { createShellToastController } from "../../frontend/tiling/toasts.js";
+import { createTopBar } from "../../frontend/tiling/top_bar.js";
+import { MAX_SPLIT_DEPTH, createDefaultDrawerState } from "../../frontend/tiling/types.js";
+import { createWindowShell } from "../../frontend/tiling/window_shell.js";
+import { createWorkspaceStore } from "../../frontend/tiling/workspace_store.js";
+import { createShellSettingsController } from "../../frontend/views/settings.js";
 import {
     REPOSITORY_ROOT,
     createMockDocument,

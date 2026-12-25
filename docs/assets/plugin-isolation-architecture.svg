@@ -194,7 +194,7 @@
   <text x="340" y="706" class="label-muted">• axum HTTP/SSE (Local server)</text>
   <text x="340" y="724" class="label-muted">• stratomicon-plugin:// (sandbox CSP)</text>
   <text x="340" y="742" class="label-muted">• 1:1 api-contract.json parity</text>
-  <text x="340" y="766" class="mono">frontend/transport*.js</text>
+  <text x="340" y="766" class="mono">frontend/transport/</text>
 
   <line x1="574" y1="716" x2="602" y2="716" class="pipe-blue" marker-end="url(#arrow-blue)" />
 

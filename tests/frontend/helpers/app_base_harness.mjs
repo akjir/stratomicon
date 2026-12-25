@@ -9,7 +9,7 @@
 import crypto from "node:crypto";
 
 import { mountApp as mountShellApp } from "../../../frontend/app.js";
-import { TransportError } from "../../../frontend/transport_errors.js";
+import { TransportError } from "../../../frontend/transport/errors.js";
 import * as appDocsPluginModule from "../../../plugins/core/app-docs/ui/app-docs.js";
 import { getBlockDirectFields } from "../../../plugins/core/app-docs/ui/nom_ast_helpers.js";
 import {

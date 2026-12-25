@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Tauri v2 IPC and event-channel transport adapter for desktop and mobile WebView runtimes.
+ */
+
+import {
+    TransportError,
+    buildPluginProtocolOrigin,
+    dispatchTransportCall,
+    normalizeOptionalTrimmedString,
+    normalizePickedPath,
+    normalizePickedPathList,
+    normalizeTransportError,
+    sanitizeFilePickerOptions,
+} from "./errors.js";
+import { normalizePlatformCapabilities, normalizeWindowState } from "./norm_platform.js";
+import { normalizeVaultFileEntry } from "./norm_vault_files.js";
+import {
+    assertValidClipboardText,
+    bindSharedRpcMethods,
+    resolvePluginAssetUrl,
+    resolveVaultFileUrl,
+} from "./shared.js";
+import {
+    subscribeTauriCoreEvents,
+    subscribeTauriExternalFileDrop,
+    subscribeTauriWindowCloseRequested,
+    subscribeTauriWindowStateChanged,
+} from "./tauri_events.js";
+import { createTauriSystemFsMethods } from "./tauri_system_fs.js";
+
+/**
+ * Creates a Tauri IPC transport adapter bound to the provided Tauri runtime object.
+ * @param {TauriGlobal | undefined} tauriGlobal Global Tauri bridge object exposing `core.invoke`.
+ * @param {StratomiconGlobalObject} [globalObject] Window or global scope for protocol origin formatting.
+ * @returns {StratomiconTransport}
+ */
+export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
+    const invokeFunction = resolveTauriInvoker(tauriGlobal);
+    if (invokeFunction === null) {
+        throw new TransportError(
+            "tauri_ipc_unavailable",
+            "Tauri IPC bridge is unavailable.",
+            "tauri"
+        );
+    }
+
+    const invoke = async (command, argumentsObject) => {
+        try {
+            return await invokeFunction(command, argumentsObject);
+        } catch (error) {
+            throw normalizeTransportError(error, "tauri");
+        }
+    };
+
+    const protocolOrigin = buildPluginProtocolOrigin(globalObject);
+    const sharedMethods = bindSharedRpcMethods("tauri", createTauriCoreExecutors(invoke));
+    const systemFsMethods = createTauriSystemFsMethods(invoke);
+
+    /** @type {StratomiconTransport} */
+    const adapter = /** @type {StratomiconTransport} */ ({
+        ...sharedMethods,
+        ...systemFsMethods,
+        call(command, argumentsObject = {}) {
+            return dispatchTransportCall(adapter, command, argumentsObject, "tauri");
+        },
+        async closeWindow() {
+            await invoke("window_close");
+            return null;
+        },
+        async getPlatformCapabilities() {
+            const payload = await invoke("get_platform_capabilities");
+            return normalizePlatformCapabilities(payload, "tauri");
+        },
+        async getWindowState() {
+            const payload = await invoke("window_get_state");
+            return normalizeWindowState(payload, "tauri");
+        },
+        kind: "tauri",
+        async minimizeWindow() {
+            await invoke("window_minimize");
+            return null;
+        },
+        async pickFile(options = {}) {
+            const payload = await invoke("pick_file", {
+                options: sanitizeFilePickerOptions(options),
+            });
+            return normalizePickedPath(payload);
+        },
+        async pickFiles(options = {}) {
+            const payload = await invoke("pick_files", {
+                options: sanitizeFilePickerOptions(options),
+            });
+            return normalizePickedPathList(payload, "tauri");
+        },
+        async pickFolder(initialPath = null, title = null) {
+            const payload = await invoke("pick_folder", {
+                initialPath: normalizeOptionalTrimmedString(initialPath),
+                title: normalizeOptionalTrimmedString(title),
+            });
+            return normalizePickedPath(payload);
+        },
+        async pluginImportVaultFile(pluginId, sourcePath, targetRelativePath) {
+            const payload = await invoke("plugin_import_vault_file", {
+                pluginId,
+                sourcePath,
+                targetRelativePath,
+            });
+            return normalizeVaultFileEntry(payload, "tauri");
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return resolvePluginAssetUrl(
+                `${protocolOrigin}/plugins`,
+                "",
+                pluginId,
+                assetPath,
+                "tauri"
+            );
+        },
+        resolveVaultFileUrl(relativePath) {
+            return resolveVaultFileUrl(`${protocolOrigin}/vault`, relativePath);
+        },
+        async saveFile(options = {}) {
+            const payload = await invoke("save_file", {
+                options: sanitizeFilePickerOptions(options),
+            });
+            return normalizePickedPath(payload);
+        },
+        async startWindowDragging() {
+            await invoke("window_start_dragging");
+            return null;
+        },
+        subscribeEvents(handler) {
+            return subscribeTauriCoreEvents(tauriGlobal, handler);
+        },
+        subscribeExternalFileDrop(handler) {
+            return subscribeTauriExternalFileDrop(tauriGlobal, handler);
+        },
+        subscribeWindowCloseRequested(handler) {
+            return subscribeTauriWindowCloseRequested(tauriGlobal, handler);
+        },
+        subscribeWindowStateChanged(handler) {
+            return subscribeTauriWindowStateChanged(tauriGlobal, handler);
+        },
+        async toggleMaximizeWindow() {
+            const payload = await invoke("window_toggle_maximize");
+            return normalizeWindowState(payload, "tauri");
+        },
+        async writeClipboardText(text) {
+            assertValidClipboardText(text, "tauri");
+            await invoke("write_clipboard_text", { text });
+            return true;
+        },
+    });
+
+    return Object.freeze(adapter);
+}
+
+/**
+ * Extracts a callable Tauri IPC `invoke` function when available.
+ * @param {unknown} tauriGlobal Candidate Tauri runtime object.
+ * @returns {((command: string, payload?: object) => Promise<unknown>) | null}
+ */
+export function resolveTauriInvoker(tauriGlobal) {
+    if (typeof tauriGlobal !== "object" || tauriGlobal === null) {
+        return null;
+    }
+    const core = /** @type {Record<string, unknown>} */ (tauriGlobal).core;
+    if (typeof core !== "object" || core === null) {
+        return null;
+    }
+    const invoke = /** @type {Record<string, unknown>} */ (core).invoke;
+    return typeof invoke === "function" ? invoke.bind(core) : null;
+}
+
+/**
+ * Maps every shared RPC method name onto its explicit Tauri IPC `invoke(...)` command literal.
+ * @param {(command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>} invoke Normalized Tauri IPC invoker.
+ * @returns {Record<string, (args: any) => Promise<unknown>>}
+ */
+function createTauriCoreExecutors(invoke) {
+    return {
+        appendBlock: (args) => invoke("append_block", args),
+        beginChangeGroup: (args) => invoke("begin_change_group", args),
+        cancelChangeGroup: (args) => invoke("cancel_change_group", args),
+        clearLogs: () => invoke("clear_logs"),
+        clearWorkspaceState: () => invoke("clear_workspace_state"),
+        closeVault: () => invoke("close_vault"),
+        configureWebdavSync: (args) => invoke("configure_webdav_sync", args),
+        copyVaultFile: (args) => invoke("copy_vault_file", args),
+        createBinaryVaultFile: (args) => invoke("create_binary_vault_file", args),
+        createEntity: (args) => invoke("create_entity", args),
+        createFolder: (args) => invoke("create_folder", args),
+        createRawTextFile: (args) => invoke("create_raw_text_file", args),
+        createVault: (args) => invoke("create_vault", args),
+        deleteBlock: (args) => invoke("delete_block", args),
+        deleteEntity: (args) => invoke("delete_entity", args),
+        deleteFolder: (args) => invoke("delete_folder", args),
+        deleteVaultFile: (args) => invoke("delete_vault_file", args),
+        finishChangeGroup: (args) => invoke("finish_change_group", args),
+        getActiveSchema: () => invoke("get_active_schema"),
+        getChangeGroup: (args) => invoke("get_change_group", args),
+        getConfig: () => invoke("get_config"),
+        getEntity: (args) => invoke("get_entity", args),
+        getHistorySnapshot: (args) => invoke("get_history_snapshot", args),
+        getIndexHealth: () => invoke("get_index_health"),
+        getLockTelemetry: () => invoke("get_lock_telemetry"),
+        getLogs: () => invoke("get_logs"),
+        getRuntimeStatus: () => invoke("get_runtime_status"),
+        getServerStatus: () => invoke("get_server_status"),
+        getSyncConflict: (args) => invoke("get_sync_conflict", args),
+        getSyncRulesFor: (args) => invoke("get_sync_rules_for", args),
+        getSyncStatus: () => invoke("get_sync_status"),
+        getWebdavSyncConfig: () => invoke("get_webdav_sync_config"),
+        getWorkspaceState: () => invoke("get_workspace_state"),
+        insertBlockAfter: (args) => invoke("insert_block_after", args),
+        invokePluginCommand: (args) => invoke("invoke_plugin_command", args),
+        listDocumentHistory: (args) => invoke("list_document_history", args),
+        listEntities: (args) => invoke("list_entities", args),
+        listEntitiesPage: (args) => invoke("list_entities_page", args),
+        listFileHandlers: () => invoke("list_file_handlers"),
+        listFolders: () => invoke("list_folders"),
+        listPlugins: () => invoke("list_plugins"),
+        listSyncConflicts: () => invoke("list_sync_conflicts"),
+        listVaultFiles: () => invoke("list_vault_files"),
+        listVaultFilesPage: (args) => invoke("list_vault_files_page", args),
+        listVaults: () => invoke("list_vaults"),
+        logEvent: (args) => invoke("log_event", args),
+        moveBlock: (args) => invoke("move_block", args),
+        moveEntity: (args) => invoke("move_entity", args),
+        moveFolder: (args) => invoke("move_folder", args),
+        moveVault: (args) => invoke("move_vault", args),
+        moveVaultFile: (args) => invoke("move_vault_file", args),
+        openFileExternally: (args) => invoke("open_file_externally", args),
+        openVault: (args) => invoke("open_vault", args),
+        openVaultFile: (args) => invoke("open_vault_file", args),
+        pluginClearLogs: (args) => invoke("plugin_clear_logs", args),
+        pluginClearWorkspaceState: (args) => invoke("plugin_clear_workspace_state", args),
+        pluginCopyVaultFile: (args) => invoke("plugin_copy_vault_file", args),
+        pluginCreateBinaryVaultFile: (args) => invoke("plugin_create_binary_vault_file", args),
+        pluginCreateRawTextFile: (args) => invoke("plugin_create_raw_text_file", args),
+        pluginDeleteFolder: (args) => invoke("plugin_delete_folder", args),
+        pluginDeleteVaultFile: (args) => invoke("plugin_delete_vault_file", args),
+        pluginGetConfig: (args) => invoke("plugin_get_config", args),
+        pluginGetLockTelemetry: (args) => invoke("plugin_get_lock_telemetry", args),
+        pluginGetLogs: (args) => invoke("plugin_get_logs", args),
+        pluginGetLogsSince: (args) => invoke("plugin_get_logs_since", args),
+        pluginGetSyncRulesFor: (args) => invoke("plugin_get_sync_rules_for", args),
+        pluginGetWorkspaceState: (args) => invoke("plugin_get_workspace_state", args),
+        pluginListLogFiles: (args) => invoke("plugin_list_log_files", args),
+        pluginLogBatch: (args) => invoke("plugin_log_batch", args),
+        pluginLogEvent: (args) => invoke("plugin_log_event", args),
+        pluginMoveFolder: (args) => invoke("plugin_move_folder", args),
+        pluginMoveVaultFile: (args) => invoke("plugin_move_vault_file", args),
+        pluginReadLogFile: (args) => invoke("plugin_read_log_file", args),
+        pluginReadVaultFileBase64: (args) => invoke("plugin_read_vault_file_base64", args),
+        pluginRemoveConfigOption: (args) => invoke("plugin_remove_config_option", args),
+        pluginRenameFolder: (args) => invoke("plugin_rename_folder", args),
+        pluginResetLockTelemetry: (args) => invoke("plugin_reset_lock_telemetry", args),
+        pluginRevealLogsDirectory: (args) => invoke("plugin_reveal_logs_directory", args),
+        pluginSaveRawTextFile: (args) => invoke("plugin_save_raw_text_file", args),
+        pluginSaveWorkspaceState: (args) => invoke("plugin_save_workspace_state", args),
+        pluginSetConfigOption: (args) => invoke("plugin_set_config_option", args),
+        purgeDocumentHistory: (args) => invoke("purge_document_history", args),
+        purgeVaultHistory: () => invoke("purge_vault_history"),
+        queryVault: (args) => invoke("query_vault", args),
+        readVaultFileBase64: (args) => invoke("read_vault_file_base64", args),
+        rebuildIndex: () => invoke("rebuild_index"),
+        removeConfigOption: (args) => invoke("remove_config_option", args),
+        removeEntityField: (args) => invoke("remove_entity_field", args),
+        removeVaultFromList: (args) => invoke("remove_vault_from_list", args),
+        renameFolder: (args) => invoke("rename_folder", args),
+        renameVault: (args) => invoke("rename_vault", args),
+        repairIndex: (args) => invoke("repair_index", args),
+        resetLockTelemetry: () => invoke("reset_lock_telemetry"),
+        resolveSyncConflict: (args) => invoke("resolve_sync_conflict", args),
+        restoreDocumentVersion: (args) => invoke("restore_document_version", args),
+        revealFileInExplorer: (args) => invoke("reveal_file_in_explorer", args),
+        revealVaultInExplorer: (args) => invoke("reveal_vault_in_explorer", args),
+        saveEntity: (args) => invoke("save_entity", args),
+        saveRawConfigNom: (args) => invoke("save_raw_config_nom", args),
+        saveRawNom: (args) => invoke("save_raw_nom", args),
+        saveRawNomFile: (args) => invoke("save_raw_nom_file", args),
+        saveRawTextFile: (args) => invoke("save_raw_text_file", args),
+        saveShellWorkspaceState: (args) => invoke("save_shell_workspace_state", args),
+        saveWorkspaceStateBatch: (args) => invoke("save_workspace_state_batch", { update: args }),
+        setAllowExternalPlugins: (args) => invoke("set_allow_external_plugins", args),
+        setConfigOption: (args) => invoke("set_config_option", args),
+        setEntityField: (args) => invoke("set_entity_field", args),
+        setFileHandler: (args) => invoke("set_file_handler", args),
+        setGlobalWasmEnabled: (args) => invoke("set_global_wasm_enabled", args),
+        setPluginEnabled: (args) => invoke("set_plugin_enabled", args),
+        setPluginHostPermissions: (args) => invoke("set_plugin_host_permissions", args),
+        setPluginWasmApproval: (args) => invoke("set_plugin_wasm_approval", args),
+        setVaultPath: (args) => invoke("set_vault_path", args),
+        startServer: () => invoke("start_server"),
+        stopServer: () => invoke("stop_server"),
+        testWebdavConnection: (args) => invoke("test_webdav_connection", args),
+        triggerSync: () => invoke("trigger_sync"),
+        trimMemory: () => invoke("trim_memory"),
+        updateBlock: (args) => invoke("update_block", args),
+        validateRawNom: (args) => invoke("validate_raw_nom", args),
+    };
+}

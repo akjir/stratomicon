@@ -3,13 +3,13 @@
 
 /**
  * Unit and lifecycle tests for `STRAT-PLUGIN 0.3.0` `.nom` entity and block Web Component
- * resolution (`STRAT-PLUGIN-019`) and host mounting (`frontend/nom_plugin_views.js`).
+ * resolution (`STRAT-PLUGIN-019`) and host mounting (`frontend/plugin-host/nom_views.js`).
  */
 
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { mountPluginHostView } from "../../frontend/file_views.js";
+import { mountPluginHostView } from "../../frontend/plugin-host/file_views.js";
 import {
     disposeAllLazyPluginRuntimes,
     disposeLazyPluginRuntime,
@@ -17,7 +17,7 @@ import {
     disposeUnregisteredLazyModule,
     getTrackedLazyPluginIds,
     trimLazyPluginRuntimes,
-} from "../../frontend/lazy_plugin_runtime.js";
+} from "../../frontend/plugin-host/lazy_runtime.js";
 import {
     mountNomPluginElement,
     purgePluginStylesheets,
@@ -25,9 +25,9 @@ import {
     resolveEntityHandler,
     resolveInactiveBlockHandler,
     resolveInactiveEntityHandler,
-} from "../../frontend/nom_plugin_views.js";
-import { acquirePluginStylesheet } from "../../frontend/plugin_style_registry.js";
-import { TransportError } from "../../frontend/transport_normalizers.js";
+} from "../../frontend/plugin-host/nom_views.js";
+import { acquirePluginStylesheet } from "../../frontend/plugin-host/style_registry.js";
+import { TransportError } from "../../frontend/transport/normalizers.js";
 import { MockElement, createMockDocument } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 

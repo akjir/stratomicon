@@ -216,7 +216,7 @@
 
   <!-- Bottom Left: Frontend Transport Abstraction -->
   <rect x="44" y="582" width="550" height="156" rx="7" class="sub-card" />
-  <text x="58" y="604" class="title-sm">1. Unified Frontend Transport (frontend/transport*.js)</text>
+  <text x="58" y="604" class="title-sm">1. Unified Frontend Transport (frontend/transport/)</text>
   <rect x="58" y="618" width="144" height="44" rx="5" class="card-app" />
   <text x="130" y="637" text-anchor="middle" class="label-md">Tile App Shell</text>
   <text x="130" y="652" text-anchor="middle" class="mono">Scoped Sandboxes</text>
@@ -224,7 +224,7 @@
   <line x1="202" y1="640" x2="226" y2="640" class="pipe-blue" marker-end="url(#arrow-blue)" />
 
   <rect x="230" y="618" width="150" height="44" rx="5" class="card-proto" />
-  <text x="305" y="637" text-anchor="middle" class="label-md">transport.js</text>
+  <text x="305" y="637" text-anchor="middle" class="label-md">transport/index.js</text>
   <text x="305" y="652" text-anchor="middle" class="mono">SHARED_RPC_SPECS</text>
 
   <path d="M 380 632 L 404 624" class="pipe-blue" marker-end="url(#arrow-blue)" />
@@ -236,7 +236,7 @@
   <rect x="408" y="642" width="172" height="28" rx="4" class="card-http" />
   <text x="494" y="660" text-anchor="middle" class="mono-green">axum HTTP/SSE (Server)</text>
 
-  <text x="58" y="694" class="label-muted">• Zero UI code ever touches window.__TAURI__ or fetch() outside transport*.js.</text>
+  <text x="58" y="694" class="label-muted">• Zero UI code ever touches window.__TAURI__ or fetch() outside frontend/transport/.</text>
   <text x="58" y="712" class="label-muted">• scripts/check-rules.py verifies 1:1 parity across api-contract.json, Bridge, IPC, HTTP, MCP.</text>
   <text x="58" y="728" class="mono-muted">• Embedded server locks remote vault switching (409 vault_switch_locked_by_app).</text>
 

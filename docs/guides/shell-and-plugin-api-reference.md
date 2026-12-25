@@ -22,7 +22,7 @@ Stratomicon enforces strict separation between plugin code and host internals. N
 
 ## 2. Activation Context (`ShellPluginContext`)
 
-Passed frozen (`Object.freeze`) to `activate(context)` in both Core plugins (`frontend/shell_plugins.js`) and External iframe plugins (`frontend/plugin_sandbox_bootstrap.js`).
+Passed frozen (`Object.freeze`) to `activate(context)` in both Core plugins (`frontend/shell/plugins.js`) and External iframe plugins (`frontend/plugin-host/sandbox_bootstrap.js`).
 
 | Property | Type | Core | External | Purpose and Invariants |
 | :--- | :--- | :---: | :---: | :--- |
@@ -50,7 +50,7 @@ Passed frozen (`Object.freeze`) to `activate(context)` in both Core plugins (`fr
 
 ## 3. Tile App Shell API (`context.shell`)
 
-Frozen capability namespace built by `frontend/shell_plugin_api.js` (Core) and bridged by `frontend/plugin_iframe_rpc.js` + `frontend/plugin_sandbox_bootstrap.js` (External).
+Frozen capability namespace built by `frontend/shell/plugin_api.js` (Core) and bridged by `frontend/plugin-host/iframe_rpc.js` + `frontend/plugin-host/sandbox_bootstrap.js` (External).
 
 ### Interactive Authorization Rule (`isAuthorizedInteractive`)
 User-disruptive operations (`notify`, `openEntity`, `openVaultFile`, `openSettings`, `closeSettings`, `showConfirm`, `showPrompt`, `copyText`, and non-Core `focusWindow` / `spawnWindow` / `openFileExternally`) enforce interactive authorization for non-Core plugins:
@@ -219,7 +219,7 @@ Every `plugin*` and `invokePluginCommand` call ignores any caller-supplied `plug
 | **`wasm:execute`** | `invokePluginCommand(_ignored, command, payload?)` (external binaries require hash-pinned user approval). |
 | **Core only (`origin === "core"`)** | `listPlugins()`, `file:write` Tauri-only `pluginImportVaultFile(_ignored, sourcePath, targetRelativePath)`, `sync:manage` (`configureWebdavSync(req)`, `getSyncConflict(id)`, `getSyncStatus()`, `getWebdavSyncConfig()`, `listSyncConflicts()`, `resolveSyncConflict(req)`, `testWebdavConnection(req?)`, `triggerSync()`), `log:read` (`getIndexHealth()`, `pluginGetLockTelemetry()`, `pluginGetLogs()`, `pluginGetLogsSince(sinceSeq)`, `pluginListLogFiles()`, `pluginReadLogFile(fileName)`), `log:manage` (`pluginClearLogs()`, `pluginResetLockTelemetry()`, `pluginRevealLogsDirectory()`). |
 
-**`transport.call(command, args)` 41-Command Allowlist (`frontend/plugin_sandbox_dispatch.js`):**
+**`transport.call(command, args)` 41-Command Allowlist (`frontend/plugin-host/sandbox_dispatch.js`):**
 `create_binary_vault_file`, `create_raw_text_file`, `get_active_schema`, `get_sync_rules_for`, `invoke_plugin_command`, `list_entities_page`, `list_plugins`, `list_vault_files`, `list_vault_files_page`, `open_file_externally`, `open_vault_file`, `plugin_clear_logs`, `plugin_clear_workspace_state`, `plugin_copy_vault_file`, `plugin_create_binary_vault_file`, `plugin_create_raw_text_file`, `plugin_delete_folder`, `plugin_delete_vault_file`, `plugin_get_config`, `plugin_get_lock_telemetry`, `plugin_get_logs`, `plugin_get_logs_since`, `plugin_get_sync_rules_for`, `plugin_get_workspace_state`, `plugin_list_log_files`, `plugin_log_batch`, `plugin_log_event`, `plugin_move_folder`, `plugin_move_vault_file`, `plugin_read_log_file`, `plugin_read_vault_file_base64`, `plugin_remove_config_option`, `plugin_rename_folder`, `plugin_reset_lock_telemetry`, `plugin_reveal_logs_directory`, `plugin_save_raw_text_file`, `plugin_save_workspace_state`, `plugin_set_config_option`, `query_vault`, `read_vault_file_base64`, `save_raw_text_file`. All other commands reject with `unknown_command`.
 
 ### 6.2 `context.config` (`PluginConfigApi`)
