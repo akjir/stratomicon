@@ -52,7 +52,7 @@ import {
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
- * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
+ * @typedef {import("./workspace_pane_state.js").AppBasePaneRuntimeExtended} AppBasePaneRuntime
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  */
 
@@ -453,9 +453,11 @@ export function rebuildLookupAndSelectors(runtime, controllers) {
  */
 export function renderFileTree(runtime, controllers, paneId = null) {
     const targetPanes =
-        typeof paneId === "string" && runtime.windows.has(paneId)
-            ? [runtime.windows.get(paneId)]
-            : runtime.getVisiblePanes();
+        paneId === null || paneId === undefined
+            ? runtime.getVisiblePanes()
+            : typeof paneId === "string" && paneId.length > 0 && runtime.windows.has(paneId)
+              ? [runtime.windows.get(paneId)]
+              : [];
     for (const pane of targetPanes) {
         if (pane?.drawers.files) {
             renderFileTreeForPane(runtime, controllers, pane);
@@ -614,15 +616,15 @@ function renderFileTreeForPane(runtime, controllers, pane) {
             activeInvalidNomPath: pane.activeInvalidNom?.relativePath ?? null,
             activeVaultFilePath: pane.activeVaultFile?.relativePath ?? null,
             collapsedFolders: state.collapsedFolders,
-            renamingFilePath: state.renamingFilePath,
-            renamingFolderPath: state.renamingFolderPath,
+            renamingFilePath: pane.renamingFilePath ?? null,
+            renamingFolderPath: pane.renamingFolderPath ?? null,
         },
         {
             onCancelFolderRename: () => {
-                cancelInlineFolderRename(runtime, controllers);
+                cancelInlineFolderRename(runtime, controllers, paneId);
             },
             onCancelRename: () => {
-                cancelInlineFileRename(runtime, controllers);
+                cancelInlineFileRename(runtime, controllers, paneId);
             },
             onCommitFolderRename: (folderPath, nextFolderName, options) => {
                 void commitInlineFolderRename(
@@ -630,7 +632,8 @@ function renderFileTreeForPane(runtime, controllers, pane) {
                     controllers,
                     folderPath,
                     nextFolderName,
-                    options
+                    options,
+                    paneId
                 );
             },
             onCommitRename: (relativePath, nextDisplayName, options) => {
@@ -639,7 +642,8 @@ function renderFileTreeForPane(runtime, controllers, pane) {
                     controllers,
                     relativePath,
                     nextDisplayName,
-                    options
+                    options,
+                    paneId
                 );
             },
             onSelectEntity: (entityId, openInNewTab) => {
@@ -656,8 +660,8 @@ function renderFileTreeForPane(runtime, controllers, pane) {
             },
             onStartFileDrag: (event, itemElement, fileDescriptor) => {
                 if (
-                    state.renamingFilePath !== null ||
-                    state.renamingFolderPath !== null ||
+                    (pane.renamingFilePath ?? null) !== null ||
+                    (pane.renamingFolderPath ?? null) !== null ||
                     state.isCommittingRename
                 ) {
                     return;

@@ -12,6 +12,7 @@ import { buildStatusConflictIndicator } from "./conflict_view.js";
 import { resolveContextMenuItems } from "./context_menu_items.js";
 import { createEditorSettingsController } from "./editor_settings_view.js";
 import { createFileTreeDragController } from "./file_tree_drag.js";
+import { openOrRenderCachedSearch } from "./search_inspector_controller.js";
 import {
     addListener,
     bindFilesPaneListeners,
@@ -40,10 +41,12 @@ import {
     resetPaneRuntimeState,
 } from "./workspace_pane_state.js";
 
+const PREFERRED_STARTER_ENTITY_ID = "4wElC0mE1a";
+
 /**
  * @typedef {import("./workspace_types.js").AppBaseContextMenuActions} AppBaseContextMenuActions
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
- * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
+ * @typedef {import("./workspace_pane_state.js").AppBasePaneRuntimeExtended} AppBasePaneRuntime
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  */
 
@@ -376,42 +379,22 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                     )
                 );
 
+                const shouldOpenDefault = state.pendingDefaultOpen;
+                state.pendingDefaultOpen = false;
                 const seed = runtime.pendingWindowSeed;
                 if (seed !== null) {
                     runtime.pendingWindowSeed = null;
                     applyWindowSeed(runtime, controllers, pane, seed);
-                } else if (state.pendingDefaultOpen) {
-                    state.pendingDefaultOpen = false;
-                    void controllers.reactive.openDefaultInitialTab();
-                } else if (pane.activeVaultFile !== null) {
-                    controllers.navigation.pushTabsToShell(windowId);
-                    controllers.renderer.renderActiveVaultFilePane(windowId);
+                } else if (shouldOpenDefault) {
+                    void openDefaultTabInPane(runtime, controllers, pane);
                 } else {
                     controllers.renderer.renderActiveWorkspace(windowId, { syncRawText: true });
                 }
 
-                const mountedActiveTab = getActiveTab(state.workspace, windowId);
-                if (
-                    mountedActiveTab !== null &&
-                    mountedActiveTab.highlightedBlockId === null &&
-                    Number.isFinite(mountedActiveTab.scrollTop) &&
-                    mountedActiveTab.scrollTop > 0 &&
-                    pane.viewport?.workspaceScroll
-                ) {
-                    pane.viewport.workspaceScroll.scrollTop = mountedActiveTab.scrollTop;
-                }
-
                 return () => {
-                    const activeTabOnUnmount = getActiveTab(state.workspace, windowId);
-                    if (
-                        activeTabOnUnmount !== null &&
-                        Number.isFinite(pane.viewport?.workspaceScroll?.scrollTop)
-                    ) {
-                        activeTabOnUnmount.scrollTop = Math.max(
-                            0,
-                            Math.round(pane.viewport.workspaceScroll.scrollTop)
-                        );
-                    }
+                    runtime.autocomplete.close();
+                    pane.renamingFilePath = null;
+                    pane.renamingFolderPath = null;
                     runtime.ownedContainers.delete(container);
                     for (const drawerContainer of Object.values(pane.drawerContainers)) {
                         if (drawerContainer) {
@@ -432,6 +415,9 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                     runtime.windows.delete(windowId);
                     removeWindowPane(state.workspace, windowId);
                     controllers.conflict?.syncIndicators();
+                    if (!runtime.disposed) {
+                        runtime.markSessionStateDirty();
+                    }
                 };
             },
             onOpenEntity({ blockId, entityId, windowId }) {
@@ -524,6 +510,9 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
                         disposeFn();
                     }
                     drawerDisposers.length = 0;
+                    pane.renamingFilePath = null;
+                    pane.renamingFolderPath = null;
+                    delete drawerContainer.dataset.appBaseDrawer;
                     pane.fileDragController?.dispose();
                     pane.fileDragController = null;
                     pane.drawers.files = null;
@@ -551,13 +540,15 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
                         disposeFn();
                     }
                     drawerDisposers.length = 0;
+                    drawerContainer.classList.remove("sidebar-search-pane");
+                    delete drawerContainer.dataset.appBaseDrawer;
                     pane.drawers.search = null;
                     pane.drawerContainers.search = null;
                     runtime.ownedContainers.delete(drawerContainer);
                 };
             },
             onActivate() {
-                void controllers.explorer.applySearchAndFilter();
+                void openOrRenderCachedSearch(runtime, controllers, pane.paneId);
                 if (pane.drawers.search) {
                     focusAndPlaceCaret(pane.drawers.search.searchInput);
                 }
@@ -686,7 +677,7 @@ function handleGlobalKeydown(runtime, controllers, event) {
         controllers.explorer.closeQuickSwitcher();
         return;
     }
-    if (shell.isModalOpen?.()) {
+    if (state.quickSwitcherOpen || shell.isModalOpen?.()) {
         return;
     }
     const focusedWindowId = shell.getFocusedWindowId?.() ?? null;
@@ -794,6 +785,40 @@ function isTargetInsideContainers(containers, targetNode) {
         }
     }
     return false;
+}
+
+/**
+ * Opens the vault's default initial document or empty tab inside one newly mounted window
+ * without resetting or disturbing existing sibling windows.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Newly mounted window runtime.
+ * @returns {Promise<void>}
+ */
+async function openDefaultTabInPane(runtime, controllers, pane) {
+    const { state } = runtime;
+    if (pane.windowShell?.getMetrics?.()?.sizeClass !== "compact") {
+        pane.windowShell?.setDrawerOpen("left", true);
+    }
+    const preferred =
+        state.allEntities.find((entry) => entry.id === PREFERRED_STARTER_ENTITY_ID) ??
+        state.allEntities[0] ??
+        null;
+    const firstInvalidNom =
+        preferred === null
+            ? (state.vaultFiles.find((entry) => entry?.isNom && !entry.entityId) ?? null)
+            : null;
+    if (preferred !== null) {
+        await controllers.navigation.openEntityById(preferred.id, null, {
+            paneId: pane.paneId,
+        });
+    } else if (firstInvalidNom !== null) {
+        await controllers.navigation.openVaultFileByPath(firstInvalidNom.relativePath, {
+            paneId: pane.paneId,
+        });
+    } else {
+        await controllers.navigation.loadActiveTabFromBackend(pane.paneId, false);
+    }
 }
 
 /**

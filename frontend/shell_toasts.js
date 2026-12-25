@@ -30,11 +30,19 @@ export function createShellToastController(options) {
         createdHost = true;
     }
 
+    /** @type {AbortController | null} */
+    let activeToastAbortController = null;
+    /** @type {HTMLElement | null} */
+    let activeToastElement = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let dismissTimer = null;
     /** @type {{ message: string, tone: string } | null} */
     let lastNotice = null;
     let disposed = false;
+    let isHovered = false;
+    let isFocusWithin = false;
+    let remainingDurationMs = 0;
+    let timerStartedAt = 0;
 
     const clearTimer = () => {
         if (dismissTimer !== null) {
@@ -43,11 +51,60 @@ export function createShellToastController(options) {
         }
     };
 
-    const clear = () => {
+    const cleanupActiveToast = () => {
         clearTimer();
+        if (activeToastAbortController !== null) {
+            activeToastAbortController.abort();
+            activeToastAbortController = null;
+        }
+        activeToastElement = null;
+        isHovered = false;
+        isFocusWithin = false;
+        remainingDurationMs = 0;
+        timerStartedAt = 0;
+    };
+
+    const clear = () => {
+        cleanupActiveToast();
         if (hostElement) {
             hostElement.replaceChildren();
         }
+    };
+
+    const scheduleDismiss = (delayMs) => {
+        clearTimer();
+        if (disposed || !hostElement || !activeToastElement) {
+            return;
+        }
+        timerStartedAt = Date.now();
+        dismissTimer = setTimeout(() => {
+            dismissTimer = null;
+            if (!disposed) {
+                clear();
+            }
+        }, delayMs);
+        const timerHandle = /** @type {{ unref?: () => void }} */ (
+            /** @type {unknown} */ (dismissTimer)
+        );
+        if (typeof timerHandle?.unref === "function") {
+            timerHandle.unref();
+        }
+    };
+
+    const pauseTimer = () => {
+        if (dismissTimer === null) {
+            return;
+        }
+        const elapsed = Math.max(0, Date.now() - timerStartedAt);
+        remainingDurationMs = Math.max(0, remainingDurationMs - elapsed);
+        clearTimer();
+    };
+
+    const resumeTimerIfIdle = () => {
+        if (disposed || isHovered || isFocusWithin || dismissTimer !== null || !activeToastElement) {
+            return;
+        }
+        scheduleDismiss(remainingDurationMs);
     };
 
     const show = (message, tone = "info", undoHandler = null) => {
@@ -58,7 +115,7 @@ export function createShellToastController(options) {
         const normalizedTone =
             tone === "error" || tone === "warn" || tone === "success" ? tone : "info";
         lastNotice = { message: text, tone: normalizedTone };
-        clearTimer();
+        cleanupActiveToast();
         if (!hostElement) {
             return;
         }
@@ -67,9 +124,13 @@ export function createShellToastController(options) {
             return;
         }
 
+        const toastAbortController = new AbortController();
+        activeToastAbortController = toastAbortController;
+
         const toast = documentObject.createElement("div");
         toast.className = `tile-toast tile-toast-${normalizedTone}`;
         toast.dataset.tone = normalizedTone;
+        activeToastElement = toast;
 
         const messageSpan = documentObject.createElement("span");
         messageSpan.className = "tile-toast-message";
@@ -84,28 +145,58 @@ export function createShellToastController(options) {
                 createShellIcon(documentObject, "undo", "ui-icon-xs"),
                 documentObject.createTextNode("Undo")
             );
-            undoButton.addEventListener("click", () => {
-                clear();
-                undoHandler();
-            });
+            undoButton.addEventListener(
+                "click",
+                () => {
+                    clear();
+                    undoHandler();
+                },
+                { signal: toastAbortController.signal }
+            );
             toast.appendChild(undoButton);
         }
 
-        hostElement.replaceChildren(toast);
-        const durationMs =
-            normalizedTone === "error" ? ERROR_TOAST_DURATION_MS : DEFAULT_TOAST_DURATION_MS;
-        dismissTimer = setTimeout(() => {
-            dismissTimer = null;
-            if (!disposed && hostElement) {
-                hostElement.replaceChildren();
-            }
-        }, durationMs);
-        const timerHandle = /** @type {{ unref?: () => void }} */ (
-            /** @type {unknown} */ (dismissTimer)
+        toast.addEventListener(
+            "mouseenter",
+            () => {
+                isHovered = true;
+                pauseTimer();
+            },
+            { signal: toastAbortController.signal }
         );
-        if (typeof timerHandle?.unref === "function") {
-            timerHandle.unref();
-        }
+        toast.addEventListener(
+            "mouseleave",
+            () => {
+                isHovered = false;
+                resumeTimerIfIdle();
+            },
+            { signal: toastAbortController.signal }
+        );
+        toast.addEventListener(
+            "focusin",
+            () => {
+                isFocusWithin = true;
+                pauseTimer();
+            },
+            { signal: toastAbortController.signal }
+        );
+        toast.addEventListener(
+            "focusout",
+            (event) => {
+                const nextFocused = /** @type {Node | null} */ (event?.relatedTarget ?? null);
+                if (nextFocused && toast.contains(nextFocused)) {
+                    return;
+                }
+                isFocusWithin = false;
+                resumeTimerIfIdle();
+            },
+            { signal: toastAbortController.signal }
+        );
+
+        hostElement.replaceChildren(toast);
+        remainingDurationMs =
+            normalizedTone === "error" ? ERROR_TOAST_DURATION_MS : DEFAULT_TOAST_DURATION_MS;
+        scheduleDismiss(remainingDurationMs);
     };
 
     return {

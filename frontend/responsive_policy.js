@@ -13,11 +13,15 @@ import {
     ULTRAWIDE_BREAKPOINT_PX,
 } from "./tile_types.js";
 
+const SOFT_KEYBOARD_HEIGHT_DROP_PX = 120;
+const SOFT_KEYBOARD_WIDTH_TOLERANCE_PX = 8;
+
 /**
  * Resolves breakpoint, effective tiling vs maximum mode, ribbon placement, header reveal mode,
- * gap size, and split width multiplier from current stage and device metrics.
- * @param {{ headerVisibility?: "auto" | "pinned", isAndroid?: boolean, isCoarsePointer?: boolean, isEditableFocused?: boolean, layoutExceedsBounds?: boolean, previousEffectiveMode?: string | null, previousStageHeight?: number, previousStageWidth?: number, stageHeight: number, stageWidth: number, userLayoutMode: "tiled" | "maximized", viewportWidth: number }} metrics Runtime metrics.
- * @returns {TilePresentationPolicy}
+ * gap size, split width multiplier, and soft-keyboard shrink hysteresis state from current stage
+ * and device metrics.
+ * @param {{ baselineStageHeight?: number, baselineStageWidth?: number, headerVisibility?: "auto" | "pinned", isAndroid?: boolean, isCoarsePointer?: boolean, isEditableFocused?: boolean, layoutExceedsBounds?: boolean, previousEffectiveMode?: string | null, previousSoftKeyboardShrinkActive?: boolean, previousStageHeight?: number, previousStageWidth?: number, stageHeight: number, stageWidth: number, userLayoutMode: "tiled" | "maximized", viewportWidth: number }} metrics Runtime metrics.
+ * @returns {TilePresentationPolicy & { softKeyboardShrinkActive: boolean }}
  */
 export function resolvePresentationPolicy(metrics) {
     const viewportWidth = Number.isFinite(metrics?.viewportWidth) ? metrics.viewportWidth : 1280;
@@ -52,6 +56,7 @@ export function resolvePresentationPolicy(metrics) {
             headerMode,
             outerGapPx: 0,
             ribbonPlacement,
+            softKeyboardShrinkActive: false,
             splitWidthMultiplier,
         };
     }
@@ -66,19 +71,31 @@ export function resolvePresentationPolicy(metrics) {
             headerMode,
             outerGapPx: 0,
             ribbonPlacement,
+            softKeyboardShrinkActive: false,
             splitWidthMultiplier,
         };
     }
 
-    const isSoftKeyboardShrink =
+    const baselineStageHeight = Number.isFinite(metrics?.baselineStageHeight)
+        ? metrics.baselineStageHeight
+        : metrics?.previousStageHeight;
+    const baselineStageWidth = Number.isFinite(metrics?.baselineStageWidth)
+        ? metrics.baselineStageWidth
+        : metrics?.previousStageWidth;
+    const wasKeyboardShrinkActive = Boolean(metrics?.previousSoftKeyboardShrinkActive);
+    const widthUnchanged =
+        Number.isFinite(baselineStageWidth) &&
+        Math.abs(stageWidth - baselineStageWidth) <= SOFT_KEYBOARD_WIDTH_TOLERANCE_PX;
+    const heightShrunk =
+        Number.isFinite(baselineStageHeight) &&
+        baselineStageHeight - stageHeight >= SOFT_KEYBOARD_HEIGHT_DROP_PX;
+    const softKeyboardShrinkActive =
         Boolean(metrics?.isEditableFocused) &&
-        metrics?.previousEffectiveMode === "tiled" &&
-        Number.isFinite(metrics?.previousStageWidth) &&
-        Number.isFinite(metrics?.previousStageHeight) &&
-        Math.abs(stageWidth - metrics.previousStageWidth) <= 8 &&
-        stageHeight < metrics.previousStageHeight - 120;
+        (wasKeyboardShrinkActive || metrics?.previousEffectiveMode === "tiled") &&
+        widthUnchanged &&
+        heightShrunk;
 
-    if (metrics?.layoutExceedsBounds && !isSoftKeyboardShrink) {
+    if (metrics?.layoutExceedsBounds && !softKeyboardShrinkActive) {
         return {
             autoMaximizeReason: "overflow",
             breakpoint,
@@ -88,6 +105,7 @@ export function resolvePresentationPolicy(metrics) {
             headerMode,
             outerGapPx: 0,
             ribbonPlacement,
+            softKeyboardShrinkActive: false,
             splitWidthMultiplier,
         };
     }
@@ -101,6 +119,7 @@ export function resolvePresentationPolicy(metrics) {
         headerMode,
         outerGapPx,
         ribbonPlacement,
+        softKeyboardShrinkActive,
         splitWidthMultiplier,
     };
 }

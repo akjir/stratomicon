@@ -64,9 +64,10 @@ export function cancelInlineEdit(runtime, controllers, paneId) {
             pane.document.transition({
                 detail: pane.activeDetail,
                 draftFile: revertedDraft,
+                draftRawNom: null,
                 lastSavedRawSource: pane.activeDetail.rawNom,
                 loadSeq: discarded.loadSeq,
-                renderViews: false,
+                renderViews: true,
                 revision: pane.activeDetail.revision,
                 sourceViewId: pane.viewId,
                 type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
@@ -408,13 +409,14 @@ export async function startInlineEdit(runtime, controllers, nextTarget, paneId) 
     if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
         return;
     }
-    pane.draftFile = cloneNomFile(pane.activeDetail.file);
+    const baseFile = pane.document?.state.draftFile ?? pane.activeDetail.file;
+    pane.draftFile = cloneNomFile(baseFile);
     pane.document?.updateMetadata({ draftFile: pane.draftFile });
     pane.draftTitle =
         nextTarget?.kind === "title"
             ? controllers.save.getActiveEntityTitle(pane.paneId)
             : null;
-    pane.inlineOriginFile = cloneNomFile(pane.activeDetail.file);
+    pane.inlineOriginFile = cloneNomFile(baseFile);
     pane.inlineAutoSaved = false;
     pane.highlightedBlockId = null;
     pane.inlineTarget = nextTarget;

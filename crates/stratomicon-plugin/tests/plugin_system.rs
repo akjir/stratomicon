@@ -2256,3 +2256,184 @@ plugin 9rDwRt0001 2026-12-06T00:00:00Z {
         .policy()
         .is_host_permission_approved("read-write-host", PluginPermission::SystemFsRead));
 }
+
+#[test]
+fn manifest_validate_rejects_unnormalized_uppercase_extensions_and_mime_types() {
+    let mut manifest = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 9uPpErEx01 2026-12-06T00:00:00Z {
+    plugin_spec 0.4.0
+    id case-check
+    name "Case check"
+    version 0.1.0
+    origin external
+
+    file_handler fh-pdf 2026-12-06T00:00:00Z {
+        extensions ".PDF"
+        mime_types "Application/PDF"
+    }
+}
+"#,
+    )
+    .expect("parser must normalize uppercase extensions and MIME types to lowercase");
+    assert_eq!(manifest.file_handlers[0].extensions, vec![".pdf"]);
+    assert_eq!(
+        manifest.file_handlers[0].mime_types,
+        vec!["application/pdf"]
+    );
+    assert!(
+        manifest.validate().is_ok(),
+        "normalized lowercase manifest must validate"
+    );
+
+    for bad_extension in [".PDF", ".Pdf", ".pDf"] {
+        manifest.file_handlers[0].extensions = vec![bad_extension.to_owned()];
+        assert!(
+            matches!(
+                manifest.validate(),
+                Err(PluginError::ManifestInvalidValue { .. })
+            ),
+            "direct validate must reject uppercase extension `{bad_extension}`"
+        );
+    }
+    manifest.file_handlers[0].extensions = vec![".pdf".to_owned(), ".pdf".to_owned()];
+    assert!(
+        matches!(
+            manifest.validate(),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ),
+        "direct validate must reject duplicate lowercase extensions"
+    );
+    manifest.file_handlers[0].extensions = vec![".pdf".to_owned()];
+
+    for bad_mime in ["Application/PDF", "application/PDF", "TEXT/plain"] {
+        manifest.file_handlers[0].mime_types = vec![bad_mime.to_owned()];
+        assert!(
+            matches!(
+                manifest.validate(),
+                Err(PluginError::ManifestInvalidValue { .. })
+            ),
+            "direct validate must reject uppercase MIME type `{bad_mime}`"
+        );
+    }
+    manifest.file_handlers[0].mime_types =
+        vec!["application/pdf".to_owned(), "application/pdf".to_owned()];
+    assert!(
+        matches!(
+            manifest.validate(),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ),
+        "direct validate must reject duplicate lowercase MIME types"
+    );
+    manifest.file_handlers[0].mime_types = vec!["application/pdf".to_owned()];
+    assert!(manifest.validate().is_ok());
+}
+
+#[test]
+fn manifest_preserves_sub_block_depth_precedence_and_bitmask_dedup() {
+    use stratomicon_plugin::WindowCapability;
+
+    // Nested sub-block must fail with ManifestMaxDepthExceeded even when an invalid field precedes it.
+    let nested_after_bad_field = r#"NOM 1.0.0
+
+plugin 9dEpThPr01 2026-12-06T00:00:00Z {
+    plugin_spec 0.4.0
+    id depth-precedence
+    name "Depth precedence"
+    version 0.1.0
+    origin external
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        unknown_field "bad"
+        nested sub-1 {
+            key "val"
+        }
+    }
+}
+"#;
+    assert!(matches!(
+        parse_plugin_manifest(nested_after_bad_field),
+        Err(PluginError::ManifestMaxDepthExceeded { max_depth: 2 })
+    ));
+
+    // Duplicate WindowCapability rejected both at parse time and on direct validate().
+    let dup_caps_source = r#"NOM 1.0.0
+
+plugin 9dUpCaPs01 2026-12-06T00:00:00Z {
+    plugin_spec 0.4.0
+    id dup-caps
+    name "Dup caps"
+    version 0.1.0
+    origin external
+
+    ui_slot slot-win 2026-12-06T00:00:00Z {
+        id win
+        region window
+        title "Window"
+        capabilities nom_entity_host nom_entity_host
+    }
+}
+"#;
+    assert!(matches!(
+        parse_plugin_manifest(dup_caps_source),
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+
+    let mut manifest = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 9bItMaSk01 2026-12-06T00:00:00Z {
+    plugin_spec 0.4.0
+    id bitmask-check
+    name "Bitmask check"
+    version 0.1.0
+    origin external
+    permissions file:read wasm:execute
+
+    ui_slot slot-win 2026-12-06T00:00:00Z {
+        id win
+        region window
+        title "Window"
+        capabilities nom_entity_host
+    }
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
+        path "mod.wasm"
+        mode optional
+        hooks on_file_read
+    }
+}
+"#,
+    )
+    .expect("valid manifest must parse");
+
+    manifest.ui_slots[0].capabilities = vec![
+        WindowCapability::NomEntityHost,
+        WindowCapability::NomEntityHost,
+    ];
+    assert!(matches!(
+        manifest.validate(),
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+    manifest.ui_slots[0].capabilities = vec![WindowCapability::NomEntityHost];
+
+    manifest.permissions.push(PluginPermission::FileRead);
+    assert!(matches!(
+        manifest.validate(),
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+    manifest.permissions.pop();
+
+    if let Some(wasm) = manifest.wasm.as_mut() {
+        wasm.hooks.push(SyncHookKind::OnFileRead);
+    }
+    assert!(matches!(
+        manifest.validate(),
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+    if let Some(wasm) = manifest.wasm.as_mut() {
+        wasm.hooks.pop();
+    }
+    assert!(manifest.validate().is_ok());
+}

@@ -14,6 +14,7 @@ import {
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile } from "./editor_model.js";
 import { recordEntityRevision } from "./save_queue.js";
+import { syncSearchActiveSelection } from "./search_inspector_controller.js";
 import { formatErrorMessage, uncollapseAncestorFolders } from "./workspace_helpers.js";
 import {
     getActiveTab,
@@ -101,6 +102,7 @@ export function clearEmptyTabWorkspaceState(runtime, controllers, paneId) {
         pane.viewport.moveFileForm.hidden = true;
     }
     controllers.renderer.renderActiveWorkspace(pane.paneId);
+    syncSearchActiveSelection(runtime, pane.paneId);
 }
 
 /**
@@ -189,6 +191,7 @@ export function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
         `Opened invalid .nom file in Raw mode: ${opened.diagnostic.message}`,
         "error"
     );
+    syncSearchActiveSelection(runtime, pane.paneId);
 }
 
 /**
@@ -263,6 +266,7 @@ export function displayOpenedVaultFile(runtime, controllers, paneId, opened) {
         pane.rawTextEditor.textarea.value = pane.document.state.draftRawText;
     }
     applyActiveTabScrollTop(pane, getActiveTab(state.workspace, pane.paneId));
+    syncSearchActiveSelection(runtime, pane.paneId);
 }
 
 /**
@@ -382,6 +386,9 @@ export async function loadActiveTabFromBackend(
         if (doc.inFlightLoadPromise === loadPromise) {
             doc.inFlightLoadPromise = null;
             doc.inFlightLoadSeq = 0;
+        }
+        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+            return;
         }
         recordEntityRevision(state, detail);
         doc.transition({
@@ -587,8 +594,15 @@ export async function loadVaultFileIntoActiveTab(
 export async function openEntityById(runtime, controllers, entityId, blockId, openOptions = {}) {
     const { shell, state } = runtime;
     const inNewTab = Boolean(openOptions.inNewTab);
-    let targetPane = runtime.getPane(openOptions.paneId ?? null);
+    const explicitPaneId =
+        typeof openOptions.paneId === "string" && openOptions.paneId.length > 0
+            ? openOptions.paneId
+            : null;
+    const targetPane = runtime.getPane(explicitPaneId);
     if (targetPane === null) {
+        if (explicitPaneId !== null) {
+            return;
+        }
         runtime.pendingWindowSeed = {
             editMode: false,
             entityId,
@@ -604,12 +618,20 @@ export async function openEntityById(runtime, controllers, entityId, blockId, op
     }
 
     const targetPaneId = targetPane.paneId;
+    const capturedGeneration = state.vaultGeneration;
     const isSwitchingEntity =
         inNewTab ||
         targetPane.activeInvalidNom !== null ||
         targetPane.activeVaultFile !== null ||
         (targetPane.activeDetail !== null && targetPane.activeDetail.file.entity.id !== entityId);
     if (isSwitchingEntity && !(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
+        return;
+    }
+    if (
+        runtime.disposed ||
+        state.vaultGeneration !== capturedGeneration ||
+        !runtime.windows.has(targetPaneId)
+    ) {
         return;
     }
 
@@ -629,6 +651,13 @@ export async function openEntityById(runtime, controllers, entityId, blockId, op
         result.paneId,
         openOptions.announceBlock ?? blockId !== null
     );
+    if (
+        runtime.disposed ||
+        state.vaultGeneration !== capturedGeneration ||
+        !runtime.windows.has(result.paneId)
+    ) {
+        return;
+    }
     runtime.markSessionStateDirty();
 }
 
@@ -645,7 +674,14 @@ export async function openVaultFileByPath(runtime, controllers, relativePath, op
     if (typeof transport.openVaultFile !== "function") {
         return;
     }
-    const targetPane = runtime.getPane(openOptions.paneId ?? null);
+    const explicitPaneId =
+        typeof openOptions.paneId === "string" && openOptions.paneId.length > 0
+            ? openOptions.paneId
+            : null;
+    const targetPane = runtime.getPane(explicitPaneId);
+    if (targetPane === null && explicitPaneId !== null) {
+        return;
+    }
     const capturedGeneration = state.vaultGeneration;
 
     try {
@@ -700,10 +736,17 @@ export async function openVaultFileByPath(runtime, controllers, relativePath, op
             return;
         }
         const targetPaneId = targetPane.paneId;
+        if (!runtime.windows.has(targetPaneId)) {
+            return;
+        }
         if (!(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
             return;
         }
-        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+        if (
+            runtime.disposed ||
+            state.vaultGeneration !== capturedGeneration ||
+            !runtime.windows.has(targetPaneId)
+        ) {
             return;
         }
         shell.focusWindow(targetPaneId);
@@ -796,8 +839,14 @@ async function finalizeLoadedEntityPane(
         controllers.save.refreshRawMetrics(pane.paneId);
         controllers.save.syncRawEditorVisuals({}, pane.paneId);
     }
-    if (runtime.getVisiblePanes().some((candidate) => candidate.drawers.search !== null)) {
-        await controllers.explorer.applySearchAndFilter();
+    syncSearchActiveSelection(runtime, pane.paneId);
+    const pendingRender = pane.displayRenderPromise;
+    if (!pane.rawMode && pendingRender && typeof pendingRender.then === "function") {
+        try {
+            await pendingRender;
+        } catch {
+            // Display mount errors are handled inside display_view; still verify load currency below.
+        }
         if (!isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
             return;
         }
@@ -816,7 +865,7 @@ async function finalizeLoadedEntityPane(
 }
 
 /**
- * Returns true when an asynchronous load still matches the live runtime, vault generation, and window sequence.
+ * Returns true when an asynchronous load still matches the live runtime, mounted window, vault generation, and window sequence.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBasePaneRuntime} pane Target window runtime.
  * @param {number} capturedGeneration Vault generation captured when the load began.
@@ -826,6 +875,7 @@ async function finalizeLoadedEntityPane(
 function isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence) {
     return (
         !runtime.disposed &&
+        runtime.windows.get(pane.paneId) === pane &&
         runtime.state.vaultGeneration === capturedGeneration &&
         pane.loadSequence === requestSequence
     );
@@ -877,7 +927,15 @@ async function openExternalFallbackTab(
         return;
     }
     const targetPaneId = targetPane.paneId;
+    const capturedGeneration = state.vaultGeneration;
     if (!(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
+        return;
+    }
+    if (
+        runtime.disposed ||
+        state.vaultGeneration !== capturedGeneration ||
+        !runtime.windows.has(targetPaneId)
+    ) {
         return;
     }
     shell.focusWindow(targetPaneId);

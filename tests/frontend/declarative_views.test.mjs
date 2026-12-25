@@ -769,3 +769,216 @@ test("App Shell mounts DeclarativeOnly plugin views without importing JS and cle
 
     host.dispose();
 });
+
+test("reconcileUiPlugins preserves open external declarative view windows across unrelated plugin updates", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = createMockGlobalObject();
+    let otherEnabled = true;
+    const eventSubscribers = [];
+
+    const declarativePlugin = {
+        active: true,
+        blockHandlers: [],
+        declarativeViews: [makeTableViewSpec({ id: "tasks-table", title: "Task table" })],
+        enabled: true,
+        entityHandlers: [],
+        fileHandlers: [],
+        id: "acme-tasks",
+        name: "Acme tasks",
+        origin: "external",
+        packageSha256: "deadbeef1234",
+        permissions: [],
+        required: false,
+        riskLevel: "low",
+        status: "active",
+        ui: null,
+        uiSlots: [],
+        version: "1.0.0",
+        wasmMode: "none",
+    };
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                declarativePlugin,
+                {
+                    active: otherEnabled,
+                    blockHandlers: [],
+                    declarativeViews: [],
+                    enabled: otherEnabled,
+                    entityHandlers: [],
+                    fileHandlers: [],
+                    id: "other-plugin",
+                    name: "Other plugin",
+                    origin: "core",
+                    permissions: [],
+                    required: false,
+                    riskLevel: "low",
+                    status: otherEnabled ? "active" : "disabled",
+                    ui: null,
+                    uiSlots: [],
+                    version: "1.0.0",
+                    wasmMode: "none",
+                },
+            ];
+        },
+        async queryVault() {
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: [makeTaskHit("TaskKeep01", "Preserved task", { status: "todo" })],
+                limit: 2,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: 1,
+            };
+        },
+        subscribeEvents(handler) {
+            eventSubscribers.push(handler);
+            return () => {};
+        },
+    });
+
+    const host = createShellHost({ documentObject, globalObject });
+    try {
+        await host.bootstrap(transport);
+        await flushMicrotasks();
+
+        const ribbonButton = documentObject.querySelector(
+            '[data-type-id="declarative-view:acme-tasks:tasks-table"]'
+        );
+        ribbonButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const openWindowBefore = documentObject.querySelector(
+            '.tile-window[data-type-id="declarative-view:acme-tasks:tasks-table"]'
+        );
+        assert.ok(openWindowBefore, "declarative view window must open");
+
+        otherEnabled = false;
+        for (const subscriber of eventSubscribers) {
+            subscriber({
+                event: { type: "plugins_changed" },
+                seq: 2,
+                source: "ui",
+                vaultEpoch: 1,
+            });
+        }
+        await flushMicrotasks();
+        await flushMicrotasks();
+
+        const openWindowAfter = documentObject.querySelector(
+            '.tile-window[data-type-id="declarative-view:acme-tasks:tasks-table"]'
+        );
+        assert.equal(
+            openWindowAfter,
+            openWindowBefore,
+            "unrelated plugin reconcile must preserve open external declarative view window"
+        );
+    } finally {
+        host.dispose();
+    }
+});
+
+test("declarative view registration validates non-empty unique view IDs, rolls back partial registrations, and isolates sibling plugins", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = createMockGlobalObject();
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    blockHandlers: [],
+                    declarativeViews: [
+                        makeTableViewSpec({ id: "first-ok", title: "First valid view" }),
+                        makeTableViewSpec({ id: "first-ok", title: "Duplicate view ID" }),
+                    ],
+                    enabled: true,
+                    entityHandlers: [],
+                    fileHandlers: [],
+                    id: "broken-dup",
+                    name: "Broken duplicate plugin",
+                    origin: "external",
+                    packageSha256: "aaa111222333",
+                    permissions: [],
+                    required: false,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: null,
+                    uiSlots: [],
+                    version: "1.0.0",
+                    wasmMode: "none",
+                },
+                {
+                    active: true,
+                    blockHandlers: [],
+                    declarativeViews: [
+                        makeTableViewSpec({ id: "   ", title: "Blank view ID" }),
+                    ],
+                    enabled: true,
+                    entityHandlers: [],
+                    fileHandlers: [],
+                    id: "broken-empty",
+                    name: "Broken empty ID plugin",
+                    origin: "external",
+                    packageSha256: "bbb111222333",
+                    permissions: [],
+                    required: false,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: null,
+                    uiSlots: [],
+                    version: "1.0.0",
+                    wasmMode: "none",
+                },
+                {
+                    active: true,
+                    blockHandlers: [],
+                    declarativeViews: [
+                        makeTableViewSpec({ id: "healthy-view", title: "Healthy tasks" }),
+                    ],
+                    enabled: true,
+                    entityHandlers: [],
+                    fileHandlers: [],
+                    id: "healthy-ext",
+                    name: "Healthy plugin",
+                    origin: "external",
+                    packageSha256: "ccc111222333",
+                    permissions: [],
+                    required: false,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: null,
+                    uiSlots: [],
+                    version: "1.0.0",
+                    wasmMode: "none",
+                },
+            ];
+        },
+    });
+
+    const host = createShellHost({ documentObject, globalObject });
+    try {
+        await host.bootstrap(transport);
+        await flushMicrotasks();
+
+        assert.equal(
+            host.workspaceStore.getWindowType("declarative-view:broken-dup:first-ok"),
+            null,
+            "partial view registrations must roll back when a later view in the same plugin fails"
+        );
+        assert.equal(
+            documentObject.querySelector('[data-type-id="declarative-view:broken-dup:first-ok"]'),
+            null
+        );
+        assert.ok(
+            host.workspaceStore.getWindowType("declarative-view:healthy-ext:healthy-view"),
+            "sibling plugin declarative views must still register when another plugin fails"
+        );
+    } finally {
+        host.dispose();
+    }
+});

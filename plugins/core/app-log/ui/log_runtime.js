@@ -15,9 +15,9 @@ const POLL_INTERVAL_MS = 2000;
 /**
  * @typedef {{ enabled: boolean, includePlugins: boolean, level: string }} LoggingConfiguration
  * @typedef {{ sync: () => void }} SettingsSyncHandle
- * @typedef {{ isMounted: () => boolean, registerPluginIds: (pluginIds: Iterable<string>) => void, render: () => void }} ViewerSyncHandle
+ * @typedef {{ clearSelection?: () => void, isMounted: () => boolean, registerPluginIds: (pluginIds: Iterable<string>) => void, render: () => void }} ViewerSyncHandle
  * @typedef {{ disposed: boolean, loggingConfiguration: LoggingConfiguration, loggingEnabled: boolean, pollTimerId: ReturnType<typeof setInterval> | null, refreshTimerId: ReturnType<typeof setTimeout> | null, snapshot: LogSnapshot | null, snapshotRequestGeneration: number }} AppLogRuntimeState
- * @typedef {{ abortCleanup: (() => void) | null, context: ShellPluginContext, disposers: Array<() => void>, globalObject: StratomiconGlobalObject, pluginId: string, settingsController: SettingsSyncHandle | null, shell: Readonly<ShellPluginApi>, signal: AbortSignal | null, state: AppLogRuntimeState, transport: Readonly<ScopedPluginTransport>, viewerController: ViewerSyncHandle | null, windowTypeId: string }} AppLogRuntimeInternal
+ * @typedef {{ abortCleanup: (() => void) | null, context: ShellPluginContext, disposers: Array<() => void>, emittingLoggingChanged: boolean, globalObject: StratomiconGlobalObject, pluginId: string, settingsController: SettingsSyncHandle | null, shell: Readonly<ShellPluginApi>, signal: AbortSignal | null, state: AppLogRuntimeState, transport: Readonly<ScopedPluginTransport>, viewerController: ViewerSyncHandle | null, windowTypeId: string }} AppLogRuntimeInternal
  */
 
 /**
@@ -31,6 +31,7 @@ export function createAppLogRuntime(options) {
         abortCleanup: null,
         context: options.context,
         disposers: [],
+        emittingLoggingChanged: false,
         globalObject: options.globalObject,
         pluginId: options.context.plugin?.id ?? "app-log",
         settingsController: null,
@@ -102,35 +103,46 @@ export function createAppLogRuntime(options) {
  * Normalizes and applies a `logging` config section to runtime state when not disposed.
  * @param {AppLogRuntimeInternal} runtime Plugin runtime state.
  * @param {Record<string, unknown> | null | undefined} loggingSection Raw `logging` section.
+ * @param {{ emitChanged?: boolean, refreshViewer?: boolean }} [options] Event and refresh behavior flags.
  */
-function applyLoggingConfigSection(runtime, loggingSection) {
+function applyLoggingConfigSection(runtime, loggingSection, options = {}) {
     if (isRuntimeDisposed(runtime)) {
         return;
     }
     runtime.state.loggingConfiguration = normalizeLoggingConfig(loggingSection);
-    applyLoggingEnabledState(runtime, runtime.state.loggingConfiguration.enabled);
+    applyLoggingEnabledState(runtime, runtime.state.loggingConfiguration.enabled, options);
 }
 
 /**
  * Synchronizes ribbon visibility, polling, settings view, and viewport fallback for enabled state.
  * @param {AppLogRuntimeInternal} runtime Plugin runtime state.
  * @param {boolean} nextEnabled Target logging enabled state.
+ * @param {{ emitChanged?: boolean, refreshViewer?: boolean }} [options] Event and refresh behavior flags.
  */
-function applyLoggingEnabledState(runtime, nextEnabled) {
+function applyLoggingEnabledState(runtime, nextEnabled, options = {}) {
     if (isRuntimeDisposed(runtime)) {
         return;
     }
+    const emitChanged = options.emitChanged !== false;
+    const refreshViewer = options.refreshViewer !== false;
     const normalized = Boolean(nextEnabled);
     const changed = runtime.state.loggingEnabled !== normalized;
     runtime.state.loggingEnabled = normalized;
     runtime.state.loggingConfiguration.enabled = normalized;
-    runtime.settingsController?.sync();
-    if (changed) {
-        runtime.shell.refreshRibbon?.();
-        runtime.shell.emit?.("logging:changed", { ...runtime.state.loggingConfiguration });
-    }
+
     if (!normalized) {
+        clearLogRefreshTimer(runtime);
         stopPolling(runtime);
+        runtime.state.snapshotRequestGeneration += 1;
+        runtime.state.snapshot = null;
+        runtime.viewerController?.clearSelection?.();
+        runtime.settingsController?.sync();
+        if (changed) {
+            runtime.shell.refreshRibbon?.();
+            if (emitChanged) {
+                emitLoggingChanged(runtime);
+            }
+        }
         const openWindows = runtime.shell.getOpenWindows?.() ?? [];
         for (const openWindow of openWindows) {
             if (openWindow.typeId === runtime.windowTypeId) {
@@ -139,9 +151,19 @@ function applyLoggingEnabledState(runtime, nextEnabled) {
         }
         return;
     }
+
+    runtime.settingsController?.sync();
+    if (changed) {
+        runtime.shell.refreshRibbon?.();
+        if (emitChanged) {
+            emitLoggingChanged(runtime);
+        }
+    }
     if (runtime.viewerController?.isMounted()) {
         startPolling(runtime);
-        void refreshSnapshot(runtime, { silent: true });
+        if (refreshViewer) {
+            scheduleLogRefresh(runtime);
+        }
     }
 }
 
@@ -202,6 +224,22 @@ function disposeRuntime(runtime) {
 }
 
 /**
+ * Emits `logging:changed` once while guarding against self-reentrant listener cascades.
+ * @param {AppLogRuntimeInternal} runtime Plugin runtime state.
+ */
+function emitLoggingChanged(runtime) {
+    if (isRuntimeDisposed(runtime) || runtime.emittingLoggingChanged) {
+        return;
+    }
+    runtime.emittingLoggingChanged = true;
+    try {
+        runtime.shell.emit?.("logging:changed", { ...runtime.state.loggingConfiguration });
+    } finally {
+        runtime.emittingLoggingChanged = false;
+    }
+}
+
+/**
  * Clears in-memory and on-disk diagnostic logs while invalidating older in-flight snapshot reads.
  * @param {AppLogRuntimeInternal} runtime Plugin runtime state.
  * @returns {Promise<void>}
@@ -212,6 +250,9 @@ async function handleClearLogs(runtime) {
     }
     clearLogRefreshTimer(runtime);
     runtime.state.snapshotRequestGeneration += 1;
+    runtime.state.snapshot = null;
+    runtime.viewerController?.clearSelection?.();
+    runtime.settingsController?.sync();
     try {
         const clearedSnapshot = await runtime.transport.pluginClearLogs(runtime.pluginId);
         if (isRuntimeDisposed(runtime)) {
@@ -219,6 +260,7 @@ async function handleClearLogs(runtime) {
         }
         runtime.state.snapshotRequestGeneration += 1;
         runtime.state.snapshot = clearedSnapshot;
+        runtime.viewerController?.clearSelection?.();
         runtime.viewerController?.render();
         runtime.settingsController?.sync();
         runtime.shell.notify("Cleared diagnostic log buffer and local log files.", "success");
@@ -266,14 +308,17 @@ async function handleUpdateLoggingOption(runtime, key, value, successMessage) {
         }
         applyLoggingConfigSection(
             runtime,
-            /** @type {Record<string, unknown> | null | undefined} */ (updatedSection)
+            /** @type {Record<string, unknown> | null | undefined} */ (updatedSection),
+            { emitChanged: false, refreshViewer: false }
         );
-        await refreshSnapshot(runtime, { silent: true });
-        if (isRuntimeDisposed(runtime)) {
-            return;
+        if (runtime.state.loggingEnabled) {
+            await refreshSnapshot(runtime, { silent: true });
+            if (isRuntimeDisposed(runtime)) {
+                return;
+            }
         }
         runtime.settingsController?.sync();
-        runtime.shell.emit?.("logging:changed", { ...runtime.state.loggingConfiguration });
+        emitLoggingChanged(runtime);
         runtime.shell.notify(successMessage, "success");
     } catch (error) {
         if (isRuntimeDisposed(runtime)) {
@@ -301,9 +346,11 @@ async function handleVaultOpened(runtime) {
         return;
     }
     if (section !== null) {
-        applyLoggingConfigSection(runtime, section);
+        applyLoggingConfigSection(runtime, section, { refreshViewer: false });
     }
-    refreshIfViewerMounted(runtime);
+    if (runtime.state.loggingEnabled) {
+        refreshIfViewerMounted(runtime);
+    }
 }
 
 /**
@@ -348,9 +395,10 @@ function refreshIfViewerMounted(runtime) {
 /**
  * Refreshes logging configuration and current log snapshot metadata for the Diagnostics settings pane.
  * @param {AppLogRuntimeInternal} runtime Plugin runtime state.
+ * @param {{ coalesceRefresh?: boolean }} [options] Optional refresh coalescing mode.
  * @returns {Promise<void>}
  */
-async function refreshSettingsStatus(runtime) {
+async function refreshSettingsStatus(runtime, options = {}) {
     if (isRuntimeDisposed(runtime)) {
         return;
     }
@@ -359,7 +407,16 @@ async function refreshSettingsStatus(runtime) {
         return;
     }
     if (section !== null) {
-        applyLoggingConfigSection(runtime, section);
+        applyLoggingConfigSection(runtime, section, { refreshViewer: false });
+    }
+    if (!runtime.state.loggingEnabled) {
+        runtime.settingsController?.sync();
+        return;
+    }
+    if (options.coalesceRefresh) {
+        scheduleLogRefresh(runtime);
+        runtime.settingsController?.sync();
+        return;
     }
     await refreshSnapshot(runtime, { silent: true });
     if (!isRuntimeDisposed(runtime)) {
@@ -412,30 +469,40 @@ async function refreshSnapshot(runtime, refreshOptions = {}) {
  * @param {AppLogRuntimeInternal} runtime Plugin runtime state.
  */
 function registerCoreEventListeners(runtime) {
-    const refreshMountedAfterClear = () => {
+    const resetSnapshotAndSelection = (refreshAfter) => {
         if (isRuntimeDisposed(runtime)) {
             return;
         }
         clearLogRefreshTimer(runtime);
         runtime.state.snapshotRequestGeneration += 1;
-        refreshIfViewerMounted(runtime);
+        runtime.state.snapshot = null;
+        runtime.viewerController?.clearSelection?.();
+        runtime.settingsController?.sync();
+        if (runtime.viewerController?.isMounted()) {
+            runtime.viewerController.render();
+            if (refreshAfter && runtime.state.loggingEnabled) {
+                refreshIfViewerMounted(runtime);
+            }
+        }
     };
 
     runtime.disposers.push(
         runtime.shell.on("core:logs:updated", () => scheduleLogRefresh(runtime)),
-        runtime.shell.on("core:logs:cleared", refreshMountedAfterClear),
+        runtime.shell.on("core:logs:cleared", () => resetSnapshotAndSelection(true)),
         runtime.shell.on("core:config:changed", (envelope) => {
             const scopeName = envelope?.event?.scope?.name ?? null;
             if (!isRuntimeDisposed(runtime) && (scopeName === null || scopeName === "logging")) {
-                void refreshSettingsStatus(runtime);
+                void refreshSettingsStatus(runtime, { coalesceRefresh: true });
             }
         }),
         runtime.shell.on("core:plugins:changed", () => handlePluginsChanged(runtime)),
-        runtime.shell.on("core:vault:closed", refreshMountedAfterClear),
+        runtime.shell.on("core:vault:closed", () => resetSnapshotAndSelection(false)),
         runtime.shell.on("core:resync", () => {
             if (!isRuntimeDisposed(runtime)) {
                 void syncKnownPlugins(runtime).then(() =>
-                    isRuntimeDisposed(runtime) ? undefined : refreshSettingsStatus(runtime)
+                    isRuntimeDisposed(runtime)
+                        ? undefined
+                        : refreshSettingsStatus(runtime, { coalesceRefresh: true })
                 );
             }
         })
@@ -451,15 +518,25 @@ function registerShellEventListeners(runtime) {
         runtime.shell.on("config:changed", (payload) => {
             const loggingSection = payload?.modules?.logging;
             if (loggingSection && typeof loggingSection === "object") {
-                applyLoggingConfigSection(runtime, loggingSection);
+                applyLoggingConfigSection(runtime, loggingSection, { refreshViewer: false });
             }
-            refreshIfViewerMounted(runtime);
+            if (runtime.state.loggingEnabled) {
+                scheduleLogRefresh(runtime);
+            }
         }),
         runtime.shell.on("logging:changed", (payload) => {
-            if (typeof payload?.enabled === "boolean") {
-                applyLoggingEnabledState(runtime, payload.enabled);
+            if (runtime.emittingLoggingChanged) {
+                return;
             }
-            refreshIfViewerMounted(runtime);
+            if (typeof payload?.enabled === "boolean") {
+                applyLoggingEnabledState(runtime, payload.enabled, {
+                    emitChanged: false,
+                    refreshViewer: false,
+                });
+            }
+            if (runtime.state.loggingEnabled) {
+                scheduleLogRefresh(runtime);
+            }
         }),
         runtime.shell.on("plugins:changed", () => handlePluginsChanged(runtime)),
         runtime.shell.on("vault:opened", () => handleVaultOpened(runtime))

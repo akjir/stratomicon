@@ -55,13 +55,15 @@ export function createShellPluginManager(context) {
         ensureDefaultWindowOpen,
         overlayController,
         reconcileShellView,
-        renderRibbon,
-        renderTopBar,
         state,
         workspaceStore,
     } = context;
     const runtimeState = /** @type {PluginSessionHostState} */ (state);
     const declarativeViews = createShellDeclarativeViewsManager(context);
+    /** @type {Promise<void> | null} */
+    let activeReconcilePromise = null;
+    /** @type {{ plugins: Array<PluginDescriptor>, skipDefaultWindow: boolean } | null} */
+    let queuedReconcile = null;
 
     const createShellApiForPlugin = (plugin, registrationDisposers = new Set(), signal = null) =>
         buildShellApiForPlugin(context, plugin, registrationDisposers, signal);
@@ -71,8 +73,6 @@ export function createShellPluginManager(context) {
             ensureDefaultWindowOpen();
         }
         reconcileShellView();
-        renderRibbon();
-        renderTopBar();
     };
 
     const unloadPluginById = (pluginId) => {
@@ -127,6 +127,7 @@ export function createShellPluginManager(context) {
     };
 
     const unloadAllPlugins = () => {
+        queuedReconcile = null;
         runtimeState.pluginSessionGeneration = (runtimeState.pluginSessionGeneration ?? 0) + 1;
         runtimeState.externalPluginSessionGeneration =
             (runtimeState.externalPluginSessionGeneration ?? 0) + 1;
@@ -145,22 +146,35 @@ export function createShellPluginManager(context) {
         refreshSurfacesAfterUnload();
     };
 
-    const loadUiPlugins = async (plugins, loadOptions = {}) => {
+    const loadUiPluginsInternal = async (plugins, loadOptions = {}, shouldSyncDescriptors = true) => {
         if (runtimeState.disposed) {
             return;
         }
-        syncPluginDescriptors(state, plugins);
+        const skipDefaultWindow = Boolean(loadOptions?.skipDefaultWindow);
+        if (shouldSyncDescriptors) {
+            syncPluginDescriptors(state, plugins);
+        }
         declarativeViews.reconcile(plugins);
         const candidates = sortPluginsForLoad(plugins);
         for (const plugin of candidates) {
             if (runtimeState.disposed) {
                 return;
             }
-            await loadSingleUiPlugin(context, plugin, createShellApiForPlugin, 0);
+            const latestDescriptor = state.pluginDescriptors.get(plugin.id);
+            if (!latestDescriptor || !shouldActivateUiPlugin(latestDescriptor)) {
+                continue;
+            }
+            await loadSingleUiPlugin(
+                context,
+                plugin,
+                createShellApiForPlugin,
+                0,
+                skipDefaultWindow
+            );
         }
         if (!runtimeState.disposed) {
             if (
-                !loadOptions.skipDefaultWindow &&
+                !skipDefaultWindow &&
                 state.vaultSnapshot !== null &&
                 workspaceStore.getAllWindows().length === 0
             ) {
@@ -170,12 +184,13 @@ export function createShellPluginManager(context) {
         }
     };
 
-    const reconcileUiPlugins = async (plugins, reconcileOptions = {}) => {
+    const loadUiPlugins = (plugins, loadOptions = {}) =>
+        loadUiPluginsInternal(plugins, loadOptions, true);
+
+    const executeReconcilePass = async (pluginList, reconcileOptions) => {
         if (runtimeState.disposed) {
             return;
         }
-        const pluginList = Array.isArray(plugins) ? plugins : [];
-        syncPluginDescriptors(state, pluginList);
         const {
             activeAnyIds,
             activePackageShaById,
@@ -184,7 +199,6 @@ export function createShellPluginManager(context) {
             packageShaById,
         } = collectActivePluginMetadata(documentObject, pluginList);
 
-        let removedAny = declarativeViews.unloadExternal();
         for (const [pluginId, handle] of [...state.loadedPlugins.entries()]) {
             const nextPermKey = hostPermKeysById.get(pluginId) ?? null;
             const permissionsChanged =
@@ -195,7 +209,7 @@ export function createShellPluginManager(context) {
             const packageChanged =
                 activeUiIds.has(pluginId) && (handle.packageSha256 ?? null) !== nextPackageSha;
             if (!activeUiIds.has(pluginId) || permissionsChanged || packageChanged) {
-                removedAny = unloadPluginById(pluginId) || removedAny;
+                unloadPluginById(pluginId);
             }
         }
         const disposedLazyIds = disposeStaleLazyPluginRuntimes(activePackageShaById);
@@ -203,16 +217,39 @@ export function createShellPluginManager(context) {
             purgePluginStylesheets(documentObject, pluginId);
         }
         removeOrphanPluginStylesheets(documentObject, activeAnyIds);
-        await loadUiPlugins(pluginList, reconcileOptions);
-        if (removedAny && !runtimeState.disposed) {
-            if (!reconcileOptions.skipDefaultWindow) {
-                refreshSurfacesAfterUnload();
-            } else {
-                reconcileShellView();
-                renderRibbon();
-                renderTopBar();
-            }
+        await loadUiPluginsInternal(pluginList, reconcileOptions, false);
+    };
+
+    const reconcileUiPlugins = (plugins, reconcileOptions = {}) => {
+        if (runtimeState.disposed) {
+            return Promise.resolve();
         }
+        const pluginList = Array.isArray(plugins) ? [...plugins] : [];
+        const skipDefaultWindow = Boolean(reconcileOptions?.skipDefaultWindow);
+        syncPluginDescriptors(state, pluginList);
+
+        if (activeReconcilePromise !== null) {
+            queuedReconcile = { plugins: pluginList, skipDefaultWindow };
+            return activeReconcilePromise;
+        }
+
+        const runLoop = async () => {
+            /** @type {{ plugins: Array<PluginDescriptor>, skipDefaultWindow: boolean } | null} */
+            let current = { plugins: pluginList, skipDefaultWindow };
+            while (current !== null && !runtimeState.disposed) {
+                queuedReconcile = null;
+                await executeReconcilePass(current.plugins, {
+                    skipDefaultWindow: current.skipDefaultWindow,
+                });
+                current = queuedReconcile;
+            }
+        };
+
+        activeReconcilePromise = runLoop().finally(() => {
+            activeReconcilePromise = null;
+            queuedReconcile = null;
+        });
+        return activeReconcilePromise;
     };
 
     return {
@@ -323,9 +360,16 @@ function isPluginLoadStillEligible(runtimeState, plugin, captured) {
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @param {(pluginDescriptor: PluginDescriptor, disposers: Set<(() => void) & { isRevocation?: boolean }>, signal?: AbortSignal | null) => Readonly<ShellPluginApi>} createShellApiForPlugin Shell API factory.
  * @param {number} retryDepth Bounded mid-load re-reconcile recursion depth.
+ * @param {boolean} [skipDefaultWindow] Whether to skip auto-opening a default window after retries.
  * @returns {Promise<void>}
  */
-async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin, retryDepth) {
+async function loadSingleUiPlugin(
+    context,
+    plugin,
+    createShellApiForPlugin,
+    retryDepth,
+    skipDefaultWindow = false
+) {
     const {
         autoSaveDebounceMs,
         documentObject,
@@ -334,7 +378,6 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin, retr
         importPluginModule,
         notify,
         overlayController,
-        reconcileShellView,
         sessionStateController,
         state,
         workspaceStore,
@@ -358,6 +401,16 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin, retr
         return;
     }
 
+    const captured = {
+        initialExternalGen: runtimeState.externalPluginSessionGeneration ?? 0,
+        initialHostPermissionsKey: serializeHostPermissionsKey(plugin),
+        initialSessionGen: runtimeState.pluginSessionGeneration ?? 0,
+    };
+    const isStillEligible = () => isPluginLoadStillEligible(runtimeState, plugin, captured);
+    if (!isStillEligible()) {
+        return;
+    }
+
     state.loadingPlugins.add(plugin.id);
     const isCore = plugin.origin === "core";
     /** @type {HTMLLinkElement | null} */
@@ -365,12 +418,6 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin, retr
     /** @type {Set<(() => void) & { isRevocation?: boolean }>} */
     const registrationDisposers = new Set();
     const abortController = new AbortController();
-    const captured = {
-        initialExternalGen: runtimeState.externalPluginSessionGeneration ?? 0,
-        initialHostPermissionsKey: serializeHostPermissionsKey(plugin),
-        initialSessionGen: runtimeState.pluginSessionGeneration ?? 0,
-    };
-    const isStillEligible = () => isPluginLoadStillEligible(runtimeState, plugin, captured);
     let staleTeardown = false;
 
     try {
@@ -512,13 +559,22 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin, retr
         !state.loadingPlugins.has(plugin.id) &&
         retryDepth < MAX_MID_LOAD_RECONCILE_RETRIES
     ) {
-        await loadSingleUiPlugin(context, latest, createShellApiForPlugin, retryDepth + 1);
+        await loadSingleUiPlugin(
+            context,
+            latest,
+            createShellApiForPlugin,
+            retryDepth + 1,
+            skipDefaultWindow
+        );
     }
-    if (!runtimeState.disposed) {
-        if (state.vaultSnapshot !== null && workspaceStore.getAllWindows().length === 0) {
-            ensureDefaultWindowOpen();
-        }
-        reconcileShellView();
+    if (
+        !runtimeState.disposed &&
+        retryDepth === 0 &&
+        !skipDefaultWindow &&
+        state.vaultSnapshot !== null &&
+        workspaceStore.getAllWindows().length === 0
+    ) {
+        ensureDefaultWindowOpen();
     }
 }
 

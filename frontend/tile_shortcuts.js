@@ -83,7 +83,7 @@ export function bindTileShortcuts(options) {
         }
 
         const lowerKey = String(event.key ?? "").toLowerCase();
-        const inEditable = isEditableElement(event.target);
+        const inEditable = isEditableElement(event);
 
         if (
             (primaryCtrl && event.key === "Tab") ||
@@ -238,40 +238,123 @@ export function createShortcutsModal(documentObject) {
     backdrop.appendChild(dialog);
     documentObject.body?.appendChild(backdrop);
 
+    /** @type {HTMLElement | null} */
+    let previousFocusElement = null;
+
     const close = () => {
+        if (backdrop.hidden) {
+            return;
+        }
         backdrop.hidden = true;
+        const restoreTarget = previousFocusElement;
+        previousFocusElement = null;
+        if (
+            restoreTarget &&
+            typeof restoreTarget.focus === "function" &&
+            restoreTarget.isConnected !== false
+        ) {
+            restoreTarget.focus();
+        }
     };
+
     closeBtn.addEventListener("click", close);
     backdrop.addEventListener("click", (event) => {
         if (event.target === backdrop) {
             close();
         }
     });
+    dialog.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") {
+            event.preventDefault();
+            close();
+            return;
+        }
+        if (event.key !== "Tab") {
+            return;
+        }
+        const focusable = collectFocusableElements(dialog);
+        if (focusable.length === 0) {
+            event.preventDefault();
+            return;
+        }
+        const firstElement = focusable[0];
+        const lastElement = focusable[focusable.length - 1];
+        const activeElement = documentObject.activeElement;
+        if (event.shiftKey) {
+            if (activeElement === firstElement || !dialog.contains(activeElement)) {
+                event.preventDefault();
+                lastElement.focus?.();
+            }
+        } else if (activeElement === lastElement || !dialog.contains(activeElement)) {
+            event.preventDefault();
+            firstElement.focus?.();
+        }
+    });
 
     return {
         close,
-        dispose: () => backdrop.remove(),
+        dispose: () => {
+            previousFocusElement = null;
+            backdrop.remove();
+        },
         isOpen: () => !backdrop.hidden,
         open: () => {
-            backdrop.hidden = false;
+            if (backdrop.hidden) {
+                previousFocusElement = /** @type {HTMLElement | null} */ (
+                    documentObject.activeElement ?? null
+                );
+                backdrop.hidden = false;
+            }
+            closeBtn.focus?.();
         },
     };
+}
+
+function collectFocusableElements(container) {
+    const candidates = container.querySelectorAll?.(
+        "button, [href], input, select, textarea, [tabindex]"
+    );
+    if (!candidates) {
+        return [];
+    }
+    /** @type {Array<HTMLElement>} */
+    const focusable = [];
+    for (const candidate of candidates) {
+        if (
+            candidate.disabled ||
+            candidate.hidden ||
+            candidate.getAttribute?.("tabindex") === "-1"
+        ) {
+            continue;
+        }
+        focusable.push(candidate);
+    }
+    return focusable;
 }
 
 function isArrowKey(key) {
     return key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown";
 }
 
-function isEditableElement(target) {
-    if (!target || typeof target !== "object") {
+function isEditableElement(eventOrTarget) {
+    if (!eventOrTarget || typeof eventOrTarget !== "object") {
         return false;
     }
-    const element = /** @type {HTMLElement} */ (target);
+    const resolvedTarget =
+        typeof eventOrTarget.composedPath === "function"
+            ? (eventOrTarget.composedPath()[0] ?? eventOrTarget.target)
+            : "target" in eventOrTarget
+              ? eventOrTarget.target
+              : eventOrTarget;
+    if (!resolvedTarget || typeof resolvedTarget !== "object") {
+        return false;
+    }
+    const element = /** @type {HTMLElement} */ (resolvedTarget);
     const tag = element.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
         return true;
     }
-    return Boolean(element.isContentEditable);
+    return Boolean(element.isContentEditable || element.parentElement?.isContentEditable);
 }
 
 function mapArrowToDirection(key) {

@@ -28,11 +28,10 @@ import {
     openNewEmptyTab,
     removeEntityFromWorkspace,
 } from "./workspace_model.js";
-import { isPaneRuntimeEmpty } from "./workspace_pane_state.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
- * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
+ * @typedef {import("./workspace_pane_state.js").AppBasePaneRuntimeExtended} AppBasePaneRuntime
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  * @typedef {import("./workspace_types.js").WorkspaceTab} WorkspaceTab
  */
@@ -50,24 +49,51 @@ export async function deleteEntityById(runtime, controllers, targetId) {
     if (!targetId) {
         return;
     }
-    controllers.save.clearAutoSaveTimer("all");
+    const capturedGeneration = state.vaultGeneration;
+    const preDeleteDoc = runtime.documentStore?.findByEntityId(targetId) ?? null;
+    for (const pane of runtime.getVisiblePanes()) {
+        if (
+            pane.activeDetail?.file.entity.id === targetId ||
+            (preDeleteDoc !== null && pane.document === preDeleteDoc)
+        ) {
+            controllers.save.clearAutoSaveTimer(pane.paneId);
+            controllers.save.clearRawValidationTimer(pane.paneId);
+        }
+    }
     await controllers.save.waitForInFlightSave();
+    if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+        return;
+    }
     try {
-        state.stats = await transport.deleteEntity(targetId);
+        const nextStats = await transport.deleteEntity(targetId);
+        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+            return;
+        }
+        state.stats = nextStats;
         controllers.save.refreshStatsBar();
         const deletedDoc = runtime.documentStore?.findByEntityId(targetId) ?? null;
+        /** @type {Set<string>} */
+        const clearedPaneIds = new Set();
         for (const pane of runtime.getVisiblePanes()) {
-            if (pane.activeDetail?.file.entity.id === targetId || pane.document === deletedDoc) {
-                controllers.renderer.disposeActiveDisplayView(pane.paneId);
-                detachPaneFromDocument(runtime, pane);
-                pane.activeDetail = null;
-                pane.activeLayer2Validation = null;
-                pane.activeRulesetErrors = [];
-                pane.draftFile = null;
-                pane.inlineTarget = null;
-                pane.inlineOriginFile = null;
-                pane.inlineAutoSaved = false;
+            const isViewingDeleted =
+                pane.activeDetail?.file.entity.id === targetId ||
+                (deletedDoc !== null && pane.document === deletedDoc);
+            if (!isViewingDeleted) {
+                continue;
             }
+            clearedPaneIds.add(pane.paneId);
+            controllers.save.clearAutoSaveTimer(pane.paneId);
+            controllers.save.clearRawValidationTimer(pane.paneId);
+            controllers.renderer.disposeActiveDisplayView(pane.paneId);
+            detachPaneFromDocument(runtime, pane);
+            pane.activeDetail = null;
+            pane.activeLayer2Validation = null;
+            pane.activeRulesetErrors = [];
+            pane.draftFile = null;
+            pane.draftTitle = null;
+            pane.inlineTarget = null;
+            pane.inlineOriginFile = null;
+            pane.inlineAutoSaved = false;
             if (pane.viewport) {
                 pane.viewport.deleteConfirmGroup.hidden = true;
                 pane.viewport.deleteDocButton.hidden = false;
@@ -76,15 +102,32 @@ export async function deleteEntityById(runtime, controllers, targetId) {
         deletedDoc?.close();
         const removed = removeEntityFromWorkspace(state.workspace, targetId);
         commitCatalogDeltaUi(runtime, controllers, applyEntityDeletedCatalogDelta(state, targetId));
+        const activeChangedSet = new Set([...removed.activeChangedPanes, ...clearedPaneIds]);
+        const touchedSet = new Set(removed.touchedPanes);
         for (const pane of runtime.getVisiblePanes()) {
-            if (removed.touchedPanes.includes(pane.paneId) || isPaneRuntimeEmpty(pane)) {
-                await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
+            if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+                return;
             }
+            if (!runtime.windows.has(pane.paneId)) {
+                continue;
+            }
+            if (activeChangedSet.has(pane.paneId)) {
+                await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
+            } else if (touchedSet.has(pane.paneId)) {
+                pushTabsToShell(runtime, controllers, pane.paneId);
+            } else {
+                refreshHistoryButtons(runtime, pane.paneId);
+            }
+        }
+        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+            return;
         }
         controllers.save.setNotice(`Deleted ${targetId}.`, "info");
         runtime.markSessionStateDirty();
     } catch (error) {
-        controllers.save.setNotice(formatErrorMessage(error), "error");
+        if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
+            controllers.save.setNotice(formatErrorMessage(error), "error");
+        }
     }
 }
 
@@ -102,21 +145,37 @@ export async function handleActivateTab(runtime, controllers, paneId, tabId) {
     if (pane === null) {
         return;
     }
-    const workspacePane = state.workspace.panes[pane.paneId];
+    const targetPaneId = pane.paneId;
+    const workspacePane = state.workspace.panes[targetPaneId];
     if (!workspacePane) {
         return;
     }
     if (tabId === workspacePane.activeTabId) {
-        shell.focusWindow(pane.paneId);
+        shell.focusWindow(targetPaneId);
         return;
     }
-    if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
+    const capturedGeneration = state.vaultGeneration;
+    if (!(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
         return;
     }
-    capturePaneScrollTop(runtime, pane.paneId);
-    if (activateTab(state.workspace, tabId, pane.paneId)) {
-        shell.focusWindow(pane.paneId);
-        await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
+    if (
+        runtime.disposed ||
+        state.vaultGeneration !== capturedGeneration ||
+        !runtime.windows.has(targetPaneId)
+    ) {
+        return;
+    }
+    capturePaneScrollTop(runtime, targetPaneId);
+    if (activateTab(state.workspace, tabId, targetPaneId)) {
+        shell.focusWindow(targetPaneId);
+        await loadActiveTabFromBackend(runtime, controllers, targetPaneId, false);
+        if (
+            runtime.disposed ||
+            state.vaultGeneration !== capturedGeneration ||
+            !runtime.windows.has(targetPaneId)
+        ) {
+            return;
+        }
         runtime.markSessionStateDirty();
     }
 }
@@ -135,17 +194,33 @@ export async function handleCloseOtherTabs(runtime, controllers, paneId, keepTab
     if (pane === null || !state.workspace.panes[pane.paneId]) {
         return;
     }
-    const switchedActive = keepTabId !== state.workspace.panes[pane.paneId].activeTabId;
-    if (switchedActive && !(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
+    const targetPaneId = pane.paneId;
+    const capturedGeneration = state.vaultGeneration;
+    const switchedActive = keepTabId !== state.workspace.panes[targetPaneId].activeTabId;
+    if (switchedActive && !(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
         return;
     }
-    if (!closeOtherTabs(state.workspace, keepTabId, pane.paneId)) {
+    if (
+        runtime.disposed ||
+        state.vaultGeneration !== capturedGeneration ||
+        !runtime.windows.has(targetPaneId)
+    ) {
+        return;
+    }
+    if (!closeOtherTabs(state.workspace, keepTabId, targetPaneId)) {
         return;
     }
     if (switchedActive) {
-        await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
+        await loadActiveTabFromBackend(runtime, controllers, targetPaneId, false);
+        if (
+            runtime.disposed ||
+            state.vaultGeneration !== capturedGeneration ||
+            !runtime.windows.has(targetPaneId)
+        ) {
+            return;
+        }
     } else {
-        pushTabsToShell(runtime, controllers, pane.paneId);
+        pushTabsToShell(runtime, controllers, targetPaneId);
     }
     runtime.markSessionStateDirty();
 }
@@ -168,13 +243,31 @@ export async function handleCloseTab(runtime, controllers, paneId, tabId) {
         typeof paneId === "string" && Object.hasOwn(state.workspace.panes, paneId)
             ? paneId
             : location.paneId;
+    if (!runtime.windows.has(resolvedPaneId)) {
+        return;
+    }
+    const capturedGeneration = state.vaultGeneration;
     const isClosingActive = state.workspace.panes[resolvedPaneId]?.activeTabId === tabId;
     if (isClosingActive && !(await controllers.save.ensureActiveChangesSaved(resolvedPaneId))) {
+        return;
+    }
+    if (
+        runtime.disposed ||
+        state.vaultGeneration !== capturedGeneration ||
+        !runtime.windows.has(resolvedPaneId)
+    ) {
         return;
     }
     const closed = closeTab(state.workspace, tabId, resolvedPaneId);
     if (closed.closedActive) {
         await loadActiveTabFromBackend(runtime, controllers, resolvedPaneId, false);
+        if (
+            runtime.disposed ||
+            state.vaultGeneration !== capturedGeneration ||
+            !runtime.windows.has(resolvedPaneId)
+        ) {
+            return;
+        }
     } else {
         pushTabsToShell(runtime, controllers, resolvedPaneId);
     }
@@ -194,12 +287,28 @@ export async function handleNavigateHistory(runtime, controllers, delta, paneId)
     if (pane === null) {
         return;
     }
-    if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
+    const targetPaneId = pane.paneId;
+    const capturedGeneration = runtime.state.vaultGeneration;
+    if (!(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
         return;
     }
-    const targetEntityId = navigateTabHistory(runtime.state.workspace, delta, pane.paneId);
+    if (
+        runtime.disposed ||
+        runtime.state.vaultGeneration !== capturedGeneration ||
+        !runtime.windows.has(targetPaneId)
+    ) {
+        return;
+    }
+    const targetEntityId = navigateTabHistory(runtime.state.workspace, delta, targetPaneId);
     if (targetEntityId !== null) {
-        await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
+        await loadActiveTabFromBackend(runtime, controllers, targetPaneId, false);
+        if (
+            runtime.disposed ||
+            runtime.state.vaultGeneration !== capturedGeneration ||
+            !runtime.windows.has(targetPaneId)
+        ) {
+            return;
+        }
         runtime.markSessionStateDirty();
     }
 }
@@ -233,16 +342,32 @@ export async function handleNewEmptyTab(runtime, controllers, paneId) {
     if (pane === null) {
         return;
     }
-    if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
+    const targetPaneId = pane.paneId;
+    const capturedGeneration = state.vaultGeneration;
+    if (!(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
         return;
     }
-    const createdTab = openNewEmptyTab(state.workspace, pane.paneId);
+    if (
+        runtime.disposed ||
+        state.vaultGeneration !== capturedGeneration ||
+        !runtime.windows.has(targetPaneId)
+    ) {
+        return;
+    }
+    const createdTab = openNewEmptyTab(state.workspace, targetPaneId);
     if (createdTab === null) {
         controllers.save.setNotice("Maximum number of open tabs reached.", "error");
         return;
     }
-    shell.focusWindow(pane.paneId);
-    await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
+    shell.focusWindow(targetPaneId);
+    await loadActiveTabFromBackend(runtime, controllers, targetPaneId, false);
+    if (
+        runtime.disposed ||
+        state.vaultGeneration !== capturedGeneration ||
+        !runtime.windows.has(targetPaneId)
+    ) {
+        return;
+    }
     runtime.markSessionStateDirty();
 }
 
@@ -352,9 +477,11 @@ export function openVaultFileToSide(runtime, relativePath, placement = "right", 
  */
 export function pushTabsToShell(runtime, controllers, paneId = null) {
     const targetPanes =
-        typeof paneId === "string" && runtime.windows.has(paneId)
-            ? [runtime.windows.get(paneId)]
-            : runtime.getMountedPanes();
+        paneId === null || paneId === undefined
+            ? runtime.getMountedPanes()
+            : typeof paneId === "string" && paneId.length > 0 && runtime.windows.has(paneId)
+              ? [runtime.windows.get(paneId)]
+              : [];
     for (const pane of targetPanes) {
         if (pane) {
             renderWindowTabStrip(runtime, controllers, pane);
@@ -401,17 +528,33 @@ function renderWindowTabStrip(runtime, controllers, pane) {
             activeDescriptor && activeDescriptor.title !== "New tab"
                 ? activeDescriptor.title
                 : "Workspace";
-        pane.windowShell.setTitle(nextTitle);
+        if (pane.lastShellTitle !== nextTitle) {
+            pane.lastShellTitle = nextTitle;
+            pane.windowShell.setTitle(nextTitle);
+        }
         const isDirty = Boolean(
-            controllers.save?.isPaneNomDirty(paneId) ||
+            pane.document?.isDirty?.() ||
+                controllers.save?.isPaneNomDirty(paneId) ||
                 (pane.activeVaultFile?.kind === "raw_text" && pane.rawTextEditor?.isDirty())
         );
-        pane.windowShell.setDirty(isDirty);
+        if (pane.lastShellDirty !== isDirty) {
+            pane.lastShellDirty = isDirty;
+            pane.windowShell.setDirty(isDirty);
+        }
     }
 
     if (!viewport?.tabList) {
         return;
     }
+
+    const nextSignature = buildTabStripSignature(descriptors, activeTabId);
+    if (
+        pane.lastTabStripSignature === nextSignature &&
+        viewport.tabList.childNodes.length === descriptors.length
+    ) {
+        return;
+    }
+    pane.lastTabStripSignature = nextSignature;
 
     const fragment = documentObject.createDocumentFragment();
     for (const descriptor of descriptors) {
@@ -495,4 +638,17 @@ function buildTabDescriptor(tab, entityLookup) {
         title,
         tooltip: summary ? summary.relativePath : (tab.vaultFilePath ?? title),
     };
+}
+
+/**
+ * Builds a deterministic signature over tab descriptors and active selection for tab-strip memoization.
+ * @param {Array<{ id: string, title: string, tooltip: string }>} descriptors Formatted tab descriptors.
+ * @param {string} activeTabId Currently active tab ID.
+ * @returns {string}
+ */
+function buildTabStripSignature(descriptors, activeTabId) {
+    return JSON.stringify([
+        activeTabId,
+        ...descriptors.map((descriptor) => [descriptor.id, descriptor.title, descriptor.tooltip]),
+    ]);
 }

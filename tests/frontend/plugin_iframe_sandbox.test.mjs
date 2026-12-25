@@ -14,10 +14,15 @@ import {
     mountSandboxedPluginIframe,
 } from "../../frontend/plugin_iframe_host.js";
 import {
+    MAX_RPC_PAYLOAD_NODES,
     createPluginBridgeRpcDispatcher,
     filterCoreEventForPlugin,
+    inspectUntrustedPayloadBounds,
     validatePluginBridgeRequest,
 } from "../../frontend/plugin_iframe_rpc.js";
+import { createTilingStage } from "../../frontend/tiling_stage.js";
+import { createWindowShell } from "../../frontend/window_shell.js";
+import { createWorkspaceStore } from "../../frontend/workspace_store.js";
 import {
     createScopedPluginConfigApi,
     createScopedPluginFilesApi,
@@ -1054,4 +1059,1071 @@ test("external nom handlers and file handlers never invoke main-realm import() w
     fileHost.dispose();
     coreHandle.dispose();
     disposeAllLazyPluginRuntimes();
+});
+
+test("RPC dispatcher guards rate/inflight/disposed before deep validation, enforces node cap, post-await checks, logging:changed block, modal timeout exemption, and dispose abort", async () => {
+    let deepWalked = false;
+    const plugin = {
+        approvedHostPermissions: [],
+        id: "ext-rpc-hardening",
+        origin: "external",
+        permissions: ["config:read"],
+    };
+    let resolvePendingCall = null;
+    let resolveConfirm = null;
+    let resolvePrompt = null;
+    const rawTransport = {
+        kind: "tauri",
+        async getActiveSchema() {
+            return new Promise((resolve) => {
+                resolvePendingCall = resolve;
+            });
+        },
+    };
+    const scopedTransport = createScopedPluginTransport(rawTransport, plugin);
+    const scopedConfig = createScopedPluginConfigApi(scopedTransport, plugin);
+    const scopedLog = createPluginLogApi(scopedTransport, plugin.id);
+
+    let alive = true;
+    let currentEpoch = true;
+    let active = true;
+    let fakeNow = 10_000;
+
+    const shellApi = {
+        emit() {},
+        getTheme: () => "dark",
+        showConfirm: () =>
+            new Promise((resolve) => {
+                resolveConfirm = resolve;
+            }),
+        showPrompt: () =>
+            new Promise((resolve) => {
+                resolvePrompt = resolve;
+            }),
+    };
+
+    const dispatcher = createPluginBridgeRpcDispatcher({
+        isAlive: () => alive,
+        isCurrentEpoch: () => currentEpoch,
+        isPluginActive: () => active,
+        maxInflight: 1,
+        maxPayloadBytes: 1_048_576,
+        maxRequestsPerSecond: 100,
+        now: () => fakeNow,
+        plugin,
+        rpcTimeoutMs: 20,
+        scopedConfig,
+        scopedFiles: null,
+        scopedLog,
+        scopedSystemFs: null,
+        scopedTransport,
+        shellApi,
+    });
+
+    // 1. logging:changed must be rejected for external plugins over RPC.
+    const loggingEmit = await dispatcher.handleRequest({
+        id: "log-1",
+        method: "shell.emit",
+        params: { eventName: "logging:changed", payload: { enabled: false } },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(loggingEmit.ok, false);
+    assert.equal(loggingEmit.error.code, "permission_denied");
+
+    // 2. Zero-alloc UTF-8 sizing and strict visited-node cap.
+    const multibyteCheck = inspectUntrustedPayloadBounds({ emoji: "🚀é€" }, 1024);
+    assert.equal(multibyteCheck.ok, true);
+    // "emoji" (5+3=8) + "🚀é€" (4+2+3=9, +2=11) + object(2) = 21 bytes
+    assert.equal(multibyteCheck.bytes, 21);
+
+    const manyNodes = new Array(MAX_RPC_PAYLOAD_NODES + 5).fill(null);
+    const nodeCapCheck = inspectUntrustedPayloadBounds(manyNodes, 1_048_576);
+    assert.equal(nodeCapCheck.ok, false);
+    assert.equal(nodeCapCheck.code, "payload_too_large");
+
+    // 3. Post-await epoch and plugin-active re-checks reject stale/disabled results.
+    const epochFlight = dispatcher.handleRequest({
+        id: "epoch-1",
+        method: "transport.getActiveSchema",
+        params: {},
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    await flushMicrotasks();
+    // While 1 request is in flight (maxInflight=1), a second request fails fast BEFORE walking params!
+    const trapParams = {};
+    Object.defineProperty(trapParams, "boom", {
+        enumerable: true,
+        get() {
+            deepWalked = true;
+            return "x";
+        },
+    });
+    const concurrentRejected = await dispatcher.handleRequest({
+        id: "inflight-2",
+        method: "shell.getTheme",
+        params: trapParams,
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(concurrentRejected.ok, false);
+    assert.equal(concurrentRejected.error.code, "too_many_requests");
+    assert.equal(concurrentRejected.id, "inflight-2");
+    assert.equal(deepWalked, false, "inflight cap must trigger before deep payload traversal");
+
+    currentEpoch = false;
+    resolvePendingCall({ ok: true });
+    const epochResult = await epochFlight;
+    assert.equal(epochResult.ok, false);
+    assert.equal(epochResult.error.code, "stale_vault_epoch");
+    currentEpoch = true;
+
+    const disabledFlight = dispatcher.handleRequest({
+        id: "active-1",
+        method: "transport.getActiveSchema",
+        params: {},
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    await flushMicrotasks();
+    active = false;
+    resolvePendingCall({ ok: true });
+    const disabledResult = await disabledFlight;
+    assert.equal(disabledResult.ok, false);
+    assert.equal(disabledResult.error.code, "plugin_disabled");
+    active = true;
+
+    // 4. Interactive modals (showConfirm, showPrompt) are exempt from rpcTimeoutMs (20ms).
+    const confirmPromise = dispatcher.handleRequest({
+        id: "modal-confirm",
+        method: "shell.showConfirm",
+        params: { title: "Proceed?" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    resolveConfirm(true);
+    const confirmResult = await confirmPromise;
+    assert.equal(confirmResult.ok, true);
+    assert.equal(confirmResult.result, true);
+
+    // 5. Pending interactive modal still rejects immediately on dispose().
+    const promptPromise = dispatcher.handleRequest({
+        id: "modal-prompt",
+        method: "shell.showPrompt",
+        params: { title: "Enter name" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    await flushMicrotasks();
+    dispatcher.dispose();
+    const promptResult = await promptPromise;
+    assert.equal(promptResult.ok, false);
+    assert.equal(promptResult.error.code, "plugin_unloaded");
+    assert.equal(typeof resolvePrompt, "function");
+
+    // Disposed check also runs before deep payload walk.
+    const disposedTrap = await dispatcher.handleRequest({
+        id: "disposed-trap",
+        method: "shell.getTheme",
+        params: trapParams,
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(disposedTrap.error.code, "plugin_unloaded");
+    assert.equal(deepWalked, false, "disposed check must run before deep payload walk");
+});
+
+test("sandbox bootstrap exposes canonical .skit-* UI kit, light defaults, trusted focus dedup, clean lifecycle, debounced epoch state, and accurate in-iframe drawers", async () => {
+    const frameDoc = buildSandboxFrameDocument();
+    assert.ok(frameDoc.html.includes('html[data-theme="light"]'), "sandbox base CSS must include light-theme defaults");
+    assert.ok(frameDoc.html.includes("color-scheme: light"), "sandbox base CSS must include color-scheme: light");
+    assert.ok(frameDoc.html.includes("--select-chevron:"), "sandbox base CSS must include --select-chevron");
+
+    const doc = createMockDocument();
+    doc.documentElement.dataset.theme = "light";
+    doc.documentElement.setAttribute("data-theme", "light");
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    let capturedContext = null;
+    let capturedWindowShell = null;
+    const savedStates = [];
+    const syncDrawerCalls = [];
+    let focusCount = 0;
+    let ribbonClicks = 0;
+    let disposeRibbon = null;
+    let restoredUnregistered = false;
+    let resolveStateLoad = null;
+
+    const harness = createSandboxTestHarness({
+        baseGlobal: {
+            getComputedStyle: () => ({
+                getPropertyValue: (name) => {
+                    if (name === "--accent") return "#2260c4";
+                    if (name === "--on-accent") return "#ffffff";
+                    if (name === "--on-danger") return "#ffffff";
+                    if (name === "--select-chevron") return "url(data:image/svg+xml,chevron)";
+                    return "";
+                },
+            }),
+        },
+        modulesByPluginId: {
+            "ext-kit": {
+                activate(context) {
+                    capturedContext = context;
+                    disposeRibbon = context.shell.registerRibbonAction({
+                        id: "act-1",
+                        onClick: () => {
+                            ribbonClicks += 1;
+                        },
+                    });
+                    context.shell.registerWindowType({
+                        id: "win-1",
+                        mount({ container: winContainer, windowShell }) {
+                            capturedWindowShell = windowShell;
+                            windowShell.registerDrawerView("left", {
+                                id: "l1",
+                                mount: (el) => {
+                                    el.textContent = "Left 1";
+                                },
+                                title: "Left 1",
+                            });
+                            windowShell.registerDrawerView("left", {
+                                id: "l2",
+                                mount: (el) => {
+                                    el.textContent = "Left 2";
+                                },
+                                title: "Left 2",
+                            });
+                            windowShell.registerDrawerView("right", {
+                                id: "r1",
+                                mount: (el) => {
+                                    el.textContent = "Right 1";
+                                },
+                                title: "Right 1",
+                            });
+                            winContainer.textContent = "Mounted";
+                        },
+                    });
+                    // Register and immediately unregister a provider before state.load resolves.
+                    const unreg = context.state.registerProvider({
+                        capture: () => ({ ghost: true }),
+                        restore: () => {
+                            restoredUnregistered = true;
+                        },
+                        version: 1,
+                    });
+                    unreg();
+                    context.state.registerProvider({
+                        autoRestore: false,
+                        capture: () => ({ cursor: 7 }),
+                        restore: () => {},
+                        version: 2,
+                    });
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+
+    const rawTransport = {
+        kind: "tauri",
+        async pluginGetWorkspaceState() {
+            return new Promise((resolve) => {
+                resolveStateLoad = resolve;
+            });
+        },
+        async pluginSaveWorkspaceState(pluginId, version, data, expectedVaultEpoch) {
+            savedStates.push({ data, expectedVaultEpoch, pluginId, version });
+            return { saved: true };
+        },
+    };
+
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "mock-kit",
+        globalObject: harness.globalObject,
+        onFocusFromSandbox: () => {
+            focusCount += 1;
+        },
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: { id: "ext-kit", name: "Kit", origin: "external", permissions: [] },
+        slotId: "win-1",
+        surface: "window",
+        transport: rawTransport,
+        vaultEpoch: 9,
+        windowId: "w-kit",
+        windowShellCallbacks: {
+            syncDrawers: (payload) => syncDrawerCalls.push(payload),
+        },
+    });
+
+    try {
+        await handle.ready;
+        await settleSandboxMessages();
+
+        assert.ok(capturedContext);
+        const iframeDoc = harness.frames[0].frameDocument;
+        assert.equal(iframeDoc.documentElement.style.colorScheme, "light");
+        assert.equal(capturedContext.ui.theme.readToken("accent"), "#2260c4");
+        assert.equal(capturedContext.ui.theme.readToken("--accent"), "#2260c4");
+        assert.equal(capturedContext.ui.theme.readToken("onAccent"), "#ffffff");
+        assert.equal(capturedContext.ui.theme.readToken("--on-danger"), "#ffffff");
+        assert.equal(
+            capturedContext.ui.theme.readToken("--select-chevron"),
+            "url(data:image/svg+xml,chevron)"
+        );
+
+        // Verify all 16 canonical STRATOMICON_UI factories exist and emit .skit-* classes.
+        const requiredFactories = [
+            "createBadge",
+            "createBanner",
+            "createButton",
+            "createCard",
+            "createEmptyState",
+            "createField",
+            "createFramedCard",
+            "createIconButton",
+            "createInput",
+            "createListRow",
+            "createSection",
+            "createSelect",
+            "createSurface",
+            "createTextarea",
+            "createToggle",
+            "createToolbar",
+        ];
+        for (const name of requiredFactories) {
+            assert.equal(
+                typeof capturedContext.ui.components[name],
+                "function",
+                `sandbox context.ui.components must expose ${name}`
+            );
+        }
+        const btn = capturedContext.ui.components.createButton(iframeDoc, {
+            label: "Save",
+            variant: "primary",
+        });
+        assert.ok(btn.classList.contains("skit-btn"));
+        assert.ok(btn.classList.contains("skit-btn-primary"));
+        const framed = capturedContext.ui.components.createFramedCard(iframeDoc, {
+            chip: "diagram",
+            embeddedInBlockCard: true,
+        });
+        assert.ok(framed.root.classList.contains("skit-framed-embedded"));
+        const toggle = capturedContext.ui.components.createToggle(iframeDoc, {
+            checked: false,
+            label: "Enable",
+        });
+        assert.equal(toggle.button.getAttribute("role"), "switch");
+        assert.ok(toggle.button.classList.contains("skit-toggle"));
+
+        // Unregistered provider must not receive restore when state.load resolves later.
+        resolveStateLoad?.({ data: { stale: 1 }, version: 1 });
+        await settleSandboxMessages();
+        assert.equal(restoredUnregistered, false);
+
+        // state.markDirty() debounces rapid calls and passes expectedVaultEpoch.
+        capturedContext.state.markDirty();
+        capturedContext.state.markDirty();
+        await new Promise((resolve) => setTimeout(resolve, 210));
+        await settleSandboxMessages();
+        assert.equal(savedStates.length, 1, "markDirty must debounce burst into one save");
+        assert.equal(savedStates[0].expectedVaultEpoch, 9);
+        assert.deepEqual(savedStates[0].data, { cursor: 7 });
+
+        // Untrusted focus events are ignored; trusted pointerdown+focusin deduplicates to 1.
+        iframeDoc.dispatchEvent({ isTrusted: false, type: "pointerdown" });
+        iframeDoc.dispatchEvent({ isTrusted: false, type: "focusin" });
+        await settleSandboxMessages();
+        assert.equal(focusCount, 0, "untrusted focus events must never trigger sandbox:focus");
+
+        iframeDoc.dispatchEvent({ isTrusted: true, type: "pointerdown" });
+        iframeDoc.dispatchEvent({ isTrusted: true, type: "focusin" });
+        await settleSandboxMessages();
+        assert.equal(focusCount, 1, "back-to-back trusted pointerdown+focusin must deduplicate");
+
+        // Ribbon action disposer removes handler cleanly.
+        handle.sendEvent("slot:action", { slotId: "act-1" });
+        await settleSandboxMessages();
+        assert.equal(ribbonClicks, 1);
+        disposeRibbon();
+        handle.sendEvent("slot:action", { slotId: "act-1" });
+        await settleSandboxMessages();
+        assert.equal(ribbonClicks, 1, "disposed ribbon action handler must not fire again");
+
+        // In-iframe drawer controller: ignore <=0 resize, evaluate post-toggle overlay before mutual exclusion, diff tabs and syncDrawers.
+        handle.sendEvent("resize", { height: 500, width: 600 });
+        await settleSandboxMessages();
+        handle.sendEvent("resize", { height: 0, width: 0 });
+        await settleSandboxMessages();
+        assert.equal(capturedWindowShell.getMetrics().width, 600, "zero resize must be ignored");
+
+        capturedWindowShell.setDrawerOpen("left", true);
+        await settleSandboxMessages();
+        const firstTabRef = iframeDoc.querySelector(".tile-sandbox-drawer-tab");
+        const syncCountBeforeNoop = syncDrawerCalls.length;
+        // Same resize dimension must not rebuild tab bar or re-send syncDrawers.
+        handle.sendEvent("resize", { height: 500, width: 600 });
+        await settleSandboxMessages();
+        assert.equal(iframeDoc.querySelector(".tile-sandbox-drawer-tab"), firstTabRef);
+        assert.equal(syncDrawerCalls.length, syncCountBeforeNoop);
+
+        // At width=600 (medium), left is open (docked). Opening right triggers post-toggle overlay -> mutual exclusion closes left!
+        capturedWindowShell.setDrawerOpen("right", true);
+        await settleSandboxMessages();
+        const latestSync = syncDrawerCalls.at(-1);
+        assert.equal(latestSync.state.rightOpen, true);
+        assert.equal(
+            latestSync.state.leftOpen,
+            false,
+            "opening right at medium width must close left via post-toggle overlay exclusion"
+        );
+    } finally {
+        await handle.disposeAsync();
+    }
+
+    // Mid-await activate() disposal must immediately invoke the returned dispose() callback.
+    let resolveSlowActivate = null;
+    let slowDisposeCalls = 0;
+    const slowContainer = doc.createElement("div");
+    doc.body.appendChild(slowContainer);
+    const slowHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-slow-activate": {
+                async activate() {
+                    await new Promise((resolve) => {
+                        resolveSlowActivate = resolve;
+                    });
+                    return {
+                        dispose() {
+                            slowDisposeCalls += 1;
+                        },
+                    };
+                },
+            },
+        },
+    });
+    const slowHandle = mountSandboxedPluginIframe(slowContainer, {
+        documentObject: doc,
+        entrySource: "mock-slow",
+        globalObject: slowHarness.globalObject,
+        onIframeMounted: slowHarness.onSandboxIframeMounted,
+        plugin: { id: "ext-slow-activate", name: "Slow", origin: "external", permissions: [] },
+        surface: "window",
+    });
+    await slowHandle.ready;
+    await settleSandboxMessages();
+    assert.equal(typeof resolveSlowActivate, "function");
+    await slowHandle.disposeAsync();
+    resolveSlowActivate();
+    await flushMicrotasks();
+    assert.equal(slowDisposeCalls, 1, "mid-activate disposal must invoke returned dispose() immediately");
+});
+
+test("sandbox host enforces focus validation, error truncation/rate-limit, ribbon-only queueing, asset cache, ResizeObserver dedup, and theme dedup", async () => {
+    const doc = createMockDocument();
+    const winRoot = doc.createElement("section");
+    winRoot.className = "tile-window";
+    const container = doc.createElement("div");
+    winRoot.appendChild(container);
+    doc.body.appendChild(winRoot);
+
+    const warnLogs = [];
+    let focusCalls = 0;
+    let fakeNow = 50_000;
+    let resizeCallback = null;
+    const receivedEvents = { actions: [], resizes: [], themes: [] };
+
+    const harness = createSandboxTestHarness({
+        baseGlobal: {
+            ResizeObserver: class MockResizeObserver {
+                constructor(cb) {
+                    resizeCallback = cb;
+                }
+                observe() {}
+                disconnect() {}
+            },
+        },
+        modulesByPluginId: {
+            "ext-host-checks": {
+                activate(context) {
+                    context.shell.on("resize", (p) => receivedEvents.resizes.push(p));
+                    context.shell.on("theme:changed", (p) => receivedEvents.themes.push(p));
+                    context.shell.registerRibbonAction({
+                        id: "quick-act",
+                        onClick: (p) => receivedEvents.actions.push(p),
+                    });
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+
+    let fetchCount = 0;
+    const sharedFetch = async (url) => {
+        fetchCount += 1;
+        return `/* ${url} */`;
+    };
+    const transport = {
+        kind: "tauri",
+        async pluginLogEvent(pluginId, level, event, fields, message) {
+            if (level === "warn") {
+                warnLogs.push({ event, message, pluginId });
+            }
+            return { recorded: true };
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock://${pluginId}/${assetPath}`;
+        },
+    };
+    const pluginWithHash = {
+        id: "ext-host-checks",
+        name: "Host checks",
+        origin: "external",
+        packageSha256: "a".repeat(64),
+        permissions: [],
+        ui: { entry: "ui/main.js", styles: "ui/main.css" },
+    };
+
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        fetchAssetText: sharedFetch,
+        globalObject: harness.globalObject,
+        nomContext: { theme: "dark" },
+        now: () => fakeNow,
+        onFocusFromSandbox: () => {
+            focusCalls += 1;
+        },
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: pluginWithHash,
+        surface: "background",
+        transport,
+    });
+
+    // Queue slot:action BEFORE handshake finishes!
+    assert.equal(handle.sendEvent("slot:action", { slotId: "quick-act" }), true);
+
+    await handle.ready;
+    await settleSandboxMessages(25);
+    assert.equal(receivedEvents.actions.length, 1, "queued slot:action must flush after sandbox:mounted");
+    assert.equal(fetchCount, 2, "entry + styles fetched once for hash");
+
+    // Second mount with identical (plugin.id, packageSha256, assetPath) reuses immutable cache.
+    const container2 = doc.createElement("div");
+    doc.body.appendChild(container2);
+    const handle2 = mountSandboxedPluginIframe(container2, {
+        documentObject: doc,
+        fetchAssetText: sharedFetch,
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: pluginWithHash,
+        surface: "window",
+        transport,
+    });
+    await handle2.ready;
+    await settleSandboxMessages();
+    assert.equal(fetchCount, 2, "second mount with identical packageSha256 must hit asset cache");
+
+    // Focus validation: reject when activeElement is another element or window is hidden/inert.
+    const otherButton = doc.createElement("button");
+    doc.body.appendChild(otherButton);
+    doc.activeElement = otherButton;
+    const frameDoc1 = harness.frames[0].frameDocument;
+    frameDoc1.dispatchEvent({ isTrusted: true, type: "pointerdown" });
+    await settleSandboxMessages();
+    assert.equal(focusCalls, 0, "sandbox:focus must reject when another host element owns activeElement");
+
+    // Visible + activeElement === iframe -> accepted; hidden tile -> rejected.
+    handle.element.hidden = false;
+    doc.activeElement = handle.element;
+    winRoot.classList.add("is-hidden-tile");
+    frameDoc1.dispatchEvent({ isTrusted: true, type: "pointerdown" });
+    await settleSandboxMessages();
+    assert.equal(focusCalls, 0, "sandbox:focus must reject when window root is hidden");
+
+    winRoot.classList.remove("is-hidden-tile");
+    frameDoc1.dispatchEvent({ isTrusted: true, type: "pointerdown" });
+    await settleSandboxMessages();
+    assert.equal(focusCalls, 1, "sandbox:focus must accept when activeElement === iframe and visible");
+
+    // ResizeObserver deduplicates identical rounded dimensions.
+    resizeCallback?.([{ contentRect: { height: 300.2, width: 500.4 } }]);
+    resizeCallback?.([{ contentRect: { height: 300.4, width: 499.9 } }]);
+    await settleSandboxMessages();
+    assert.deepEqual(receivedEvents.resizes, [{ height: 300, width: 500 }]);
+
+    // sendNomUpdate only emits theme:changed when theme actually changes.
+    handle.sendNomUpdate({ theme: "dark" });
+    handle.sendNomUpdate({ theme: "dark" });
+    handle.sendNomUpdate({ theme: "light" });
+    handle.sendNomUpdate({ theme: "light" });
+    await settleSandboxMessages();
+    assert.equal(receivedEvents.themes.length, 1);
+    assert.equal(receivedEvents.themes[0].theme, "light");
+
+    // Host-side plugin:error truncation (<= 512 chars) and rate limit (<= 20/sec).
+    const frameWin1 = harness.frames[0].frameWindow;
+    const longMsg = "E".repeat(1200);
+    for (let i = 0; i < 30; i += 1) {
+        frameWin1.dispatchEvent("error", { message: `${i}:${longMsg}` });
+    }
+    await settleSandboxMessages(25);
+    assert.equal(warnLogs.length, 20, "plugin:error logging must be rate-limited to 20/sec");
+    assert.ok(
+        warnLogs.every((entry) => entry.message.length <= 512),
+        "plugin:error messages must be truncated to <= 512 chars"
+    );
+
+    // Fatal sandbox crash clears host external drawer mirror via syncDrawers(null).
+    const mirrorUpdates = [];
+    const crashBox = doc.createElement("div");
+    doc.body.appendChild(crashBox);
+    const crashHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-fatal-mirror": {
+                activate() {
+                    throw new Error("Fatal crash after mount");
+                },
+            },
+        },
+    });
+    const fatalHandle = mountSandboxedPluginIframe(crashBox, {
+        documentObject: doc,
+        entrySource: "mock-fatal",
+        globalObject: crashHarness.globalObject,
+        onIframeMounted: crashHarness.onSandboxIframeMounted,
+        plugin: { id: "ext-fatal-mirror", name: "Fatal", origin: "external", permissions: [] },
+        surface: "window",
+        windowShellCallbacks: {
+            syncDrawers: (payload) => mirrorUpdates.push(payload),
+        },
+    });
+    await fatalHandle.ready;
+    await settleSandboxMessages();
+    assert.equal(mirrorUpdates.at(-1), null, "renderLocalPluginError must clear external drawer mirror");
+    fatalHandle.dispose();
+
+    await handle.disposeAsync();
+    await handle2.disposeAsync();
+});
+
+test("ribbon_action-only external plugin mounts background sandbox and receives click events", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const receivedClicks = [];
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-ribbon-only": {
+                activate(context) {
+                    context.shell.registerRibbonAction({
+                        id: "ping-ribbon",
+                        onClick: (payload) => receivedClicks.push(payload),
+                    });
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "ext-ribbon-only",
+                    name: "Ribbon Only",
+                    origin: "external",
+                    permissions: [],
+                    required: false,
+                    riskLevel: "medium",
+                    status: "active",
+                    ui: { entry: "ui/ribbon.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            icon: "plug",
+                            id: "ping-ribbon",
+                            order: 20,
+                            region: "ribbon_action",
+                            title: "Ping ribbon",
+                        },
+                    ],
+                },
+            ];
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        fetchPluginAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
+        onSandboxIframeMounted: harness.onSandboxIframeMounted,
+        transport,
+    });
+    try {
+        await app.ready;
+        await settleSandboxMessages(25);
+
+        assert.equal(harness.frames.length, 1, "ribbon_action-only plugin must mount a background sandbox frame");
+        const ribbonBtn = doc
+            .getElementById("tile-ribbon-actions")
+            .querySelector('[data-plugin-id="ext-ribbon-only"]');
+        assert.ok(ribbonBtn);
+        ribbonBtn.click();
+        await settleSandboxMessages(25);
+        assert.equal(receivedClicks.length, 1);
+        assert.equal(receivedClicks[0].slotId, "ping-ribbon");
+    } finally {
+        app.dispose();
+        await settleSandboxMessages(20);
+    }
+});
+
+test("WindowShell preserves restored drawer views during mountPlugin, clamps live drawer resize, handles async dispose, and evaluates post-toggle overlay exclusion", async () => {
+    const doc = createMockDocument();
+    const hostContainer = doc.createElement("div");
+    doc.body.appendChild(hostContainer);
+
+    const drawerPatches = [];
+    const record = {
+        badge: null,
+        dirty: false,
+        drawerState: {
+            activeBottomViewId: null,
+            activeLeftViewId: "search",
+            activeRightViewId: "blocks-outline",
+            bottomHeightPx: 160,
+            bottomOpen: false,
+            leftOpen: true,
+            leftWidthPx: 228,
+            rightOpen: false,
+            rightWidthPx: 236,
+        },
+        icon: "folder",
+        pluginId: "app-base",
+        title: "Workspace",
+        typeId: "app-base:nom-workspace",
+        windowId: "w-1",
+        workspaceId: 1,
+    };
+
+    const shell = createWindowShell({
+        callbacks: {
+            onClose() {},
+            onDrawerStateChange(_id, patch) {
+                drawerPatches.push(patch);
+            },
+            onFocus() {},
+            onOpenActionMenu() {},
+            onStartDrawerResize() {},
+            onStartWindowDrag() {},
+            onToggleMaximize() {},
+            onUpdateMeta() {},
+        },
+        documentObject: doc,
+        record,
+    });
+    hostContainer.appendChild(shell.root);
+
+    let resolveAsyncCleanup = null;
+    shell.mountPlugin(
+        {
+            mount({ windowShell }) {
+                windowShell.registerDrawerView("left", {
+                    id: "files",
+                    mount: (el) => {
+                        el.textContent = "Files";
+                    },
+                    order: 10,
+                    title: "Files",
+                });
+                windowShell.registerDrawerView("left", {
+                    id: "search",
+                    mount: (el) => {
+                        el.textContent = "Search";
+                    },
+                    order: 20,
+                    title: "Search",
+                });
+                windowShell.registerDrawerView("right", {
+                    id: "backlinks",
+                    mount: (el) => {
+                        el.textContent = "Backlinks";
+                    },
+                    order: 10,
+                    title: "Backlinks",
+                });
+                windowShell.registerDrawerView("right", {
+                    id: "blocks-outline",
+                    mount: (el) => {
+                        el.textContent = "Outline";
+                    },
+                    order: 20,
+                    title: "Outline",
+                });
+                return () =>
+                    new Promise((resolve) => {
+                        resolveAsyncCleanup = resolve;
+                    });
+            },
+        },
+        1
+    );
+
+    // Restored activeLeftViewId/activeRightViewId must survive sequential registerDrawerView calls!
+    assert.equal(shell.getDrawerState().activeLeftViewId, "search");
+    assert.equal(shell.getDrawerState().activeRightViewId, "blocks-outline");
+
+    // Medium width (600px): left is docked (600 - 228 = 372 >= 250).
+    shell.applyGeometry({ height: 600, width: 600, x: 0, y: 0 }, { headerMode: "auto", isMaximized: false });
+    assert.equal(shell.root.dataset.drawerMode, "docked");
+
+    // Live drawer resize clamps so center >= 250px (600 - 250 = 350px max), and syncRecord does not clobber live width mid-drag.
+    const clampedLeft = shell.setDrawerWidthLive("left", 500);
+    assert.equal(clampedLeft, 350);
+    shell.syncRecord({ ...record, title: "Workspace Renamed" });
+    assert.equal(shell.getDrawerState().leftWidthPx, 350, "syncRecord must not clobber live drawer drag width");
+
+    // Tab bar memoization: repeated applyGeometry does not recreate tab buttons.
+    const firstLeftTab = shell.root.querySelector(".tile-drawer-left .tile-drawer-tab");
+    shell.applyGeometry({ height: 600, width: 600, x: 10, y: 10 }, { headerMode: "auto", isMaximized: false });
+    assert.equal(shell.root.querySelector(".tile-drawer-left .tile-drawer-tab"), firstLeftTab);
+
+    // At width=600, left is open (docked). Opening right evaluates post-toggle overlay and closes left!
+    shell.toggleDrawer("right", true);
+    assert.equal(shell.getDrawerState().rightOpen, true);
+    assert.equal(shell.getDrawerState().leftOpen, false);
+
+    // External drawer mirror matches overlay calculation for both-open < WINDOW_WIDE_THRESHOLD_PX and explicit drawerMode.
+    shell.setExternalDrawerMirror({
+        availability: { bottom: false, left: true, right: true },
+        onCommand() {},
+        state: { bottomOpen: false, leftOpen: true, rightOpen: true },
+    });
+    assert.equal(shell.root.dataset.drawerMode, "overlay");
+    const explicitDockedMirror = {
+        availability: { bottom: false, left: true, right: false },
+        drawerMode: "docked",
+        onCommand() {},
+        state: { bottomOpen: false, leftOpen: true, rightOpen: false },
+    };
+    shell.setExternalDrawerMirror(explicitDockedMirror);
+    assert.equal(shell.root.dataset.drawerMode, "docked");
+    shell.setExternalDrawerMirror(null);
+
+    // Async dispose hides/inerts root synchronously and removes it only after cleanup resolves.
+    shell.dispose();
+    assert.equal(shell.root.parentNode, hostContainer, "async cleanup must keep root connected until settled");
+    assert.equal(shell.root.hidden, true);
+    assert.equal(shell.root.classList.contains("is-hidden-tile"), true);
+    resolveAsyncCleanup();
+    await flushMicrotasks();
+    assert.equal(shell.root.parentNode, null, "root must be removed once async cleanup settles");
+});
+
+test("TilingStage preserves gutter elements across reconciles, handles nested iframe blur focus, action menu Escape/reconcile close, and empty launchpad caching", async () => {
+    const doc = createMockDocument();
+    const stageContainer = doc.createElement("div");
+    doc.body.appendChild(stageContainer);
+
+    const blurListeners = new Set();
+    const globalObject = {
+        addEventListener(type, fn) {
+            if (type === "blur") blurListeners.add(fn);
+        },
+        innerHeight: 800,
+        innerWidth: 1200,
+        removeEventListener(type, fn) {
+            if (type === "blur") blurListeners.delete(fn);
+        },
+    };
+    const store = createWorkspaceStore();
+    store.registerWindowType({
+        icon: "file",
+        id: "core:doc",
+        mount({ container }) {
+            const nestedIframe = doc.createElement("iframe");
+            nestedIframe.className = "mermaid-nested";
+            container.appendChild(nestedIframe);
+        },
+        pluginId: "core",
+        title: "Doc",
+        windowMode: "multi",
+    });
+
+    const focusedHistory = [];
+    const keyboardResizes = [];
+    const stage = createTilingStage({
+        container: stageContainer,
+        documentObject: doc,
+        globalObject,
+        onFocusWindow: (id) => {
+            focusedHistory.push(id);
+            store.focusWindow(id, { switchWorkspace: false });
+        },
+        onKeyboardResizeSplit: (splitId, delta) => {
+            keyboardResizes.push({ delta, splitId });
+            store.setSplitRatio(store.getActiveWorkspaceId(), splitId, 0.5 + delta);
+        },
+        onResetSplitRatio() {},
+        onSpawnType() {},
+        onStartDrawerResize() {},
+        onStartGutterResize() {},
+        onStartWindowDrag() {},
+        onWindowAction() {},
+        store,
+    });
+
+    const policy = { effectiveMode: "tiled", gapPx: 6, gutterHitPx: 12, headerMode: "auto", outerGapPx: 6 };
+    const stageRect = { height: 700, width: 1100, x: 0, y: 0 };
+
+    try {
+        // Empty launchpad caching: repeated reconcile with same workspace/types preserves DOM nodes.
+        stage.reconcile(stageRect, policy);
+        const firstEmptyCard = stageContainer.querySelector(".tile-empty-card");
+        assert.ok(firstEmptyCard);
+        stage.reconcile(stageRect, policy);
+        assert.equal(
+            stageContainer.querySelector(".tile-empty-card"),
+            firstEmptyCard,
+            "empty launchpad must reuse cached DOM when workspace and types are unchanged"
+        );
+
+        // Spawn two windows so a split gutter renders.
+        const win1 = store.spawnWindow("core:doc", { stageRect });
+        const win2 = store.spawnWindow("core:doc", { stageRect });
+        stage.reconcile(stageRect, policy);
+
+        const gutterBefore = stageContainer.querySelector(".tile-split-gutter");
+        assert.ok(gutterBefore, "split gutter must render for 2 tiled windows");
+        gutterBefore.focus();
+        gutterBefore.dispatchEvent({ key: "ArrowRight", type: "keydown" });
+        stage.reconcile(stageRect, policy);
+        const gutterAfter = stageContainer.querySelector(".tile-split-gutter");
+        assert.equal(gutterAfter, gutterBefore, "gutter DOM node must be updated in place without replacement");
+        assert.equal(doc.activeElement, gutterBefore, "keyboard focus must remain on gutter across reconciles");
+        assert.equal(keyboardResizes.length, 1);
+
+        // Dynamically added child iframe inside win1 focuses win1 on window blur via closest(".tile-window").
+        const win1Shell = stage.getWindowShell(win1.windowId);
+        const dynamicIframe = doc.createElement("iframe");
+        win1Shell.root.appendChild(dynamicIframe);
+        doc.activeElement = dynamicIframe;
+        for (const fn of blurListeners) {
+            fn();
+        }
+        assert.equal(focusedHistory.at(-1), win1.windowId);
+
+        // Action menu opens, closes on Escape restoring focus to anchor, and closes if window disappears in reconcile.
+        const menuBtn = win1Shell.root.querySelector(".tile-window-menu-btn");
+        menuBtn.click();
+        assert.equal(stage.isActionMenuOpen(), true);
+        doc.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(stage.isActionMenuOpen(), false);
+        assert.equal(doc.activeElement, menuBtn, "Escape must restore focus to menu anchor button");
+
+        menuBtn.click();
+        assert.equal(stage.isActionMenuOpen(), true);
+        store.closeWindow(win1.windowId);
+        stage.reconcile(stageRect, policy);
+        assert.equal(stage.isActionMenuOpen(), false, "reconcile must close action menu when owning window is removed");
+        assert.ok(win2);
+    } finally {
+        stage.dispose();
+    }
+});
+
+test("mock-external plugin tracks multiple open windows in a Set, reloads on core:config:changed, and guards concurrent ping writes", async () => {
+    const mockExternalModule = await import("../../plugins/examples/mock-external/ui/mock-external.js");
+    const doc = createMockDocument();
+    let storedPingCount = 0;
+    let setOptionCalls = 0;
+    let resolvePendingWrite = null;
+    let configChangedHandler = null;
+    let windowMountSpec = null;
+
+    const activated = await mockExternalModule.activate({
+        config: {
+            async get() {
+                return storedPingCount;
+            },
+            async setOption(_key, value) {
+                setOptionCalls += 1;
+                return new Promise((resolve) => {
+                    resolvePendingWrite = () => {
+                        storedPingCount = value;
+                        resolve({ ping_count: storedPingCount });
+                    };
+                });
+            },
+        },
+        documentObject: doc,
+        log: { info: async () => {} },
+        plugin: { id: "mock-external" },
+        shell: {
+            notify() {},
+            on(topic, handler) {
+                if (topic === "core:config:changed") {
+                    configChangedHandler = handler;
+                }
+                return () => {
+                    if (configChangedHandler === handler) {
+                        configChangedHandler = null;
+                    }
+                };
+            },
+            registerSettingsSection: () => () => {},
+            registerWindowType(spec) {
+                windowMountSpec = spec;
+                return () => {};
+            },
+        },
+    });
+
+    const winContainer1 = doc.createElement("div");
+    const winContainer2 = doc.createElement("div");
+    const disposeWin1 = windowMountSpec.mount({
+        container: winContainer1,
+        windowId: "w1",
+        windowShell: { registerDrawerView: () => () => {} },
+        workspaceId: 1,
+    });
+    const disposeWin2 = windowMountSpec.mount({
+        container: winContainer2,
+        windowId: "w2",
+        windowShell: { registerDrawerView: () => () => {} },
+        workspaceId: 1,
+    });
+
+    // Closing window 1 must not drop window 2's counter ref.
+    disposeWin1();
+
+    // Concurrent clicks while write is in flight must trigger only one setOption call.
+    const pingBtn2 = winContainer2.querySelector('[data-action="mock-external-ping"]');
+    pingBtn2.click();
+    pingBtn2.click();
+    await flushMicrotasks();
+    assert.equal(setOptionCalls, 1, "concurrent clicks must be guarded while ping write is in flight");
+    resolvePendingWrite();
+    await flushMicrotasks();
+    assert.equal(
+        winContainer2.querySelector('[data-mock-external-counter="true"]').textContent,
+        "Recorded test pings: 1"
+    );
+
+    // core:config:changed for own plugin reloads persisted ping_count across remaining open windows.
+    assert.equal(typeof configChangedHandler, "function");
+    storedPingCount = 5;
+    configChangedHandler({
+        event: { scope: { kind: "plugin", name: "mock-external" }, type: "config_changed" },
+    });
+    await flushMicrotasks();
+    assert.equal(
+        winContainer2.querySelector('[data-mock-external-counter="true"]').textContent,
+        "Recorded test pings: 5"
+    );
+
+    disposeWin2();
+    activated.dispose();
 });

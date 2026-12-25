@@ -25,8 +25,13 @@ export function createFastSwitcher(options) {
     let isOpen = false;
     let scope = "workspace";
     let selectedIndex = 0;
+    let previousSelectedIndex = -1;
     /** @type {Array<Record<string, any>>} */
     let renderedEntries = [];
+    /** @type {Array<HTMLElement>} */
+    let renderedRows = [];
+    /** @type {HTMLElement | null} */
+    let previousFocusElement = null;
 
     const backdrop = documentObject.createElement("div");
     backdrop.className = "tile-switcher-backdrop tile-fast-switcher-backdrop";
@@ -80,12 +85,51 @@ export function createFastSwitcher(options) {
     backdrop.appendChild(dialog);
     documentObject.body?.appendChild(backdrop);
 
-    const close = () => {
+    const closeInternal = (restoreFocus) => {
         if (!isOpen) {
             return;
         }
         isOpen = false;
         backdrop.hidden = true;
+        const restoreTarget = previousFocusElement;
+        previousFocusElement = null;
+        if (
+            restoreFocus &&
+            restoreTarget &&
+            typeof restoreTarget.focus === "function" &&
+            restoreTarget.isConnected !== false
+        ) {
+            restoreTarget.focus();
+        }
+    };
+
+    const close = () => closeInternal(true);
+
+    const selectRowIndex = (nextIndex, shouldScroll) => {
+        if (renderedRows.length === 0) {
+            selectedIndex = 0;
+            previousSelectedIndex = -1;
+            return;
+        }
+        const clampedIndex = Math.max(0, Math.min(nextIndex, renderedRows.length - 1));
+        selectedIndex = clampedIndex;
+        if (previousSelectedIndex === clampedIndex) {
+            return;
+        }
+        if (previousSelectedIndex >= 0 && previousSelectedIndex < renderedRows.length) {
+            const previousRow = renderedRows[previousSelectedIndex];
+            previousRow.setAttribute("aria-selected", "false");
+            previousRow.dataset.selected = "false";
+        }
+        const nextRow = renderedRows[clampedIndex];
+        if (nextRow) {
+            nextRow.setAttribute("aria-selected", "true");
+            nextRow.dataset.selected = "true";
+            if (shouldScroll && typeof nextRow.scrollIntoView === "function") {
+                nextRow.scrollIntoView({ block: "nearest" });
+            }
+        }
+        previousSelectedIndex = clampedIndex;
     };
 
     const setScope = (nextScope) => {
@@ -95,6 +139,9 @@ export function createFastSwitcher(options) {
         launchScopeBtn.setAttribute("aria-pressed", String(scope === "launch"));
         selectedIndex = 0;
         renderList();
+        if (isOpen) {
+            searchInput.focus?.();
+        }
     };
 
     const getLaunchableWindowTypes = () =>
@@ -192,7 +239,7 @@ export function createFastSwitcher(options) {
         if (!entry) {
             return;
         }
-        close();
+        closeInternal(false);
         if (entry.kind === "window") {
             onFocusWindow(entry.record.windowId);
         } else if (entry.kind === "launch") {
@@ -203,7 +250,9 @@ export function createFastSwitcher(options) {
     const renderList = () => {
         renderedEntries = buildCandidates();
         if (renderedEntries.length === 0) {
+            renderedRows = [];
             selectedIndex = 0;
+            previousSelectedIndex = -1;
             const empty = documentObject.createElement("div");
             empty.className = "tile-switcher-empty";
             empty.textContent =
@@ -214,6 +263,7 @@ export function createFastSwitcher(options) {
             return;
         }
         selectedIndex = Math.max(0, Math.min(selectedIndex, renderedEntries.length - 1));
+        renderedRows = [];
         const fragment = documentObject.createDocumentFragment();
 
         renderedEntries.forEach((entry, index) => {
@@ -261,7 +311,7 @@ export function createFastSwitcher(options) {
                 moveBtn.addEventListener("click", (event) => {
                     event.stopPropagation();
                     onMoveWindowToNextWorkspace(record.windowId);
-                    renderList();
+                    searchInput.focus?.();
                 });
 
                 const closeRowBtn = documentObject.createElement("button");
@@ -273,7 +323,7 @@ export function createFastSwitcher(options) {
                 closeRowBtn.addEventListener("click", (event) => {
                     event.stopPropagation();
                     onCloseWindow(record.windowId);
-                    renderList();
+                    searchInput.focus?.();
                 });
 
                 rowActions.append(moveBtn, closeRowBtn);
@@ -302,15 +352,25 @@ export function createFastSwitcher(options) {
             }
 
             row.addEventListener("mouseenter", () => {
-                selectedIndex = index;
-                updateRowSelectionVisuals(listHost, selectedIndex);
+                selectRowIndex(index, false);
             });
             row.addEventListener("click", () => activateEntry(entry));
+            renderedRows.push(row);
             fragment.appendChild(row);
         });
 
+        previousSelectedIndex = selectedIndex;
         listHost.replaceChildren(fragment);
     };
+
+    const unsubscribeStore =
+        typeof store?.subscribe === "function"
+            ? store.subscribe(() => {
+                  if (isOpen) {
+                      renderList();
+                  }
+              })
+            : () => {};
 
     backdrop.addEventListener("click", (event) => {
         if (event.target === backdrop) {
@@ -336,6 +396,15 @@ export function createFastSwitcher(options) {
         }
         if (event.key === "Tab") {
             event.preventDefault();
+            if (event.ctrlKey || event.metaKey) {
+                if (renderedEntries.length > 0) {
+                    const step = event.shiftKey ? -1 : 1;
+                    const nextIndex =
+                        (selectedIndex + step + renderedEntries.length) % renderedEntries.length;
+                    selectRowIndex(nextIndex, true);
+                }
+                return;
+            }
             const order = ["workspace", "all", "launch"];
             const nextIdx = (order.indexOf(scope) + (event.shiftKey ? 2 : 1)) % order.length;
             setScope(order[nextIdx]);
@@ -343,17 +412,21 @@ export function createFastSwitcher(options) {
         }
         if (event.key === "ArrowDown" && renderedEntries.length > 0) {
             event.preventDefault();
-            selectedIndex = (selectedIndex + 1) % renderedEntries.length;
-            updateRowSelectionVisuals(listHost, selectedIndex);
+            selectRowIndex((selectedIndex + 1) % renderedEntries.length, true);
             return;
         }
         if (event.key === "ArrowUp" && renderedEntries.length > 0) {
             event.preventDefault();
-            selectedIndex = (selectedIndex - 1 + renderedEntries.length) % renderedEntries.length;
-            updateRowSelectionVisuals(listHost, selectedIndex);
+            selectRowIndex(
+                (selectedIndex - 1 + renderedEntries.length) % renderedEntries.length,
+                true
+            );
             return;
         }
         if (event.key === "Enter" && renderedEntries[selectedIndex]) {
+            if (isButtonEventTarget(event.target)) {
+                return;
+            }
             event.preventDefault();
             activateEntry(renderedEntries[selectedIndex]);
             return;
@@ -365,25 +438,34 @@ export function createFastSwitcher(options) {
         ) {
             event.preventDefault();
             onCloseWindow(renderedEntries[selectedIndex].record.windowId);
-            renderList();
         }
     });
 
     return {
         close,
         dispose() {
+            unsubscribeStore();
+            isOpen = false;
+            previousFocusElement = null;
+            renderedEntries = [];
+            renderedRows = [];
+            previousSelectedIndex = -1;
             backdrop.remove();
         },
         isOpen: () => isOpen,
         open(openOptions = {}) {
+            if (!isOpen) {
+                previousFocusElement = /** @type {HTMLElement | null} */ (
+                    documentObject.activeElement ?? null
+                );
+            }
             isOpen = true;
             backdrop.hidden = false;
             searchInput.value = "";
             const desiredScope = openOptions.initialScope ?? "workspace";
             setScope(desiredScope);
             if (openOptions.preselectSecond && renderedEntries.length > 1) {
-                selectedIndex = 1;
-                updateRowSelectionVisuals(listHost, selectedIndex);
+                selectRowIndex(1, true);
             }
             searchInput.focus?.();
         },
@@ -399,6 +481,17 @@ function createScopeButton(documentObject, label, pressed) {
     return button;
 }
 
+function isButtonEventTarget(target) {
+    if (!target || typeof target !== "object") {
+        return false;
+    }
+    const element = /** @type {HTMLElement} */ (target);
+    if (element.tagName === "BUTTON") {
+        return true;
+    }
+    return typeof element.closest === "function" && element.closest("button") !== null;
+}
+
 function isTypeLaunchable(typeSpec) {
     if (typeof typeSpec.ribbonVisible === "function") {
         try {
@@ -408,16 +501,4 @@ function isTypeLaunchable(typeSpec) {
         }
     }
     return typeSpec.ribbonVisible !== false;
-}
-
-function updateRowSelectionVisuals(listHost, selectedIndex) {
-    const rows = listHost.querySelectorAll(".tile-switcher-row");
-    rows.forEach((row, index) => {
-        const isSelected = index === selectedIndex;
-        row.setAttribute("aria-selected", String(isSelected));
-        row.dataset.selected = isSelected ? "true" : "false";
-        if (isSelected && typeof row.scrollIntoView === "function") {
-            row.scrollIntoView({ block: "nearest" });
-        }
-    });
 }

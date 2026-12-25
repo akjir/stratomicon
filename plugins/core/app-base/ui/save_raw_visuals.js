@@ -7,6 +7,7 @@
  */
 
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
+import { cloneNomFile } from "./editor_model.js";
 import {
     isRawModeLocked,
     jumpToRawDiagnostic,
@@ -201,13 +202,14 @@ export function revertRawEntity(runtime, controllers, paneId) {
         if (discarded.accepted) {
             doc.transition({
                 detail: pane.activeDetail,
+                draftFile: pane.activeDetail !== null ? cloneNomFile(pane.activeDetail.file) : null,
                 draftRawNom: null,
                 invalidNom: pane.activeInvalidNom,
                 lastSavedRawSource: restoredText,
                 layer2Validation: pane.activeLayer2Validation,
                 loadSeq: discarded.loadSeq,
                 nomDiagnostic: pane.activeNomDiagnostic,
-                renderViews: false,
+                renderViews: true,
                 revision: doc.revision,
                 rulesetErrors: pane.activeRulesetErrors,
                 sourceViewId: pane.viewId,
@@ -222,6 +224,11 @@ export function revertRawEntity(runtime, controllers, paneId) {
         { scrollToError: pane.activeNomDiagnostic !== null },
         pane.paneId
     );
+    if (typeof controllers.navigation?.pushTabsToShell === "function") {
+        controllers.navigation.pushTabsToShell(pane.paneId);
+    } else {
+        pane.windowShell?.setDirty?.(false);
+    }
     setNotice(runtime, controllers, "Reverted unsaved raw .nom changes.", "info");
     return true;
 }

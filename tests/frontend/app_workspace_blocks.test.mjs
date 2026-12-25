@@ -862,3 +862,54 @@ test("Code block supports Add block bar, optional language, verbatim Display/Edi
         app.dispose();
     }
 });
+
+test("Blocks outline highlight toggles in place without tearing down active inline editors or block DOM nodes", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        documentObject.querySelector(".tile-window-right-toggle").click();
+        documentObject
+            .querySelector('.tile-drawer-tab[data-drawer-view-id="blocks-outline"]')
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const editingTextarea = displayBlocks.querySelector(".block-card-editing")?.querySelector("textarea");
+        assert.ok(editingTextarea, "text block inline editor must be active");
+        editingTextarea.value = "In-progress unsaved edit";
+
+        const outlineItems = documentObject
+            .getElementById("block-outline-list")
+            .querySelectorAll(".outline-item");
+        assert.ok(outlineItems.length >= 2);
+        outlineItems[0].dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(
+            displayBlocks.querySelector(".block-card-editing")?.querySelector("textarea") ===
+                editingTextarea,
+            true,
+            "toggling outline highlight must not tear down active inline editor DOM"
+        );
+        assert.equal(editingTextarea.value, "In-progress unsaved edit");
+        assert.equal(
+            displayBlocks.querySelector(".block-card-highlighted")?.dataset.blockId,
+            "pRp1"
+        );
+        assert.equal(outlineItems[0].classList.contains("outline-item-active"), true);
+    } finally {
+        app.dispose();
+    }
+});

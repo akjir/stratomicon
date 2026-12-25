@@ -443,7 +443,9 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
         const headerBadge = logWindows[0].querySelector(".tile-window-header-badge");
         assert.equal(headerBadge.textContent, "1 error");
 
-        // Filter to minimum level warn (controls live inside app-log's Left Filter drawer).
+        // Open Left Filter drawer and filter to minimum level warn.
+        logWindows[0].querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const levelSelect = doc.getElementById("log-viewer-level-select");
         assert.ok(levelSelect, "Left Filter drawer must mount #log-viewer-level-select");
         levelSelect.value = "warn";
@@ -733,6 +735,10 @@ test("app-log virtualizes large log histories with bounded DOM rows, updates on 
         assert.ok(consoleNode.textContent.includes("seq=499"), "auto-follow must show tail log line");
         assert.equal(consoleNode.textContent.includes("seq=0\n"), false);
 
+        const logWindow = doc.querySelector('.tile-window[data-type-id="app-log:log-viewer"]');
+        assert.ok(logWindow, "log window must mount");
+        logWindow.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const corePillBefore = doc.querySelector('[data-filter-token="CORE"]');
         assert.ok(corePillBefore, "CORE filter pill must exist");
 
@@ -1441,6 +1447,229 @@ test("monotonic snapshotRequestGeneration prevents stale in-flight pluginGetLogs
             "fresh refresh after clear must render new post-clear logs"
         );
         assert.ok(statsNode.textContent.includes("Entries: 1 · Warnings: 0 · Errors: 0"));
+    } finally {
+        handle.dispose();
+    }
+});
+
+test("app-log clears selection on clear/disable/vault-close/unmount/reset, avoids unconditional left drawer open on mount, coalesces refreshes, and memoizes header badge", async () => {
+    let getLogCalls = 0;
+    const sampleSnapshot = {
+        errorCount: 1,
+        headerSummary: "v0.1.0 · linux · test-vault · level=info",
+        lines: [
+            {
+                isHeader: false,
+                level: "error",
+                sourceLabel: "CORE",
+                text: "2026-12-24T10:00:00.000Z [ERROR] [CORE] sample.failure code=500",
+            },
+        ],
+        pluginSources: [],
+        revision: 1,
+        totalEntries: 1,
+        warningCount: 0,
+    };
+    const emptySnapshot = {
+        errorCount: 0,
+        headerSummary: "v0.1.0 · linux · test-vault · level=info",
+        lines: [],
+        pluginSources: [],
+        revision: 2,
+        totalEntries: 0,
+        warningCount: 0,
+    };
+    let currentSnapshot = sampleSnapshot;
+
+    const harness = createDirectPluginTestHarness({
+        configGet: async () => ({ enabled: false, include_plugins: true, level: "info" }),
+        configSetOption: async (key, value) => ({
+            enabled: key === "enabled" ? Boolean(value) : true,
+            include_plugins: true,
+            level: key === "level" ? String(value) : "info",
+        }),
+        pluginClearLogs: async () => {
+            currentSnapshot = emptySnapshot;
+            return emptySnapshot;
+        },
+        pluginGetLogs: async () => {
+            getLogCalls += 1;
+            return currentSnapshot;
+        },
+    });
+
+    const handle = await appLogPlugin.activate(harness.context);
+    try {
+        await flushMicrotasks();
+
+        // Mount Settings and enable logging -> must emit logging:changed ONCE and fetch snapshot ONCE (zero cascade).
+        const settingsContainer = harness.doc.createElement("div");
+        harness.doc.body.appendChild(settingsContainer);
+        harness.getSettingsSpec().mount(settingsContainer);
+        const enableCheckbox = settingsContainer.querySelector("#settings-logging-enabled");
+        enableCheckbox.checked = true;
+        enableCheckbox.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+
+        const loggingChangedEvents = harness.emittedEvents.filter(
+            (entry) => entry.eventName === "logging:changed"
+        );
+        assert.equal(
+            loggingChangedEvents.length,
+            1,
+            "enabling logging must emit logging:changed exactly once without self-reentrant duplicates"
+        );
+        assert.equal(getLogCalls, 1, "enabling logging must fetch snapshot once without cascade");
+
+        // Mount viewer with instrumented WindowShell -> must NOT call setDrawerOpen("left", true) on mount!
+        const container = harness.doc.createElement("div");
+        harness.doc.body.appendChild(container);
+        const mockShell = createMockWindowShell(harness.doc);
+        const drawerOpenCalls = [];
+        const badgeCalls = [];
+        const originalSetDrawerOpen = mockShell.windowShell.setDrawerOpen;
+        const originalSetHeaderBadge = mockShell.windowShell.setHeaderBadge;
+        mockShell.windowShell.setDrawerOpen = (side, open) => {
+            drawerOpenCalls.push({ open, side });
+            originalSetDrawerOpen(side, open);
+        };
+        mockShell.windowShell.setHeaderBadge = (text, tone) => {
+            badgeCalls.push({ text, tone });
+            originalSetHeaderBadge(text, tone);
+        };
+
+        const unmountViewer = harness.getWindowTypeSpec().mount({
+            container,
+            signal: harness.abortController.signal,
+            windowId: "win-log-opt",
+            windowShell: mockShell.windowShell,
+            workspaceId: 1,
+        });
+        await flushMicrotasks();
+
+        assert.equal(
+            drawerOpenCalls.some((entry) => entry.side === "left" && entry.open === true),
+            false,
+            "mount() must not unconditionally call setDrawerOpen('left', true)"
+        );
+
+        // Memoized header badge: unchanged re-renders must skip redundant setHeaderBadge calls.
+        assert.equal(badgeCalls.length, 1, "initial mount + fetch must set header badge once for 1 error");
+        assert.deepEqual(badgeCalls[0], { text: "1 error", tone: "error" });
+        container.querySelector("#log-viewer-refresh-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            badgeCalls.length,
+            1,
+            "re-rendering with unchanged error/warn counts must skip redundant setHeaderBadge calls"
+        );
+
+        // Selecting a log line opens Event detail drawer with payload; Clear log clears selectedLineText.
+        const firstRow = container.querySelector(".log-line-row");
+        assert.ok(firstRow, "sample log line must render");
+        firstRow.dispatchEvent({ bubbles: true, type: "click" });
+        assert.ok(
+            mockShell.drawerContainers.bottom.textContent.includes("sample.failure"),
+            "clicking log line must populate Event detail drawer"
+        );
+
+        container.querySelector("#log-viewer-clear-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.ok(
+            mockShell.drawerContainers.bottom.textContent.includes("No event selected."),
+            "Clear log must call clearSelection() and reset Event detail drawer"
+        );
+        assert.equal(badgeCalls.length, 2, "clearing errors must update header badge to null");
+        assert.deepEqual(badgeCalls[1], { text: null, tone: undefined });
+
+        // Config-driven refresh coalesces via scheduleLogRefresh instead of firing immediate duplicate fetches.
+        currentSnapshot = sampleSnapshot;
+        const callsBeforeBurst = getLogCalls;
+        harness.shell.emit("config:changed", {
+            modules: { logging: { enabled: true, include_plugins: true, level: "debug" } },
+        });
+        harness.shell.emit("config:changed", {
+            modules: { logging: { enabled: true, include_plugins: true, level: "warn" } },
+        });
+        assert.equal(
+            getLogCalls,
+            callsBeforeBurst,
+            "config:changed burst must coalesce via scheduleLogRefresh timer rather than immediate fetches"
+        );
+        assert.equal(harness.activeTimeouts.size, 1, "burst must schedule a single debounced refresh timer");
+
+        // Vault close clears selection, nulls snapshot, and cancels pending refresh timer.
+        const [[firedTimerId, timerEntry]] = [...harness.activeTimeouts.entries()];
+        harness.activeTimeouts.delete(firedTimerId);
+        timerEntry.callback();
+        await flushMicrotasks();
+        assert.equal(getLogCalls, callsBeforeBurst + 1, "debounced timer must fire a single coalesced fetch");
+        container.querySelector(".log-line-row").dispatchEvent({ bubbles: true, type: "click" });
+        assert.ok(mockShell.drawerContainers.bottom.textContent.includes("sample.failure"));
+        harness.shell.emit("core:logs:updated");
+        assert.equal(harness.activeTimeouts.size, 1);
+        harness.shell.emit("core:vault:closed");
+        await flushMicrotasks();
+        assert.equal(harness.activeTimeouts.size, 0, "vault close must cancel pending refresh timer");
+        assert.ok(
+            mockShell.drawerContainers.bottom.textContent.includes("No event selected."),
+            "vault close must clear selected log event"
+        );
+
+        // resetFilterState also clears selectedLineText.
+        currentSnapshot = sampleSnapshot;
+        container.querySelector("#log-viewer-refresh-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        container.querySelector(".log-line-row").dispatchEvent({ bubbles: true, type: "click" });
+        assert.ok(mockShell.drawerContainers.bottom.textContent.includes("sample.failure"));
+        harness.getStateProvider().resetToDefault();
+        assert.ok(
+            mockShell.drawerContainers.bottom.textContent.includes("No event selected."),
+            "resetFilterState must clear selectedLineText"
+        );
+
+        // Disabling logging clears selection, cancels refresh timer, nulls snapshot, and syncs Settings.
+        container.querySelector(".log-line-row").dispatchEvent({ bubbles: true, type: "click" });
+        harness.shell.emit("core:logs:updated");
+        assert.equal(harness.activeTimeouts.size, 1);
+
+        enableCheckbox.checked = false;
+        enableCheckbox.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.equal(harness.activeTimeouts.size, 0, "disabling logging must cancel refreshTimerId");
+        assert.ok(
+            mockShell.drawerContainers.bottom.textContent.includes("No event selected."),
+            "disabling logging must clear selectedLineText"
+        );
+        assert.equal(
+            harness.emittedEvents.filter((entry) => entry.eventName === "logging:changed").length,
+            2,
+            "disabling logging must emit logging:changed exactly once"
+        );
+
+        // Unmount also resets selection and badge memoization so remount sets badge cleanly.
+        unmountViewer();
+        enableCheckbox.checked = true;
+        enableCheckbox.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        const badgeCountBeforeRemount = badgeCalls.length;
+        const remountContainer = harness.doc.createElement("div");
+        harness.doc.body.appendChild(remountContainer);
+        const unmountRemounted = harness.getWindowTypeSpec().mount({
+            container: remountContainer,
+            signal: harness.abortController.signal,
+            windowId: "win-log-remount",
+            windowShell: mockShell.windowShell,
+            workspaceId: 1,
+        });
+        await flushMicrotasks();
+        assert.equal(
+            badgeCalls.length,
+            badgeCountBeforeRemount + 1,
+            "remount after unmount must re-apply header badge cleanly"
+        );
+        assert.deepEqual(badgeCalls[badgeCalls.length - 1], { text: "1 error", tone: "error" });
+        unmountRemounted();
     } finally {
         handle.dispose();
     }

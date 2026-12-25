@@ -14,6 +14,7 @@ const ATTRIBUTE_TOKEN_PATTERN = /([a-z0-9-]+)(?:="([^"]*)")?/gi;
 const BODY_PATTERN = /<body>([\s\S]*?)<\/body>/i;
 const CAMEL_UPPER_PATTERN = /[A-Z]/g;
 const COMPOUND_TOKEN_PATTERN = /\[[^\]]+\]|#[a-z0-9_-]+|\.[a-z0-9_-]+|[a-z0-9_-]+/gi;
+const CUSTOM_INSPECT_SYMBOL = Symbol.for("nodejs.util.inspect.custom");
 const DATA_DASH_PATTERN = /-([a-z])/g;
 const DEFAULT_ELEMENT_RECT = Object.freeze({
     bottom: 0,
@@ -25,6 +26,7 @@ const DEFAULT_ELEMENT_RECT = Object.freeze({
 });
 const HELPERS_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
 const HTML_TOKEN_PATTERN = /<\/([a-z0-9-]+)>|<([a-z0-9-]+)([^>]*)>|([^<]+)/gi;
+const MAX_INSPECT_TEXT_LENGTH = 40;
 const QUOTE_TRIM_PATTERN = /^"|"$/g;
 export const REPOSITORY_ROOT = path.resolve(HELPERS_DIRECTORY, "..", "..", "..");
 export const INDEX_HTML_PATH = path.join(REPOSITORY_ROOT, "frontend", "index.html");
@@ -39,7 +41,7 @@ export class MockClassList {
      * @param {MockElement} element Owning mock element.
      */
     constructor(element) {
-        this.element = element;
+        defineNonEnumerableProperties(this, { element });
         this.tokens = new Set();
     }
 
@@ -107,6 +109,14 @@ export class MockClassList {
         this.sync();
         return shouldAdd;
     }
+
+    /**
+     * Formats a compact single-line representation for Node.js `util.inspect`.
+     * @returns {string}
+     */
+    [CUSTOM_INSPECT_SYMBOL]() {
+        return `MockClassList [${[...this.tokens].join(", ")}]`;
+    }
 }
 
 /**
@@ -119,10 +129,12 @@ export class MockNode {
      * @param {string} [textContent] Initial text payload for text nodes.
      */
     constructor(ownerDocument, nodeType, textContent = "") {
-        this.ownerDocument = ownerDocument;
+        defineNonEnumerableProperties(this, {
+            childNodes: [],
+            ownerDocument,
+            parentNode: null,
+        });
         this.nodeType = nodeType;
-        this.parentNode = null;
-        this.childNodes = [];
         this._textContent = textContent;
     }
 
@@ -256,6 +268,24 @@ export class MockNode {
         this.childNodes = [];
         this.append(...nodes);
     }
+
+    /**
+     * Formats a compact single-line representation for Node.js `util.inspect`.
+     * @returns {string}
+     */
+    [CUSTOM_INSPECT_SYMBOL]() {
+        if (this.nodeType === 3) {
+            const preview =
+                this._textContent.length > MAX_INSPECT_TEXT_LENGTH
+                    ? `${this._textContent.slice(0, MAX_INSPECT_TEXT_LENGTH)}...`
+                    : this._textContent;
+            return `MockText(${JSON.stringify(preview)})`;
+        }
+        if (this.nodeType === 11) {
+            return `MockDocumentFragment(children=${this.childNodes.length})`;
+        }
+        return `MockNode(type=${this.nodeType}, children=${this.childNodes.length})`;
+    }
 }
 
 /**
@@ -275,10 +305,8 @@ export class MockElement extends MockNode {
         this.checked = false;
         this.clientHeight = 200;
         this.clientWidth = 200;
-        this.dataset = createMockDataset(this);
         this.disabled = false;
         this.hidden = false;
-        this.listeners = new Map();
         this.placeholder = "";
         this.readOnly = false;
         this.releasedPointers = [];
@@ -287,7 +315,6 @@ export class MockElement extends MockNode {
         this.scrollWidth = 200;
         this.selectionEnd = 0;
         this.selectionStart = 0;
-        this.style = createMockStyleDeclaration();
         this.tabIndex = -1;
         this.title = "";
         this.type = "";
@@ -295,7 +322,12 @@ export class MockElement extends MockNode {
         this._className = "";
         this._explicitScrollHeight = null;
         this._rect = rect ? { ...rect } : { ...DEFAULT_ELEMENT_RECT };
-        this.classList = new MockClassList(this);
+        defineNonEnumerableProperties(this, {
+            classList: new MockClassList(this),
+            dataset: createMockDataset(this),
+            listeners: new Map(),
+            style: createMockStyleDeclaration(),
+        });
     }
 
     /**
@@ -594,6 +626,20 @@ export class MockElement extends MockNode {
         this.selectionStart = start;
         this.selectionEnd = end;
     }
+
+    /**
+     * Formats a compact single-line representation for Node.js `util.inspect`.
+     * @returns {string}
+     */
+    [CUSTOM_INSPECT_SYMBOL]() {
+        const tag = this.tagName.toLowerCase();
+        const idSuffix = this.id ? `#${this.id}` : "";
+        const classTokens = this._className
+            ? this._className.trim().split(WHITESPACE_PATTERN).filter(Boolean)
+            : [];
+        const classSuffix = classTokens.length > 0 ? `.${classTokens.join(".")}` : "";
+        return `MockElement <${tag}${idSuffix}${classSuffix}>`;
+    }
 }
 
 /**
@@ -611,12 +657,6 @@ export function createMockDocument() {
         },
     };
     const documentObject = {
-        activeElement: null,
-        body: null,
-        customElements,
-        documentElement: null,
-        head: null,
-        listeners: new Map(),
         addEventListener(type, handler, captureOrOptions = false) {
             addListenerToMap(this.listeners, type, handler, captureOrOptions);
         },
@@ -662,7 +702,18 @@ export function createMockDocument() {
         removeEventListener(type, handler, captureOrOptions = false) {
             removeListenerFromMap(this.listeners, type, handler, captureOrOptions);
         },
+        [CUSTOM_INSPECT_SYMBOL]() {
+            return `MockDocument(children=${this.body?.childNodes.length ?? 0})`;
+        },
     };
+    defineNonEnumerableProperties(documentObject, {
+        activeElement: null,
+        body: null,
+        customElements,
+        documentElement: null,
+        head: null,
+        listeners: new Map(),
+    });
 
     documentObject.documentElement = new MockElement(documentObject, "html");
     documentObject.documentElement.dataset.theme = "dark";
@@ -703,12 +754,10 @@ export function createMockGlobalObject(overrides = {}) {
             return localRegistry.get(String(tagName).toLowerCase());
         },
     };
-    return {
+    const globalObject = {
         HTMLElement: MockElement,
-        customElements: defaultCustomElements,
         innerHeight: 860,
         innerWidth: 1344,
-        listeners,
         addEventListener(type, handler, captureOrOptions = false) {
             addListenerToMap(listeners, type, handler, captureOrOptions);
         },
@@ -726,8 +775,12 @@ export function createMockGlobalObject(overrides = {}) {
         removeEventListener(type, handler, captureOrOptions = false) {
             removeListenerFromMap(listeners, type, handler, captureOrOptions);
         },
-        ...overrides,
     };
+    defineNonEnumerableProperties(globalObject, {
+        customElements: defaultCustomElements,
+        listeners,
+    });
+    return Object.assign(globalObject, overrides);
 }
 
 /**
@@ -1116,11 +1169,13 @@ function createCustomElementInstance(documentObject, tagName, customElementClass
     }
     Object.setPrototypeOf(instance, prototype);
     instance._blobUrl = null;
-    instance._context = null;
     instance._disposed = false;
-    instance._metadataNode = null;
-    instance._pluginContext = null;
-    instance._viewerContainer = null;
+    defineNonEnumerableProperties(instance, {
+        _context: null,
+        _metadataNode: null,
+        _pluginContext: null,
+        _viewerContainer: null,
+    });
     return instance;
 }
 
@@ -1157,6 +1212,23 @@ function createDispatchedEvent(target, rawEvent) {
         _immediateStopped: false,
         _stopped: false,
     };
+}
+
+/**
+ * Defines writable, configurable, non-enumerable properties so Node.js `node:assert` diffs
+ * never traverse recursive DOM graph links or listener closures.
+ * @param {object} target Target mock object.
+ * @param {Record<string, unknown>} properties Property map to attach.
+ */
+function defineNonEnumerableProperties(target, properties) {
+    for (const [name, value] of Object.entries(properties)) {
+        Object.defineProperty(target, name, {
+            configurable: true,
+            enumerable: false,
+            value,
+            writable: true,
+        });
+    }
 }
 
 /**

@@ -166,3 +166,116 @@ test("serializeTreeFlat and deserializeTreeFlat round-trip with constant JSON de
     const missingWindow = deserializeTreeFlat(flat, new Set(["win-1", "win-3"]));
     assert.deepEqual(listLeafWindowIds(missingWindow), ["win-1", "win-3"]);
 });
+
+test("deserializeTreeFlat advances node counter past restored IDs and mints fresh IDs for unsafe numeric suffixes", () => {
+    const collectAllNodeIds = (node, list = []) => {
+        if (!node) {
+            return list;
+        }
+        list.push(node.id);
+        if (node.type === "split") {
+            collectAllNodeIds(node.first, list);
+            collectAllNodeIds(node.second, list);
+        }
+        return list;
+    };
+
+    const probeLeaf = createLeaf("probe");
+    const baseCounter = Number.parseInt(probeLeaf.id.slice(3), 10);
+    const immediateCollisionPayload = {
+        nodes: [
+            {
+                axis: "row",
+                firstId: `lf-${baseCounter + 1}`,
+                id: `sp-${baseCounter + 2}`,
+                ratio: 0.5,
+                secondId: `lf-${baseCounter + 3}`,
+                type: "split",
+            },
+            { id: `lf-${baseCounter + 1}`, type: "leaf", windowId: "win-1" },
+            { id: `lf-${baseCounter + 3}`, type: "leaf", windowId: "win-2" },
+        ],
+        rootNodeId: `sp-${baseCounter + 2}`,
+    };
+
+    let tree = deserializeTreeFlat(immediateCollisionPayload, new Set(["win-1", "win-2"]));
+    assert.ok(tree);
+    tree = insertLeaf(tree, "win-2", "win-3", "bottom", "column");
+    const moved = moveLeaf(tree, "win-3", "win-1", "top");
+    assert.equal(moved.changed, true);
+    const wrapped = wrapRootWithLeaf(moved.tree, "win-4", "root-left");
+
+    const allIds = collectAllNodeIds(wrapped);
+    assert.equal(
+        new Set(allIds).size,
+        allIds.length,
+        `expected zero duplicate node IDs after deserialize + mutations, got: ${allIds.join(", ")}`
+    );
+
+    const overflowPayload = {
+        nodes: [
+            {
+                axis: "row",
+                firstId: `lf-${Number.MAX_SAFE_INTEGER}`,
+                id: "sp-99999999999999999999",
+                ratio: 0.5,
+                secondId: "lf-50010",
+                type: "split",
+            },
+            { id: `lf-${Number.MAX_SAFE_INTEGER}`, type: "leaf", windowId: "win-a" },
+            { id: "lf-50010", type: "leaf", windowId: "win-b" },
+        ],
+        rootNodeId: "sp-99999999999999999999",
+    };
+    let overflowTree = deserializeTreeFlat(overflowPayload, new Set(["win-a", "win-b"]));
+    assert.ok(overflowTree);
+    assert.notEqual(
+        overflowTree.id,
+        "sp-99999999999999999999",
+        "out-of-safe-range split ID must be replaced with a freshly minted safe ID"
+    );
+    assert.notEqual(
+        overflowTree.first.id,
+        `lf-${Number.MAX_SAFE_INTEGER}`,
+        "MAX_SAFE_INTEGER leaf ID must be replaced with a freshly minted safe ID"
+    );
+    overflowTree = insertLeaf(overflowTree, "win-b", "win-c", "right", "row");
+    const overflowIds = collectAllNodeIds(overflowTree);
+    assert.equal(new Set(overflowIds).size, overflowIds.length);
+});
+
+test("deserializeTreeFlat enforces strict MAX_SPLIT_DEPTH without off-by-one overflow", () => {
+    // Build a flat serialized chain of depth MAX_SPLIT_DEPTH + 1 (splits at depth 0..7, leaves at depth 8).
+    const nodes = [];
+    const allowedWindows = new Set();
+    for (let index = 0; index < MAX_SPLIT_DEPTH; index += 1) {
+        const leftWindowId = `win-depth-${index}`;
+        const leftLeafId = `lf-depth-${index}`;
+        allowedWindows.add(leftWindowId);
+        nodes.push({ id: leftLeafId, type: "leaf", windowId: leftWindowId });
+        const secondId =
+            index === MAX_SPLIT_DEPTH - 1
+                ? `lf-depth-extra`
+                : `sp-depth-${index + 1}`;
+        nodes.push({
+            axis: "row",
+            firstId: leftLeafId,
+            id: `sp-depth-${index}`,
+            ratio: 0.5,
+            secondId,
+            type: "split",
+        });
+    }
+    allowedWindows.add("win-depth-extra");
+    nodes.push({ id: "lf-depth-extra", type: "leaf", windowId: "win-depth-extra" });
+
+    const hydrated = deserializeTreeFlat(
+        { nodes, rootNodeId: "sp-depth-0" },
+        allowedWindows
+    );
+    assert.ok(hydrated);
+    assert.ok(
+        getTreeDepth(hydrated) <= MAX_SPLIT_DEPTH,
+        `hydrated tree depth ${getTreeDepth(hydrated)} must not exceed MAX_SPLIT_DEPTH (${MAX_SPLIT_DEPTH})`
+    );
+});

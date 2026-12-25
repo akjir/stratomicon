@@ -37,6 +37,8 @@ export function createTilingStage(options) {
 
     /** @type {Map<string, MountedWindowShell>} */
     const mountedShells = new Map();
+    /** @type {Map<string, { element: HTMLElement, gutter: TileGutterDescriptor }>} */
+    const mountedGutters = new Map();
     /** @type {WeakMap<HTMLIFrameElement, string>} */
     const iframeToWindowId = new WeakMap();
     /** @type {TileStageLayout} */
@@ -50,6 +52,11 @@ export function createTilingStage(options) {
     let latestEffectiveMode = "tiled";
     /** @type {HTMLElement | null} */
     let activeActionMenu = null;
+    /** @type {HTMLElement | null} */
+    let activeActionMenuAnchor = null;
+    /** @type {string | null} */
+    let activeActionMenuWindowId = null;
+    let lastEmptyLaunchpadSignature = "";
 
     const windowsLayer = documentObject.createElement("div");
     windowsLayer.className = "tile-stage-windows";
@@ -70,33 +77,50 @@ export function createTilingStage(options) {
 
     container.replaceChildren(windowsLayer, guttersLayer, dropPreview, emptyLaunchpad);
 
-    const closeActionMenu = () => {
+    const closeActionMenu = (restoreFocus = false) => {
         if (activeActionMenu) {
             activeActionMenu.remove();
             activeActionMenu = null;
+        }
+        const anchorToRestore = restoreFocus ? activeActionMenuAnchor : null;
+        activeActionMenuAnchor = null;
+        activeActionMenuWindowId = null;
+        if (anchorToRestore && typeof anchorToRestore.focus === "function") {
+            anchorToRestore.focus();
         }
     };
 
     const handleGlobalDismissMenu = (event) => {
         if (activeActionMenu && !activeActionMenu.contains(event.target)) {
-            closeActionMenu();
+            closeActionMenu(false);
+        }
+    };
+
+    const handleActionMenuKeyDown = (event) => {
+        if (activeActionMenu && event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            closeActionMenu(true);
         }
     };
 
     const handleWindowBlur = () => {
-        const activeEl = documentObject.activeElement;
+        const activeEl = /** @type {HTMLElement | null} */ (documentObject.activeElement);
         if (activeEl && activeEl.tagName === "IFRAME") {
-            const ownerWindowId = iframeToWindowId.get(
-                /** @type {HTMLIFrameElement} */ (activeEl)
-            );
-            if (ownerWindowId) {
-                closeActionMenu();
+            const ownerWindowId =
+                iframeToWindowId.get(/** @type {HTMLIFrameElement} */ (activeEl)) ??
+                /** @type {HTMLElement | null} */ (activeEl.closest?.(".tile-window"))?.dataset
+                    ?.windowId ??
+                null;
+            if (ownerWindowId && mountedShells.has(ownerWindowId)) {
+                closeActionMenu(false);
                 onFocusWindow(ownerWindowId);
             }
         }
     };
 
     documentObject.addEventListener("pointerdown", handleGlobalDismissMenu, true);
+    documentObject.addEventListener("keydown", handleActionMenuKeyDown, true);
     globalObject.addEventListener?.("blur", handleWindowBlur);
 
     const openActionMenuForWindow = (windowId, anchorElement) => {
@@ -221,6 +245,8 @@ export function createTilingStage(options) {
         menu.style.left = `${Math.round(left)}px`;
         menu.style.top = `${Math.round(top)}px`;
         activeActionMenu = menu;
+        activeActionMenuAnchor = anchorElement;
+        activeActionMenuWindowId = windowId;
     };
 
     const ensureShellMounted = (record) => {
@@ -257,10 +283,24 @@ export function createTilingStage(options) {
 
     const renderEmptyLaunchpad = (workspaceId) => {
         const workspace = store.getWorkspace(workspaceId);
+        const label = workspace?.label ?? "";
+        const launchableTypes = store.getWindowTypes().filter(isTypeLaunchable);
+        const launchableTypesSignature = launchableTypes
+            .map(
+                (typeSpec) =>
+                    `${typeSpec.typeId}:${typeSpec.icon}:${typeSpec.title}:${typeSpec.description || typeSpec.pluginId}`
+            )
+            .join("\u001f");
+        const signature = `${workspaceId}|${label}|${launchableTypesSignature}`;
+        if (signature === lastEmptyLaunchpadSignature) {
+            return;
+        }
+        lastEmptyLaunchpadSignature = signature;
+
         const heading = documentObject.createElement("h2");
         heading.className = "tile-empty-title";
-        heading.textContent = workspace?.label
-            ? `Workspace ${workspaceId}: ${workspace.label}`
+        heading.textContent = label
+            ? `Workspace ${workspaceId}: ${label}`
             : `Workspace ${workspaceId}`;
 
         const subtitle = documentObject.createElement("p");
@@ -270,10 +310,7 @@ export function createTilingStage(options) {
 
         const grid = documentObject.createElement("div");
         grid.className = "tile-empty-grid";
-        for (const typeSpec of store.getWindowTypes()) {
-            if (!isTypeLaunchable(typeSpec)) {
-                continue;
-            }
+        for (const typeSpec of launchableTypes) {
             const card = documentObject.createElement("button");
             card.type = "button";
             card.className = "tile-empty-card";
@@ -293,68 +330,109 @@ export function createTilingStage(options) {
         emptyLaunchpad.replaceChildren(heading, subtitle, grid);
     };
 
+    const clearGutters = () => {
+        if (mountedGutters.size === 0) {
+            return;
+        }
+        for (const entry of mountedGutters.values()) {
+            entry.element.remove();
+        }
+        mountedGutters.clear();
+    };
+
     const renderGutters = (gutters, hitPx) => {
-        const fragment = documentObject.createDocumentFragment();
+        const activeSplitIds = new Set();
         for (const gutter of gutters) {
-            const handle = documentObject.createElement("div");
-            handle.className =
+            activeSplitIds.add(gutter.splitId);
+            let entry = mountedGutters.get(gutter.splitId);
+            if (!entry) {
+                const handle = documentObject.createElement("div");
+                handle.setAttribute("role", "separator");
+                handle.setAttribute("aria-label", "Resize split panes");
+                handle.tabIndex = 0;
+                entry = { element: handle, gutter };
+                mountedGutters.set(gutter.splitId, entry);
+
+                const currentEntry = entry;
+                handle.addEventListener("pointerdown", (event) => {
+                    if (event.button === 0) {
+                        event.preventDefault();
+                        onStartGutterResize(event, currentEntry.gutter);
+                    }
+                });
+                handle.addEventListener("dblclick", () => {
+                    onResetSplitRatio(currentEntry.gutter.splitId);
+                });
+                handle.addEventListener("keydown", (event) => {
+                    const liveGutter = currentEntry.gutter;
+                    const step = event.shiftKey ? 0.1 : 0.04;
+                    if (liveGutter.axis === "row" && event.key === "ArrowLeft") {
+                        event.preventDefault();
+                        onKeyboardResizeSplit(liveGutter.splitId, -step);
+                    } else if (liveGutter.axis === "row" && event.key === "ArrowRight") {
+                        event.preventDefault();
+                        onKeyboardResizeSplit(liveGutter.splitId, step);
+                    } else if (liveGutter.axis === "column" && event.key === "ArrowUp") {
+                        event.preventDefault();
+                        onKeyboardResizeSplit(liveGutter.splitId, -step);
+                    } else if (liveGutter.axis === "column" && event.key === "ArrowDown") {
+                        event.preventDefault();
+                        onKeyboardResizeSplit(liveGutter.splitId, step);
+                    } else if (event.key === "Enter" || event.key === "0") {
+                        event.preventDefault();
+                        onResetSplitRatio(liveGutter.splitId);
+                    }
+                });
+                guttersLayer.appendChild(handle);
+            } else {
+                entry.gutter = gutter;
+            }
+
+            const handle = entry.element;
+            const nextClass =
                 gutter.axis === "row"
                     ? "tile-split-gutter tile-split-gutter-row"
                     : "tile-split-gutter tile-split-gutter-column";
-            handle.setAttribute("role", "separator");
-            handle.setAttribute(
-                "aria-orientation",
-                gutter.axis === "row" ? "vertical" : "horizontal"
-            );
-            handle.setAttribute("aria-label", "Resize split panes");
-            handle.setAttribute("aria-valuenow", String(Math.round(gutter.ratio * 100)));
-            handle.tabIndex = 0;
+            if (handle.className !== nextClass) {
+                handle.className = nextClass;
+            }
+            const nextOrientation = gutter.axis === "row" ? "vertical" : "horizontal";
+            if (handle.getAttribute("aria-orientation") !== nextOrientation) {
+                handle.setAttribute("aria-orientation", nextOrientation);
+            }
+            const nextValueNow = String(Math.round(gutter.ratio * 100));
+            if (handle.getAttribute("aria-valuenow") !== nextValueNow) {
+                handle.setAttribute("aria-valuenow", nextValueNow);
+            }
 
             if (gutter.axis === "row") {
                 const offset = Math.round((hitPx - gutter.width) / 2);
-                handle.style.left = `${gutter.x - offset}px`;
-                handle.style.top = `${gutter.y}px`;
-                handle.style.width = `${hitPx}px`;
-                handle.style.height = `${gutter.height}px`;
+                const leftStyle = `${gutter.x - offset}px`;
+                const topStyle = `${gutter.y}px`;
+                const widthStyle = `${hitPx}px`;
+                const heightStyle = `${gutter.height}px`;
+                if (handle.style.left !== leftStyle) handle.style.left = leftStyle;
+                if (handle.style.top !== topStyle) handle.style.top = topStyle;
+                if (handle.style.width !== widthStyle) handle.style.width = widthStyle;
+                if (handle.style.height !== heightStyle) handle.style.height = heightStyle;
             } else {
                 const offset = Math.round((hitPx - gutter.height) / 2);
-                handle.style.left = `${gutter.x}px`;
-                handle.style.top = `${gutter.y - offset}px`;
-                handle.style.width = `${gutter.width}px`;
-                handle.style.height = `${hitPx}px`;
+                const leftStyle = `${gutter.x}px`;
+                const topStyle = `${gutter.y - offset}px`;
+                const widthStyle = `${gutter.width}px`;
+                const heightStyle = `${hitPx}px`;
+                if (handle.style.left !== leftStyle) handle.style.left = leftStyle;
+                if (handle.style.top !== topStyle) handle.style.top = topStyle;
+                if (handle.style.width !== widthStyle) handle.style.width = widthStyle;
+                if (handle.style.height !== heightStyle) handle.style.height = heightStyle;
             }
-
-            handle.addEventListener("pointerdown", (event) => {
-                if (event.button === 0) {
-                    event.preventDefault();
-                    onStartGutterResize(event, gutter);
-                }
-            });
-            handle.addEventListener("dblclick", () => {
-                onResetSplitRatio(gutter.splitId);
-            });
-            handle.addEventListener("keydown", (event) => {
-                const step = event.shiftKey ? 0.1 : 0.04;
-                if (gutter.axis === "row" && event.key === "ArrowLeft") {
-                    event.preventDefault();
-                    onKeyboardResizeSplit(gutter.splitId, -step);
-                } else if (gutter.axis === "row" && event.key === "ArrowRight") {
-                    event.preventDefault();
-                    onKeyboardResizeSplit(gutter.splitId, step);
-                } else if (gutter.axis === "column" && event.key === "ArrowUp") {
-                    event.preventDefault();
-                    onKeyboardResizeSplit(gutter.splitId, -step);
-                } else if (gutter.axis === "column" && event.key === "ArrowDown") {
-                    event.preventDefault();
-                    onKeyboardResizeSplit(gutter.splitId, step);
-                } else if (event.key === "Enter" || event.key === "0") {
-                    event.preventDefault();
-                    onResetSplitRatio(gutter.splitId);
-                }
-            });
-            fragment.appendChild(handle);
         }
-        guttersLayer.replaceChildren(fragment);
+        for (const [splitId, entry] of [...mountedGutters.entries()]) {
+            if (!activeSplitIds.has(splitId)) {
+                entry.element.remove();
+                mountedGutters.delete(splitId);
+            }
+        }
     };
 
     const reconcile = (stageRect, policy, liveSplitOverride = null) => {
@@ -385,7 +463,10 @@ export function createTilingStage(options) {
                 requiredSize: { height: 0, width: 0 },
                 splitRects: new Map(),
             };
-            guttersLayer.replaceChildren();
+            clearGutters();
+            if (activeActionMenu !== null) {
+                closeActionMenu(false);
+            }
             for (const shell of mountedShells.values()) {
                 shell.setHidden(true);
                 shell.setFocused(false);
@@ -445,8 +526,22 @@ export function createTilingStage(options) {
             });
         }
 
+        if (activeActionMenuWindowId !== null) {
+            const menuRecord = store.getWindow(activeActionMenuWindowId);
+            const menuWindowVisible =
+                menuRecord !== null &&
+                mountedShells.has(activeActionMenuWindowId) &&
+                menuRecord.workspaceId === activeWorkspaceId &&
+                (isMaximized
+                    ? activeActionMenuWindowId === focusedWindowId
+                    : tiledLayout.leafRects.has(activeActionMenuWindowId));
+            if (!menuWindowVisible) {
+                closeActionMenu(false);
+            }
+        }
+
         if (isMaximized) {
-            guttersLayer.replaceChildren();
+            clearGutters();
         } else {
             renderGutters(tiledLayout.gutters, policy.gutterHitPx);
         }
@@ -499,10 +594,12 @@ export function createTilingStage(options) {
     };
 
     return {
-        closeActionMenu,
+        closeActionMenu: () => closeActionMenu(false),
         dispose() {
-            closeActionMenu();
+            closeActionMenu(false);
+            clearGutters();
             documentObject.removeEventListener("pointerdown", handleGlobalDismissMenu, true);
+            documentObject.removeEventListener("keydown", handleActionMenuKeyDown, true);
             globalObject.removeEventListener?.("blur", handleWindowBlur);
             for (const shell of mountedShells.values()) {
                 shell.dispose();
@@ -511,12 +608,13 @@ export function createTilingStage(options) {
         },
         focusFromSandbox(windowId) {
             if (mountedShells.has(windowId)) {
-                closeActionMenu();
+                closeActionMenu(false);
                 onFocusWindow(windowId);
             }
         },
         getLatestLayout: () => latestLayout,
         getWindowShell: (windowId) => mountedShells.get(windowId) ?? null,
+        isActionMenuOpen: () => activeActionMenu !== null,
         reconcile,
         registerWindowIframe(windowId, iframeElement) {
             if (iframeElement && mountedShells.has(windowId)) {

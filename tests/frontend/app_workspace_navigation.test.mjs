@@ -10,6 +10,29 @@ import test from "node:test";
 
 import { mountApp as mountShellApp } from "../../frontend/app.js";
 import * as appBasePluginModule from "../../plugins/core/app-base/ui/app-base.js";
+import { createWorkspaceRuntime } from "../../plugins/core/app-base/ui/app_base_runtime.js";
+import { commitCatalogDeltaUi } from "../../plugins/core/app-base/ui/catalog_store.js";
+import { registerCoreEventHandlers } from "../../plugins/core/app-base/ui/core_event_handlers.js";
+import { attachPaneToDocument } from "../../plugins/core/app-base/ui/document_pane_sync.js";
+import { renderFileTree } from "../../plugins/core/app-base/ui/explorer_tree_controller.js";
+import { createReactiveSyncController } from "../../plugins/core/app-base/ui/reactive_sync.js";
+import {
+    scrollToBlock,
+    syncRightPanelViews,
+    syncSearchFilters,
+} from "../../plugins/core/app-base/ui/search_inspector_controller.js";
+import { pushTabsToShell } from "../../plugins/core/app-base/ui/tab_controller.js";
+import {
+    createTabWorkspace,
+    ensureWindowPane,
+    openEntityInWorkspace,
+    removeEntityFromWorkspace,
+} from "../../plugins/core/app-base/ui/workspace_model.js";
+import {
+    createWorkspacePaneRuntime,
+    resetPaneRuntimeState,
+} from "../../plugins/core/app-base/ui/workspace_pane_state.js";
+import { createWorkspaceRenderer } from "../../plugins/core/app-base/ui/workspace_renderer.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     TASK_TEMPLATE_ENTITY_ID,
@@ -759,14 +782,14 @@ test("clicking an already-highlighted block in Blocks outline toggles the viewpo
         assert.equal(highlightedCards.length, 1);
         assert.equal(highlightedCards[0].dataset.blockId, "tXt1");
 
-        // 3. Clicking the highlighted outline item again toggles the highlight off without scrolling.
-        let scrollQueryCount = 0;
-        const originalQuerySelector = displayBlocks.querySelector.bind(displayBlocks);
-        displayBlocks.querySelector = (selector) => {
-            if (typeof selector === "string" && selector.includes("data-block-id")) {
-                scrollQueryCount += 1;
-            }
-            return originalQuerySelector(selector);
+        // 3. Clicking the highlighted outline item again toggles the highlight off in place without scrolling or tearing down block DOM nodes.
+        const secondCardBeforeToggle = displayBlocks
+            .querySelectorAll("[data-block-id]")
+            .find((card) => card.dataset.blockId === "tXt1");
+        assert.ok(secondCardBeforeToggle, "second block card must exist");
+        let scrollIntoViewCount = 0;
+        secondCardBeforeToggle.scrollIntoView = () => {
+            scrollIntoViewCount += 1;
         };
         currentItems[1].dispatchEvent({ type: "click" });
         await flushMicrotasks();
@@ -774,16 +797,28 @@ test("clicking an already-highlighted block in Blocks outline toggles the viewpo
         assert.equal(currentItems[1].classList.contains("outline-item-active"), false);
         assert.equal(currentItems[1].getAttribute("aria-pressed"), "false");
         assert.equal(displayBlocks.querySelector(".block-card-highlighted"), null);
-        assert.equal(scrollQueryCount, 0, "clearing highlight must not scroll the viewport");
+        assert.equal(scrollIntoViewCount, 0, "clearing highlight must not scroll the viewport");
+        assert.equal(
+            displayBlocks.querySelectorAll("[data-block-id]").find((card) => card.dataset.blockId === "tXt1") ===
+                secondCardBeforeToggle,
+            true,
+            "toggling outline highlight must mutate classes in place without rebuilding block card DOM"
+        );
 
-        // Re-clicking selects again and triggers viewport scrolling.
+        // Re-clicking selects again and triggers viewport scrolling in place.
         currentItems[1].dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(scrollQueryCount, 1, "re-selecting an outline item must scroll to the block");
+        assert.equal(scrollIntoViewCount, 1, "re-selecting an outline item must scroll to the block");
+        assert.equal(
+            displayBlocks.querySelectorAll("[data-block-id]").find((card) => card.dataset.blockId === "tXt1") ===
+                secondCardBeforeToggle,
+            true,
+            "re-selecting outline highlight must preserve exact block card DOM node"
+        );
         currentItems = outlineList.querySelectorAll(".outline-item");
         currentItems[1].dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(scrollQueryCount, 1, "toggling off again must not scroll");
+        assert.equal(scrollIntoViewCount, 1, "toggling off again must not scroll");
         assert.equal(displayBlocks.querySelector(".block-card-highlighted"), null);
 
         // 4. Switching tabs and returning preserves the cleared highlight state.
@@ -1021,4 +1056,698 @@ test("app-base activate honors pre-aborted and live context.signal disposal", ()
     // Calling dispose again after abort must be idempotent.
     liveHandle.dispose();
     assert.equal(live.getCounts().disposedRegistrations, live.getCounts().registrations);
+});
+
+test("multi-window isolation guards getPane, broadcast helpers, rename state, drag cancel, Quick Switcher shortcuts, Search drawer cleanup, and template dropdown sync", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const runtime = createWorkspaceRuntime({
+        documentObject: doc,
+        globalObject: { addEventListener() {}, removeEventListener() {} },
+        plugin: { id: "app-base" },
+        shell: {
+            createIcon: () => doc.createElement("span"),
+            getFocusedWindowId: () => "win-1",
+            isContextMenuOpen: () => false,
+            isModalOpen: () => false,
+            notify() {},
+        },
+        transport: createFakeTransport(),
+    });
+    const pane1 = createWorkspacePaneRuntime("win-1", {
+        setDirty() {},
+        setTitle() {},
+    });
+    const pane2 = createWorkspacePaneRuntime("win-2", {
+        setDirty() {},
+        setTitle() {},
+    });
+    let setTitleCalls = 0;
+    pane1.windowShell = {
+        setDirty() {},
+        setTitle() {
+            setTitleCalls += 1;
+        },
+    };
+    pane1.viewport = { tabList: doc.createElement("div") };
+    pane1.drawers.files = {
+        createTemplateSelect: doc.createElement("select"),
+        documentList: doc.createElement("div"),
+        toggleCollapseFoldersButton: doc.createElement("button"),
+    };
+    pane2.drawers.files = {
+        createTemplateSelect: doc.createElement("select"),
+        documentList: doc.createElement("div"),
+        toggleCollapseFoldersButton: doc.createElement("button"),
+    };
+    pane1.drawers.search = {
+        filterRow: doc.createElement("div"),
+        searchInput: doc.createElement("input"),
+        searchResultsList: doc.createElement("div"),
+    };
+    pane1.drawers.backlinks = {
+        countNode: doc.createElement("span"),
+        filterInput: doc.createElement("input"),
+        listNode: doc.createElement("div"),
+    };
+    runtime.windows.set("win-1", pane1);
+    runtime.windows.set("win-2", pane2);
+    ensureWindowPane(runtime.state.workspace, "win-1");
+    ensureWindowPane(runtime.state.workspace, "win-2");
+
+    // 1. Explicit missing paneId returns null instead of falling back to focused pane.
+    assert.equal(runtime.getPane("win-closed") === null, true, "explicit closed paneId must return null");
+    assert.equal(runtime.getPane(null) === pane1, true, "null paneId must resolve focused pane");
+    assert.equal(runtime.getPane(undefined) === pane1, true, "undefined paneId must resolve focused pane");
+
+    // 2. Explicit missing paneId never broadcasts to sibling windows in pushTabsToShell / syncRightPanelViews / syncSearchFilters / renderFileTree.
+    const dummyControllers = {
+        explorer: { renderFileTree() {}, updateQuickSwitcherList() {} },
+        navigation: { handleNavigateLink() {}, pushTabsToShell() {} },
+        save: { isPaneNomDirty: () => false },
+    };
+    pushTabsToShell(runtime, dummyControllers, "win-closed");
+    assert.equal(setTitleCalls, 0, "pushTabsToShell with closed paneId must not touch sibling win-1");
+    pane1.drawers.backlinks.countNode.textContent = "keep";
+    syncRightPanelViews(runtime, dummyControllers, "win-closed");
+    assert.equal(pane1.drawers.backlinks.countNode.textContent, "keep");
+    pane1.drawers.search.filterRow.replaceChildren();
+    syncSearchFilters(runtime, dummyControllers, "win-closed");
+    assert.equal(pane1.drawers.search.filterRow.childNodes.length, 0);
+    pane1.drawers.files.documentList.replaceChildren();
+    renderFileTree(runtime, dummyControllers, "win-closed");
+    assert.equal(pane1.drawers.files.documentList.childNodes.length, 0);
+
+    // 3. resetPaneRuntimeState cancels both blockDragController and fileDragController and clears per-pane rename paths.
+    let blockCancelled = 0;
+    let fileCancelled = 0;
+    pane1.blockDragController = { beginDrag() {}, cancel() { blockCancelled += 1; }, dispose() {}, isDragging: () => false };
+    pane1.fileDragController = { beginDrag() {}, cancel() { fileCancelled += 1; }, dispose() {}, isDragging: () => false, shouldSuppressClick: () => false };
+    pane1.renamingFilePath = "Welcome.nom";
+    pane1.renamingFolderPath = "projects";
+    resetPaneRuntimeState(pane1);
+    assert.equal(blockCancelled, 1, "resetPaneRuntimeState must cancel active blockDragController");
+    assert.equal(fileCancelled, 1, "resetPaneRuntimeState must cancel active fileDragController");
+    assert.equal(pane1.renamingFilePath, null);
+    assert.equal(pane1.renamingFolderPath, null);
+
+    // 4. commitCatalogDeltaUi updates createTemplateSelect in EVERY mounted pane with drawers.files.
+    runtime.state.allEntities = [
+        {
+            blockCount: 1,
+            directive: "template",
+            fields: [],
+            id: TASK_TEMPLATE_ENTITY_ID,
+            modified: "2026-12-24T00:00:00Z",
+            relativePath: "templates/Task.nom",
+            titlePlain: "Task Template",
+        },
+    ];
+    commitCatalogDeltaUi(runtime, dummyControllers, {
+        changed: true,
+        structureChanged: true,
+        templateAffected: true,
+    });
+    assert.ok(
+        pane1.drawers.files.createTemplateSelect.textContent.includes("Task Template"),
+        "pane1 template select must update on template delta"
+    );
+    assert.ok(
+        pane2.drawers.files.createTemplateSelect.textContent.includes("Task Template"),
+        "pane2 template select must update on template delta"
+    );
+
+    // 5. removeEntityFromWorkspace returns activeChangedPanes separately from background touchedPanes.
+    const workspace = createTabWorkspace();
+    ensureWindowPane(workspace, "win-a");
+    ensureWindowPane(workspace, "win-b");
+    openEntityInWorkspace(workspace, WELCOME_ENTITY_ID, { paneId: "win-a" });
+    openEntityInWorkspace(workspace, CORE_DESIGN_ENTITY_ID, { inNewTab: true, paneId: "win-a" });
+    // Activate tab 1 (WELCOME) in win-a so CORE_DESIGN is a background tab only!
+    workspace.panes["win-a"].activeTabId = workspace.panes["win-a"].tabs[0].id;
+    openEntityInWorkspace(workspace, CORE_DESIGN_ENTITY_ID, { paneId: "win-b" });
+    const removed = removeEntityFromWorkspace(workspace, CORE_DESIGN_ENTITY_ID);
+    assert.deepEqual(removed.touchedPanes.sort(), ["win-a", "win-b"]);
+    assert.deepEqual(
+        removed.activeChangedPanes,
+        ["win-b"],
+        "background-only removal in win-a must not mark win-a as activeChanged"
+    );
+
+    // 6. scrollToBlock matches [data-block-id] safely via dataset.blockId even with CSS metacharacters.
+    const scrollHost = doc.createElement("div");
+    const safeCard = doc.createElement("section");
+    safeCard.dataset.blockId = 'blk"]quoted';
+    let scrolledSafeCard = 0;
+    safeCard.scrollIntoView = () => {
+        scrolledSafeCard += 1;
+    };
+    scrollHost.appendChild(safeCard);
+    pane1.viewport = { displayBlocks: scrollHost };
+    scrollToBlock(runtime, 'blk"]quoted', "win-1");
+    assert.equal(scrolledSafeCard, 1, "scrollToBlock must match dataset.blockId without CSS selector injection");
+
+    // 7. mountPluginHostView overlapping mounts dispose stale hosts via monotonic pluginHostRenderSeq and catch rejections.
+    let resolveFirstHost = null;
+    let resolveSecondHost = null;
+    let firstDisposed = 0;
+    let secondDisposed = 0;
+    let mountCallCount = 0;
+    const noticeMessages = [];
+    const hostRuntime = {
+        ...runtime,
+        shell: {
+            ...runtime.shell,
+            fileViews: {
+                mountPluginHostView: () => {
+                    mountCallCount += 1;
+                    if (mountCallCount === 1) {
+                        return new Promise((resolve) => {
+                            resolveFirstHost = () => resolve({ dispose() { firstDisposed += 1; } });
+                        });
+                    }
+                    if (mountCallCount === 2) {
+                        return new Promise((resolve) => {
+                            resolveSecondHost = () => resolve({ dispose() { secondDisposed += 1; } });
+                        });
+                    }
+                    return Promise.reject(new Error("Host mount failed"));
+                },
+            },
+        },
+    };
+    const hostPane = createWorkspacePaneRuntime("win-host", { setDirty() {}, setTitle() {} });
+    hostPane.viewport = {
+        binaryFallbackPane: doc.createElement("div"),
+        moveFileForm: doc.createElement("form"),
+        pluginHostPane: doc.createElement("div"),
+        rawTextFilePane: doc.createElement("div"),
+        vaultFilePane: doc.createElement("div"),
+        viewHeaderActions: doc.createElement("div"),
+        viewHeaderDocMeta: doc.createElement("div"),
+        viewHeaderEmptyTitle: doc.createElement("span"),
+        workspaceBody: doc.createElement("div"),
+        emptyState: doc.createElement("div"),
+        workspaceScroll: doc.createElement("div"),
+    };
+    hostRuntime.windows = new Map([["win-host", hostPane]]);
+    hostRuntime.getPane = (id) => (id === "win-host" ? hostPane : null);
+    hostRuntime.getVisiblePanes = () => [hostPane];
+    const sharedPluginFile = {
+        kind: "plugin_handled",
+        pluginId: "pdf",
+        relativePath: "docs/a.pdf",
+    };
+    hostPane.activeVaultFile = sharedPluginFile;
+    const hostControllers = {
+        explorer: { renderFileTree() {}, syncRightPanelViews() {} },
+        navigation: { openExternalVaultFile() {}, pushTabsToShell() {}, refreshHistoryButtons() {} },
+        save: {
+            setNotice(msg, tone) {
+                noticeMessages.push({ msg, tone });
+            },
+        },
+    };
+    const renderer = createWorkspaceRenderer(hostRuntime, hostControllers);
+    renderer.renderActiveVaultFilePane("win-host");
+    renderer.renderActiveVaultFilePane("win-host");
+    resolveSecondHost();
+    await flushMicrotasks();
+    resolveFirstHost();
+    await flushMicrotasks();
+    assert.equal(firstDisposed, 1, "stale overlapping plugin host mount must be disposed immediately");
+    assert.equal(secondDisposed, 0, "latest plugin host mount must remain active");
+
+    // Rejected mountPluginHostView must be caught and reported via notice without unhandled rejection.
+    renderer.renderActiveVaultFilePane("win-host");
+    await flushMicrotasks();
+    assert.equal(
+        noticeMessages.some((entry) => entry.tone === "error" && entry.msg.includes("Host mount failed")),
+        true,
+        "rejected mountPluginHostView must be handled cleanly"
+    );
+    runtime.autocomplete.dispose();
+});
+
+test("end-to-end app-base fixes: Quick Switcher shortcut guard, Search drawer unmount & caching, per-pane rename, vault close reset, scoped delete/move, and memoized tab strip", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport({ includeRawTextFile: true });
+    let listEntitiesPageCalls = 0;
+    let subscribedHandler = null;
+    const transport = {
+        ...baseTransport,
+        async listEntitiesPage(filter) {
+            listEntitiesPageCalls += 1;
+            const items = await baseTransport.listEntities(filter);
+            return {
+                hasMore: false,
+                items,
+                limit: 50,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                totalCount: items.length,
+            };
+        },
+        subscribeEvents(handler) {
+            subscribedHandler = handler;
+            return () => {
+                subscribedHandler = null;
+            };
+        },
+    };
+    const app = mountApp({
+        autoSaveDebounceMs: 500,
+        documentObject: doc,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // 1. Quick Switcher open blocks background Ctrl+T / Ctrl+W shortcuts while Escape still closes it.
+        doc.dispatchEvent({ ctrlKey: true, key: "o", type: "keydown" });
+        assert.equal(doc.getElementById("quick-switcher-overlay").hidden, false);
+        const tabsBefore = doc.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab").length;
+        doc.dispatchEvent({ ctrlKey: true, key: "t", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(
+            doc.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab").length,
+            tabsBefore,
+            "Ctrl+T must not open a background tab while Quick Switcher is open"
+        );
+        doc.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(doc.getElementById("quick-switcher-overlay").hidden, true);
+
+        // 2. Search drawer caches results across Files <-> Search switches, cleans up container class/dataset on unmount, and entity open highlights active row without refetching.
+        const searchTabBtn = doc.querySelector('.tile-drawer-tab[data-drawer-view-id="search"]');
+        const filesTabBtn = doc.querySelector('.tile-drawer-tab[data-drawer-view-id="files"]');
+        searchTabBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(listEntitiesPageCalls, 1, "first Search activation fetches page 1");
+        const searchDrawerContainer = doc.getElementById("search-input").parentNode;
+        assert.equal(searchDrawerContainer.classList.contains("sidebar-search-pane"), true);
+        assert.equal(searchDrawerContainer.dataset.appBaseDrawer, "search");
+
+        // Opening another entity updates active row highlighting WITHOUT refetching page 1!
+        const coreSearchRow = doc
+            .getElementById("search-results-list")
+            .querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`);
+        assert.ok(coreSearchRow);
+        coreSearchRow.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            listEntitiesPageCalls,
+            1,
+            "opening an entity while Search is open must update active highlight without refetching page 1"
+        );
+        assert.equal(coreSearchRow.classList.contains("doc-item-active"), true);
+
+        // Switching Search -> Files removes sidebar-search-pane class and data-app-base-drawer="search".
+        filesTabBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            searchDrawerContainer.classList.contains("sidebar-search-pane"),
+            false,
+            "unmounting Search drawer must remove .sidebar-search-pane"
+        );
+        assert.equal(searchDrawerContainer.dataset.appBaseDrawer, "files");
+
+        // Switching back to Search with unchanged query/filter reuses cached results without another RPC!
+        searchTabBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            listEntitiesPageCalls,
+            1,
+            "re-activating Search with unchanged query/filter must render cached searchResults"
+        );
+        assert.ok(
+            doc.getElementById("search-results-list").querySelectorAll(".doc-item").length >= 2,
+            "cached search results must render into remounted Search drawer"
+        );
+        filesTabBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // 3. Per-pane inline rename only renders rename input in the target window, not in sibling window.
+        doc.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const winTwo = doc.querySelectorAll(".tile-window")[1];
+        const winTwoId = winTwo.dataset.windowId;
+        const winTwoEl = (id) => doc.getElementById(`${winTwoId}-${id}`);
+        winTwo.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const winOneWelcomeItem = doc
+            .getElementById("document-list")
+            .querySelector(`[data-entity-id="${WELCOME_ENTITY_ID}"]`);
+        winOneWelcomeItem.dispatchEvent({ clientX: 80, clientY: 120, type: "contextmenu" });
+        doc.body
+            .querySelector(".context-menu")
+            .querySelectorAll(".context-menu-item")
+            .find((item) => item.textContent === "Rename")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.ok(
+            doc.getElementById("document-list").querySelector(".tree-rename-input"),
+            "Window 1 must render inline rename input"
+        );
+        assert.equal(
+            winTwoEl("document-list").querySelector(".tree-rename-input"),
+            null,
+            "Window 2 must NOT render rename input when Window 1 is renaming"
+        );
+        // Cancel rename before proceeding.
+        doc.getElementById("document-list").querySelector(".tree-rename-input").dispatchEvent({
+            key: "Escape",
+            type: "keydown",
+        });
+
+        // 4. Unsaved Raw .txt buffer in Window 2 survives moving an unrelated file in Window 1 AND per-keystroke Raw input skips rebuilding tab strip DOM!
+        const winTwoTxtItem = winTwoEl("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((item) => item.dataset.vaultFilePath === "scratch/notes.txt");
+        assert.ok(winTwoTxtItem);
+        winTwoTxtItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const winTwoTxtArea = winTwoEl("raw-text-file-pane").querySelector("textarea");
+        const tabElBeforeTyping = winTwoEl("app-base-tab-list").querySelector(".app-base-tab");
+        winTwoTxtArea.value = "Unsaved raw text buffer in Window 2";
+        winTwoTxtArea.dispatchEvent({ type: "input" });
+        winTwoTxtArea.value = "Unsaved raw text buffer in Window 2 still editing";
+        winTwoTxtArea.dispatchEvent({ type: "input" });
+        assert.equal(
+            winTwoEl("app-base-tab-list").querySelector(".app-base-tab") === tabElBeforeTyping,
+            true,
+            "per-keystroke input must memoize tab strip and avoid rebuilding tab DOM nodes"
+        );
+
+        // Move Welcome.nom in Window 1 -> Window 2's unsaved raw text buffer must remain untouched!
+        const winOneMoveItem = doc
+            .getElementById("document-list")
+            .querySelector(`[data-entity-id="${WELCOME_ENTITY_ID}"]`);
+        winOneMoveItem.dispatchEvent({ clientX: 80, clientY: 120, type: "contextmenu" });
+        doc.body
+            .querySelector(".context-menu")
+            .querySelectorAll(".context-menu-item")
+            .find((item) => item.textContent === "Rename")
+            .dispatchEvent({ type: "click" });
+        const renameInput = doc.getElementById("document-list").querySelector(".tree-rename-input");
+        renameInput.value = "Welcome Renamed";
+        renameInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(
+            winTwoEl("raw-text-file-pane").querySelector("textarea").value,
+            "Unsaved raw text buffer in Window 2 still editing",
+            "moving/renaming an unrelated file in Window 1 must not clobber Window 2's unsaved .txt buffer"
+        );
+
+        // 5. Deleting an entity open ONLY in a background tab of Window 1 does not reload Window 1 or hide its delete confirm UI.
+        // Open Task Template in Window 1 tab 2, switch back to tab 1 (Core Design), show delete confirm on Core Design, then delete Task Template from context menu.
+        const templateItem = doc
+            .getElementById("document-list")
+            .querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`);
+        templateItem.dispatchEvent({ ctrlKey: true, type: "click" });
+        await flushMicrotasks();
+        doc.getElementById("app-base-tab-list").querySelectorAll(".app-base-tab")[0].dispatchEvent({
+            type: "click",
+        });
+        await flushMicrotasks();
+        assert.equal(doc.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
+        doc.getElementById("delete-doc-button").dispatchEvent({ type: "click" });
+        assert.equal(doc.getElementById("delete-confirm-group").hidden, false);
+
+        const winOneCardBeforeBgDelete = doc.getElementById("display-blocks").querySelector(".block-card");
+        const templateTreeBtn = doc
+            .getElementById("document-list")
+            .querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`);
+        templateTreeBtn.dispatchEvent({ clientX: 80, clientY: 160, type: "contextmenu" });
+        doc.body
+            .querySelector(".context-menu")
+            .querySelectorAll(".context-menu-item")
+            .find((item) => item.textContent === "Delete")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(
+            doc.getElementById("app-base-tab-list").querySelectorAll(".app-base-tab").length,
+            1,
+            "background tab for deleted entity must close"
+        );
+        assert.equal(
+            doc.getElementById("delete-confirm-group").hidden,
+            false,
+            "deleting an unrelated entity must not hide Window 1's active delete confirmation"
+        );
+        assert.equal(
+            doc.getElementById("display-blocks").querySelector(".block-card") ===
+                winOneCardBeforeBgDelete,
+            true,
+            "background-only entity removal must not reload Window 1's active tab"
+        );
+
+        // 6. Vault close clears searchQuery, searchResults, and mounted Search / Right drawer DOM.
+        searchTabBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        doc.getElementById("search-input").value = "Core";
+        doc.getElementById("search-input").dispatchEvent({ type: "input" });
+        doc.querySelector(".tile-window-right-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        subscribedHandler({
+            event: { type: "vault_closed" },
+            seq: 99,
+            source: "ui",
+            vaultEpoch: 2,
+        });
+        await flushMicrotasks();
+        assert.equal(doc.getElementById("search-input").value, "", "vault close must clear search input");
+        assert.equal(
+            doc.getElementById("search-results-list").querySelectorAll(".doc-item").length,
+            0,
+            "vault close must clear mounted Search results DOM"
+        );
+        assert.equal(
+            doc.getElementById("backlinks-count").textContent,
+            "0",
+            "vault close must reset Right drawer counts"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("folder rename rekeys DocumentStore, pluginHostRenderSeq disposes stale hosts and catches errors, and restore queries mounted Search drawer", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const listeners = new Map();
+    const notices = [];
+    const mountRequests = [];
+
+    const runtime = createWorkspaceRuntime({
+        documentObject: doc,
+        globalObject: globalThis,
+        plugin: { id: "app-base" },
+        shell: {
+            createIcon: () => doc.createElement("span"),
+            emit: () => {},
+            fileViews: {
+                mountPluginHostView: (_container, file) =>
+                    new Promise((resolve, reject) => {
+                        mountRequests.push({ file, reject, resolve });
+                    }),
+            },
+            getFocusedWindowId: () => "win-1",
+            isContextMenuOpen: () => false,
+            isModalOpen: () => false,
+            isNodeInContextMenu: () => false,
+            notify: () => {},
+            on: (eventName, handler) => {
+                if (!listeners.has(eventName)) {
+                    listeners.set(eventName, new Set());
+                }
+                listeners.get(eventName).add(handler);
+                return () => listeners.get(eventName)?.delete(handler);
+            },
+        },
+        transport: {},
+    });
+
+    const pane = createWorkspacePaneRuntime("win-1");
+    pane.viewport = {
+        binaryFallbackPane: doc.createElement("div"),
+        emptyState: doc.createElement("div"),
+        moveFileForm: doc.createElement("form"),
+        pluginHostPane: doc.createElement("div"),
+        rawTextFilePane: doc.createElement("div"),
+        vaultFilePane: doc.createElement("div"),
+        viewHeaderActions: doc.createElement("div"),
+        viewHeaderDocMeta: doc.createElement("div"),
+        viewHeaderEmptyTitle: doc.createElement("span"),
+        workspaceBody: doc.createElement("div"),
+        workspaceScroll: doc.createElement("div"),
+    };
+    pane.drawers.search = {
+        searchInput: doc.createElement("input"),
+        searchResultsList: doc.createElement("div"),
+    };
+    runtime.windows.set("win-1", pane);
+    ensureWindowPane(runtime.state.workspace, "win-1");
+
+    let searchQueries = 0;
+    const controllers = {
+        conflict: {
+            closeActiveDialog: () => {},
+            refreshSyncConflicts: () => Promise.resolve(),
+            syncIndicators: () => {},
+        },
+        explorer: {
+            applySearchAndFilter: async () => {
+                searchQueries += 1;
+            },
+            closeQuickSwitcher: () => {},
+            rebuildLookupAndSelectors: () => {},
+            renderFileTree: () => {},
+            syncRightPanelViews: () => {},
+            syncSearchFilters: () => {},
+        },
+        inline: { clearPendingInlineBlur: () => {} },
+        navigation: {
+            loadActiveTabFromBackend: async () => {},
+            pushTabsToShell: () => {},
+            refreshHistoryButtons: () => {},
+        },
+        reactive: {
+            applyVaultSnapshot: async () => {},
+            clearReactiveRefreshTimer: () => {},
+            hideExternalChangeBanner: () => {},
+        },
+        renderer: null,
+        save: {
+            applyEditorConfig: () => {},
+            clearAutoSaveTimer: () => {},
+            clearRawValidationTimer: () => {},
+            refreshActiveSchema: async () => {},
+            refreshEditorConfig: async () => {},
+            refreshStatsBar: () => {},
+            setNotice: (message, tone) => notices.push({ message, tone }),
+        },
+    };
+    const renderer = createWorkspaceRenderer(runtime, controllers);
+    controllers.renderer = renderer;
+    const reactive = createReactiveSyncController(runtime, controllers);
+
+    // 1. Overlapping mountPluginHostView disposes stale host and catches rejections without unhandled rejection.
+    const fileOne = { kind: "plugin_handled", relativePath: "notes/a.pdf" };
+    const fileTwo = { kind: "plugin_handled", relativePath: "notes/b.pdf" };
+    pane.activeVaultFile = fileOne;
+    renderer.renderActiveVaultFilePane("win-1");
+    pane.activeVaultFile = fileTwo;
+    renderer.renderActiveVaultFilePane("win-1");
+    assert.equal(mountRequests.length, 2);
+
+    let staleDisposed = 0;
+    let activeDisposed = 0;
+    mountRequests[0].resolve({ dispose: () => (staleDisposed += 1) });
+    mountRequests[1].resolve({ dispose: () => (activeDisposed += 1) });
+    await flushMicrotasks();
+    assert.equal(staleDisposed, 1, "stale overlapping plugin host mount must be disposed immediately");
+    assert.equal(activeDisposed, 0, "current plugin host must stay mounted");
+
+    const fileThree = { kind: "plugin_handled", relativePath: "notes/broken.pdf" };
+    pane.activeVaultFile = fileThree;
+    renderer.renderActiveVaultFilePane("win-1");
+    assert.equal(activeDisposed, 1, "previous plugin host must dispose when switching files");
+    mountRequests[2].reject(new Error("Plugin view exploded"));
+    await flushMicrotasks();
+    assert.ok(
+        notices.some((entry) => entry.tone === "error" && entry.message.includes("Plugin view exploded")),
+        "rejected mountPluginHostView must surface error notice cleanly"
+    );
+
+    // 2. core:folder:renamed rekeys pane.document in DocumentStore so old path is removed and new path resolves.
+    const disposers = [];
+    registerCoreEventHandlers(runtime, controllers, disposers);
+    runtime.state.vaultFolders = ["notes"];
+    runtime.state.vaultFiles = [
+        {
+            extension: "txt",
+            folderPath: "notes",
+            isNom: false,
+            relativePath: "notes/readme.txt",
+            sizeBytes: 5,
+        },
+    ];
+    const { instance: sharedDoc } = runtime.documentStore.acquire({
+        kind: "raw_text",
+        relativePath: "notes/readme.txt",
+    });
+    sharedDoc.updateMetadata({
+        relativePath: "notes/readme.txt",
+        vaultFile: { content: "hello", kind: "raw_text", relativePath: "notes/readme.txt", sizeBytes: 5 },
+    });
+    attachPaneToDocument(runtime, controllers, pane, sharedDoc);
+    assert.equal(runtime.documentStore.findByPath("notes/readme.txt") === sharedDoc, true);
+
+    for (const handler of listeners.get("core:folder:renamed") ?? []) {
+        handler({
+            event: { newRelativePath: "archive", oldRelativePath: "notes", type: "folder_renamed" },
+            source: "mcp",
+        });
+    }
+    assert.equal(
+        runtime.documentStore.findByPath("notes/readme.txt"),
+        null,
+        "folder rename must unindex old relative path from DocumentStore"
+    );
+    assert.equal(
+        runtime.documentStore.findByPath("archive/readme.txt") === sharedDoc,
+        true,
+        "folder rename must rekey DocumentStore under new relative path"
+    );
+
+    // 3. restoreSavedWorkspaceState triggers applySearchAndFilter when a pane has a mounted Search drawer.
+    runtime.state.vaultFiles = [
+        {
+            extension: "txt",
+            folderPath: "archive",
+            isNom: false,
+            relativePath: "archive/readme.txt",
+            sizeBytes: 5,
+        },
+    ];
+    searchQueries = 0;
+    const restored = await reactive.restoreSavedWorkspaceState({
+        data: {
+            collapsedFolders: [],
+            explorer: { filterDirective: "all", searchQuery: "readme" },
+            nextTabNumber: 2,
+            windows: {
+                "win-1": {
+                    activeTabIndex: 0,
+                    rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
+                    tabs: [
+                        {
+                            editMode: false,
+                            kind: "vault_file",
+                            rawMode: false,
+                            scrollTop: 0,
+                            vaultFilePath: "archive/readme.txt",
+                        },
+                    ],
+                },
+            },
+        },
+        version: 2,
+    });
+    assert.equal(restored, true);
+    assert.equal(
+        searchQueries,
+        1,
+        "restoreSavedWorkspaceState must run applySearchAndFilter once when a Search drawer is mounted"
+    );
+
+    for (const dispose of disposers) {
+        dispose();
+    }
+    resetPaneRuntimeState(pane);
+    runtime.documentStore.closeAll();
 });

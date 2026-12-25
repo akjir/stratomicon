@@ -33,6 +33,13 @@ const CORE_EVENT_TOPIC_BY_TYPE = new Map([
     ["vault_opened", "core:vault:opened"],
 ]);
 export const DEFAULT_RPC_TIMEOUT_MS = 15_000;
+const EMPTY_PLUGIN_EVENT_PERMISSIONS = Object.freeze({
+    approvedHost: new Set(),
+    permissions: new Set(),
+    rawApprovedHost: null,
+    rawPermissions: null,
+});
+const EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS = new Set(["logging:changed"]);
 const FILE_READ_CORE_EVENTS = new Set([
     "change_group_updated",
     "entity_created",
@@ -46,6 +53,7 @@ const FILE_READ_CORE_EVENTS = new Set([
     "vault_file_moved",
 ]);
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const INTERACTIVE_MODAL_RPC_METHODS = new Set(["shell.showConfirm", "shell.showPrompt"]);
 const LIFECYCLE_CORE_EVENTS = new Set([
     "index_health_changed",
     "index_rebuilt",
@@ -59,7 +67,9 @@ export const MAX_INFLIGHT_RPC_REQUESTS = 32;
 export const MAX_RPC_DEPTH = 16;
 export const MAX_RPC_METHOD_LENGTH = 96;
 export const MAX_RPC_PAYLOAD_BYTES = 1_048_576;
+export const MAX_RPC_PAYLOAD_NODES = 16_384;
 export const MAX_RPC_REQUESTS_PER_SECOND = 120;
+const PLUGIN_EVENT_PERMISSION_CACHE = new WeakMap();
 const PUBLIC_EXTERNAL_CONFIG_MODULES = new Set(["editor", "global"]);
 const RATE_WINDOW_MS = 1_000;
 const SYSTEM_FS_RPC_METHODS = new Map([
@@ -113,7 +123,6 @@ const SYSTEM_FS_RPC_METHODS = new Map([
     ["systemFs.unwatchDirectory", (api, params) => api.unwatchDirectory(params.watchId)],
     ["systemFs.watchDirectory", (api, params) => api.watchDirectory(params.path)],
 ]);
-const UTF8_ENCODER = new TextEncoder();
 
 export { PLUGIN_BRIDGE_PROTOCOL };
 
@@ -167,6 +176,8 @@ export function createPluginBridgeRpcDispatcher(options) {
 
     let disposed = false;
     let inflightCount = 0;
+    /** @type {Set<() => void>} */
+    const activeInflightAborters = new Set();
     /** @type {Array<number>} */
     const requestTimestamps = [];
 
@@ -183,6 +194,46 @@ export function createPluginBridgeRpcDispatcher(options) {
     };
 
     const handleRequest = async (rawMessage) => {
+        const topLevelId = isPlainObject(rawMessage)
+            ? extractValidRequestId(/** @type {Record<string, any>} */ (rawMessage).id)
+            : null;
+
+        if (disposed || !options.isAlive()) {
+            return buildErrorResponse(
+                topLevelId,
+                "plugin_unloaded",
+                "Plugin sandbox is no longer active."
+            );
+        }
+        if (typeof options.isCurrentEpoch === "function" && !options.isCurrentEpoch()) {
+            return buildErrorResponse(
+                topLevelId,
+                "stale_vault_epoch",
+                "Active vault changed before plugin request could execute."
+            );
+        }
+        if (typeof options.isPluginActive === "function" && !options.isPluginActive()) {
+            return buildErrorResponse(
+                topLevelId,
+                "plugin_disabled",
+                "Plugin is currently disabled."
+            );
+        }
+        if (!checkRateLimit()) {
+            return buildErrorResponse(
+                topLevelId,
+                "rate_limit_exceeded",
+                "Plugin exceeded the RPC request rate limit."
+            );
+        }
+        if (inflightCount >= maxInflight) {
+            return buildErrorResponse(
+                topLevelId,
+                "too_many_requests",
+                "Plugin exceeded the maximum concurrent RPC request limit."
+            );
+        }
+
         const validated = validatePluginBridgeRequest(rawMessage, maxPayloadBytes);
         if (!validated.ok) {
             return buildErrorResponse(
@@ -195,34 +246,6 @@ export function createPluginBridgeRpcDispatcher(options) {
         const method = validated.method ?? "";
         const params = validated.params ?? {};
 
-        if (disposed || !options.isAlive()) {
-            return buildErrorResponse(id, "plugin_unloaded", "Plugin sandbox is no longer active.");
-        }
-        if (typeof options.isCurrentEpoch === "function" && !options.isCurrentEpoch()) {
-            return buildErrorResponse(
-                id,
-                "stale_vault_epoch",
-                "Active vault changed before plugin request could execute."
-            );
-        }
-        if (typeof options.isPluginActive === "function" && !options.isPluginActive()) {
-            return buildErrorResponse(id, "plugin_disabled", "Plugin is currently disabled.");
-        }
-        if (!checkRateLimit()) {
-            return buildErrorResponse(
-                id,
-                "rate_limit_exceeded",
-                "Plugin exceeded the RPC request rate limit."
-            );
-        }
-        if (inflightCount >= maxInflight) {
-            return buildErrorResponse(
-                id,
-                "too_many_requests",
-                "Plugin exceeded the maximum concurrent RPC request limit."
-            );
-        }
-
         const handler = methodTable.get(method);
         if (handler === undefined) {
             return buildErrorResponse(
@@ -234,9 +257,13 @@ export function createPluginBridgeRpcDispatcher(options) {
 
         inflightCount += 1;
         try {
+            const effectiveTimeoutMs = INTERACTIVE_MODAL_RPC_METHODS.has(method)
+                ? null
+                : rpcTimeoutMs;
             const result = await awaitWithTimeout(
                 Promise.resolve().then(() => handler(params)),
-                rpcTimeoutMs
+                effectiveTimeoutMs,
+                activeInflightAborters
             );
             if (disposed || !options.isAlive()) {
                 return buildErrorResponse(
@@ -244,6 +271,16 @@ export function createPluginBridgeRpcDispatcher(options) {
                     "plugin_unloaded",
                     "Plugin sandbox is no longer active."
                 );
+            }
+            if (typeof options.isCurrentEpoch === "function" && !options.isCurrentEpoch()) {
+                return buildErrorResponse(
+                    id,
+                    "stale_vault_epoch",
+                    "Active vault changed before plugin request completed."
+                );
+            }
+            if (typeof options.isPluginActive === "function" && !options.isPluginActive()) {
+                return buildErrorResponse(id, "plugin_disabled", "Plugin is currently disabled.");
             }
             return /** @type {PluginBridgeResponse} */ ({
                 id,
@@ -263,22 +300,26 @@ export function createPluginBridgeRpcDispatcher(options) {
         dispose() {
             disposed = true;
             requestTimestamps.length = 0;
+            for (const abortInflight of [...activeInflightAborters]) {
+                abortInflight();
+            }
+            activeInflightAborters.clear();
         },
         handleRequest,
     };
 }
 
 /**
- * Validates nesting depth, forbids prototype-pollution keys, and checks bounded UTF-8 size in a
- * single traversal before dispatching untrusted RPC payloads.
+ * Validates nesting depth, node count, prototype-pollution keys, and bounded UTF-8 size in a
+ * single zero-allocation traversal before dispatching untrusted RPC payloads.
  * @param {unknown} value Candidate JSON-compatible payload.
  * @param {number} maxBytes Maximum permitted UTF-8 byte budget.
  * @returns {{ bytes: number, code: string | null, ok: boolean }}
  */
 export function inspectUntrustedPayloadBounds(value, maxBytes) {
-    const budget = { bytes: 0, code: null, ok: true };
+    const budget = { bytes: 0, code: null, nodes: 0, ok: true };
     walkPayloadNode(value, 0, maxBytes, budget);
-    return budget;
+    return { bytes: budget.bytes, code: budget.code, ok: budget.ok };
 }
 
 /**
@@ -297,10 +338,7 @@ export function filterCoreEventForPlugin(envelope, plugin) {
     if (topic === null) {
         return null;
     }
-    const permissions = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
-    const approvedHost = new Set(
-        Array.isArray(plugin?.approvedHostPermissions) ? plugin.approvedHostPermissions : []
-    );
+    const { approvedHost, permissions } = resolvePluginEventPermissions(plugin);
     const pluginId = String(plugin?.id ?? "");
 
     if (LIFECYCLE_CORE_EVENTS.has(eventType)) {
@@ -430,33 +468,67 @@ export function validatePluginBridgeRequest(rawMessage, maxPayloadBytes = MAX_RP
     };
 }
 
-function awaitWithTimeout(promise, timeoutMs) {
+function awaitWithTimeout(promise, timeoutMs, activeInflightAborters) {
     return new Promise((resolve, reject) => {
         let settled = false;
-        const timerId = setTimeout(() => {
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        let timerId = null;
+
+        const cleanupTracking = () => {
+            if (timerId !== null) {
+                clearTimeout(timerId);
+                timerId = null;
+            }
+            activeInflightAborters.delete(abortOnDispose);
+        };
+
+        const abortOnDispose = () => {
             if (settled) {
                 return;
             }
             settled = true;
+            cleanupTracking();
             reject(
                 new TransportError(
-                    "rpc_timeout",
-                    "Plugin RPC call timed out on the host.",
+                    "plugin_unloaded",
+                    "Plugin sandbox is no longer active.",
                     "plugin-bridge/1"
                 )
             );
-        }, timeoutMs);
-        const timerHandle = /** @type {{ unref?: () => void }} */ (/** @type {unknown} */ (timerId));
-        if (typeof timerHandle?.unref === "function") {
-            timerHandle.unref();
+        };
+
+        activeInflightAborters.add(abortOnDispose);
+
+        if (timeoutMs !== null) {
+            timerId = setTimeout(() => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                cleanupTracking();
+                reject(
+                    new TransportError(
+                        "rpc_timeout",
+                        "Plugin RPC call timed out on the host.",
+                        "plugin-bridge/1"
+                    )
+                );
+            }, timeoutMs);
+            const timerHandle = /** @type {{ unref?: () => void }} */ (
+                /** @type {unknown} */ (timerId)
+            );
+            if (typeof timerHandle?.unref === "function") {
+                timerHandle.unref();
+            }
         }
+
         promise.then(
             (value) => {
                 if (settled) {
                     return;
                 }
                 settled = true;
-                clearTimeout(timerId);
+                cleanupTracking();
                 resolve(value);
             },
             (error) => {
@@ -464,7 +536,7 @@ function awaitWithTimeout(promise, timeoutMs) {
                     return;
                 }
                 settled = true;
-                clearTimeout(timerId);
+                cleanupTracking();
                 reject(error);
             }
         );
@@ -749,7 +821,10 @@ function attachShellRpcMethods(table, shellApi) {
     table.set("shell.copyText", (params) => shellApi.copyText(String(params.text ?? "")));
     table.set("shell.emit", (params) => {
         const eventName = params.eventName;
-        if (isReservedShellEventTopic(eventName)) {
+        if (
+            isReservedShellEventTopic(eventName) ||
+            EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS.has(String(eventName).trim())
+        ) {
             throw new TransportError(
                 "permission_denied",
                 `Plugins may not emit reserved shell event topic ${String(eventName)}.`,
@@ -965,8 +1040,66 @@ function isReadableExternalConfigScope(scope, pluginId) {
     return false;
 }
 
+function measureUtf8ByteLength(text, maxAllowedBytes) {
+    let bytes = 0;
+    for (let index = 0; index < text.length; index += 1) {
+        const codeUnit = text.charCodeAt(index);
+        if (codeUnit < 0x80) {
+            bytes += 1;
+        } else if (codeUnit < 0x800) {
+            bytes += 2;
+        } else if (codeUnit >= 0xd800 && codeUnit <= 0xdbff && index + 1 < text.length) {
+            const nextUnit = text.charCodeAt(index + 1);
+            if (nextUnit >= 0xdc00 && nextUnit <= 0xdfff) {
+                bytes += 4;
+                index += 1;
+            } else {
+                bytes += 3;
+            }
+        } else {
+            bytes += 3;
+        }
+        if (bytes > maxAllowedBytes) {
+            return -1;
+        }
+    }
+    return bytes;
+}
+
+function resolvePluginEventPermissions(plugin) {
+    if (!plugin || typeof plugin !== "object") {
+        return EMPTY_PLUGIN_EVENT_PERMISSIONS;
+    }
+    const rawPermissions = Array.isArray(plugin.permissions) ? plugin.permissions : null;
+    const rawApprovedHost = Array.isArray(plugin.approvedHostPermissions)
+        ? plugin.approvedHostPermissions
+        : null;
+    const cached = PLUGIN_EVENT_PERMISSION_CACHE.get(plugin);
+    if (
+        cached !== undefined &&
+        cached.rawPermissions === rawPermissions &&
+        cached.rawApprovedHost === rawApprovedHost
+    ) {
+        return cached;
+    }
+    const entry = {
+        approvedHost: new Set(rawApprovedHost ?? []),
+        permissions: new Set(rawPermissions ?? []),
+        rawApprovedHost,
+        rawPermissions,
+    };
+    PLUGIN_EVENT_PERMISSION_CACHE.set(plugin, entry);
+    return entry;
+}
+
 function walkPayloadNode(node, depth, maxBytes, state) {
     if (!state.ok) {
+        return;
+    }
+    state.nodes += 1;
+    if (state.nodes > MAX_RPC_PAYLOAD_NODES) {
+        state.ok = false;
+        state.code = "payload_too_large";
         return;
     }
     if (depth > MAX_RPC_DEPTH) {
@@ -986,7 +1119,19 @@ function walkPayloadNode(node, depth, maxBytes, state) {
         }
         state.bytes += 16;
     } else if (typeof node === "string") {
-        state.bytes += UTF8_ENCODER.encode(node).byteLength + 2;
+        const remainingBudget = maxBytes - state.bytes;
+        if (node.length + 2 > remainingBudget) {
+            state.ok = false;
+            state.code = "payload_too_large";
+            return;
+        }
+        const byteLength = measureUtf8ByteLength(node, remainingBudget - 2);
+        if (byteLength < 0) {
+            state.ok = false;
+            state.code = "payload_too_large";
+            return;
+        }
+        state.bytes += byteLength + 2;
     } else if (Array.isArray(node)) {
         state.bytes += 2;
         for (const item of node) {
@@ -1008,12 +1153,19 @@ function walkPayloadNode(node, depth, maxBytes, state) {
                 state.code = "invalid_params";
                 return;
             }
-            state.bytes += UTF8_ENCODER.encode(key).byteLength + 3;
-            if (state.bytes > maxBytes) {
+            const remainingBudget = maxBytes - state.bytes;
+            if (key.length + 3 > remainingBudget) {
                 state.ok = false;
                 state.code = "payload_too_large";
                 return;
             }
+            const keyByteLength = measureUtf8ByteLength(key, remainingBudget - 3);
+            if (keyByteLength < 0) {
+                state.ok = false;
+                state.code = "payload_too_large";
+                return;
+            }
+            state.bytes += keyByteLength + 3;
             walkPayloadNode(node[key], depth + 1, maxBytes, state);
             if (!state.ok) {
                 return;

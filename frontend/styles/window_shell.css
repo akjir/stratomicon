@@ -112,6 +112,7 @@
     gap: 6px;
     cursor: grab;
     padding: 0 2px;
+    touch-action: none;
 }
 
 .tile-window-drag-zone:active {

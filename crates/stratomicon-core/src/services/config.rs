@@ -340,9 +340,8 @@ impl ConfigService {
         plugins.require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         ensure_writable_plugin_config_scope(plugins, plugin_id, scope)?;
         let enforce_external_quota = !plugins.is_core_plugin(plugin_id);
-        let _ = self
-            .store
-            .set_option_with_quota(scope, key, value, enforce_external_quota)?;
+        self.store
+            .set_option_with_quota_quiet(scope, key, value, enforce_external_quota)?;
         sink.emit(CoreEvent::ConfigChanged {
             keys: vec![key.to_owned()],
             scope: scope.clone(),

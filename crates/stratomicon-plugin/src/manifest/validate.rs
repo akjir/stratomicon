@@ -17,13 +17,15 @@ use crate::manifest::paths;
 use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
     PluginOrigin, PluginPermission, RulesetDeclSpec, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec,
-    ViewDeclSpec, WasmMode, WasmSpec, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_SECTIONS,
-    MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
-    MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS,
-    MAX_MANIFEST_RULESETS, MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_UI_SLOTS,
-    MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH,
-    MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
+    ViewDeclSpec, WasmMode, WasmSpec, WindowCapability, MAX_MANIFEST_BLOCK_HANDLERS,
+    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS,
+    MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_NAME_SCALARS,
+    MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_SLOT_CAPABILITIES,
+    MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, MAX_WINDOW_MIN_HEIGHT,
+    MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME,
+    PLUGIN_SPEC_VERSION,
 };
+use crate::sync_contract::SyncHookKind;
 
 impl PluginManifest {
     /// Validates all manifest fields, identifiers, relative paths, cross-field rules, and bounds.
@@ -132,18 +134,19 @@ pub(crate) fn normalize_mime_type(raw: &str, line: usize) -> Result<String, Plug
         return Err(PluginError::ManifestInvalidValue { line });
     }
     let lowered = raw.to_ascii_lowercase();
-    let Some((media_type, subtype)) = lowered.split_once('/') else {
-        return Err(PluginError::ManifestInvalidValue { line });
-    };
-    if media_type.is_empty()
-        || subtype.is_empty()
-        || subtype.contains('/')
-        || !is_valid_mime_part(media_type)
-        || !is_valid_mime_part(subtype)
-    {
+    if !is_valid_normalized_mime_type(&lowered) {
         return Err(PluginError::ManifestInvalidValue { line });
     }
     Ok(lowered)
+}
+
+/// Maps each [`SyncHookKind`] variant to its unique deduplication bit.
+pub(crate) const fn sync_hook_bit(hook: SyncHookKind) -> u8 {
+    match hook {
+        SyncHookKind::OnExternalChange => 1 << 0,
+        SyncHookKind::OnFileRead => 1 << 1,
+        SyncHookKind::OnSyncConflict => 1 << 2,
+    }
 }
 
 /// Validates that `text` is non-blank and fits within `max_scalars` Unicode scalar values.
@@ -176,6 +179,13 @@ pub(crate) fn validate_non_empty_text(
     Ok(())
 }
 
+/// Maps each [`WindowCapability`] variant to its unique deduplication bit.
+pub(crate) const fn window_capability_bit(capability: WindowCapability) -> u8 {
+    match capability {
+        WindowCapability::NomEntityHost => 1 << 0,
+    }
+}
+
 /// Returns true when `text` contains strictly more than `max_scalars` Unicode scalar values,
 /// short-circuiting on byte length and capping iteration at `max_scalars + 1`.
 fn exceeds_scalar_limit(text: &str, max_scalars: usize) -> bool {
@@ -190,6 +200,39 @@ fn is_valid_mime_part(part: &str) -> bool {
             || byte.is_ascii_digit()
             || matches!(byte, b'.' | b'+' | b'_' | b'-')
     })
+}
+
+/// Returns true when `raw` is a canonical lowercase MIME type (`type/subtype`, `3..=128` bytes,
+/// ASCII `[a-z0-9.+_-]`, zero whitespace or uppercase bytes).
+fn is_valid_normalized_mime_type(raw: &str) -> bool {
+    if raw.len() < 3 || raw.len() > 128 {
+        return false;
+    }
+    let Some((media_type, subtype)) = raw.split_once('/') else {
+        return false;
+    };
+    !media_type.is_empty()
+        && !subtype.is_empty()
+        && is_valid_mime_part(media_type)
+        && is_valid_mime_part(subtype)
+}
+
+/// Maps each [`PluginPermission`] variant to its unique deduplication bit.
+const fn permission_bit(permission: PluginPermission) -> u16 {
+    match permission {
+        PluginPermission::ConfigRead => 1 << 0,
+        PluginPermission::ConfigWrite => 1 << 1,
+        PluginPermission::FileRead => 1 << 2,
+        PluginPermission::FileWrite => 1 << 3,
+        PluginPermission::LogManage => 1 << 4,
+        PluginPermission::LogRead => 1 << 5,
+        PluginPermission::OsLaunch => 1 << 6,
+        PluginPermission::SyncRules => 1 << 7,
+        PluginPermission::SystemFsRead => 1 << 8,
+        PluginPermission::SystemFsTrash => 1 << 9,
+        PluginPermission::SystemFsWrite => 1 << 10,
+        PluginPermission::WasmExecute => 1 << 11,
+    }
 }
 
 /// Validates `applies_to` targets for one `block_handler` without nested manifest loops.
@@ -363,26 +406,28 @@ fn validate_handler_directive(
     Ok(())
 }
 
-/// Validates normalized dot-prefixed non-`.nom` extensions inside one [`FileHandlerSpec`].
+/// Validates canonical lowercase dot-prefixed non-`.nom` extensions inside one [`FileHandlerSpec`].
 fn validate_handler_extensions(extensions: &[String]) -> Result<(), PluginError> {
     let mut seen = HashSet::with_capacity(extensions.len());
     for extension in extensions {
         let Some(stripped) = extension.strip_prefix('.') else {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         };
-        if !paths::is_valid_extension_body(stripped) || !seen.insert(extension.as_str()) {
+        if stripped.bytes().any(|byte| byte.is_ascii_uppercase())
+            || !paths::is_valid_extension_body(stripped)
+            || !seen.insert(extension.as_str())
+        {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
     }
     Ok(())
 }
 
-/// Validates MIME type syntax and uniqueness inside one [`FileHandlerSpec`].
+/// Validates canonical lowercase MIME type syntax and uniqueness inside one [`FileHandlerSpec`].
 fn validate_handler_mime_types(mime_types: &[String]) -> Result<(), PluginError> {
     let mut seen = HashSet::with_capacity(mime_types.len());
     for mime_type in mime_types {
-        let normalized = normalize_mime_type(mime_type, 1)?;
-        if !seen.insert(normalized) {
+        if !is_valid_normalized_mime_type(mime_type) || !seen.insert(mime_type.as_str()) {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
     }
@@ -441,11 +486,13 @@ fn validate_optional_wasm(wasm_spec: Option<&WasmSpec>) -> Result<(), PluginErro
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
     }
-    let mut seen_hooks = HashSet::with_capacity(spec.hooks.len());
+    let mut seen_hooks: u8 = 0;
     for hook in &spec.hooks {
-        if !seen_hooks.insert(*hook) {
+        let bit = sync_hook_bit(*hook);
+        if (seen_hooks & bit) != 0 {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
+        seen_hooks |= bit;
     }
     Ok(())
 }
@@ -457,11 +504,13 @@ fn validate_permissions_list(permissions: &[PluginPermission]) -> Result<(), Plu
             limit: MAX_MANIFEST_PERMISSIONS,
         });
     }
-    let mut seen = HashSet::with_capacity(permissions.len());
+    let mut seen_permissions: u16 = 0;
     for permission in permissions {
-        if !seen.insert(*permission) {
+        let bit = permission_bit(*permission);
+        if (seen_permissions & bit) != 0 {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
+        seen_permissions |= bit;
     }
     Ok(())
 }
@@ -548,11 +597,13 @@ fn validate_single_ui_slot<'a>(
             limit: MAX_MANIFEST_SLOT_CAPABILITIES,
         });
     }
-    let mut seen_caps = HashSet::with_capacity(slot.capabilities.len());
+    let mut seen_capabilities: u8 = 0;
     for capability in &slot.capabilities {
-        if !seen_caps.insert(*capability) {
+        let bit = window_capability_bit(*capability);
+        if (seen_capabilities & bit) != 0 {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
+        seen_capabilities |= bit;
     }
     if slot.region != UiRegion::Window
         && (slot.window_mode.is_some()

@@ -8,7 +8,7 @@
 
 import { mountDeclarativeView } from "./declarative_view_controller.js";
 import { defaultIconForViewType } from "./declarative_view_query.js";
-import { isPluginActive, runCleanup } from "./shell_dom.js";
+import { formatShellError, isPluginActive, runCleanup } from "./shell_dom.js";
 import { createWindowTypeRegistrar } from "./shell_plugin_registrars.js";
 
 /**
@@ -29,7 +29,11 @@ export function createShellDeclarativeViewsManager(context) {
         }
         registeredByPlugin.delete(pluginId);
         for (const dispose of entry.disposers) {
-            runCleanup(dispose);
+            try {
+                runCleanup(dispose);
+            } catch {
+                // Isolate individual declarative view disposer failures.
+            }
         }
         return true;
     };
@@ -38,38 +42,64 @@ export function createShellDeclarativeViewsManager(context) {
         const registerWindowType = createWindowTypeRegistrar(context, plugin);
         /** @type {Array<() => void>} */
         const disposers = [];
+        /** @type {Set<string>} */
+        const seenViewIds = new Set();
 
-        for (const viewSpec of views) {
-            const typeId = `declarative-view:${plugin.id}:${viewSpec.id}`;
-            const disposeType = registerWindowType({
-                default: false,
-                description: viewSpec.description || `${viewSpec.title} (${plugin.name || plugin.id})`,
-                icon: viewSpec.icon ?? defaultIconForViewType(viewSpec.viewType),
-                id: typeId,
-                mount: (windowContext) => {
-                    const transport = state.transport;
-                    if (!transport || !windowContext?.container) {
-                        return () => {};
-                    }
-                    const handle = mountDeclarativeView(windowContext.container, viewSpec, {
-                        documentObject,
-                        getVaultEpoch: () => state.activeVaultEpoch ?? 0,
-                        globalObject,
-                        onEvent: on,
-                        onNotify: (message, tone) => notify(message, tone ?? "info"),
-                        onOpenEntity: (entityId, blockId) => {
-                            openEntity(entityId, blockId ?? null);
-                        },
-                        transport,
-                    });
-                    return () => handle.dispose();
-                },
-                order: Number.isFinite(viewSpec.order) ? viewSpec.order : 100,
-                placement: "top",
-                title: viewSpec.title,
-                windowMode: "multi",
-            });
-            disposers.push(disposeType);
+        try {
+            for (const viewSpec of views) {
+                const viewId = typeof viewSpec?.id === "string" ? viewSpec.id.trim() : "";
+                if (viewId.length === 0) {
+                    throw new Error(
+                        `Declarative view for plugin ${plugin.id} must declare a non-empty view ID.`
+                    );
+                }
+                if (seenViewIds.has(viewId)) {
+                    throw new Error(
+                        `Duplicate declarative view ID ${viewId} in plugin ${plugin.id}.`
+                    );
+                }
+                seenViewIds.add(viewId);
+                const typeId = `declarative-view:${plugin.id}:${viewId}`;
+                const disposeType = registerWindowType({
+                    default: false,
+                    description:
+                        viewSpec.description || `${viewSpec.title} (${plugin.name || plugin.id})`,
+                    icon: viewSpec.icon ?? defaultIconForViewType(viewSpec.viewType),
+                    id: typeId,
+                    mount: (windowContext) => {
+                        const transport = state.transport;
+                        if (!transport || !windowContext?.container) {
+                            return () => {};
+                        }
+                        const handle = mountDeclarativeView(windowContext.container, viewSpec, {
+                            documentObject,
+                            getVaultEpoch: () => state.activeVaultEpoch ?? 0,
+                            globalObject,
+                            onEvent: on,
+                            onNotify: (message, tone) => notify(message, tone ?? "info"),
+                            onOpenEntity: (entityId, blockId) => {
+                                openEntity(entityId, blockId ?? null);
+                            },
+                            transport,
+                        });
+                        return () => handle.dispose();
+                    },
+                    order: Number.isFinite(viewSpec.order) ? viewSpec.order : 100,
+                    placement: "top",
+                    title: viewSpec.title,
+                    windowMode: "multi",
+                });
+                disposers.push(disposeType);
+            }
+        } catch (error) {
+            for (const dispose of disposers.reverse()) {
+                try {
+                    runCleanup(dispose);
+                } catch {
+                    // Continue rolling back remaining declarative view registrations.
+                }
+            }
+            throw error;
         }
 
         registeredByPlugin.set(plugin.id, {
@@ -108,8 +138,17 @@ export function createShellDeclarativeViewsManager(context) {
             if (registeredByPlugin.has(pluginId)) {
                 continue;
             }
-            mountViewsForPlugin(target.plugin, target.views, target.signature);
-            changed = true;
+            try {
+                mountViewsForPlugin(target.plugin, target.views, target.signature);
+                changed = true;
+            } catch (error) {
+                if (!state.disposed) {
+                    notify(
+                        `Failed to register declarative views for ${pluginId}: ${formatShellError(error)}`,
+                        "error"
+                    );
+                }
+            }
         }
         return changed;
     };

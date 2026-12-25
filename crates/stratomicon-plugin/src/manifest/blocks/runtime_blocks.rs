@@ -7,8 +7,8 @@
 use std::collections::HashSet;
 
 use stratomicon_library::{
-    is_valid_config_section_suffix, is_valid_lowercase_identifier, ArgumentToken, BlockNode,
-    FieldNode,
+    is_valid_config_section_suffix, is_valid_lowercase_identifier, ArgumentToken, BlockMember,
+    BlockNode, FieldNode,
 };
 
 use crate::error::PluginError;
@@ -82,11 +82,14 @@ impl WasmAccumulator {
 pub(crate) fn parse_config_section_block(
     block: &BlockNode,
 ) -> Result<ConfigSectionSpec, PluginError> {
-    let fields = args::collect_block_fields(block)?;
+    args::ensure_no_sub_blocks(block)?;
     let mut seen_mask: u16 = 0;
     let mut accumulator = ConfigSectionAccumulator::new();
 
-    for field in fields {
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
         apply_config_section_field(&mut accumulator, &mut seen_mask, field)?;
     }
 
@@ -102,11 +105,14 @@ pub(crate) fn parse_config_section_block(
 
 /// Parses a `ruleset_file` Top-Level Block (`STRAT-PLUGIN-005`).
 pub(crate) fn parse_ruleset_file_block(block: &BlockNode) -> Result<RulesetDeclSpec, PluginError> {
-    let fields = args::collect_block_fields(block)?;
+    args::ensure_no_sub_blocks(block)?;
     let mut seen_mask: u16 = 0;
     let mut path: Option<String> = None;
 
-    for field in fields {
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
         let line = field.location().line;
         if field.name != "path" {
             return Err(PluginError::ManifestUnexpectedDirective {
@@ -128,11 +134,14 @@ pub(crate) fn parse_ruleset_file_block(block: &BlockNode) -> Result<RulesetDeclS
 
 /// Parses a `sync` Top-Level Block (`STRAT-PLUGIN-005`).
 pub(crate) fn parse_sync_block(block: &BlockNode) -> Result<SyncRuleSpec, PluginError> {
-    let fields = args::collect_block_fields(block)?;
+    args::ensure_no_sub_blocks(block)?;
     let mut seen_mask: u16 = 0;
     let mut rules = SyncRuleSpec::default_binary();
 
-    for field in fields {
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
         apply_sync_field(&mut rules, &mut seen_mask, field)?;
     }
     Ok(rules)
@@ -140,11 +149,14 @@ pub(crate) fn parse_sync_block(block: &BlockNode) -> Result<SyncRuleSpec, Plugin
 
 /// Parses a `vault_seed` Top-Level Block (`STRAT-PLUGIN-005`, Core-only).
 pub(crate) fn parse_vault_seed_block(block: &BlockNode) -> Result<VaultSeedSpec, PluginError> {
-    let fields = args::collect_block_fields(block)?;
+    args::ensure_no_sub_blocks(block)?;
     let mut seen_mask: u16 = 0;
     let mut accumulator = VaultSeedAccumulator::new();
 
-    for field in fields {
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
         apply_vault_seed_field(&mut accumulator, &mut seen_mask, field)?;
     }
 
@@ -159,11 +171,14 @@ pub(crate) fn parse_vault_seed_block(block: &BlockNode) -> Result<VaultSeedSpec,
 
 /// Parses a `view_file` Top-Level Block (`STRAT-PLUGIN 0.4.0-draft`).
 pub(crate) fn parse_view_file_block(block: &BlockNode) -> Result<ViewDeclSpec, PluginError> {
-    let fields = args::collect_block_fields(block)?;
+    args::ensure_no_sub_blocks(block)?;
     let mut seen_mask: u16 = 0;
     let mut path: Option<String> = None;
 
-    for field in fields {
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
         let line = field.location().line;
         if field.name != "path" {
             return Err(PluginError::ManifestUnexpectedDirective {
@@ -185,11 +200,14 @@ pub(crate) fn parse_view_file_block(block: &BlockNode) -> Result<ViewDeclSpec, P
 
 /// Parses a `wasm` Top-Level Block (`STRAT-PLUGIN-005`).
 pub(crate) fn parse_wasm_block(block: &BlockNode) -> Result<WasmSpec, PluginError> {
-    let fields = args::collect_block_fields(block)?;
+    args::ensure_no_sub_blocks(block)?;
     let mut seen_mask: u16 = 0;
     let mut accumulator = WasmAccumulator::new();
 
-    for field in fields {
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
         apply_wasm_field(&mut accumulator, &mut seen_mask, field)?;
     }
 
@@ -388,7 +406,7 @@ fn parse_wasm_hooks_field(field: &FieldNode) -> Result<Vec<SyncHookKind>, Plugin
         };
         let hook =
             SyncHookKind::from_str_name(raw).ok_or(PluginError::ManifestInvalidValue { line })?;
-        let bit = sync_hook_bit(hook);
+        let bit = validate::sync_hook_bit(hook);
         if (seen_mask & bit) != 0 {
             return Err(PluginError::ManifestInvalidValue { line });
         }
@@ -396,13 +414,4 @@ fn parse_wasm_hooks_field(field: &FieldNode) -> Result<Vec<SyncHookKind>, Plugin
         parsed.push(hook);
     }
     Ok(parsed)
-}
-
-/// Maps each [`SyncHookKind`] variant to its unique deduplication bit.
-const fn sync_hook_bit(hook: SyncHookKind) -> u8 {
-    match hook {
-        SyncHookKind::OnExternalChange => 1 << 0,
-        SyncHookKind::OnFileRead => 1 << 1,
-        SyncHookKind::OnSyncConflict => 1 << 2,
-    }
 }

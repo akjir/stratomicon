@@ -3,9 +3,7 @@
 
 //! Decoders for `ui` and `ui_slot` Top-Level Blocks inside `plugin.nom`.
 
-use std::collections::HashSet;
-
-use stratomicon_library::{ArgumentToken, BlockNode, FieldNode};
+use stratomicon_library::{ArgumentToken, BlockMember, BlockNode, FieldNode};
 
 use crate::error::PluginError;
 use crate::manifest::blocks::args::{
@@ -79,11 +77,14 @@ impl UiSlotAccumulator {
 
 /// Parses a `ui` Top-Level Block (`STRAT-PLUGIN-005`).
 pub(crate) fn parse_ui_block(block: &BlockNode) -> Result<UiSpec, PluginError> {
-    let fields = args::collect_block_fields(block)?;
+    args::ensure_no_sub_blocks(block)?;
     let mut seen_mask: u16 = 0;
     let mut accumulator = UiAccumulator::new();
 
-    for field in fields {
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
         apply_ui_field(&mut accumulator, &mut seen_mask, field)?;
     }
 
@@ -99,11 +100,14 @@ pub(crate) fn parse_ui_block(block: &BlockNode) -> Result<UiSpec, PluginError> {
 
 /// Parses a `ui_slot` Top-Level Block (`STRAT-PLUGIN-005`).
 pub(crate) fn parse_ui_slot_block(block: &BlockNode) -> Result<UiSlotSpec, PluginError> {
-    let fields = args::collect_block_fields(block)?;
+    args::ensure_no_sub_blocks(block)?;
     let mut seen_mask: u16 = 0;
     let mut accumulator = UiSlotAccumulator::new();
 
-    for field in fields {
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
         apply_ui_slot_field(&mut accumulator, &mut seen_mask, field)?;
     }
 
@@ -307,16 +311,18 @@ fn parse_window_capabilities(field: &FieldNode) -> Result<Vec<WindowCapability>,
         });
     }
     let mut capabilities = Vec::with_capacity(field.arguments.len());
-    let mut seen = HashSet::with_capacity(field.arguments.len());
+    let mut seen_mask: u8 = 0;
     for argument in &field.arguments {
         let ArgumentToken::BareWord(raw) = argument else {
             return Err(PluginError::ManifestInvalidValue { line });
         };
         let capability = WindowCapability::from_str_name(raw)
             .ok_or(PluginError::ManifestInvalidValue { line })?;
-        if !seen.insert(capability) {
+        let bit = validate::window_capability_bit(capability);
+        if (seen_mask & bit) != 0 {
             return Err(PluginError::ManifestInvalidValue { line });
         }
+        seen_mask |= bit;
         capabilities.push(capability);
     }
     Ok(capabilities)

@@ -12,6 +12,19 @@ import { createShellIcon } from "./shell_icons.js";
 
 const CLICK_SUPPRESSION_MS = 240;
 const DRAG_THRESHOLD_PX = 6;
+const LEAF_DROP_LABELS = Object.freeze({
+    bottom: "Split bottom",
+    center: "Swap",
+    left: "Split left",
+    right: "Split right",
+    top: "Split top",
+});
+const ROOT_DROP_LABELS = Object.freeze({
+    "root-bottom": "Dock stage bottom",
+    "root-left": "Dock stage left",
+    "root-right": "Dock stage right",
+    "root-top": "Dock stage top",
+});
 
 /**
  * Creates the stage drag and resize controller.
@@ -35,30 +48,85 @@ export function createTileDragController(options) {
 
     /** @type {Record<string, any> | null} */
     let activeSession = null;
+    /** @type {HTMLElement | null} */
+    let hoveredPill = null;
     let suppressClickUntil = 0;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let suppressClickTimer = null;
 
     const ghostElement = documentObject.createElement("div");
     ghostElement.className = "tile-drag-ghost";
+    ghostElement.style.left = "0px";
+    ghostElement.style.top = "0px";
     ghostElement.hidden = true;
+
+    const ghostTitleElement = documentObject.createElement("span");
+    ghostTitleElement.className = "tile-drag-ghost-title";
+    const ghostBadgeElement = documentObject.createElement("span");
+    ghostBadgeElement.className = "tile-drag-ghost-badge";
+    ghostBadgeElement.hidden = true;
+    /** @type {SVGElement | null} */
+    let ghostIconElement = null;
+    let lastGhostIcon = "";
+    let lastGhostTitle = "";
+    let lastGhostBadgeText = "";
+    ghostElement.append(ghostTitleElement, ghostBadgeElement);
     documentObject.body?.appendChild(ghostElement);
+
+    const clearSuppressedClick = () => {
+        if (suppressClickTimer !== null) {
+            clearTimeout(suppressClickTimer);
+            suppressClickTimer = null;
+        }
+        suppressClickUntil = 0;
+        documentObject.removeEventListener("click", handleSuppressedClick, true);
+    };
 
     const handleSuppressedClick = (event) => {
         if (Date.now() <= suppressClickUntil) {
             event.preventDefault();
             event.stopPropagation();
         }
-        documentObject.removeEventListener("click", handleSuppressedClick, true);
+        clearSuppressedClick();
     };
 
-    const clearWorkspaceDropHighlights = () => {
-        const activePills = documentObject.querySelectorAll?.(
-            "[data-workspace-drop-target].is-drop-hover"
-        );
-        if (!activePills) {
+    const setHoveredPill = (nextPill) => {
+        if (hoveredPill === nextPill) {
             return;
         }
-        for (const pill of activePills) {
-            pill.classList.remove("is-drop-hover");
+        if (hoveredPill) {
+            hoveredPill.classList.remove("is-drop-hover");
+        }
+        hoveredPill = nextPill;
+        if (hoveredPill) {
+            hoveredPill.classList.add("is-drop-hover");
+        }
+    };
+
+    const prepareGhostForRecord = (record) => {
+        const nextIcon = String(record.icon ?? "");
+        if (nextIcon !== lastGhostIcon || !ghostIconElement) {
+            ghostIconElement = createShellIcon(documentObject, nextIcon, "ui-icon-xs");
+            ghostElement.replaceChildren(ghostIconElement, ghostTitleElement, ghostBadgeElement);
+            lastGhostIcon = nextIcon;
+        }
+        const nextTitle = String(record.title ?? "");
+        if (nextTitle !== lastGhostTitle) {
+            ghostTitleElement.textContent = nextTitle;
+            lastGhostTitle = nextTitle;
+        }
+    };
+
+    const updateGhostPositionAndBadge = (target, clientX, clientY) => {
+        const badgeText = formatDropBadge(target);
+        if (badgeText !== lastGhostBadgeText) {
+            ghostBadgeElement.textContent = badgeText;
+            ghostBadgeElement.hidden = badgeText.length === 0;
+            lastGhostBadgeText = badgeText;
+        }
+        ghostElement.style.transform = `translate3d(${Math.round(clientX + 14)}px, ${Math.round(clientY + 12)}px, 0)`;
+        if (ghostElement.hidden) {
+            ghostElement.hidden = false;
         }
     };
 
@@ -75,7 +143,7 @@ export function createTileDragController(options) {
             "tile-is-resizing-column"
         );
         ghostElement.hidden = true;
-        clearWorkspaceDropHighlights();
+        setHoveredPill(null);
         onUpdateDropPreview(null);
 
         if (session.sourceElement) {
@@ -84,48 +152,94 @@ export function createTileDragController(options) {
         if (session.rafId !== null && typeof globalObject.cancelAnimationFrame === "function") {
             globalObject.cancelAnimationFrame(session.rafId);
         }
+        releaseCapturedPointer(session.captureElement, session.pointerId);
 
         globalObject.removeEventListener?.("pointermove", handlePointerMove);
         globalObject.removeEventListener?.("pointerup", handlePointerUp);
         globalObject.removeEventListener?.("pointercancel", handlePointerCancel);
         globalObject.removeEventListener?.("keydown", handleKeyDown, true);
-        globalObject.removeEventListener?.("blur", handlePointerCancel);
+        globalObject.removeEventListener?.("blur", handleWindowBlur);
 
         if (suppressClick) {
+            clearSuppressedClick();
             suppressClickUntil = Date.now() + CLICK_SUPPRESSION_MS;
             documentObject.addEventListener("click", handleSuppressedClick, true);
+            suppressClickTimer = setTimeout(() => {
+                suppressClickTimer = null;
+                clearSuppressedClick();
+            }, 0);
+            const timerHandle = /** @type {{ unref?: () => void }} */ (
+                /** @type {unknown} */ (suppressClickTimer)
+            );
+            if (typeof timerHandle?.unref === "function") {
+                timerHandle.unref();
+            }
         }
     };
 
-    const resolveWindowDropTarget = (clientX, clientY, sourceWindowId) => {
-        clearWorkspaceDropHighlights();
-        const workspaceTarget = findWorkspacePillAtPoint(documentObject, clientX, clientY);
+    const resolveWindowDropTarget = (session, clientX, clientY) => {
+        const workspaceTarget = findCachedWorkspacePillAtPoint(
+            session.workspacePillTargets,
+            clientX,
+            clientY
+        );
         if (workspaceTarget) {
-            workspaceTarget.element.classList.add("is-drop-hover");
+            setHoveredPill(workspaceTarget.element);
             return /** @type {TileDropTarget} */ ({
                 kind: "workspace",
                 workspaceId: workspaceTarget.workspaceId,
             });
         }
-        const stageElement = getStageElement();
-        if (!stageElement) {
+        setHoveredPill(null);
+        if (!session.stageRect) {
             return null;
         }
-        const stageRect = stageElement.getBoundingClientRect();
         const layout = getActiveLayout();
-        return resolveDropZone(clientX, clientY, stageRect, layout.leafRects, sourceWindowId);
+        return resolveDropZone(
+            clientX,
+            clientY,
+            session.stageRect,
+            layout.leafRects,
+            session.windowId
+        );
     };
 
-    const renderGhost = (record, target, clientX, clientY) => {
-        const badgeText = formatDropBadge(target);
-        ghostElement.replaceChildren(
-            createShellIcon(documentObject, record.icon, "ui-icon-xs"),
-            createSpan(documentObject, "tile-drag-ghost-title", record.title),
-            ...(badgeText ? [createSpan(documentObject, "tile-drag-ghost-badge", badgeText)] : [])
-        );
-        ghostElement.style.left = `${Math.round(clientX + 14)}px`;
-        ghostElement.style.top = `${Math.round(clientY + 12)}px`;
-        ghostElement.hidden = false;
+    const flushSessionFrame = (session, updateVisuals) => {
+        if (session.kind === "window") {
+            const target = resolveWindowDropTarget(session, session.lastX, session.lastY);
+            session.currentTarget = target;
+            if (updateVisuals) {
+                onUpdateDropPreview(target && target.kind !== "workspace" ? target : null);
+                updateGhostPositionAndBadge(target, session.lastX, session.lastY);
+            }
+            return;
+        }
+
+        if (session.kind === "gutter") {
+            const ratio = computeDraggedSplitRatio(
+                session,
+                getSplitNodeById(session.splitId),
+                session.minSizeMap
+            );
+            session.latestRatio = ratio;
+            if (updateVisuals) {
+                onLiveSplitRatio(session.splitId, ratio);
+            }
+            return;
+        }
+
+        if (session.kind === "drawer") {
+            const shell = getWindowShell(session.windowId);
+            if (!shell) {
+                return;
+            }
+            const delta = session.lastX - session.startX;
+            const nextWidth =
+                session.side === "left"
+                    ? session.initialWidth + delta
+                    : session.initialWidth - delta;
+            session.latestWidth = shell.setDrawerWidthLive(session.side, nextWidth);
+        }
     };
 
     const runScheduledFrame = () => {
@@ -133,46 +247,7 @@ export function createTileDragController(options) {
             return;
         }
         activeSession.rafId = null;
-        if (activeSession.kind === "window") {
-            const target = resolveWindowDropTarget(
-                activeSession.lastX,
-                activeSession.lastY,
-                activeSession.windowId
-            );
-            activeSession.currentTarget = target;
-            onUpdateDropPreview(target && target.kind !== "workspace" ? target : null);
-            renderGhost(
-                activeSession.record,
-                target,
-                activeSession.lastX,
-                activeSession.lastY
-            );
-            return;
-        }
-
-        if (activeSession.kind === "gutter") {
-            const ratio = computeDraggedSplitRatio(
-                activeSession,
-                getSplitNodeById(activeSession.splitId),
-                store.getMinSizeMap()
-            );
-            activeSession.latestRatio = ratio;
-            onLiveSplitRatio(activeSession.splitId, ratio);
-            return;
-        }
-
-        if (activeSession.kind === "drawer") {
-            const shell = getWindowShell(activeSession.windowId);
-            if (!shell) {
-                return;
-            }
-            const delta = activeSession.lastX - activeSession.startX;
-            const nextWidth =
-                activeSession.side === "left"
-                    ? activeSession.initialWidth + delta
-                    : activeSession.initialWidth - delta;
-            activeSession.latestWidth = shell.setDrawerWidthLive(activeSession.side, nextWidth);
-        }
+        flushSessionFrame(activeSession, true);
     };
 
     const handlePointerMove = (event) => {
@@ -196,8 +271,14 @@ export function createTileDragController(options) {
                 );
             } else if (activeSession.kind === "drawer") {
                 documentObject.body?.classList.add("tile-is-resizing-row");
-            } else if (activeSession.sourceElement) {
-                activeSession.sourceElement.classList.add("is-dragging-source");
+            } else {
+                const stageElement = getStageElement();
+                activeSession.stageRect = stageElement ? stageElement.getBoundingClientRect() : null;
+                activeSession.workspacePillTargets = collectWorkspacePillTargets(documentObject);
+                prepareGhostForRecord(activeSession.record);
+                if (activeSession.sourceElement) {
+                    activeSession.sourceElement.classList.add("is-dragging-source");
+                }
             }
         }
 
@@ -220,6 +301,15 @@ export function createTileDragController(options) {
         }
         const session = activeSession;
         const wasActivated = session.activated;
+        if (wasActivated) {
+            if (Number.isFinite(event.clientX)) {
+                session.lastX = event.clientX;
+            }
+            if (Number.isFinite(event.clientY)) {
+                session.lastY = event.clientY;
+            }
+            flushSessionFrame(session, false);
+        }
         cleanupSession(session.kind === "window" && wasActivated);
 
         if (!wasActivated) {
@@ -234,7 +324,7 @@ export function createTileDragController(options) {
         }
     };
 
-    const handlePointerCancel = () => {
+    const cancelActiveSession = () => {
         if (!activeSession) {
             return;
         }
@@ -250,10 +340,26 @@ export function createTileDragController(options) {
         }
     };
 
+    const handlePointerCancel = (event) => {
+        if (
+            !activeSession ||
+            (event &&
+                event.pointerId !== undefined &&
+                event.pointerId !== activeSession.pointerId)
+        ) {
+            return;
+        }
+        cancelActiveSession();
+    };
+
+    const handleWindowBlur = () => {
+        cancelActiveSession();
+    };
+
     const handleKeyDown = (event) => {
         if (event.key === "Escape") {
             event.preventDefault();
-            handlePointerCancel();
+            cancelActiveSession();
         }
     };
 
@@ -262,27 +368,34 @@ export function createTileDragController(options) {
         globalObject.addEventListener?.("pointerup", handlePointerUp);
         globalObject.addEventListener?.("pointercancel", handlePointerCancel);
         globalObject.addEventListener?.("keydown", handleKeyDown, true);
-        globalObject.addEventListener?.("blur", handlePointerCancel);
+        globalObject.addEventListener?.("blur", handleWindowBlur);
     };
 
     return {
-        cancel: handlePointerCancel,
+        cancel: cancelActiveSession,
 
         dispose() {
-            handlePointerCancel();
+            cancelActiveSession();
+            clearSuppressedClick();
             ghostElement.remove();
         },
 
         startDrawerResize(event, windowId, side) {
+            if (activeSession) {
+                return;
+            }
             const shell = getWindowShell(windowId);
             if (!shell) {
                 return;
             }
+            clearSuppressedClick();
             const drawerState = shell.getDrawerState();
             const initialWidth =
                 side === "left" ? drawerState.leftWidthPx : drawerState.rightWidthPx;
+            const captureElement = tryCapturePointer(resolveCaptureElement(event), event.pointerId);
             activeSession = {
                 activated: true,
+                captureElement,
                 initialWidth,
                 kind: "drawer",
                 lastX: event.clientX,
@@ -300,15 +413,21 @@ export function createTileDragController(options) {
         },
 
         startGutterResize(event, gutterDescriptor) {
+            if (activeSession) {
+                return;
+            }
             const stageElement = getStageElement();
             if (!stageElement) {
                 return;
             }
+            clearSuppressedClick();
             const stageRect = stageElement.getBoundingClientRect();
+            const captureElement = tryCapturePointer(resolveCaptureElement(event), event.pointerId);
             activeSession = {
                 activated: true,
                 axis: gutterDescriptor.axis,
                 bounds: gutterDescriptor.bounds,
+                captureElement,
                 gapPx:
                     gutterDescriptor.axis === "row"
                         ? gutterDescriptor.width
@@ -318,6 +437,7 @@ export function createTileDragController(options) {
                 lastX: event.clientX,
                 lastY: event.clientY,
                 latestRatio: gutterDescriptor.ratio,
+                minSizeMap: store.getMinSizeMap(),
                 pointerId: event.pointerId,
                 rafId: null,
                 splitId: gutterDescriptor.splitId,
@@ -336,13 +456,19 @@ export function createTileDragController(options) {
         },
 
         startWindowDrag(event, windowId) {
+            if (activeSession) {
+                return;
+            }
             const record = store.getWindow(windowId);
             const shell = getWindowShell(windowId);
             if (!record || !shell) {
                 return;
             }
+            clearSuppressedClick();
+            const captureElement = tryCapturePointer(resolveCaptureElement(event), event.pointerId);
             activeSession = {
                 activated: false,
+                captureElement,
                 currentTarget: null,
                 kind: "window",
                 lastX: event.clientX,
@@ -351,13 +477,35 @@ export function createTileDragController(options) {
                 rafId: null,
                 record,
                 sourceElement: shell.root,
+                stageRect: null,
                 startX: event.clientX,
                 startY: event.clientY,
                 windowId,
+                workspacePillTargets: [],
             };
             attachSessionListeners();
         },
     };
+}
+
+function collectWorkspacePillTargets(documentObject) {
+    const pills = documentObject.querySelectorAll?.("[data-workspace-drop-target]");
+    if (!pills) {
+        return [];
+    }
+    /** @type {Array<{ element: HTMLElement, rect: DOMRect, workspaceId: number }>} */
+    const targets = [];
+    for (const pill of pills) {
+        const workspaceId = Number.parseInt(pill.dataset.workspaceDropTarget, 10);
+        if (Number.isSafeInteger(workspaceId)) {
+            targets.push({
+                element: pill,
+                rect: pill.getBoundingClientRect(),
+                workspaceId,
+            });
+        }
+    }
+    return targets;
 }
 
 function computeDraggedSplitRatio(session, splitNode, minSizeMap) {
@@ -375,30 +523,16 @@ function computeDraggedSplitRatio(session, splitNode, minSizeMap) {
     });
 }
 
-function createSpan(documentObject, className, text) {
-    const span = documentObject.createElement("span");
-    span.className = className;
-    span.textContent = text;
-    return span;
-}
-
-function findWorkspacePillAtPoint(documentObject, clientX, clientY) {
-    const pills = documentObject.querySelectorAll?.("[data-workspace-drop-target]");
-    if (!pills) {
-        return null;
-    }
-    for (const pill of pills) {
-        const rect = pill.getBoundingClientRect();
+function findCachedWorkspacePillAtPoint(workspacePillTargets, clientX, clientY) {
+    for (const target of workspacePillTargets) {
+        const { rect } = target;
         if (
             clientX >= rect.left &&
             clientX <= rect.right &&
             clientY >= rect.top &&
             clientY <= rect.bottom
         ) {
-            const workspaceId = Number.parseInt(pill.dataset.workspaceDropTarget, 10);
-            if (Number.isSafeInteger(workspaceId)) {
-                return { element: pill, workspaceId };
-            }
+            return target;
         }
     }
     return null;
@@ -412,20 +546,46 @@ function formatDropBadge(target) {
         return `Move to WS ${target.workspaceId}`;
     }
     if (target.kind === "root") {
-        const labels = {
-            "root-bottom": "Dock stage bottom",
-            "root-left": "Dock stage left",
-            "root-right": "Dock stage right",
-            "root-top": "Dock stage top",
-        };
-        return labels[target.placement] ?? "Dock";
+        return ROOT_DROP_LABELS[target.placement] ?? "Dock";
     }
-    const labels = {
-        bottom: "Split bottom",
-        center: "Swap",
-        left: "Split left",
-        right: "Split right",
-        top: "Split top",
-    };
-    return labels[target.placement] ?? "";
+    return LEAF_DROP_LABELS[target.placement] ?? "";
+}
+
+function releaseCapturedPointer(element, pointerId) {
+    if (
+        !element ||
+        typeof element.releasePointerCapture !== "function" ||
+        !Number.isFinite(pointerId)
+    ) {
+        return;
+    }
+    try {
+        element.releasePointerCapture(pointerId);
+    } catch {
+        // Ignore release errors when the pointer is no longer captured.
+    }
+}
+
+function resolveCaptureElement(event) {
+    const current = event?.currentTarget;
+    if (current && typeof current.setPointerCapture === "function") {
+        return current;
+    }
+    const target = event?.target;
+    if (target && typeof target.setPointerCapture === "function") {
+        return target;
+    }
+    return null;
+}
+
+function tryCapturePointer(element, pointerId) {
+    if (!element || typeof element.setPointerCapture !== "function" || !Number.isFinite(pointerId)) {
+        return null;
+    }
+    try {
+        element.setPointerCapture(pointerId);
+        return element;
+    } catch {
+        return null;
+    }
 }

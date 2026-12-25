@@ -281,6 +281,51 @@ function isSinglePaneLocallyDirty(runtime, controllers, pane) {
 }
 
 /**
+ * Re-renders a sibling pane's workspace while preserving its Display scroll offset across async block renders.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Sibling viewport pane runtime.
+ * @param {{ focusInlineTarget?: boolean, scrollToError?: boolean, syncRawText?: boolean }} [renderOptions] Render options.
+ */
+function renderSiblingDisplayPreservingScroll(controllers, pane, renderOptions = {}) {
+    const scrollElement = pane.viewport?.workspaceScroll ?? null;
+    const savedScrollTop =
+        scrollElement !== null && Number.isFinite(scrollElement.scrollTop)
+            ? scrollElement.scrollTop
+            : null;
+    controllers.renderer?.renderActiveWorkspace(pane.paneId, renderOptions);
+    if (savedScrollTop === null || pane.rawMode) {
+        return;
+    }
+    scrollElement.scrollTop = savedScrollTop;
+    const expectedRenderSeq = pane.displayRenderSeq;
+    const renderPromise = pane.displayRenderPromise;
+    if (renderPromise !== null && typeof renderPromise.then === "function") {
+        void renderPromise.then(() => {
+            if (
+                pane.displayRenderSeq === expectedRenderSeq &&
+                pane.viewport?.workspaceScroll === scrollElement
+            ) {
+                scrollElement.scrollTop = savedScrollTop;
+            }
+        });
+    }
+}
+
+/**
+ * Synchronizes a sibling pane's window-shell dirty indicator (via tab push when wired, or directly).
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Sibling viewport pane runtime.
+ * @param {boolean} isDirty Whether the shared document currently holds unsaved changes.
+ */
+function syncSiblingDirtyIndicator(controllers, pane, isDirty) {
+    if (typeof controllers.navigation?.pushTabsToShell === "function") {
+        controllers.navigation.pushTabsToShell(pane.paneId);
+    } else {
+        pane.windowShell?.setDirty?.(isDirty);
+    }
+}
+
+/**
  * Mirrors a local edit made in another split view onto `pane` without disturbing `pane`'s own mode.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Sibling viewport pane runtime.
@@ -294,6 +339,7 @@ function syncSiblingViewOnLocalEdit(controllers, pane, doc) {
             controllers.save?.refreshRawMetrics(pane.paneId);
             controllers.save?.syncRawEditorVisuals({}, pane.paneId);
         }
+        syncSiblingDirtyIndicator(controllers, pane, doc.isDirty());
         return;
     }
     if (
@@ -304,11 +350,14 @@ function syncSiblingViewOnLocalEdit(controllers, pane, doc) {
         if (pane.rawTextEditor.textarea.value !== docState.draftRawText) {
             pane.rawTextEditor.textarea.value = docState.draftRawText;
         }
+        syncSiblingDirtyIndicator(controllers, pane, doc.isDirty());
         return;
     }
     if (!pane.rawMode && pane.activeDetail !== null && pane.inlineTarget === null) {
-        controllers.renderer?.renderActiveWorkspace(pane.paneId);
+        renderSiblingDisplayPreservingScroll(controllers, pane);
+        return;
     }
+    syncSiblingDirtyIndicator(controllers, pane, doc.isDirty());
 }
 
 /**
@@ -322,7 +371,7 @@ function syncSiblingViewOnMetadataUpdated(controllers, pane, doc) {
         pane.viewport.docPathButton.textContent = doc.state.detail.relativePath;
         pane.viewport.movePathInput.value = doc.state.detail.relativePath;
         if (!pane.rawMode && pane.inlineTarget === null) {
-            controllers.renderer?.renderActiveWorkspace(pane.paneId);
+            renderSiblingDisplayPreservingScroll(controllers, pane);
         } else {
             controllers.renderer?.syncEntityChrome(pane.paneId, false);
         }
@@ -330,7 +379,16 @@ function syncSiblingViewOnMetadataUpdated(controllers, pane, doc) {
         pane.viewport.docPathButton.textContent = doc.state.invalidNom.relativePath;
         controllers.renderer?.syncEntityChrome(pane.paneId, false);
     } else if (doc.state.vaultFile !== null) {
-        controllers.renderer?.renderActiveVaultFilePane(pane.paneId);
+        if (
+            pane.activeVaultFile?.kind === "raw_text" &&
+            pane.rawTextEditor?.isDirty() &&
+            pane.viewport
+        ) {
+            pane.viewport.viewHeaderEmptyTitle.textContent = doc.state.vaultFile.relativePath;
+            controllers.navigation?.pushTabsToShell?.(pane.paneId);
+        } else {
+            controllers.renderer?.renderActiveVaultFilePane(pane.paneId);
+        }
     }
 }
 
@@ -357,6 +415,7 @@ function syncSiblingViewOnSaveSucceeded(runtime, controllers, pane, doc, result)
                     pane.rawTextEditor.textarea.value = docState.vaultFile.content;
                 }
             }
+            syncSiblingDirtyIndicator(controllers, pane, !isClean);
         } else {
             controllers.renderer?.renderActiveVaultFilePane(pane.paneId);
         }
@@ -394,7 +453,7 @@ function syncSiblingViewOnSaveSucceeded(runtime, controllers, pane, doc, result)
             activeTab.entityId = docState.detail.file.entity.id;
             activeTab.vaultFilePath = null;
         }
-        controllers.renderer?.renderActiveWorkspace(pane.paneId, { syncRawText: isClean });
+        renderSiblingDisplayPreservingScroll(controllers, pane, { syncRawText: isClean });
     }
 }
 
@@ -418,7 +477,7 @@ function syncViewOnLoadSucceeded(runtime, controllers, pane, doc) {
             activeTab.entityId = docState.detail.file.entity.id;
             activeTab.vaultFilePath = null;
         }
-        controllers.renderer?.renderActiveWorkspace(pane.paneId, { syncRawText: true });
+        renderSiblingDisplayPreservingScroll(controllers, pane, { syncRawText: true });
         return;
     }
 

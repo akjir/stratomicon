@@ -33,51 +33,50 @@ export function createWorkspaceRuntime(context) {
             ? context.autoSaveDebounceMs
             : DEFAULT_AUTO_SAVE_DEBOUNCE_MS;
 
-    /** @type {AppBaseState} */
-    const state = {
-        activeSchema: null,
-        allEntities: [],
-        catalogResyncInFlight: null,
-        catalogResyncQueued: false,
-        collapsedFolders: new Set(),
-        editorConfig: { ...DEFAULT_EDITOR_CONFIG },
-        entityLookup: new Map(),
-        entityPathLookup: new Map(),
-        entityRevisions: new Map(),
-        fileTree: { files: [], folders: [] },
-        filterDirective: "all",
-        inFlightSavePromise: null,
-        isCommittingRename: false,
-        lastIndexHealthStatus: null,
-        lastObservedEventSeq: 0,
-        pendingActiveEntityRefresh: false,
-        pendingActiveFileRefresh: false,
-        pendingActiveLinksRefresh: false,
-        pendingDefaultOpen: false,
-        pendingFullCatalogResync: false,
-        quickSwitcherCandidates: [],
-        quickSwitcherIndex: 0,
-        quickSwitcherOpen: false,
-        reactiveRefreshTimerId: null,
-        renamingFilePath: null,
-        renamingFolderPath: null,
-        saveQueueTail: Promise.resolve(),
-        searchHasMore: false,
-        searchLoading: false,
-        searchNextCursor: null,
-        searchNextOffset: null,
-        searchQuery: "",
-        searchRequestSeq: 0,
-        searchResults: [],
-        searchTimerId: null,
-        searchTotalCount: 0,
-        stats: null,
-        syncConflicts: [],
-        vaultFiles: [],
-        vaultFolders: [],
-        vaultGeneration: 0,
-        workspace: createTabWorkspace(),
-    };
+    const state = /** @type {AppBaseState} */ (
+        /** @type {unknown} */ ({
+            activeSchema: null,
+            allEntities: [],
+            catalogResyncInFlight: null,
+            catalogResyncQueued: false,
+            collapsedFolders: new Set(),
+            editorConfig: { ...DEFAULT_EDITOR_CONFIG },
+            entityLookup: new Map(),
+            entityPathLookup: new Map(),
+            entityRevisions: new Map(),
+            fileTree: { files: [], folders: [] },
+            filterDirective: "all",
+            inFlightSavePromise: null,
+            isCommittingRename: false,
+            lastIndexHealthStatus: null,
+            lastObservedEventSeq: 0,
+            pendingActiveEntityRefresh: false,
+            pendingActiveFileRefresh: false,
+            pendingActiveLinksRefresh: false,
+            pendingDefaultOpen: false,
+            pendingFullCatalogResync: false,
+            quickSwitcherCandidates: [],
+            quickSwitcherIndex: 0,
+            quickSwitcherOpen: false,
+            reactiveRefreshTimerId: null,
+            saveQueueTail: Promise.resolve(),
+            searchHasMore: false,
+            searchLoading: false,
+            searchNextCursor: null,
+            searchNextOffset: null,
+            searchQuery: "",
+            searchRequestSeq: 0,
+            searchResults: [],
+            searchTimerId: null,
+            searchTotalCount: 0,
+            stats: null,
+            syncConflicts: [],
+            vaultFiles: [],
+            vaultFolders: [],
+            vaultGeneration: 0,
+            workspace: createTabWorkspace(),
+        })
+    );
 
     /** @type {Map<string, AppBasePaneRuntime>} */
     const windows = new Map();
@@ -126,15 +125,19 @@ export function createWorkspaceRuntime(context) {
     };
 
     /**
-     * Resolves a window runtime by explicit `windowId` or falls back to the currently focused `app-base` window.
+     * Resolves a window runtime by explicit non-empty `paneId`, falling back to the focused
+     * `app-base` window only when `paneId == null`.
      * @param {string | null} [paneId] Optional window ID.
      * @returns {AppBasePaneRuntime | null}
      */
     const getPane = (paneId = null) => {
-        if (typeof paneId === "string" && windows.has(paneId)) {
+        if (paneId === null || paneId === undefined) {
+            return getFocusedPane();
+        }
+        if (typeof paneId === "string" && paneId.length > 0) {
             return windows.get(paneId) ?? null;
         }
-        return getFocusedPane();
+        return null;
     };
 
     const getVisiblePanes = () => [...windows.values()];

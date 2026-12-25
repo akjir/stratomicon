@@ -39,20 +39,16 @@ pub(crate) const SEEN_BIT_11: u16 = 1 << 11;
 
 const _: () = assert!(SEEN_BIT_11 != 0);
 
-/// Extracts all direct fields from a Top-Level Block, rejecting any Nested Sub-Block (`depth > 2`).
-pub(crate) fn collect_block_fields(block: &BlockNode) -> Result<Vec<&FieldNode>, PluginError> {
-    let mut fields = Vec::with_capacity(block.children.len());
+/// Rejects any Nested Sub-Block (`depth > 2`) inside a Top-Level Block without allocating.
+pub(crate) fn ensure_no_sub_blocks(block: &BlockNode) -> Result<(), PluginError> {
     for member in &block.children {
-        match member {
-            BlockMember::Field(field) => fields.push(field),
-            BlockMember::SubBlock(_) => {
-                return Err(PluginError::ManifestMaxDepthExceeded {
-                    max_depth: MAX_MANIFEST_DEPTH,
-                });
-            }
+        if matches!(member, BlockMember::SubBlock(_)) {
+            return Err(PluginError::ManifestMaxDepthExceeded {
+                max_depth: MAX_MANIFEST_DEPTH,
+            });
         }
     }
-    Ok(fields)
+    Ok(())
 }
 
 /// Records `bit` in `seen_mask` or fails with [`PluginError::ManifestDuplicateField`].

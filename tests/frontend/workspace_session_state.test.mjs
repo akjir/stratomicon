@@ -23,6 +23,7 @@ import {
     createShellSessionStateController,
     SHELL_WORKSPACE_STATE_VERSION,
 } from "../../frontend/shell_session_state.js";
+import { createShellVaultLifecycle } from "../../frontend/shell_vault_lifecycle.js";
 import * as appBasePluginModule from "../../plugins/core/app-base/ui/app-base.js";
 import {
     createTabWorkspace,
@@ -636,6 +637,9 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
         assert.ok(logBtn, "app-log bottom ribbon launcher must appear");
         logBtn.dispatchEvent({ type: "click" });
         await flushMicrotasks();
+        const logWin = doc.querySelector('.tile-window[data-type-id="app-log:log-viewer"]');
+        logWin.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const logLevelSelect = doc.getElementById("log-viewer-level-select");
         logLevelSelect.value = "warn";
         logLevelSelect.dispatchEvent({ type: "change" });
@@ -644,7 +648,6 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
         logSearch.dispatchEvent({ type: "input" });
         await flushMicrotasks();
 
-        const logWin = doc.querySelector('.tile-window[data-type-id="app-log:log-viewer"]');
         logWin.querySelector(".tile-window-close-btn").dispatchEvent({ type: "click" });
         await flushMicrotasks();
     } finally {
@@ -724,6 +727,9 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
         doc.querySelector('.tile-ribbon-btn[data-type-id="app-log:log-viewer"]').dispatchEvent({
             type: "click",
         });
+        await flushMicrotasks();
+        const restoredLogWin = doc.querySelector('.tile-window[data-type-id="app-log:log-viewer"]');
+        restoredLogWin.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(doc.getElementById("log-viewer-level-select").value, "warn");
         assert.equal(doc.getElementById("log-viewer-search-input").value, "sync");
@@ -2479,4 +2485,429 @@ test("session state prevents stale debounced overwrite, guards restoring manual 
     resolveInFlightBatch({ saved: true });
     await Promise.all([normalFlush, keepaliveFlush]);
     controller.dispose();
+});
+
+test("monotonic activation token, serialized save/clear/reset, pending manual load, and disabled reset behave deterministically", async () => {
+    const ops = [];
+    let resolveVault1Load = null;
+    let resolveVault2Load = null;
+    let resolveFlush1 = null;
+    let resolveFallbackLoad = null;
+    let clearShouldSave = true;
+
+    const state = {
+        activeVaultEpoch: 1,
+        loadedPlugins: new Map([
+            ["p1", {}],
+            ["p2", {}],
+        ]),
+        pluginDescriptors: new Map([
+            ["p1", { active: true, id: "p1", origin: "core" }],
+            ["p2", { active: true, id: "p2", origin: "core" }],
+        ]),
+        restoreWorkspaceState: true,
+        transport: {
+            async clearWorkspaceState() {
+                ops.push("clearWorkspaceState");
+                return { saved: clearShouldSave };
+            },
+            getWorkspaceState() {
+                if (state.activeVaultEpoch === 1 && resolveVault1Load === "defer") {
+                    return new Promise((resolve) => {
+                        resolveVault1Load = resolve;
+                    });
+                }
+                if (state.activeVaultEpoch === 2 && resolveVault2Load === "defer") {
+                    return new Promise((resolve) => {
+                        resolveVault2Load = resolve;
+                    });
+                }
+                return Promise.resolve({
+                    enabled: true,
+                    plugins: {
+                        p1: { data: { epoch: state.activeVaultEpoch }, updatedUtc: null, version: 1 },
+                        p2: { data: { epoch: state.activeVaultEpoch }, updatedUtc: null, version: 1 },
+                    },
+                    shell: null,
+                    vaultEpoch: state.activeVaultEpoch,
+                    vaultId: `v-${state.activeVaultEpoch}`,
+                });
+            },
+            async pluginClearWorkspaceState(pluginId) {
+                ops.push(`pluginClear:${pluginId}`);
+                return { saved: true };
+            },
+            pluginGetWorkspaceState(pluginId) {
+                ops.push(`pluginGet:${pluginId}`);
+                if (resolveFallbackLoad === "defer") {
+                    return new Promise((resolve) => {
+                        resolveFallbackLoad = resolve;
+                    });
+                }
+                return Promise.resolve({ data: { fromFallback: true }, updatedUtc: null, version: 1 });
+            },
+            async pluginSaveWorkspaceState(pluginId, _version, data) {
+                ops.push(`pluginSave:${pluginId}:${JSON.stringify(data)}`);
+                return { saved: true };
+            },
+            saveWorkspaceStateBatch(batch) {
+                ops.push(`batch:start:${JSON.stringify(batch.plugins ?? {})}`);
+                if (resolveFlush1 === "defer") {
+                    return new Promise((resolve) => {
+                        resolveFlush1 = () => {
+                            ops.push("batch:done");
+                            resolve({ saved: true });
+                        };
+                    });
+                }
+                ops.push("batch:done");
+                return Promise.resolve({ saved: true });
+            },
+        },
+        vaultSnapshot: { vaultPath: "/tmp/v1" },
+    };
+
+    const workspaceStore = createStubWorkspaceStore();
+    let reconcileCalls = 0;
+    const controller = createShellSessionStateController({
+        debounceMs: 50,
+        emit() {},
+        ensureDefaultWindowOpen() {},
+        reconcileShellView() {
+            reconcileCalls += 1;
+        },
+        settingsController: { setRestoreWorkspaceState() {} },
+        state,
+        workspaceStore,
+    });
+
+    // 1. Overlapping prepareForOpenVault: aborted Vault 1 must NOT clear Vault 2's activation token.
+    resolveVault1Load = "defer";
+    const prep1 = controller.prepareForOpenVault();
+    state.activeVaultEpoch = 2;
+    resolveVault2Load = "defer";
+    const prep2 = controller.prepareForOpenVault();
+
+    // Abort Vault 1 while Vault 2 is still loading.
+    resolveVault1Load({ enabled: true, plugins: {}, shell: null, vaultEpoch: 1, vaultId: "v-1" });
+    await prep1;
+
+    let p1Restores = [];
+    let p2Restores = [];
+    let p1Resets = 0;
+    let p1Alive = true;
+    const p1Api = controller.createPluginStateApi(
+        { id: "p1", origin: "core" },
+        new Set(),
+        () => p1Alive
+    );
+    const p2Api = controller.createPluginStateApi(
+        { id: "p2", origin: "core" },
+        new Set(),
+        () => true
+    );
+    p1Api.registerProvider({
+        capture: () => ({ v: "old-batch" }),
+        resetToDefault() {
+            p1Resets += 1;
+        },
+        restore(saved) {
+            p1Restores.push(saved.data.epoch);
+            return true;
+        },
+        version: 1,
+    });
+    // Attempting manual runRestore while Vault 2 prepareForOpenVault is still loading must NOT stamp restoredVaultEpoch!
+    assert.equal(await p1Api.runRestore(), false);
+    assert.deepEqual(p1Restores, []);
+
+    resolveVault2Load({
+        enabled: true,
+        plugins: {
+            p1: { data: { epoch: 2 }, updatedUtc: null, version: 1 },
+            p2: { data: { epoch: 2 }, updatedUtc: null, version: 1 },
+        },
+        shell: null,
+        vaultEpoch: 2,
+        vaultId: "v-2",
+    });
+    await prep2;
+    assert.equal(workspaceStore.getResetCalls(), 1, "applyShellLayoutState must not double-call resetToEmpty");
+    assert.equal(reconcileCalls, 0, "applyShellLayoutState must not call redundant trailing reconcileShellView");
+
+    // 2. restoreAllPendingPlugins aborts mid-loop when a new prepareForOpenVault starts across await.
+    let resolveP1Restore = null;
+    p1Api.registerProvider({
+        capture: () => ({ v: "old-batch" }),
+        resetToDefault() {
+            p1Resets += 1;
+        },
+        restore(saved) {
+            p1Restores.push(saved.data.epoch);
+            if (saved.data.epoch === 2) {
+                return new Promise((resolve) => {
+                    resolveP1Restore = () => resolve(true);
+                });
+            }
+            return true;
+        },
+        version: 1,
+    });
+    p2Api.registerProvider({
+        capture: () => ({ v: "p2" }),
+        restore(saved) {
+            p2Restores.push(saved.data.epoch);
+            return true;
+        },
+        version: 1,
+    });
+    const restoreAllPromise = controller.restoreAllPendingPlugins();
+    await flushMicrotasks();
+    assert.equal(typeof resolveP1Restore, "function");
+
+    // Start Vault 3 prepare while p1's restore is pending -> p2 must NOT be restored for epoch 2!
+    state.activeVaultEpoch = 3;
+    const prep3 = controller.prepareForOpenVault();
+    resolveP1Restore();
+    await Promise.all([restoreAllPromise, prep3]);
+    assert.deepEqual(p2Restores, [], "p2 must not restore for stale epoch 2 after Vault 3 started activating");
+    await controller.restoreAllPendingPlugins();
+    assert.deepEqual(p2Restores, [3], "p2 must still restore cleanly for Vault 3");
+
+    // 3. load() checks pendingManualPayloads first before cachedSnapshot.
+    await p1Api.save({ manualPending: 42 }, { immediate: false });
+    const pendingLoaded = await p1Api.load();
+    assert.deepEqual(pendingLoaded?.data, { manualPending: 42 });
+
+    // 4. Immediate save() and clear() serialize behind an in-flight flush so older batch cannot win.
+    ops.length = 0;
+    resolveFlush1 = "defer";
+    p1Api.markDirty();
+    const inFlightFlush = controller.flush({ immediate: true });
+    const immediateSave = p1Api.save({ fresh: true });
+    const immediateClear = p1Api.clear();
+    await flushMicrotasks();
+    assert.deepEqual(
+        ops,
+        ['batch:start:{"p1":{"data":{"manualPending":42},"version":1}}'],
+        "immediate save and clear must wait for in-flight flush"
+    );
+    resolveFlush1();
+    await Promise.all([inFlightFlush, immediateSave, immediateClear]);
+    assert.deepEqual(ops, [
+        'batch:start:{"p1":{"data":{"manualPending":42},"version":1}}',
+        "batch:done",
+        'pluginSave:p1:{"fresh":true}',
+        "pluginClear:p1",
+    ]);
+    assert.equal(await p1Api.load(), null, "clear after serialized flush must leave cache cleared");
+
+    // 5. resetSavedState awaits in-flight flush before calling clearWorkspaceState.
+    ops.length = 0;
+    resolveFlush1 = "defer";
+    p1Api.markDirty();
+    const flushBeforeReset = controller.flush({ immediate: true });
+    const resetPromise = controller.resetSavedState();
+    await flushMicrotasks();
+    assert.equal(ops.includes("clearWorkspaceState"), false, "resetSavedState must await in-flight flush");
+    resolveFlush1();
+    const [flushedOk, resetOk] = await Promise.all([flushBeforeReset, resetPromise]);
+    assert.equal(flushedOk, true);
+    assert.equal(resetOk, true);
+    assert.deepEqual(ops, [
+        'batch:start:{"p1":{"data":{"v":"old-batch"},"version":1}}',
+        "batch:done",
+        "clearWorkspaceState",
+    ]);
+    assert.equal(
+        await p1Api.load(),
+        null,
+        "invalidated in-flight flush must not resurrect cleared plugin entry in cache"
+    );
+
+    // 6. resetSavedState still works when restore_workspace_state is disabled (cachedVaultEpoch === -1).
+    controller.setEnabled(false);
+    const resetsBeforeDisabledReset = p1Resets;
+    const disabledResetOk = await controller.resetSavedState();
+    assert.equal(disabledResetOk, true, "resetSavedState must succeed even when restore is disabled");
+    assert.equal(p1Resets, resetsBeforeDisabledReset + 1);
+
+    // 7. Fallback pluginGetWorkspaceState in load() guards captured targetEpoch and isAlive().
+    controller.setEnabled(true);
+    controller.clearVaultContext();
+    state.vaultSnapshot = { vaultPath: "/tmp/v3" };
+    resolveFallbackLoad = "defer";
+    const fallbackPromise = p1Api.load();
+    state.activeVaultEpoch = 4;
+    resolveFallbackLoad({ data: { staleFallback: true }, updatedUtc: null, version: 1 });
+    assert.equal(
+        await fallbackPromise,
+        null,
+        "fallback pluginGetWorkspaceState must discard result when vault epoch changed"
+    );
+
+    resolveFallbackLoad = "defer";
+    const deadFallbackPromise = p1Api.load();
+    p1Alive = false;
+    resolveFallbackLoad({ data: { deadFallback: true }, updatedUtc: null, version: 1 });
+    assert.equal(
+        await deadFallbackPromise,
+        null,
+        "fallback pluginGetWorkspaceState must discard result when plugin became dead"
+    );
+    controller.dispose();
+});
+
+test("vault lifecycle guards triggerRebuildIndex, handleRestoreWorkspaceStateChange, handleResetWorkspaceState, and parallelizes activateVaultSnapshot RPCs", async () => {
+    const notifications = [];
+    const emitted = [];
+    const setEnabledCalls = [];
+    const startedRpcOrder = [];
+    const resolvers = {};
+    let resolveRebuild = null;
+    let resolveSetConfig = null;
+    let resetReturns = false;
+
+    const state = {
+        activeVaultEpoch: 1,
+        disposed: false,
+        lastCoreEventSeq: 0,
+        openingVaultPath: null,
+        openingVaultToken: null,
+        restoreWorkspaceState: true,
+        transport: {
+            getConfig() {
+                startedRpcOrder.push("getConfig");
+                return new Promise((resolve) => {
+                    resolvers.getConfig = () => resolve({ modules: {}, plugins: {} });
+                });
+            },
+            getRuntimeStatus() {
+                startedRpcOrder.push("getRuntimeStatus");
+                return new Promise((resolve) => {
+                    resolvers.getRuntimeStatus = () => resolve({ eventSeq: 5, vaultEpoch: 2 });
+                });
+            },
+            rebuildIndex() {
+                return new Promise((resolve) => {
+                    resolveRebuild = resolve;
+                });
+            },
+            setConfigOption() {
+                return new Promise((resolve) => {
+                    resolveSetConfig = resolve;
+                });
+            },
+        },
+        vaultSnapshot: { stats: { entityCount: 1 }, vaultPath: "/tmp/v1" },
+        vaultTransitionGeneration: 1,
+    };
+
+    const lifecycle = createShellVaultLifecycle({
+        async emitAsync(topic, payload) {
+            emitted.push({ payload, topic });
+        },
+        getEventController: () => ({ applyConfigSnapshotToShell() {} }),
+        getPluginManager: () => ({
+            async reconcileUiPlugins() {},
+        }),
+        getSessionStateController: () => ({
+            async captureAndFlushAll() {
+                return true;
+            },
+            async flush() {
+                return true;
+            },
+            async prepareForOpenVault() {},
+            async resetSavedState() {
+                return resetReturns;
+            },
+            async restoreAllPendingPlugins() {},
+            setEnabled(value) {
+                setEnabledCalls.push(value);
+            },
+        }),
+        getSettingsController: () => ({
+            refreshFileHandlers() {
+                startedRpcOrder.push("refreshFileHandlers");
+                return new Promise((resolve) => {
+                    resolvers.refreshFileHandlers = () => resolve([]);
+                });
+            },
+            refreshPluginsList() {
+                startedRpcOrder.push("refreshPluginsList");
+                return new Promise((resolve) => {
+                    resolvers.refreshPluginsList = () => resolve([]);
+                });
+            },
+            setExternalPluginsPath() {},
+            setRestoreWorkspaceState() {},
+        }),
+        getVaultController: () => ({
+            refreshVaults() {
+                startedRpcOrder.push("refreshVaults");
+                return new Promise((resolve) => {
+                    resolvers.refreshVaults = () => resolve({ vaults: [] });
+                });
+            },
+            setVaultPath() {},
+        }),
+        notify(message, tone) {
+            notifications.push({ message, tone });
+        },
+        state,
+    });
+
+    // 1. handleResetWorkspaceState must NOT show success toast when resetSavedState() returns false.
+    await lifecycle.handleResetWorkspaceState();
+    assert.deepEqual(notifications, []);
+    resetReturns = true;
+    await lifecycle.handleResetWorkspaceState();
+    assert.equal(notifications.length, 1);
+
+    // 2. triggerRebuildIndex aborts cleanly when vault epoch changes mid-await.
+    notifications.length = 0;
+    const rebuildPromise = lifecycle.triggerRebuildIndex();
+    state.activeVaultEpoch = 2;
+    resolveRebuild({ entityCount: 99 });
+    assert.equal(await rebuildPromise, null);
+    assert.equal(state.vaultSnapshot.stats.entityCount, 1);
+    assert.deepEqual(emitted, []);
+    assert.deepEqual(notifications, []);
+
+    // 3. handleRestoreWorkspaceStateChange aborts cleanly when transition generation changes mid-await.
+    const togglePromise = lifecycle.handleRestoreWorkspaceStateChange(false);
+    state.vaultTransitionGeneration += 1;
+    resolveSetConfig({});
+    await togglePromise;
+    assert.deepEqual(setEnabledCalls, []);
+    assert.deepEqual(notifications, []);
+
+    // 4. activateVaultSnapshot parallelizes read-only RPCs via Promise.all.
+    const activatePromise = lifecycle.activateVaultSnapshot({
+        entities: [],
+        files: [],
+        folders: [],
+        stats: { entityCount: 0 },
+        vaultPath: "/tmp/v2",
+    });
+    await flushMicrotasks();
+    assert.deepEqual(
+        [...startedRpcOrder].sort(),
+        [
+            "getConfig",
+            "getRuntimeStatus",
+            "refreshFileHandlers",
+            "refreshPluginsList",
+            "refreshVaults",
+        ],
+        "activateVaultSnapshot must issue read-only RPCs concurrently via Promise.all"
+    );
+    resolvers.getRuntimeStatus();
+    resolvers.getConfig();
+    resolvers.refreshVaults();
+    resolvers.refreshPluginsList();
+    resolvers.refreshFileHandlers();
+    const activated = await activatePromise;
+    assert.equal(activated?.vaultPath, "/tmp/v2");
 });

@@ -14,6 +14,7 @@ import {
     reloadActiveVaultFileFromDisk,
     showExternalChangeBanner,
 } from "./external_conflict_sync.js";
+import { invalidateSearchCache, isSearchCacheCurrent } from "./search_inspector_controller.js";
 import { createTabWorkspace, ensureWindowPane, getActiveTab } from "./workspace_model.js";
 import { resetPaneRuntimeState } from "./workspace_pane_state.js";
 import {
@@ -92,7 +93,6 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     controllers.save.clearRawValidationTimer("all");
     controllers.inline.clearPendingInlineBlur("all");
     for (const pane of runtime.getVisiblePanes()) {
-        pane.fileDragController?.cancel();
         resetPaneRuntimeState(pane);
         pane.backlinksFilter = "";
         pane.outgoingFilter = "";
@@ -105,8 +105,6 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.lastIndexHealthStatus = snapshot.indexHealth?.status ?? "current";
     state.lastObservedEventSeq = 0;
     state.pendingDefaultOpen = false;
-    state.renamingFilePath = null;
-    state.renamingFolderPath = null;
     state.isCommittingRename = false;
     state.allEntities = Array.isArray(snapshot.entities) ? snapshot.entities : [];
     state.vaultFiles = Array.isArray(snapshot.files) ? snapshot.files : [];
@@ -125,6 +123,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.searchRequestSeq += 1;
     state.searchResults = [];
     state.searchTotalCount = 0;
+    invalidateSearchCache(state);
     state.workspace = createTabWorkspace();
     for (const windowId of runtime.windows.keys()) {
         ensureWindowPane(state.workspace, windowId);
@@ -171,6 +170,7 @@ async function openDefaultInitialTab(runtime, controllers) {
     state.searchRequestSeq += 1;
     state.searchResults = [];
     state.searchTotalCount = 0;
+    invalidateSearchCache(state);
     state.workspace = createTabWorkspace();
     for (const windowId of runtime.windows.keys()) {
         ensureWindowPane(state.workspace, windowId);
@@ -189,6 +189,7 @@ async function openDefaultInitialTab(runtime, controllers) {
         primaryPane.windowShell?.setDrawerOpen("left", true);
     }
 
+    const expectedGeneration = state.vaultGeneration;
     const preferred =
         state.allEntities.find((entry) => entry.id === PREFERRED_STARTER_ENTITY_ID) ??
         state.allEntities[0] ??
@@ -208,10 +209,16 @@ async function openDefaultInitialTab(runtime, controllers) {
     } else {
         await controllers.navigation.loadActiveTabFromBackend(primaryPane.paneId, false);
     }
+    if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
+        return;
+    }
 
     for (const pane of runtime.getVisiblePanes()) {
         if (pane !== primaryPane) {
             await controllers.navigation.loadActiveTabFromBackend(pane.paneId, false);
+            if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
+                return;
+            }
         }
     }
 }
@@ -255,6 +262,13 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
     state.collapsedFolders = new Set(reconciled.collapsedFolders);
     state.filterDirective = reconciled.explorer.filterDirective;
     state.searchQuery = reconciled.explorer.searchQuery;
+    state.searchHasMore = false;
+    state.searchLoading = false;
+    state.searchNextCursor = null;
+    state.searchNextOffset = null;
+    state.searchResults = [];
+    state.searchTotalCount = 0;
+    invalidateSearchCache(state);
     state.workspace = createTabWorkspace();
     state.workspace.nextTabNumber = Math.max(1, reconciled.nextTabNumber);
 
@@ -319,6 +333,25 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return true;
         }
+        if (!runtime.windows.has(pane.paneId)) {
+            continue;
+        }
+        if (pane.displayRenderPromise !== null) {
+            const expectedRenderSeq = pane.displayRenderSeq;
+            try {
+                await pane.displayRenderPromise;
+            } catch {
+                // Best-effort wait before restoring scroll position.
+            }
+            if (
+                runtime.disposed ||
+                state.vaultGeneration !== expectedGeneration ||
+                !runtime.windows.has(pane.paneId) ||
+                pane.displayRenderSeq !== expectedRenderSeq
+            ) {
+                continue;
+            }
+        }
         applyRestoredPaneScrollTop(runtime, pane.paneId);
     }
 
@@ -326,6 +359,12 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
     controllers.explorer.syncRightPanelViews();
     controllers.explorer.renderFileTree();
     controllers.navigation.pushTabsToShell();
+    if (
+        runtime.getVisiblePanes().some((pane) => pane.drawers.search !== null) &&
+        !isSearchCacheCurrent(state)
+    ) {
+        await controllers.explorer.applySearchAndFilter();
+    }
     return restoredPanes.length > 0;
 }
 

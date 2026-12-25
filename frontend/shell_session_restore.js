@@ -20,7 +20,9 @@ import {
 
 /**
  * @typedef {{
- *   activatingVault: boolean,
+ *   activatingVaultEpoch: number,
+ *   activatingVaultToken: number,
+ *   activationTokenCounter: number,
  *   cachedSnapshot: WorkspaceStateSnapshot | null,
  *   cachedVaultEpoch: number,
  *   debounceTimer: ReturnType<typeof setTimeout> | null,
@@ -28,22 +30,26 @@ import {
  *   dirtyShell: boolean,
  *   disposed: boolean,
  *   enabled: boolean,
+ *   flushGeneration: number,
  *   inFlightFlush: Promise<boolean> | null,
  *   pendingManualPayloads: Map<string, WorkspaceStatePayload>,
+ *   preparingVaultToken: number,
  *   providers: Map<string, any>,
  *   queuedFlush: Promise<boolean> | null,
  *   queuedFlushKeepalive: boolean,
  *   restoreDepth: number,
+ *   writeQueueTail: Promise<void> | null,
  * }} SessionRuntimeState
  */
 
 /**
  * @typedef {{
  *   clearDebounceTimer: () => void,
+ *   enqueueSerializedWrite: <T>(operation: () => Promise<T> | T) => Promise<T>,
  *   ensureDefaultWindowOpen: () => void,
  *   logPluginWarning: (pluginId: string, eventName: string, fields: Record<string, unknown>) => void,
  *   logUiWarning: (eventName: string, fields: Record<string, unknown>) => void,
- *   reconcileShellView: () => void,
+ *   reconcileShellView?: () => void,
  *   settingsController: ShellSettingsController,
  *   state: ShellHostState,
  *   workspaceStore: TileWorkspaceStore,
@@ -58,11 +64,9 @@ import {
  * @param {SessionRestoreDeps} deps Coordinator host dependencies.
  */
 export function applyShellLayoutState(runtime, deps) {
-    const { ensureDefaultWindowOpen, logUiWarning, reconcileShellView, state, workspaceStore } =
-        deps;
+    const { ensureDefaultWindowOpen, logUiWarning, state, workspaceStore } = deps;
     runtime.restoreDepth += 1;
     try {
-        workspaceStore.resetToEmpty();
         const entry = runtime.enabled ? (runtime.cachedSnapshot?.shell ?? null) : null;
         let restored = false;
         let savedWindowCount = 0;
@@ -97,10 +101,18 @@ export function applyShellLayoutState(runtime, deps) {
             }
             ensureDefaultWindowOpen();
         }
-        reconcileShellView();
     } finally {
         runtime.restoreDepth = Math.max(0, runtime.restoreDepth - 1);
     }
+}
+
+/**
+ * Returns true while a vault open/hydration activation token is in progress.
+ * @param {SessionRuntimeState} runtime Mutable session coordinator state.
+ * @returns {boolean}
+ */
+export function isActivatingVault(runtime) {
+    return runtime.activatingVaultToken !== 0;
 }
 
 /**
@@ -115,8 +127,14 @@ export async function prepareSessionForOpenVault(runtime, deps) {
     runtime.dirtyShell = false;
     runtime.dirtyPlugins.clear();
     runtime.pendingManualPayloads.clear();
-    runtime.activatingVault = true;
+    runtime.flushGeneration += 1;
+
+    runtime.activationTokenCounter += 1;
+    const activationToken = runtime.activationTokenCounter;
     const targetEpoch = state.activeVaultEpoch;
+    runtime.activatingVaultToken = activationToken;
+    runtime.preparingVaultToken = activationToken;
+    runtime.activatingVaultEpoch = targetEpoch;
 
     for (const provider of runtime.providers.values()) {
         provider.restoredVaultEpoch = -1;
@@ -129,8 +147,18 @@ export async function prepareSessionForOpenVault(runtime, deps) {
         targetEpoch,
         logUiWarning
     );
-    if (runtime.disposed || state.activeVaultEpoch !== targetEpoch) {
-        runtime.activatingVault = false;
+    if (
+        runtime.disposed ||
+        state.activeVaultEpoch !== targetEpoch ||
+        runtime.activatingVaultToken !== activationToken
+    ) {
+        if (runtime.preparingVaultToken === activationToken) {
+            runtime.preparingVaultToken = 0;
+        }
+        if (runtime.activatingVaultToken === activationToken) {
+            runtime.activatingVaultToken = 0;
+            runtime.activatingVaultEpoch = -1;
+        }
         return;
     }
     runtime.enabled = Boolean(snapshot.enabled);
@@ -139,6 +167,9 @@ export async function prepareSessionForOpenVault(runtime, deps) {
     runtime.cachedVaultEpoch = targetEpoch;
     settingsController.setRestoreWorkspaceState?.(runtime.enabled, state.vaultSnapshot !== null);
     applyShellLayoutState(runtime, deps);
+    if (runtime.preparingVaultToken === activationToken) {
+        runtime.preparingVaultToken = 0;
+    }
 }
 
 /**
@@ -150,43 +181,67 @@ export async function prepareSessionForOpenVault(runtime, deps) {
 export async function resetSavedSessionState(runtime, deps) {
     const {
         clearDebounceTimer,
+        enqueueSerializedWrite,
         ensureDefaultWindowOpen,
-        reconcileShellView,
         state,
         workspaceStore,
     } = deps;
+    if (runtime.disposed || state.vaultSnapshot === null) {
+        return false;
+    }
     const targetEpoch = state.activeVaultEpoch;
     clearDebounceTimer();
-    const cleared =
-        typeof state.transport?.clearWorkspaceState === "function"
-            ? Boolean((await state.transport.clearWorkspaceState())?.saved)
-            : true;
+    runtime.dirtyShell = false;
+    runtime.dirtyPlugins.clear();
+    runtime.pendingManualPayloads.clear();
+    runtime.flushGeneration += 1;
+
+    const cleared = await enqueueSerializedWrite(async () => {
+        if (
+            runtime.disposed ||
+            state.vaultSnapshot === null ||
+            state.activeVaultEpoch !== targetEpoch
+        ) {
+            return false;
+        }
+        clearDebounceTimer();
+        runtime.dirtyShell = false;
+        runtime.dirtyPlugins.clear();
+        runtime.pendingManualPayloads.clear();
+        const result =
+            typeof state.transport?.clearWorkspaceState === "function"
+                ? Boolean((await state.transport.clearWorkspaceState())?.saved)
+                : true;
+        if (
+            !result ||
+            runtime.disposed ||
+            state.vaultSnapshot === null ||
+            state.activeVaultEpoch !== targetEpoch
+        ) {
+            return false;
+        }
+        if (runtime.cachedSnapshot !== null && runtime.cachedVaultEpoch === targetEpoch) {
+            runtime.cachedSnapshot = {
+                ...runtime.cachedSnapshot,
+                plugins: createNullPrototypePluginMap(),
+                shell: null,
+            };
+        }
+        return true;
+    });
     if (
         !cleared ||
         runtime.disposed ||
         state.vaultSnapshot === null ||
-        state.activeVaultEpoch !== targetEpoch ||
-        runtime.cachedVaultEpoch !== targetEpoch
+        state.activeVaultEpoch !== targetEpoch
     ) {
         return false;
-    }
-
-    runtime.dirtyShell = false;
-    runtime.dirtyPlugins.clear();
-    runtime.pendingManualPayloads.clear();
-    if (runtime.cachedSnapshot !== null) {
-        runtime.cachedSnapshot = {
-            ...runtime.cachedSnapshot,
-            plugins: createNullPrototypePluginMap(),
-            shell: null,
-        };
     }
 
     runtime.restoreDepth += 1;
     try {
         workspaceStore.resetToEmpty();
         ensureDefaultWindowOpen();
-        reconcileShellView();
         for (const [pluginId, provider] of [...runtime.providers.entries()]) {
             if (provider.isAlive()) {
                 await runProviderReset(pluginId, provider, deps.logPluginWarning);
@@ -194,13 +249,11 @@ export async function resetSavedSessionState(runtime, deps) {
             if (
                 runtime.disposed ||
                 state.vaultSnapshot === null ||
-                state.activeVaultEpoch !== targetEpoch ||
-                runtime.cachedVaultEpoch !== targetEpoch
+                state.activeVaultEpoch !== targetEpoch
             ) {
                 return false;
             }
         }
-        reconcileShellView();
     } finally {
         runtime.restoreDepth = Math.max(0, runtime.restoreDepth - 1);
     }
@@ -215,22 +268,41 @@ export async function resetSavedSessionState(runtime, deps) {
  */
 export async function restoreAllPendingSessionPlugins(runtime, deps) {
     const { ensureDefaultWindowOpen, reconcileShellView, state, workspaceStore } = deps;
-    runtime.activatingVault = false;
-    if (runtime.disposed || state.vaultSnapshot === null) {
+    if (runtime.disposed || state.vaultSnapshot === null || runtime.preparingVaultToken !== 0) {
         return;
     }
     const targetEpoch = state.activeVaultEpoch;
+    if (runtime.activatingVaultToken !== 0) {
+        if (runtime.activatingVaultEpoch !== targetEpoch) {
+            return;
+        }
+        runtime.activatingVaultToken = 0;
+        runtime.activatingVaultEpoch = -1;
+    }
     const pluginIds = [...runtime.providers.keys()];
     for (const pluginId of pluginIds) {
-        await restoreSessionPlugin(runtime, deps, pluginId);
+        if (
+            runtime.disposed ||
+            state.vaultSnapshot === null ||
+            state.activeVaultEpoch !== targetEpoch ||
+            isActivatingVault(runtime)
+        ) {
+            return;
+        }
+        await restoreSessionPlugin(runtime, deps, pluginId, targetEpoch);
     }
-    if (runtime.disposed || state.vaultSnapshot === null || state.activeVaultEpoch !== targetEpoch) {
+    if (
+        runtime.disposed ||
+        state.vaultSnapshot === null ||
+        state.activeVaultEpoch !== targetEpoch ||
+        isActivatingVault(runtime)
+    ) {
         return;
     }
     if (workspaceStore.getAllWindows().length === 0) {
         ensureDefaultWindowOpen();
     }
-    reconcileShellView();
+    reconcileShellView?.();
 }
 
 /**
@@ -238,15 +310,32 @@ export async function restoreAllPendingSessionPlugins(runtime, deps) {
  * @param {SessionRuntimeState} runtime Mutable session coordinator state.
  * @param {SessionRestoreDeps} deps Coordinator host dependencies.
  * @param {string} pluginId Target plugin identifier.
+ * @param {number} [expectedEpoch] Expected vault epoch for this restore pass.
+ * @param {{ allowDuringVaultOpened?: boolean }} [restoreOptions] Restore gating options.
  * @returns {Promise<boolean>}
  */
-export async function restoreSessionPlugin(runtime, deps, pluginId) {
+export async function restoreSessionPlugin(
+    runtime,
+    deps,
+    pluginId,
+    expectedEpoch = deps.state.activeVaultEpoch,
+    restoreOptions = {}
+) {
     const { logPluginWarning, state } = deps;
+    const allowDuringVaultOpened = Boolean(restoreOptions?.allowDuringVaultOpened);
     const provider = runtime.providers.get(pluginId);
-    if (!provider || !provider.isAlive() || runtime.disposed || state.vaultSnapshot === null) {
+    if (
+        !provider ||
+        !provider.isAlive() ||
+        runtime.disposed ||
+        state.vaultSnapshot === null ||
+        runtime.preparingVaultToken !== 0 ||
+        (!allowDuringVaultOpened && isActivatingVault(runtime)) ||
+        state.activeVaultEpoch !== expectedEpoch
+    ) {
         return false;
     }
-    const targetEpoch = state.activeVaultEpoch;
+    const targetEpoch = expectedEpoch;
     if (provider.restoredVaultEpoch === targetEpoch) {
         return provider.lastRestoreSucceeded;
     }

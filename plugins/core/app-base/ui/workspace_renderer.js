@@ -12,6 +12,7 @@ import { isRawModeLocked } from "./raw_editor.js";
 import { syncAddBlockBar } from "./workspace_dom.js";
 import {
     focusAndPlaceCaret,
+    formatErrorMessage,
     syncWorkspaceScrollFill,
     updateModeButtons,
 } from "./workspace_helpers.js";
@@ -19,7 +20,7 @@ import {
 /**
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
  * @typedef {import("./workspace_model.js").AppBaseDisplayCallbacks} AppBaseDisplayCallbacks
- * @typedef {import("./workspace_model.js").AppBasePaneRuntime} AppBasePaneRuntime
+ * @typedef {import("./workspace_pane_state.js").AppBasePaneRuntimeExtended} AppBasePaneRuntime
  * @typedef {import("./workspace_model.js").AppBaseRendererController} AppBaseRendererController
  * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
  */
@@ -198,6 +199,8 @@ function disposeActiveDisplayView(runtime, paneId) {
 function disposeActivePluginHost(runtime, paneId) {
     if (paneId === "all") {
         for (const pane of runtime.getVisiblePanes()) {
+            const extendedPane = /** @type {AppBasePaneRuntime} */ (pane);
+            extendedPane.pluginHostRenderSeq = (extendedPane.pluginHostRenderSeq ?? 0) + 1;
             if (pane.activePluginHost !== null) {
                 pane.activePluginHost.dispose();
                 pane.activePluginHost = null;
@@ -205,8 +208,12 @@ function disposeActivePluginHost(runtime, paneId) {
         }
         return;
     }
-    const pane = runtime.getPane(paneId);
-    if (pane !== null && pane.activePluginHost !== null) {
+    const pane = /** @type {AppBasePaneRuntime | null} */ (runtime.getPane(paneId));
+    if (pane === null) {
+        return;
+    }
+    pane.pluginHostRenderSeq = (pane.pluginHostRenderSeq ?? 0) + 1;
+    if (pane.activePluginHost !== null) {
         pane.activePluginHost.dispose();
         pane.activePluginHost = null;
     }
@@ -279,6 +286,16 @@ function mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile) {
         return;
     }
     if (activeFile.kind === "plugin_handled") {
+        const renderSeq = (pane.pluginHostRenderSeq ?? 0) + 1;
+        pane.pluginHostRenderSeq = renderSeq;
+        const capturedGeneration = runtime.state.vaultGeneration;
+        const isCurrentMount = () =>
+            !runtime.disposed &&
+            runtime.state.vaultGeneration === capturedGeneration &&
+            runtime.windows.get(paneId) === pane &&
+            pane.pluginHostRenderSeq === renderSeq &&
+            pane.activeVaultFile === activeFile &&
+            pane.viewport !== null;
         void shell.fileViews
             .mountPluginHostView(viewport.pluginHostPane, activeFile, {
                 importModule: runtime.importPluginModule,
@@ -288,11 +305,19 @@ function mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile) {
                 transport,
             })
             .then((hostHandle) => {
-                if (runtime.disposed || pane.activeVaultFile !== activeFile || pane.viewport === null) {
-                    hostHandle.dispose();
+                if (!isCurrentMount()) {
+                    hostHandle?.dispose?.();
                     return;
                 }
+                if (pane.activePluginHost !== null && pane.activePluginHost !== hostHandle) {
+                    pane.activePluginHost.dispose();
+                }
                 pane.activePluginHost = hostHandle;
+            })
+            .catch((error) => {
+                if (isCurrentMount()) {
+                    controllers.save?.setNotice?.(formatErrorMessage(error), "error");
+                }
             });
     }
 }
@@ -370,13 +395,17 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
         return;
     }
     const syncRawText = optionsObject.syncRawText ?? false;
-    syncEntityChrome(runtime, controllers, pane.paneId, syncRawText);
+    syncEntityChrome(runtime, controllers, pane.paneId, syncRawText, {
+        skipPushTabs: true,
+        skipRawChrome: true,
+    });
 
     const detail = pane.activeDetail;
     const invalidNom = pane.activeInvalidNom;
     if (detail === null && invalidNom === null) {
         controllers.explorer.syncRightPanelViews(pane.paneId);
         controllers.explorer.renderFileTree(pane.paneId);
+        controllers.navigation.pushTabsToShell(pane.paneId);
         return;
     }
 
@@ -404,12 +433,13 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
     }
 
     syncRawPaneMode(viewport, pane.editMode, rawLocked, countLayer2Diagnostics(pane));
-    updateModeButtons(viewport, pane.editMode, pane.rawMode, rawLocked);
-    if (pane.rawMode) {
+    if (pane.rawMode || syncRawText) {
         controllers.save.syncRawEditorVisuals(
             { scrollToError: Boolean(optionsObject.scrollToError) },
             pane.paneId
         );
+    } else {
+        updateModeButtons(viewport, pane.editMode, pane.rawMode, rawLocked);
     }
 
     if (!pane.rawMode && detail !== null && pane.draftFile !== null) {
@@ -493,8 +523,9 @@ function updateActiveWorkspaceTheme(runtime, paneId, nextTheme) {
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} [paneId] Target window ID (defaults to focused window).
  * @param {boolean} [syncRawText] Whether to overwrite the Raw `.nom` textarea with persisted source.
+ * @param {{ skipPushTabs?: boolean, skipRawChrome?: boolean }} [options] Internal deduplication options.
  */
-function syncEntityChrome(runtime, controllers, paneId, syncRawText = false) {
+function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, options = {}) {
     const pane = runtime.getPane(paneId);
     const viewport = pane?.viewport;
     if (!pane || !viewport) {
@@ -521,7 +552,9 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false) {
 
     if (!hasEntity) {
         viewport.moveFileForm.hidden = true;
-        controllers.navigation.pushTabsToShell(pane.paneId);
+        if (!options.skipPushTabs) {
+            controllers.navigation.pushTabsToShell(pane.paneId);
+        }
         return;
     }
 
@@ -549,9 +582,10 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false) {
             pane.activeNomDiagnostic = null;
             pane.activeLayer2Validation = detail.validation ?? null;
             pane.activeRulesetErrors = detail.rulesetErrors ?? [];
-            controllers.save.clearRawError(pane.paneId);
             controllers.save.refreshRawMetrics(pane.paneId);
-            controllers.save.syncRawEditorVisuals({}, pane.paneId);
+            if (!options.skipRawChrome) {
+                controllers.save.syncRawEditorVisuals({}, pane.paneId);
+            }
         }
     } else if (invalidNom !== null) {
         viewport.docIdBadge.hidden = true;
@@ -570,14 +604,20 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false) {
             pane.activeLayer2Validation = null;
             pane.activeRulesetErrors = [];
             controllers.save.refreshRawMetrics(pane.paneId);
-            controllers.save.syncRawEditorVisuals({}, pane.paneId);
+            if (!options.skipRawChrome) {
+                controllers.save.syncRawEditorVisuals({}, pane.paneId);
+            }
         }
     }
 
-    const updatedLocked = isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId));
-    syncRawPaneMode(viewport, pane.editMode, updatedLocked, countLayer2Diagnostics(pane));
-    updateModeButtons(viewport, pane.editMode, pane.rawMode, updatedLocked);
-    controllers.navigation.pushTabsToShell(pane.paneId);
+    if (!options.skipRawChrome) {
+        const updatedLocked = isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId));
+        syncRawPaneMode(viewport, pane.editMode, updatedLocked, countLayer2Diagnostics(pane));
+        updateModeButtons(viewport, pane.editMode, pane.rawMode, updatedLocked);
+    }
+    if (!options.skipPushTabs) {
+        controllers.navigation.pushTabsToShell(pane.paneId);
+    }
 }
 
 /**

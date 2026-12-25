@@ -69,9 +69,12 @@ export function createTopBarStatusItemRegistrar(context, pluginId) {
         state.topBarItems.push(entry);
         renderTopBar();
         return () => {
-            runCleanup(cleanup);
-            removeArrayEntry(state.topBarItems, entry);
-            renderTopBar();
+            try {
+                runCleanup(cleanup);
+            } finally {
+                removeArrayEntry(state.topBarItems, entry);
+                renderTopBar();
+            }
         };
     };
 }

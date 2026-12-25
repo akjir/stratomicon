@@ -19,6 +19,7 @@ use super::types::{
     ConfigDocument, ConfigScope, ConfigSnapshot, ConfigTier, ConfigValue, StoredPluginPolicy,
     StoredVaultRecord, CONFIG_FILE_NAME, MAX_CONFIG_FILE_BYTES,
 };
+use super::validation::{is_valid_option_key_for_directive, scope_to_directive};
 
 /// Internal `CoreApi` coordinator combining `NOM Base 1.0.0` [`StoredConfigFile`], optional
 /// per-vault `tier vault_local` overlay, resolved [`ConfigDocument`], and atomic disk persistence.
@@ -223,7 +224,8 @@ impl ConfigStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, or [`CoreError`] on persistence failure.
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, or [`CoreError`] on validation
+    /// or persistence failure.
     pub(crate) fn remove_vault_local_option(
         &mut self,
         scope: &ConfigScope,
@@ -231,6 +233,10 @@ impl ConfigStore {
     ) -> Result<ConfigSnapshot, CoreError> {
         if self.vault_local_id.is_none() {
             return Err(CoreError::VaultNotOpen);
+        }
+        let directive = scope_to_directive(scope)?;
+        if !is_valid_option_key_for_directive(&directive, key) {
+            return Err(CoreError::ConfigInvalidKey);
         }
         let Some(mut candidate) = self.vault_local_stored.clone() else {
             return Ok(self.snapshot());
@@ -361,12 +367,38 @@ impl ConfigStore {
         value: ConfigValue,
         enforce_external_quota: bool,
     ) -> Result<ConfigSnapshot, CoreError> {
-        self.apply_plugin_mutations(
+        let mut candidate = self.stored.clone();
+        candidate.set_option(
             scope,
-            &[(key.to_owned(), Some(value))],
+            key,
+            value,
             enforce_external_quota,
+            NomUtcTimestamp::now(),
         )?;
-        Ok(self.snapshot())
+        self.commit_stored(candidate)
+    }
+
+    /// Sets one option in `scope` with optional External byte quota without cloning a [`ConfigSnapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation, quota, bounds, or disk persistence fails.
+    pub(crate) fn set_option_with_quota_quiet(
+        &mut self,
+        scope: &ConfigScope,
+        key: &str,
+        value: ConfigValue,
+        enforce_external_quota: bool,
+    ) -> Result<(), CoreError> {
+        let mut candidate = self.stored.clone();
+        candidate.set_option(
+            scope,
+            key,
+            value,
+            enforce_external_quota,
+            NomUtcTimestamp::now(),
+        )?;
+        self.commit_stored_quiet(candidate)
     }
 
     /// Persists the structured `plugins` section atomically without cloning a [`ConfigSnapshot`].
@@ -672,7 +704,8 @@ mod tests {
             )
             .expect("setting app.window_header_mode must persist");
         assert!(updated.raw_nom.contains("auto_start true\n"));
-        assert!(updated.raw_nom.contains("window_header_mode \"pinned\"\n"));
+        assert!(updated.raw_nom.contains("window_header_mode pinned\n"));
+        assert!(!updated.raw_nom.contains("window_header_mode \"pinned\""));
         assert!(matches!(
             store.set_option(
                 &ConfigScope::module("app").expect("scope"),
@@ -681,6 +714,16 @@ mod tests {
             ),
             Err(CoreError::ConfigInvalidValue { .. })
         ));
+
+        let updated = store
+            .set_option(
+                &ConfigScope::module("sync").expect("scope"),
+                "webdav_sync_mode",
+                ConfigValue::String("interval".to_owned()),
+            )
+            .expect("setting sync.webdav_sync_mode must persist");
+        assert!(updated.raw_nom.contains("webdav_sync_mode interval\n"));
+        assert!(!updated.raw_nom.contains("webdav_sync_mode \"interval\""));
 
         let mut reloaded = ConfigStore::new();
         let loaded = reloaded
@@ -1067,6 +1110,102 @@ mod tests {
             fs::read_to_string(&shared_path).expect("read untouched vault_shared"),
             shared_raw
         );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn remove_vault_local_option_rejects_invalid_and_secret_keys_when_file_absent() {
+        let temp_dir = unique_temp_dir("config-remove-vault-local-absent");
+        let missing_local_path = temp_dir.join("vault-local.nom");
+        let mut store = ConfigStore::new();
+        assert!(store
+            .attach_vault_local("2vAuLtId01", Some(missing_local_path.clone()))
+            .is_none());
+
+        assert!(matches!(
+            store.remove_vault_local_option(
+                &ConfigScope::module("history").expect("history scope"),
+                "INVALID KEY",
+            ),
+            Err(CoreError::ConfigInvalidKey)
+        ));
+        assert!(matches!(
+            store.remove_vault_local_option(
+                &ConfigScope::module("sync").expect("sync scope"),
+                "webdav_password",
+            ),
+            Err(CoreError::ConfigInvalidKey)
+        ));
+        assert!(matches!(
+            store.remove_vault_local_option(
+                &ConfigScope::Module("INVALID_SCOPE".to_owned()),
+                "enabled",
+            ),
+            Err(CoreError::ConfigInvalidScope)
+        ));
+        assert!(store
+            .remove_vault_local_option(
+                &ConfigScope::module("history").expect("history scope"),
+                "enabled",
+            )
+            .is_ok());
+        assert!(
+            !missing_local_path.exists(),
+            "removing absent valid key must not create vault_local file"
+        );
+    }
+
+    #[test]
+    fn set_option_with_quota_persists_single_option_and_enforces_external_quota() {
+        let temp_dir = unique_temp_dir("config-set-option-quota");
+        let config_path = temp_dir.join(CONFIG_FILE_NAME);
+        let mut store = ConfigStore::new();
+        let _ = store
+            .configure_path(&config_path)
+            .expect("initial config creation must succeed");
+
+        let plugin_scope = ConfigScope::plugin("sample").expect("plugin scope");
+        let snapshot = store
+            .set_option_with_quota(&plugin_scope, "alpha", ConfigValue::Integer(7), true)
+            .expect("single option under quota must persist");
+        assert!(snapshot.raw_nom.contains("alpha 7\n"));
+        assert_eq!(store.document().get_i64(&plugin_scope, "alpha"), Some(7));
+
+        let chunk = "a".repeat(MAX_CONFIG_STRING_BYTES);
+        for index in 0..3 {
+            let key = format!("chunk_{index}");
+            let _ = store
+                .set_option_with_quota(
+                    &plugin_scope,
+                    &key,
+                    ConfigValue::String(chunk.clone()),
+                    true,
+                )
+                .expect("chunks under 16 KiB must persist");
+        }
+        assert!(matches!(
+            store.set_option_with_quota(
+                &plugin_scope,
+                "chunk_overflow",
+                ConfigValue::String(chunk),
+                true,
+            ),
+            Err(CoreError::ConfigValueTooLarge {
+                max_length: MAX_PLUGIN_CONFIG_BYTES,
+                ..
+            })
+        ));
+        assert_eq!(
+            store.document().get_str(&plugin_scope, "chunk_overflow"),
+            None,
+            "failed quota write must leave in-memory state unchanged"
+        );
+
+        store
+            .set_option_with_quota_quiet(&plugin_scope, "beta", ConfigValue::Bool(true), true)
+            .expect("quiet single option under quota must persist");
+        assert_eq!(store.document().get_bool(&plugin_scope, "beta"), Some(true));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

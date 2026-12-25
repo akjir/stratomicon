@@ -45,6 +45,8 @@ import {
  *   filteredLines: Array<LogLineEntry>,
  *   hasCustomPluginSelection: boolean,
  *   knownPluginIds: Set<string>,
+ *   lastHeaderBadgeText: string | null,
+ *   lastHeaderBadgeTone: "error" | "warn" | null,
  *   lastPillsSignature: string,
  *   lastVirtualRange: { endIndex: number, startIndex: number, totalCount: number } | null,
  *   minimumLevel: string,
@@ -61,7 +63,7 @@ import {
 /**
  * Creates the mount, filter, detail drawer, render, and toolbar controller for `app-log`.
  * @param {{ documentObject: Document, getSnapshot: () => LogSnapshot | null, globalObject: StratomiconGlobalObject, onClearLogs: () => Promise<void> | void, onMounted: () => void, onRefresh: () => void, onStateChanged?: () => void, onUnmounted: () => void, shell: Readonly<ShellPluginApi> }} options Controller dependencies.
- * @returns {{ applyFilterState: (saved: { data: unknown, version: number }) => boolean, getFilterState: () => Record<string, unknown>, isMounted: () => boolean, mount: (windowContext: Readonly<WindowMountContext>) => () => void, registerPluginIds: (pluginIds: Iterable<string>) => void, render: () => void, resetFilterState: () => void }}
+ * @returns {{ applyFilterState: (saved: { data: unknown, version: number }) => boolean, clearSelection: () => void, getFilterState: () => Record<string, unknown>, isMounted: () => boolean, mount: (windowContext: Readonly<WindowMountContext>) => () => void, registerPluginIds: (pluginIds: Iterable<string>) => void, render: () => void, resetFilterState: () => void }}
  */
 export function createLogViewerController(options) {
     /** @type {LogViewerState} */
@@ -69,6 +71,8 @@ export function createLogViewerController(options) {
         ...createInitialFilterState(),
         detailElements: null,
         filterElements: null,
+        lastHeaderBadgeText: null,
+        lastHeaderBadgeTone: null,
         selectedLineText: null,
         surfaceElements: null,
         viewportMounted: false,
@@ -97,25 +101,59 @@ export function createLogViewerController(options) {
         detail.copyButton.disabled = false;
     };
 
+    const clearSelection = () => {
+        viewerState.selectedLineText = null;
+        syncDetailDrawer();
+    };
+
     const syncWindowHeaderBadge = (snapshot) => {
         if (!viewerState.windowShell) {
             return;
         }
         const errorCount = Number(snapshot?.errorCount ?? 0);
         const warningCount = Number(snapshot?.warningCount ?? 0);
+        /** @type {string | null} */
+        let nextText = null;
+        /** @type {"error" | "warn" | null} */
+        let nextTone = null;
         if (errorCount > 0) {
-            viewerState.windowShell.setHeaderBadge(
-                errorCount === 1 ? "1 error" : `${errorCount} errors`,
-                "error"
-            );
+            nextText = errorCount === 1 ? "1 error" : `${errorCount} errors`;
+            nextTone = "error";
         } else if (warningCount > 0) {
-            viewerState.windowShell.setHeaderBadge(
-                warningCount === 1 ? "1 warn" : `${warningCount} warns`,
-                "warn"
-            );
+            nextText = warningCount === 1 ? "1 warn" : `${warningCount} warns`;
+            nextTone = "warn";
+        }
+        if (
+            viewerState.lastHeaderBadgeText === nextText &&
+            viewerState.lastHeaderBadgeTone === nextTone
+        ) {
+            return;
+        }
+        viewerState.lastHeaderBadgeText = nextText;
+        viewerState.lastHeaderBadgeTone = nextTone;
+        if (nextTone !== null) {
+            viewerState.windowShell.setHeaderBadge(nextText, nextTone);
         } else {
             viewerState.windowShell.setHeaderBadge(null);
         }
+    };
+
+    const syncFilterDrawer = () => {
+        const filters = viewerState.filterElements;
+        if (!filters) {
+            return;
+        }
+        filters.levelSelect.value = viewerState.minimumLevel;
+        if (filters.searchInput.value !== viewerState.searchText) {
+            filters.searchInput.value = viewerState.searchText;
+        }
+        renderFilterPills(
+            options.documentObject,
+            filters,
+            viewerState,
+            render,
+            notifyStateChanged
+        );
     };
 
     const render = () => {
@@ -129,21 +167,7 @@ export function createLogViewerController(options) {
         surface.metadataSummary.title = snapshot?.activeFilePath ?? snapshot?.activeFileName ?? "";
         surface.statsCounter.textContent = formatLogStatsCounter(snapshot);
         syncWindowHeaderBadge(snapshot);
-
-        const filters = viewerState.filterElements;
-        if (filters) {
-            filters.levelSelect.value = viewerState.minimumLevel;
-            if (filters.searchInput.value !== viewerState.searchText) {
-                filters.searchInput.value = viewerState.searchText;
-            }
-            renderFilterPills(
-                options.documentObject,
-                filters,
-                viewerState,
-                render,
-                notifyStateChanged
-            );
-        }
+        syncFilterDrawer();
         renderConsoleLines(
             options.documentObject,
             surface.consoleBody,
@@ -159,6 +183,7 @@ export function createLogViewerController(options) {
         viewerState.hasCustomPluginSelection = false;
         viewerState.minimumLevel = "debug";
         viewerState.searchText = "";
+        viewerState.selectedLineText = null;
         viewerState.selectedSubsystems = new Set(CORE_SUBSYSTEMS);
         viewerState.selectedPlugins = new Set(viewerState.knownPluginIds);
         viewerState.lastPillsSignature = "";
@@ -199,6 +224,8 @@ export function createLogViewerController(options) {
         viewerState.surfaceElements = surface;
         viewerState.windowShell = windowShell;
         viewerState.viewportMounted = true;
+        viewerState.lastHeaderBadgeText = null;
+        viewerState.lastHeaderBadgeTone = null;
         viewerState.lastPillsSignature = "";
         viewerState.lastVirtualRange = null;
 
@@ -246,7 +273,7 @@ export function createLogViewerController(options) {
                         render,
                         notifyStateChanged
                     );
-                    render();
+                    syncFilterDrawer();
                     return () => {
                         disposeListenerList(filterDisposers);
                         viewerState.filterElements = null;
@@ -290,10 +317,6 @@ export function createLogViewerController(options) {
             })
         );
 
-        if (windowShell.getMetrics().sizeClass !== "compact") {
-            windowShell.setDrawerOpen("left", true);
-        }
-
         render();
         options.onMounted();
 
@@ -310,6 +333,9 @@ export function createLogViewerController(options) {
             viewerState.detailElements = null;
             viewerState.windowShell = null;
             viewerState.filteredLines = [];
+            viewerState.selectedLineText = null;
+            viewerState.lastHeaderBadgeText = null;
+            viewerState.lastHeaderBadgeTone = null;
             viewerState.lastPillsSignature = "";
             viewerState.lastVirtualRange = null;
             disposeListenerList(disposers);
@@ -318,6 +344,7 @@ export function createLogViewerController(options) {
 
     return {
         applyFilterState,
+        clearSelection,
         getFilterState: () => captureLogFilterState(viewerState),
         isMounted: () => viewerState.viewportMounted,
         mount,

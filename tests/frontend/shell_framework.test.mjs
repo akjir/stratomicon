@@ -1228,3 +1228,647 @@ test("live desktop window-state-changed events synchronize custom maximize chrom
     }
     assert.equal(unsubscribed, true, "dispose must unsubscribe window-state-changed listener");
 });
+
+test("shell host preserves top_bar containers across reconciles, coalesces resize observers via rAF, and tracks theme/language config writes", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const pendingFrames = new Map();
+    let nextFrameId = 1;
+    let resizeObserverCallback = null;
+    let resizeObserverDisconnected = false;
+    const cancelledFrames = [];
+    const loggedEvents = [];
+    const callOrder = [];
+    let coreEventListener = null;
+    let resolveThemeWrite = null;
+    let failNextThemeWrite = false;
+    let failNextLanguageWrite = false;
+    let statusChild = null;
+    let statusParentRef = null;
+    let removeChildCallsOnStatusSlot = 0;
+
+    const statusSlot = doc.getElementById("topbar-status-slot");
+    const originalReplaceChildren = statusSlot.replaceChildren.bind(statusSlot);
+    statusSlot.replaceChildren = (...nodes) => {
+        if (statusChild !== null) {
+            removeChildCallsOnStatusSlot += 1;
+        }
+        return originalReplaceChildren(...nodes);
+    };
+
+    const baseTransport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "status-host",
+                    name: "Status host",
+                    origin: "core",
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/status.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: true,
+                            icon: "workspace",
+                            id: "main",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Main",
+                            windowMode: "multi",
+                        },
+                        { id: "pill", order: 10, region: "top_bar", title: "Pill" },
+                    ],
+                    wasmMode: "none",
+                },
+            ];
+        },
+    });
+    const transport = {
+        ...baseTransport,
+        async closeWindow() {
+            callOrder.push("closeWindow");
+            return baseTransport.closeWindow();
+        },
+        async logEvent(level, subsystem, event, fields, message) {
+            loggedEvents.push({ event, fields, level, message, subsystem });
+            return { recorded: true };
+        },
+        setConfigOption(scope, key, value) {
+            callOrder.push(`setConfigOption:start:${key}=${value}`);
+            if (key === "theme" && failNextThemeWrite) {
+                failNextThemeWrite = false;
+                return Promise.reject(new Error("Theme write denied"));
+            }
+            if (key === "language" && failNextLanguageWrite) {
+                failNextLanguageWrite = false;
+                return Promise.reject(new Error("Language write denied"));
+            }
+            if (key === "theme" && resolveThemeWrite === "defer") {
+                return new Promise((resolve) => {
+                    resolveThemeWrite = async () => {
+                        const result = await baseTransport.setConfigOption(scope, key, value);
+                        callOrder.push(`setConfigOption:done:${key}=${value}`);
+                        resolve(result);
+                    };
+                });
+            }
+            return baseTransport.setConfigOption(scope, key, value).then((result) => {
+                callOrder.push(`setConfigOption:done:${key}=${value}`);
+                return result;
+            });
+        },
+        subscribeEvents(handler) {
+            coreEventListener = handler;
+            return () => {
+                coreEventListener = null;
+            };
+        },
+    };
+
+    const globalObject = createInteractiveGlobal(1344, 860, {
+        ResizeObserver: class MockResizeObserver {
+            constructor(callback) {
+                resizeObserverCallback = callback;
+            }
+            disconnect() {
+                resizeObserverDisconnected = true;
+            }
+            observe() {}
+        },
+        cancelAnimationFrame(frameId) {
+            cancelledFrames.push(frameId);
+            pendingFrames.delete(frameId);
+        },
+        requestAnimationFrame(callback) {
+            const id = nextFrameId;
+            nextFrameId += 1;
+            pendingFrames.set(id, callback);
+            return id;
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject,
+        importPluginModule: async () => ({
+            activate(context) {
+                const unregWin = context.shell.registerWindowType({
+                    default: true,
+                    id: "status-host:main",
+                    mount({ container }) {
+                        container.textContent = "Main body";
+                    },
+                    title: "Main",
+                    windowMode: "multi",
+                });
+                const unregStatus = context.shell.registerTopBarStatusItem({
+                    id: "pill",
+                    mount(container) {
+                        statusParentRef = container;
+                        statusChild = container.ownerDocument.createElement("span");
+                        statusChild.textContent = "Live pill";
+                        container.appendChild(statusChild);
+                    },
+                });
+                return {
+                    dispose() {
+                        unregStatus();
+                        unregWin();
+                    },
+                };
+            },
+        }),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+        assert.ok(statusChild && statusParentRef);
+        assert.equal(statusSlot.contains(statusChild), true);
+        const replaceCallsAfterMount = removeChildCallsOnStatusSlot;
+
+        // Regular reconciles (maximize toggle, spawn second window, theme toggle) must never detach top_bar items.
+        doc.getElementById("tile-mode-toggle-btn").dispatchEvent({ type: "click" });
+        doc.getElementById("tile-mode-toggle-btn").dispatchEvent({ type: "click" });
+        doc.querySelector('.tile-ribbon-btn[data-type-id="status-host:main"]').dispatchEvent({
+            type: "click",
+        });
+        assert.equal(
+            removeChildCallsOnStatusSlot,
+            replaceCallsAfterMount,
+            "regular shell reconciles must not re-run top_bar status item replaceChildren"
+        );
+
+        // Coalesce dual window resize + ResizeObserver notifications into one requestAnimationFrame pass.
+        globalObject.innerWidth = 1100;
+        globalObject.dispatchEvent({ type: "resize" });
+        resizeObserverCallback?.();
+        assert.equal(pendingFrames.size, 1, "resize + ResizeObserver must coalesce into one rAF");
+        const [firstFrameId, firstFrameCb] = [...pendingFrames.entries()][0];
+        pendingFrames.delete(firstFrameId);
+        firstFrameCb();
+
+        // Pending theme write resists stale config_changed and blocks closeWindow until committed.
+        resolveThemeWrite = "defer";
+        doc.getElementById("tile-theme-btn").dispatchEvent({ type: "click" });
+        assert.equal(doc.documentElement.dataset.theme, "light");
+        assert.equal(
+            removeChildCallsOnStatusSlot,
+            replaceCallsAfterMount,
+            "theme toggle must update top bar icon without detaching top_bar plugin items"
+        );
+        coreEventListener({
+            event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+            seq: 5,
+            source: "core",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        assert.equal(
+            doc.documentElement.dataset.theme,
+            "light",
+            "stale config_changed must not revert in-flight theme write"
+        );
+
+        doc.getElementById("window-close-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            callOrder.includes("closeWindow"),
+            false,
+            "closeWindow must wait for pending theme config write"
+        );
+        await resolveThemeWrite();
+        await flushMicrotasks();
+        assert.ok(callOrder.includes("closeWindow"));
+
+        // Failed theme and language config writes log warnings instead of silently swallowing.
+        failNextThemeWrite = true;
+        doc.getElementById("tile-theme-btn").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.ok(
+            loggedEvents.some((entry) => entry.event === "shell.theme_config_write_failed"),
+            "failed theme config write must log warning"
+        );
+
+        failNextLanguageWrite = true;
+        const langSelect = doc.getElementById("vault-language-select");
+        langSelect.value = "de";
+        langSelect.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.ok(
+            loggedEvents.some((entry) => entry.event === "shell.language_config_write_failed"),
+            "failed language config write must log warning"
+        );
+
+        // Schedule another resize rAF and dispose before it fires -> must cancel the frame cleanly.
+        globalObject.dispatchEvent({ type: "resize" });
+        assert.equal(pendingFrames.size, 1);
+    } finally {
+        app.dispose();
+    }
+    assert.equal(resizeObserverDisconnected, true);
+    assert.equal(cancelledFrames.length, 1, "dispose must cancel pending resize animation frame");
+});
+
+test("closeWindowById guards reentrancy and vault epoch changes, and Escape preserves overlay drawers while modals are open", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    let canCloseCalls = 0;
+    let resolveCanClose = null;
+    let coreEventListener = null;
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "guard-host",
+                    name: "Guard host",
+                    origin: "core",
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/guard.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: true,
+                            icon: "workspace",
+                            id: "win",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Guarded",
+                            windowMode: "multi",
+                        },
+                    ],
+                    wasmMode: "none",
+                },
+            ];
+        },
+        subscribeEvents(handler) {
+            coreEventListener = handler;
+            return () => {
+                coreEventListener = null;
+            };
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: createInteractiveGlobal(390, 844),
+        importPluginModule: async () => ({
+            activate(context) {
+                const unreg = context.shell.registerWindowType({
+                    default: true,
+                    id: "guard-host:win",
+                    mount({ container, windowShell }) {
+                        container.textContent = "Guarded window";
+                        windowShell.registerDrawerView("left", {
+                            default: true,
+                            icon: "folder",
+                            id: "nav",
+                            mount(drawerContainer) {
+                                drawerContainer.textContent = "Drawer nav";
+                            },
+                            title: "Nav",
+                        });
+                        windowShell.onBeforeClose(
+                            () =>
+                                new Promise((resolve) => {
+                                    canCloseCalls += 1;
+                                    resolveCanClose = resolve;
+                                })
+                        );
+                    },
+                    title: "Guarded",
+                    windowMode: "multi",
+                });
+                return { dispose: unreg };
+            },
+        }),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        const winEl = doc.querySelector(".tile-window");
+        assert.ok(winEl);
+
+        // Open overlay drawer, then open Settings modal: Escape must close Settings without closing the background drawer.
+        winEl.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        assert.equal(winEl.querySelector(".tile-drawer-left").hidden, false);
+
+        doc.getElementById("ribbon-settings-button").dispatchEvent({ type: "click" });
+        assert.equal(doc.getElementById("settings-modal").hidden, false);
+
+        doc.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(doc.getElementById("settings-modal").hidden, true);
+        assert.equal(
+            winEl.querySelector(".tile-drawer-left").hidden,
+            false,
+            "Escape while Settings modal is open must not close background window overlay drawer"
+        );
+
+        // Escape with no modal open now closes the overlay drawer.
+        doc.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(winEl.querySelector(".tile-drawer-left").hidden, true);
+
+        // Clicking Close twice while async canClose() is pending must be guarded against reentrancy.
+        const closeBtn = winEl.querySelector(".tile-window-close-btn");
+        closeBtn.dispatchEvent({ type: "click" });
+        closeBtn.dispatchEvent({ type: "click" });
+        assert.equal(canCloseCalls, 1, "reentrant closeWindowById must not invoke canClose twice");
+
+        // Advance vault epoch while canClose() is awaiting -> resolving true must not close the window.
+        coreEventListener({
+            event: { type: "index_health_changed" },
+            seq: 9,
+            source: "core",
+            vaultEpoch: 99,
+        });
+        resolveCanClose(true);
+        await flushMicrotasks();
+        assert.equal(
+            doc.querySelectorAll(".tile-window").length,
+            1,
+            "stale closeWindowById after vault epoch change must not close window"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("bootstrapShellHost hydrates already-open vault without calling openVault and parallelizes independent bootstrap RPCs", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    let openVaultCalls = 0;
+    const startedRpcOrder = new Set();
+    const resolvers = new Map();
+    let gateOpen = false;
+    const makeDeferred = (name, value) => {
+        startedRpcOrder.add(name);
+        if (gateOpen) {
+            return Promise.resolve(value);
+        }
+        return new Promise((resolve) => {
+            if (!resolvers.has(name)) {
+                resolvers.set(name, []);
+            }
+            resolvers.get(name).push(() => resolve(value));
+        });
+    };
+    const resolveAll = (name) => {
+        for (const fn of resolvers.get(name) ?? []) {
+            fn();
+        }
+    };
+
+    const transport = createSkeletonTransport({
+        kind: "http",
+        getConfig() {
+            return makeDeferred("getConfig", {
+                configPath: "/tmp/config.nom",
+                modules: {
+                    app: { restore_workspace_state: true, window_frame: "native", window_header_mode: "auto" },
+                    global: { theme: "dark" },
+                    server: { auto_start: false, bind_address: "127.0.0.1:3847", mcp_enabled: true },
+                },
+                plugins: {},
+                rawNom: "",
+            });
+        },
+        getPlatformCapabilities() {
+            return makeDeferred("getPlatformCapabilities", {
+                externalOpenSupported: false,
+                fileChooserSupported: false,
+                folderPickerSupported: false,
+                iosArchitectedUntested: true,
+                platform: "browser",
+                revealInExplorerSupported: false,
+            });
+        },
+        async getRuntimeStatus() {
+            return {
+                applicationName: "Stratomicon",
+                coreVersion: "0.2.0",
+                eventSeq: 4,
+                externalPluginsPath: "/tmp/embedded-vault/.stratomicon/plugins",
+                health: "ready",
+                mode: "local_vault",
+                vaultEpoch: 7,
+                vaultPath: "/tmp/embedded-vault",
+                vaultState: "open",
+            };
+        },
+        getWindowState() {
+            return makeDeferred("getWindowState", {
+                available: false,
+                decorated: true,
+                frameMode: "native",
+                maximized: false,
+                platform: "browser",
+            });
+        },
+        async listEntities() {
+            return [];
+        },
+        async listFileHandlers() {
+            return [];
+        },
+        async listFolders() {
+            return [];
+        },
+        listPlugins() {
+            return makeDeferred("listPlugins", []);
+        },
+        async listVaultFiles() {
+            return [];
+        },
+        async listVaults() {
+            return {
+                activeVaultId: "vlt-emb",
+                activeVaultPath: "/tmp/embedded-vault",
+                vaults: [
+                    {
+                        id: "vlt-emb",
+                        name: "EmbeddedVault",
+                        parentPath: "/tmp",
+                        path: "/tmp/embedded-vault",
+                    },
+                ],
+            };
+        },
+        async openVault() {
+            openVaultCalls += 1;
+            const err = new Error("Vault switching is locked by the desktop app.");
+            err.code = "vault_switch_locked_by_app";
+            err.status = 409;
+            throw err;
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: createInteractiveGlobal(1344, 860),
+        transport,
+    });
+
+    try {
+        await flushMicrotasks();
+        assert.deepEqual(
+            [...startedRpcOrder].sort(),
+            ["getConfig", "getPlatformCapabilities", "getWindowState", "listPlugins"],
+            "independent bootstrap RPCs must run concurrently via Promise.all"
+        );
+        gateOpen = true;
+        resolveAll("getWindowState");
+        resolveAll("getPlatformCapabilities");
+        resolveAll("getConfig");
+        resolveAll("listPlugins");
+
+        await app.ready;
+        await flushMicrotasks();
+        assert.equal(
+            openVaultCalls,
+            0,
+            "bootstrap must hydrate an already-open vault without calling openVault()"
+        );
+        assert.equal(doc.getElementById("vault-modal").hidden, true);
+        assert.equal(
+            doc.getElementById("ribbon-vault-button").title,
+            "Switch vault (Current: EmbeddedVault)"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("ultrawide overflow check uses matching 8px gaps via computeSubtreeMinSize and live gutter drag skips top bar re-render", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = createInteractiveGlobal(1644, 900);
+    doc.getElementById("tile-stage").setBoundingRect({
+        height: 864,
+        left: 44,
+        top: 36,
+        width: 1600,
+    });
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "wide-host",
+                    name: "Wide host",
+                    origin: "core",
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/wide.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: true,
+                            icon: "workspace",
+                            id: "pane",
+                            minWidth: 790,
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Pane",
+                            windowMode: "multi",
+                        },
+                    ],
+                    wasmMode: "none",
+                },
+            ];
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject,
+        importPluginModule: async () => ({
+            activate(context) {
+                const unreg = context.shell.registerWindowType({
+                    default: true,
+                    id: "wide-host:pane",
+                    minWidth: 790,
+                    mount({ container }) {
+                        container.textContent = "Wide pane";
+                    },
+                    title: "Pane",
+                    windowMode: "multi",
+                });
+                return { dispose: unreg };
+            },
+        }),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Spawn a second 790px-min pane at stage width 1600 (viewport 1644 >= 1600 ultrawide):
+        // With ultrawide 8px gap + 16px outer gap: required 790 + 790 + 8 = 1588 > inner 1584 -> maximized-auto.
+        doc.querySelector('.tile-ribbon-btn[data-type-id="wide-host:pane"]').dispatchEvent({
+            type: "click",
+        });
+        await flushMicrotasks();
+        assert.equal(doc.getElementById("app-shell").dataset.breakpoint, "ultrawide");
+        assert.equal(
+            doc.getElementById("app-shell").dataset.effectiveMode,
+            "maximized-auto",
+            "ultrawide min-size overflow check must use 8px gaps matching policy"
+        );
+
+        // Widen stage so both panes fit tiled, then live-drag gutter and confirm top bar pill nodes are not rebuilt.
+        doc.getElementById("tile-stage").setBoundingRect({
+            height: 864,
+            left: 44,
+            top: 36,
+            width: 1700,
+        });
+        globalObject.innerWidth = 1744;
+        globalObject.dispatchEvent({ type: "resize" });
+        await flushMicrotasks();
+        assert.equal(doc.getElementById("app-shell").dataset.effectiveMode, "tiled");
+
+        const gutter = doc.querySelector(".tile-split-gutter");
+        assert.ok(gutter, "two tiled ultrawide panes must render a gutter");
+        const wsPillBefore = doc.querySelector(".tile-ws-pill");
+        gutter.dispatchEvent({
+            button: 0,
+            clientX: 894,
+            clientY: 200,
+            pointerId: 1,
+            preventDefault() {},
+            type: "pointerdown",
+        });
+        globalObject.dispatchEvent({
+            clientX: 940,
+            clientY: 200,
+            pointerId: 1,
+            type: "pointermove",
+        });
+        assert.equal(
+            doc.querySelector(".tile-ws-pill"),
+            wsPillBefore,
+            "live gutter pointermove must fast-path tilingStage without re-rendering top bar"
+        );
+        globalObject.dispatchEvent({
+            clientX: 940,
+            clientY: 200,
+            pointerId: 1,
+            type: "pointerup",
+        });
+    } finally {
+        app.dispose();
+    }
+});

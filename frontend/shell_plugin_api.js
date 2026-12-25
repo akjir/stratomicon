@@ -125,7 +125,7 @@ export function createShellApiForPlugin(
             }
             emit(eventName, payload);
         },
-        fileViews: buildFileViewsApi(plugin, context, isAuthorizedInteractive),
+        fileViews: buildFileViewsApi(plugin, context, isAlive, isAuthorizedInteractive),
         focusWindow(windowId) {
             if (!isAlive() || typeof windowId !== "string") {
                 return false;
@@ -167,7 +167,7 @@ export function createShellApiForPlugin(
         isContextMenuOpen: () => contextMenu.isOpen(),
         isModalOpen: () => (typeof isModalOpen === "function" ? Boolean(isModalOpen()) : false),
         isNodeInContextMenu: (node) => contextMenu.containsNode(node),
-        nomViews: buildNomViewsApi(context, plugin, isAuthorizedInteractive),
+        nomViews: buildNomViewsApi(context, plugin, isAlive, isAuthorizedInteractive),
         notify(message, tone = "info", undoHandler = null) {
             if (isAuthorizedInteractive()) {
                 notify(message, tone, undoHandler);
@@ -180,17 +180,21 @@ export function createShellApiForPlugin(
             if (!isAlive() || typeof entityId !== "string" || entityId.trim().length === 0) {
                 return false;
             }
+            if (
+                !isCore &&
+                (!isAuthorizedInteractive() ||
+                    !Array.isArray(plugin.permissions) ||
+                    !plugin.permissions.includes("file:read"))
+            ) {
+                return false;
+            }
             return openEntity(entityId.trim(), blockId ?? null, openOptions);
         },
         openSettings(tabId) {
-            if (!isAlive()) {
+            if (!isAuthorizedInteractive()) {
                 return;
             }
-            if (tabId === undefined) {
-                if (!isAuthorizedInteractive()) {
-                    return;
-                }
-            } else if (!isCore && !ownedSettingsSectionIds.has(tabId)) {
+            if (tabId !== undefined && !isCore && !ownedSettingsSectionIds.has(tabId)) {
                 return;
             }
             settingsController.openSettings(tabId);
@@ -287,7 +291,7 @@ export function createShellApiForPlugin(
     });
 }
 
-function buildFileViewsApi(plugin, context, isAuthorizedInteractive) {
+function buildFileViewsApi(plugin, context, isAlive, isAuthorizedInteractive) {
     const { documentObject, emit, importPluginModule, settingsController, state } = context;
     const isCore = plugin.origin === "core";
     /** @type {ShellFileViewsApi} */
@@ -322,8 +326,7 @@ function buildFileViewsApi(plugin, context, isAuthorizedInteractive) {
                 importModule: isCore
                     ? (mountOptions?.importModule ?? importPluginModule)
                     : importPluginModule,
-                isCurrentEpoch: () =>
-                    isAuthorizedInteractive() && state.activeVaultEpoch === capturedEpoch,
+                isCurrentEpoch: () => isAlive() && state.activeVaultEpoch === capturedEpoch,
                 isPluginActive: (id) => isPluginActive(state.pluginDescriptors.get(id)),
                 onIframeMounted: context.onSandboxIframeMounted,
                 onOpenExternally: mountOptions?.onOpenExternally,
@@ -354,7 +357,7 @@ function buildFileViewsApi(plugin, context, isAuthorizedInteractive) {
     return Object.freeze(fileViewsApi);
 }
 
-function buildNomViewsApi(context, callerPlugin, isAuthorizedInteractive) {
+function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractive) {
     const { documentObject, globalObject, importPluginModule, state } = context;
     const callerIsCore = callerPlugin.origin === "core";
 
@@ -386,18 +389,22 @@ function buildNomViewsApi(context, callerPlugin, isAuthorizedInteractive) {
                 ? mountOptions.isCurrentEpoch
                 : null;
         return mountNomPluginElement(container, match, sanitizedNomContext, {
-            fetchAssetText: mountOptions?.fetchAssetText ?? context.fetchPluginAssetText,
+            fetchAssetText: callerIsCore
+                ? (mountOptions?.fetchAssetText ?? context.fetchPluginAssetText)
+                : context.fetchPluginAssetText,
             globalObject: callerIsCore ? (mountOptions?.globalObject ?? globalObject) : globalObject,
             importModule: callerIsCore
                 ? (mountOptions?.importModule ?? importPluginModule)
                 : importPluginModule,
             isCurrentEpoch: () =>
-                isAuthorizedInteractive() &&
+                isAlive() &&
                 state.activeVaultEpoch === capturedEpoch &&
                 (callerIsCurrent === null || Boolean(callerIsCurrent())),
             isPluginActive: isPluginActiveNow,
-            onIframeMounted: mountOptions?.onIframeMounted ?? context.onSandboxIframeMounted,
-            onShellEvent: mountOptions?.onShellEvent ?? context.on,
+            onIframeMounted: callerIsCore
+                ? (mountOptions?.onIframeMounted ?? context.onSandboxIframeMounted)
+                : context.onSandboxIframeMounted,
+            onShellEvent: callerIsCore ? (mountOptions?.onShellEvent ?? context.on) : context.on,
             sanitizeNomContext,
             transport: state.transport ?? (callerIsCore ? mountOptions?.transport : null),
             vaultEpoch: capturedEpoch,

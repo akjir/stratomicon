@@ -11,6 +11,7 @@
 
 import { extractTitleFromRelativePath } from "./editor_model.js";
 import { buildVaultFileTree } from "./file_tree_model.js";
+import { invalidateSearchCache } from "./search_inspector_controller.js";
 import {
     collectAncestorFolders,
     extractVaultFileName,
@@ -830,23 +831,28 @@ export function applyVaultFileMovedCatalogDelta(
  * @param {CatalogDeltaOutcome} delta Delta outcome returned by an `apply*CatalogDelta` function.
  */
 export function commitCatalogDeltaUi(runtime, controllers, delta) {
-    const { documentObject, elements, state } = runtime;
+    const { documentObject, state } = runtime;
     if (!delta || !delta.changed) {
         return;
     }
+    invalidateSearchCache(state);
     if (delta.structureChanged) {
         state.fileTree = buildVaultFileTree(
             state.allEntities,
             state.vaultFolders,
             state.vaultFiles
         );
-        if (delta.templateAffected && elements.files) {
-            populateEntityCreateSelect(
-                documentObject,
-                elements.files.createTemplateSelect,
-                state.activeSchema,
-                state.allEntities
-            );
+        if (delta.templateAffected && typeof runtime.getVisiblePanes === "function") {
+            for (const pane of runtime.getVisiblePanes()) {
+                if (pane.drawers?.files?.createTemplateSelect) {
+                    populateEntityCreateSelect(
+                        documentObject,
+                        pane.drawers.files.createTemplateSelect,
+                        state.activeSchema,
+                        state.allEntities
+                    );
+                }
+            }
         }
         controllers.explorer?.renderFileTree?.();
         controllers.navigation?.pushTabsToShell?.();

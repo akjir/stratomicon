@@ -163,3 +163,87 @@ test("findSpatialNeighbor selects adjacent directional window by overlap and dis
     assert.equal(findSpatialNeighbor(layout.leafRects, "win-3", "left"), "win-1");
     assert.equal(findSpatialNeighbor(layout.leafRects, "win-1", "left"), null);
 });
+
+test("findSpatialNeighbor rejects perpendicular overlapping panes in all four directions", () => {
+    // Horizontal layout with a bottom full-width pane below a narrower top-left pane:
+    // bottom pane's centerX (500) is to the right of top-left's centerX (250), but edgeGap = -500 < -2.
+    const topLeftWithBottomFull = new Map([
+        ["top-left", { height: 300, width: 500, x: 0, y: 0 }],
+        ["bottom-full", { height: 300, width: 1000, x: 0, y: 306 }],
+    ]);
+    assert.equal(
+        findSpatialNeighbor(topLeftWithBottomFull, "top-left", "right"),
+        null,
+        "right search must not select a perpendicular bottom pane whose edgeGap < -2"
+    );
+
+    const topRightWithBottomFull = new Map([
+        ["top-right", { height: 300, width: 500, x: 500, y: 0 }],
+        ["bottom-full", { height: 300, width: 1000, x: 0, y: 306 }],
+    ]);
+    assert.equal(
+        findSpatialNeighbor(topRightWithBottomFull, "top-right", "left"),
+        null,
+        "left search must not select a perpendicular bottom pane whose edgeGap < -2"
+    );
+
+    const leftTopWithRightFull = new Map([
+        ["left-top", { height: 300, width: 400, x: 0, y: 0 }],
+        ["right-full", { height: 600, width: 400, x: 406, y: 0 }],
+    ]);
+    assert.equal(
+        findSpatialNeighbor(leftTopWithRightFull, "left-top", "down"),
+        null,
+        "down search must not select a perpendicular right pane whose edgeGap < -2"
+    );
+
+    const leftBottomWithRightFull = new Map([
+        ["left-bottom", { height: 300, width: 400, x: 0, y: 300 }],
+        ["right-full", { height: 600, width: 400, x: 406, y: 0 }],
+    ]);
+    assert.equal(
+        findSpatialNeighbor(leftBottomWithRightFull, "left-bottom", "up"),
+        null,
+        "up search must not select a perpendicular right pane whose edgeGap < -2"
+    );
+});
+
+test("computeStageLayout precomputes subtree min sizes once in O(n) rather than O(n^2)", () => {
+    let tree = createLeaf("win-1", "lf-1");
+    for (let index = 2; index <= 8; index += 1) {
+        tree = insertLeaf(tree, `win-${index - 1}`, `win-${index}`, "right", "row");
+    }
+
+    let minSizeLookupCount = 0;
+    const minSizeBacking = new Map();
+    for (let index = 1; index <= 8; index += 1) {
+        minSizeBacking.set(`win-${index}`, { height: 180, width: 200 });
+    }
+    const countingMinSizeMap = {
+        get(key) {
+            minSizeLookupCount += 1;
+            return minSizeBacking.get(key);
+        },
+    };
+
+    const layout = computeStageLayout(
+        tree,
+        { height: 800, width: 2400 },
+        {
+            gapPx: 6,
+            minSizeByWindowId: /** @type {Map<string, { height: number, width: number }>} */ (
+                /** @type {unknown} */ (countingMinSizeMap)
+            ),
+            minTileHeight: 180,
+            minTileWidth: 200,
+            outerGapPx: 6,
+        }
+    );
+
+    assert.equal(layout.leafRects.size, 8);
+    assert.equal(
+        minSizeLookupCount,
+        8,
+        `expected single bottom-up O(n) min-size pass (8 lookups), got ${minSizeLookupCount}`
+    );
+});

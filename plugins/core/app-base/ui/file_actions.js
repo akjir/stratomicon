@@ -35,6 +35,7 @@ import { rewritePanePathsForFolderRename } from "./workspace_pane_state.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_pane_state.js").AppBasePaneRuntimeExtended} AppBasePaneRuntime
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  */
 
@@ -42,26 +43,48 @@ import { rewritePanePathsForFolderRename } from "./workspace_pane_state.js";
  * Exits inline sidepanel file renaming cleanly without mutating disk state.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} [paneId] Optional target window ID (clears all renaming panes when omitted).
  */
-export function cancelInlineFileRename(runtime, controllers) {
-    if (runtime.state.renamingFilePath === null) {
+export function cancelInlineFileRename(runtime, controllers, paneId) {
+    if (typeof paneId === "string" && paneId.length > 0) {
+        const pane = /** @type {AppBasePaneRuntime | null} */ (runtime.getPane(paneId));
+        if (pane === null || (pane.renamingFilePath ?? null) === null) {
+            return;
+        }
+        pane.renamingFilePath = null;
+        controllers.explorer.renderFileTree(pane.paneId);
         return;
     }
-    runtime.state.renamingFilePath = null;
-    controllers.explorer.renderFileTree();
+    for (const candidate of /** @type {Array<AppBasePaneRuntime>} */ (runtime.getVisiblePanes())) {
+        if ((candidate.renamingFilePath ?? null) !== null) {
+            candidate.renamingFilePath = null;
+            controllers.explorer.renderFileTree(candidate.paneId);
+        }
+    }
 }
 
 /**
  * Exits inline sidepanel folder renaming cleanly without mutating disk state.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} [paneId] Optional target window ID (clears all renaming panes when omitted).
  */
-export function cancelInlineFolderRename(runtime, controllers) {
-    if (runtime.state.renamingFolderPath === null) {
+export function cancelInlineFolderRename(runtime, controllers, paneId) {
+    if (typeof paneId === "string" && paneId.length > 0) {
+        const pane = /** @type {AppBasePaneRuntime | null} */ (runtime.getPane(paneId));
+        if (pane === null || (pane.renamingFolderPath ?? null) === null) {
+            return;
+        }
+        pane.renamingFolderPath = null;
+        controllers.explorer.renderFileTree(pane.paneId);
         return;
     }
-    runtime.state.renamingFolderPath = null;
-    controllers.explorer.renderFileTree();
+    for (const candidate of /** @type {Array<AppBasePaneRuntime>} */ (runtime.getVisiblePanes())) {
+        if ((candidate.renamingFolderPath ?? null) !== null) {
+            candidate.renamingFolderPath = null;
+            controllers.explorer.renderFileTree(candidate.paneId);
+        }
+    }
 }
 
 /**
@@ -71,6 +94,7 @@ export function cancelInlineFolderRename(runtime, controllers) {
  * @param {string} relativePath Original vault-relative file path.
  * @param {string} rawNextDisplayName User-entered extension-free file name stem.
  * @param {{ fromBlur?: boolean }} [options] Commit trigger metadata.
+ * @param {string} [paneId] Optional owning window ID.
  * @returns {Promise<boolean>}
  */
 export async function commitInlineFileRename(
@@ -78,11 +102,13 @@ export async function commitInlineFileRename(
     controllers,
     relativePath,
     rawNextDisplayName,
-    options = {}
+    options = {},
+    paneId
 ) {
     const { state } = runtime;
     const fromBlur = Boolean(options.fromBlur);
-    if (state.renamingFilePath !== relativePath || state.isCommittingRename) {
+    const targetPane = resolveRenamingPane(runtime, "file", relativePath, paneId);
+    if (targetPane === null || state.isCommittingRename) {
         return false;
     }
     if (fromBlur && runtime.shell.isContextMenuOpen?.()) {
@@ -92,7 +118,7 @@ export async function commitInlineFileRename(
     const currentStem = splitFileNameStemExtension(extractVaultFileName(relativePath)).displayName;
     const trimmed = String(rawNextDisplayName ?? "").trim();
     if (trimmed.length === 0 || trimmed === currentStem) {
-        cancelInlineFileRename(runtime, controllers);
+        cancelInlineFileRename(runtime, controllers, targetPane.paneId);
         return false;
     }
 
@@ -100,14 +126,14 @@ export async function commitInlineFileRename(
     if (!validation.valid) {
         controllers.save.setNotice(validation.message, "error");
         if (fromBlur) {
-            cancelInlineFileRename(runtime, controllers);
+            cancelInlineFileRename(runtime, controllers, targetPane.paneId);
         }
         return false;
     }
 
     const nextRelativePath = buildRenamedVaultFilePath(relativePath, validation.trimmed);
     if (nextRelativePath === null || nextRelativePath === relativePath) {
-        cancelInlineFileRename(runtime, controllers);
+        cancelInlineFileRename(runtime, controllers, targetPane.paneId);
         return false;
     }
     return moveVaultFileToPath(runtime, controllers, relativePath, nextRelativePath, {
@@ -123,6 +149,7 @@ export async function commitInlineFileRename(
  * @param {string} folderPath Original normalized relative folder path.
  * @param {string} rawNextFolderName User-entered folder name segment.
  * @param {{ fromBlur?: boolean }} [options] Commit trigger metadata.
+ * @param {string} [paneId] Optional owning window ID.
  * @returns {Promise<boolean>}
  */
 export async function commitInlineFolderRename(
@@ -130,11 +157,13 @@ export async function commitInlineFolderRename(
     controllers,
     folderPath,
     rawNextFolderName,
-    options = {}
+    options = {},
+    paneId
 ) {
     const { state } = runtime;
     const fromBlur = Boolean(options.fromBlur);
-    if (state.renamingFolderPath !== folderPath || state.isCommittingRename) {
+    const targetPane = resolveRenamingPane(runtime, "folder", folderPath, paneId);
+    if (targetPane === null || state.isCommittingRename) {
         return false;
     }
     if (fromBlur && runtime.shell.isContextMenuOpen?.()) {
@@ -144,7 +173,7 @@ export async function commitInlineFolderRename(
     const currentName = extractVaultFileName(folderPath);
     const trimmed = String(rawNextFolderName ?? "").trim();
     if (trimmed === currentName || (trimmed.length === 0 && fromBlur)) {
-        cancelInlineFolderRename(runtime, controllers);
+        cancelInlineFolderRename(runtime, controllers, targetPane.paneId);
         return false;
     }
 
@@ -152,7 +181,7 @@ export async function commitInlineFolderRename(
     if (!validation.valid) {
         controllers.save.setNotice(validation.message, "error");
         if (fromBlur) {
-            cancelInlineFolderRename(runtime, controllers);
+            cancelInlineFolderRename(runtime, controllers, targetPane.paneId);
         }
         return false;
     }
@@ -227,9 +256,9 @@ export async function moveVaultFileToPath(
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return false;
         }
-        state.renamingFilePath = null;
+        clearPaneRenamePath(runtime, "file", oldRelativePath);
         uncollapseAncestorFolders(state.collapsedFolders, moved.newRelativePath);
-        syncWorkspaceAfterVaultFileMove(runtime, moved);
+        const affectedPaneIds = syncWorkspaceAfterVaultFileMove(runtime, moved);
 
         const moveDelta =
             moved.isNom && moved.entity
@@ -252,16 +281,18 @@ export async function moveVaultFileToPath(
                   );
         commitCatalogDeltaUi(runtime, controllers, moveDelta);
         controllers.save.refreshStatsBar();
-        rerenderVisiblePanesAfterMove(runtime, controllers);
+        rerenderVisiblePanesAfterMove(runtime, controllers, affectedPaneIds);
         const verb = options.actionVerb || "Moved";
         controllers.save.setNotice(`${verb} file to ${moved.newRelativePath}.`, "success");
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
             controllers.save.setNotice(formatErrorMessage(error), "error");
-            if (!options.keepRenameOnError && state.renamingFilePath !== null) {
-                state.renamingFilePath = null;
-                controllers.explorer.renderFileTree();
+            if (!options.keepRenameOnError) {
+                const clearedPanes = clearPaneRenamePath(runtime, "file", oldRelativePath);
+                for (const clearedPaneId of clearedPanes) {
+                    controllers.explorer.renderFileTree(clearedPaneId);
+                }
             }
         }
         return false;
@@ -311,14 +342,18 @@ export async function renameVaultFolder(
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return false;
         }
-        state.renamingFolderPath = null;
+        clearPaneRenamePath(runtime, "folder", oldFolderPath);
         remapCollapsedFoldersForRename(
             state.collapsedFolders,
             renamed.oldRelativePath,
             renamed.newRelativePath
         );
         uncollapseAncestorFolders(state.collapsedFolders, renamed.newRelativePath);
-        syncWorkspaceAfterFolderRename(runtime, renamed.oldRelativePath, renamed.newRelativePath);
+        const affectedPaneIds = syncWorkspaceAfterFolderRename(
+            runtime,
+            renamed.oldRelativePath,
+            renamed.newRelativePath
+        );
         commitCatalogDeltaUi(
             runtime,
             controllers,
@@ -329,20 +364,27 @@ export async function renameVaultFolder(
                 renamed.folders
             )
         );
-        await refreshActiveEntitiesAfterFolderRename(runtime, controllers, expectedGeneration);
+        await refreshActiveEntitiesAfterFolderRename(
+            runtime,
+            controllers,
+            expectedGeneration,
+            affectedPaneIds
+        );
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return false;
         }
         controllers.save.refreshStatsBar();
-        rerenderVisiblePanesAfterMove(runtime, controllers);
+        rerenderVisiblePanesAfterMove(runtime, controllers, affectedPaneIds);
         controllers.save.setNotice(`Renamed folder to ${renamed.newRelativePath}.`, "success");
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
             controllers.save.setNotice(formatErrorMessage(error), "error");
-            if (!options.keepRenameOnError && state.renamingFolderPath !== null) {
-                state.renamingFolderPath = null;
-                controllers.explorer.renderFileTree();
+            if (!options.keepRenameOnError) {
+                const clearedPanes = clearPaneRenamePath(runtime, "folder", oldFolderPath);
+                for (const clearedPaneId of clearedPanes) {
+                    controllers.explorer.renderFileTree(clearedPaneId);
+                }
             }
         }
         return false;
@@ -384,18 +426,21 @@ export function startInlineFileRename(runtime, controllers, relativePath, paneId
     if (typeof relativePath !== "string" || relativePath.trim().length === 0) {
         return;
     }
+    const targetPane = /** @type {AppBasePaneRuntime | null} */ (runtime.getPane(paneId));
+    if (targetPane === null) {
+        return;
+    }
     for (const candidate of runtime.getVisiblePanes()) {
         candidate.fileDragController?.cancel();
     }
-    const targetPane = runtime.getPane(paneId);
-    targetPane?.windowShell?.setDrawerOpen("left", true);
-    targetPane?.windowShell?.activateDrawerView("left", "files");
+    targetPane.windowShell?.setDrawerOpen("left", true);
+    targetPane.windowShell?.activateDrawerView("left", "files");
     uncollapseAncestorFolders(runtime.state.collapsedFolders, relativePath);
-    runtime.state.renamingFolderPath = null;
-    runtime.state.renamingFilePath = relativePath;
+    targetPane.renamingFolderPath = null;
+    targetPane.renamingFilePath = relativePath;
     controllers.explorer.renderFileTree();
     const renameInput =
-        targetPane?.drawers.files?.documentList?.querySelector?.(".tree-rename-input") ?? null;
+        targetPane.drawers.files?.documentList?.querySelector?.(".tree-rename-input") ?? null;
     if (renameInput !== null) {
         focusAndSelectText(renameInput);
     }
@@ -412,21 +457,78 @@ export function startInlineFolderRename(runtime, controllers, folderPath, paneId
     if (typeof folderPath !== "string" || folderPath.trim().length === 0) {
         return;
     }
+    const targetPane = /** @type {AppBasePaneRuntime | null} */ (runtime.getPane(paneId));
+    if (targetPane === null) {
+        return;
+    }
     for (const candidate of runtime.getVisiblePanes()) {
         candidate.fileDragController?.cancel();
     }
-    const targetPane = runtime.getPane(paneId);
-    targetPane?.windowShell?.setDrawerOpen("left", true);
-    targetPane?.windowShell?.activateDrawerView("left", "files");
+    targetPane.windowShell?.setDrawerOpen("left", true);
+    targetPane.windowShell?.activateDrawerView("left", "files");
     uncollapseAncestorFolders(runtime.state.collapsedFolders, folderPath);
-    runtime.state.renamingFilePath = null;
-    runtime.state.renamingFolderPath = folderPath;
+    targetPane.renamingFilePath = null;
+    targetPane.renamingFolderPath = folderPath;
     controllers.explorer.renderFileTree();
     const renameInput =
-        targetPane?.drawers.files?.documentList?.querySelector?.(".tree-rename-input") ?? null;
+        targetPane.drawers.files?.documentList?.querySelector?.(".tree-rename-input") ?? null;
     if (renameInput !== null) {
         focusAndSelectText(renameInput);
     }
+}
+
+/**
+ * Clears matching per-pane inline rename state across visible panes and returns the cleared pane IDs.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {"file" | "folder"} kind Rename target kind.
+ * @param {string} targetPath Original file or folder path being moved or renamed.
+ * @returns {Array<string>}
+ */
+function clearPaneRenamePath(runtime, kind, targetPath) {
+    /** @type {Array<string>} */
+    const clearedPaneIds = [];
+    for (const pane of /** @type {Array<AppBasePaneRuntime>} */ (runtime.getVisiblePanes())) {
+        if (kind === "file" && pane.renamingFilePath === targetPath) {
+            pane.renamingFilePath = null;
+            clearedPaneIds.push(pane.paneId);
+        } else if (kind === "folder") {
+            let cleared = false;
+            if (isPathInsideFolder(pane.renamingFolderPath, targetPath)) {
+                pane.renamingFolderPath = null;
+                cleared = true;
+            }
+            if (isPathInsideFolder(pane.renamingFilePath, targetPath)) {
+                pane.renamingFilePath = null;
+                cleared = true;
+            }
+            if (cleared) {
+                clearedPaneIds.push(pane.paneId);
+            }
+        }
+    }
+    return clearedPaneIds;
+}
+
+/**
+ * Resolves the pane actively renaming `targetPath`, preferring an explicit `paneId` when supplied.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {"file" | "folder"} kind Rename target kind.
+ * @param {string} targetPath Expected active rename path.
+ * @param {string} [paneId] Optional explicit window ID.
+ * @returns {AppBasePaneRuntime | null}
+ */
+function resolveRenamingPane(runtime, kind, targetPath, paneId) {
+    const field = kind === "file" ? "renamingFilePath" : "renamingFolderPath";
+    if (typeof paneId === "string" && paneId.length > 0) {
+        const explicitPane = /** @type {AppBasePaneRuntime | null} */ (runtime.getPane(paneId));
+        return explicitPane !== null && explicitPane[field] === targetPath ? explicitPane : null;
+    }
+    for (const candidate of /** @type {Array<AppBasePaneRuntime>} */ (runtime.getVisiblePanes())) {
+        if (candidate[field] === targetPath) {
+            return candidate;
+        }
+    }
+    return null;
 }
 
 /**
@@ -468,16 +570,27 @@ function invokePluginRenameFolder(runtime, oldFolderPath, newFolderName) {
 }
 
 /**
- * Reloads clean active `.nom` entity metadata across visible panes after a folder rename.
+ * Reloads clean active `.nom` entity metadata for affected panes after a folder rename.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {number} expectedGeneration Vault lifecycle generation captured before the rename.
+ * @param {Set<string>} affectedPaneIds Window IDs whose active resource resided inside the renamed folder.
  * @returns {Promise<void>}
  */
-async function refreshActiveEntitiesAfterFolderRename(runtime, controllers, expectedGeneration) {
+async function refreshActiveEntitiesAfterFolderRename(
+    runtime,
+    controllers,
+    expectedGeneration,
+    affectedPaneIds
+) {
     const { state, transport } = runtime;
-    for (const pane of runtime.getVisiblePanes()) {
-        if (pane.activeDetail === null || controllers.save.isPaneNomDirty(pane.paneId)) {
+    for (const paneId of affectedPaneIds) {
+        const pane = runtime.getPane(paneId);
+        if (
+            pane === null ||
+            pane.activeDetail === null ||
+            controllers.save.isPaneNomDirty(pane.paneId)
+        ) {
             continue;
         }
         const activeId = pane.activeDetail.file.entity.id;
@@ -486,6 +599,7 @@ async function refreshActiveEntitiesAfterFolderRename(runtime, controllers, expe
             if (
                 runtime.disposed ||
                 state.vaultGeneration !== expectedGeneration ||
+                !runtime.windows.has(pane.paneId) ||
                 pane.activeDetail?.file.entity.id !== activeId
             ) {
                 continue;
@@ -500,58 +614,83 @@ async function refreshActiveEntitiesAfterFolderRename(runtime, controllers, expe
 }
 
 /**
- * Re-renders all visible viewport panes after a vault file move or folder rename.
+ * Re-renders only visible viewport panes whose active file or folder moved or renamed so unrelated
+ * windows keep unsaved Raw `.nom` and `.txt` buffers intact.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {Set<string>} affectedPaneIds Exact window IDs whose active resource moved or renamed.
  */
-function rerenderVisiblePanesAfterMove(runtime, controllers) {
-    let renderedAny = false;
-    for (const pane of runtime.getVisiblePanes()) {
+function rerenderVisiblePanesAfterMove(runtime, controllers, affectedPaneIds) {
+    for (const paneId of affectedPaneIds) {
+        const pane = runtime.getPane(paneId);
+        if (pane === null) {
+            continue;
+        }
         if (pane.activeVaultFile !== null) {
             controllers.renderer.renderActiveVaultFilePane(pane.paneId);
-            renderedAny = true;
         } else if (pane.activeDetail !== null || pane.activeInvalidNom !== null) {
             controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
-            renderedAny = true;
         }
     }
-    if (!renderedAny) {
-        controllers.navigation.pushTabsToShell();
-    }
+    controllers.navigation.pushTabsToShell();
 }
 
 /**
- * Rewrites open non-`.nom` tabs and active pane resources inside a renamed folder across all visible panes.
+ * Rewrites open non-`.nom` tabs and active pane resources inside a renamed folder across all visible panes,
+ * returning the exact window IDs whose active resource was rewritten.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {string} oldFolderPath Previous normalized relative folder path.
  * @param {string} newFolderPath Updated normalized relative folder path.
+ * @returns {Set<string>}
  */
 function syncWorkspaceAfterFolderRename(runtime, oldFolderPath, newFolderPath) {
+    /** @type {Set<string>} */
+    const affectedPaneIds = new Set();
+    /** @type {Set<import("./document_store.js").DocumentInstance>} */
+    const rekeyedDocuments = new Set();
     updateFolderPrefixInWorkspace(runtime.state.workspace, oldFolderPath, newFolderPath);
     for (const pane of runtime.getVisiblePanes()) {
+        if (pane.document !== null && rekeyedDocuments.has(pane.document)) {
+            affectedPaneIds.add(pane.paneId);
+            if (pane.viewport?.moveFileForm) {
+                pane.viewport.moveFileForm.hidden = true;
+            }
+            continue;
+        }
         const rewritten = rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPath, {
+            deferDocumentRekey: true,
             hideMoveForm: true,
         });
-        if (
-            pane.document !== null &&
-            (rewritten.docChanged || rewritten.fileChanged || rewritten.invalidNomChanged)
-        ) {
-            runtime.documentStore?.rekey(pane.document, {
-                entityId: pane.document.state.entityId,
-                kind: pane.document.state.kind,
-                relativePath: pane.document.state.relativePath,
-            });
+        if (rewritten.docChanged || rewritten.fileChanged || rewritten.invalidNomChanged) {
+            affectedPaneIds.add(pane.paneId);
+            if (pane.document !== null && rewritten.rewrittenPath !== null) {
+                rekeyedDocuments.add(pane.document);
+                if (runtime.documentStore) {
+                    runtime.documentStore.rekey(pane.document, {
+                        entityId: pane.document.state.entityId,
+                        kind: pane.document.state.kind,
+                        relativePath: rewritten.rewrittenPath,
+                    });
+                } else {
+                    pane.document.updateMetadata({ relativePath: rewritten.rewrittenPath });
+                }
+            }
         }
     }
+    return affectedPaneIds;
 }
 
 /**
- * Updates active document, active non-`.nom` file, and open tabs in memory across panes after a file move or rename.
+ * Updates active document, active non-`.nom` file, and open tabs in memory across panes after a file move or rename,
+ * returning the exact window IDs whose active resource moved or renamed.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {MovedVaultFile} moved Backend move outcome DTO.
+ * @returns {Set<string>}
  */
 function syncWorkspaceAfterVaultFileMove(runtime, moved) {
     const { state } = runtime;
+    /** @type {Set<string>} */
+    const affectedPaneIds = new Set();
     if (moved.isNom && moved.entity) {
         const movedDoc = runtime.documentStore?.findByEntityId(moved.entityId) ?? null;
         if (movedDoc !== null) {
@@ -569,6 +708,7 @@ function syncWorkspaceAfterVaultFileMove(runtime, moved) {
         }
         for (const pane of runtime.getVisiblePanes()) {
             if (pane.activeDetail?.file.entity.id === moved.entityId) {
+                affectedPaneIds.add(pane.paneId);
                 pane.activeDetail = moved.entity;
                 pane.draftFile = cloneNomFile(moved.entity.file);
                 pane.draftTitle = null;
@@ -581,13 +721,14 @@ function syncWorkspaceAfterVaultFileMove(runtime, moved) {
                 }
             }
         }
-        return;
+        return affectedPaneIds;
     }
 
     updateVaultFilePathInWorkspace(state.workspace, moved.oldRelativePath, moved.newRelativePath);
     const movedPathDoc = runtime.documentStore?.findByPath(moved.oldRelativePath) ?? null;
     for (const pane of runtime.getVisiblePanes()) {
         if (pane.activeInvalidNom?.relativePath === moved.oldRelativePath) {
+            affectedPaneIds.add(pane.paneId);
             pane.activeInvalidNom = {
                 ...pane.activeInvalidNom,
                 fileName: moved.fileName,
@@ -607,6 +748,7 @@ function syncWorkspaceAfterVaultFileMove(runtime, moved) {
             }
         }
         if (pane.activeVaultFile?.relativePath === moved.oldRelativePath) {
+            affectedPaneIds.add(pane.paneId);
             const nextActiveFile = {
                 ...pane.activeVaultFile,
                 fileName: moved.fileName,
@@ -629,4 +771,5 @@ function syncWorkspaceAfterVaultFileMove(runtime, moved) {
             }
         }
     }
+    return affectedPaneIds;
 }

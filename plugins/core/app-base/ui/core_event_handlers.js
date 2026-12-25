@@ -31,6 +31,7 @@ import {
     scheduleReactiveSync,
     syncMovedActiveEntityTitle,
 } from "./external_conflict_sync.js";
+import { invalidateSearchCache } from "./search_inspector_controller.js";
 import {
     extractVaultFileName,
     isPathInsideFolder,
@@ -54,6 +55,7 @@ import {
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_pane_state.js").AppBasePaneRuntimeExtended} AppBasePaneRuntimeExtended
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  */
 
@@ -164,9 +166,30 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     controllers.save.clearRawValidationTimer("all");
     controllers.inline.clearPendingInlineBlur("all");
     clearReactiveRefreshTimer(runtime);
+    if (state.searchTimerId !== null) {
+        clearTimeout(state.searchTimerId);
+        state.searchTimerId = null;
+    }
     for (const pane of runtime.getVisiblePanes()) {
-        pane.fileDragController?.cancel();
         resetPaneRuntimeState(pane);
+        pane.backlinksFilter = "";
+        pane.outgoingFilter = "";
+        pane.outlineFilter = "";
+        if (pane.drawers.search?.searchInput) {
+            pane.drawers.search.searchInput.value = "";
+        }
+        if (pane.drawers.search?.searchResultsList) {
+            pane.drawers.search.searchResultsList.replaceChildren();
+        }
+        if (pane.drawers.backlinks?.filterInput) {
+            pane.drawers.backlinks.filterInput.value = "";
+        }
+        if (pane.drawers.outgoing?.filterInput) {
+            pane.drawers.outgoing.filterInput.value = "";
+        }
+        if (pane.drawers.outline?.filterInput) {
+            pane.drawers.outline.filterInput.value = "";
+        }
     }
     autocomplete.close();
     controllers.explorer.closeQuickSwitcher();
@@ -176,8 +199,6 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     state.lastIndexHealthStatus = null;
     state.lastObservedEventSeq = 0;
     state.pendingDefaultOpen = false;
-    state.renamingFilePath = null;
-    state.renamingFolderPath = null;
     state.isCommittingRename = false;
     state.activeSchema = null;
     state.allEntities = [];
@@ -185,6 +206,16 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     state.vaultFolders = [];
     state.stats = null;
     state.syncConflicts = [];
+    state.filterDirective = "all";
+    state.searchHasMore = false;
+    state.searchLoading = false;
+    state.searchNextCursor = null;
+    state.searchNextOffset = null;
+    state.searchQuery = "";
+    state.searchRequestSeq = (state.searchRequestSeq ?? 0) + 1;
+    state.searchResults = [];
+    state.searchTotalCount = 0;
+    invalidateSearchCache(state);
     controllers.conflict?.syncIndicators();
     state.collapsedFolders.clear();
     state.entityPathLookup?.clear();
@@ -194,28 +225,38 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
         ensureWindowPane(state.workspace, windowId);
     }
     controllers.explorer.rebuildLookupAndSelectors();
+    controllers.explorer.syncSearchFilters();
     controllers.save.refreshStatsBar();
     controllers.save.applyEditorConfig(null);
     for (const pane of runtime.getVisiblePanes()) {
         controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
     }
+    controllers.explorer.syncRightPanelViews();
 }
 
 /**
- * Reloads any mounted windows whose tabs were affected by a deletion without disturbing unrelated windows.
+ * Reloads any mounted windows whose active tabs changed from a deletion while updating background tab strips.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {{ touchedPanes: Array<string> }} removed Workspace removal outcome.
+ * @param {{ activeChangedPanes?: Array<string>, touchedPanes: Array<string> }} removed Workspace removal outcome.
  */
 function applyRemovedTabsToPanes(runtime, controllers, removed) {
+    const activeChangedSet = new Set(
+        Array.isArray(removed.activeChangedPanes)
+            ? removed.activeChangedPanes
+            : removed.touchedPanes
+    );
+    const touchedSet = new Set(removed.touchedPanes);
     let reloadedAny = false;
     for (const pane of runtime.getVisiblePanes()) {
-        if (removed.touchedPanes.includes(pane.paneId) || isPaneRuntimeEmpty(pane)) {
+        if (activeChangedSet.has(pane.paneId) || isPaneRuntimeEmpty(pane)) {
             void controllers.navigation.loadActiveTabFromBackend(pane.paneId, false);
             reloadedAny = true;
+        } else if (touchedSet.has(pane.paneId)) {
+            controllers.navigation.pushTabsToShell(pane.paneId);
         }
     }
-    if (!reloadedAny) {
+    if (!reloadedAny && touchedSet.size === 0) {
         controllers.navigation.pushTabsToShell();
     }
 }
@@ -229,7 +270,10 @@ function applyRemovedTabsToPanes(runtime, controllers, removed) {
 function clearDeletedEntityFromPanes(runtime, controllers, entityId) {
     const existingDoc = runtime.documentStore?.findByEntityId(entityId) ?? null;
     for (const pane of runtime.getVisiblePanes()) {
-        if (pane.activeDetail?.file.entity.id === entityId || pane.document === existingDoc) {
+        if (
+            pane.activeDetail?.file.entity.id === entityId ||
+            (existingDoc !== null && pane.document === existingDoc)
+        ) {
             controllers.save.clearAutoSaveTimer(pane.paneId);
             controllers.renderer.disposeActiveDisplayView(pane.paneId);
             detachPaneFromDocument(runtime, pane);
@@ -572,6 +616,14 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
         scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
         return;
     }
+    if (typeof oldRelativePath === "string") {
+        for (const pane of runtime.getVisiblePanes()) {
+            const extendedPane = /** @type {AppBasePaneRuntimeExtended} */ (pane);
+            if (extendedPane.renamingFilePath === oldRelativePath) {
+                extendedPane.renamingFilePath = null;
+            }
+        }
+    }
     commitCatalogDeltaUi(runtime, controllers, delta);
 
     let matchedFile = false;
@@ -582,9 +634,6 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
             oldRelativePath,
             newRelativePath
         );
-        if (state.renamingFilePath === oldRelativePath) {
-            state.renamingFilePath = null;
-        }
         for (const pane of runtime.getVisiblePanes()) {
             if (pane.activeVaultFile?.relativePath === oldRelativePath) {
                 matchedFile = true;
@@ -673,11 +722,14 @@ function handleCoreFolderDeleted(runtime, controllers, envelope) {
         return;
     }
     if (typeof relativePath === "string") {
-        if (isPathInsideFolder(state.renamingFolderPath, relativePath)) {
-            state.renamingFolderPath = null;
-        }
-        if (isPathInsideFolder(state.renamingFilePath, relativePath)) {
-            state.renamingFilePath = null;
+        for (const pane of runtime.getVisiblePanes()) {
+            const extendedPane = /** @type {AppBasePaneRuntimeExtended} */ (pane);
+            if (isPathInsideFolder(extendedPane.renamingFolderPath ?? null, relativePath)) {
+                extendedPane.renamingFolderPath = null;
+            }
+            if (isPathInsideFolder(extendedPane.renamingFilePath ?? null, relativePath)) {
+                extendedPane.renamingFilePath = null;
+            }
         }
     }
     for (const deletedId of delta.deletedEntityIds ?? []) {
@@ -715,20 +767,52 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
         oldRelativePath,
         newRelativePath
     );
-    if (isPathInsideFolder(state.renamingFolderPath, oldRelativePath)) {
-        state.renamingFolderPath = null;
-    }
-    if (isPathInsideFolder(state.renamingFilePath, oldRelativePath)) {
-        state.renamingFilePath = null;
-    }
-
     let activeFileInside = false;
     let activeDocInside = false;
     let activeInvalidNomInside = false;
     let hasOtherDoc = false;
+    /** @type {Set<import("./document_store.js").DocumentInstance>} */
+    const rekeyedDocuments = new Set();
 
     for (const pane of runtime.getVisiblePanes()) {
-        const rewritten = rewritePanePathsForFolderRename(pane, oldRelativePath, newRelativePath);
+        const extendedPane = /** @type {AppBasePaneRuntimeExtended} */ (pane);
+        if (isPathInsideFolder(extendedPane.renamingFolderPath ?? null, oldRelativePath)) {
+            extendedPane.renamingFolderPath = null;
+        }
+        if (isPathInsideFolder(extendedPane.renamingFilePath ?? null, oldRelativePath)) {
+            extendedPane.renamingFilePath = null;
+        }
+        if (pane.document !== null && rekeyedDocuments.has(pane.document)) {
+            if (pane.activeVaultFile !== null) {
+                activeFileInside = true;
+            }
+            if (pane.activeDetail !== null) {
+                activeDocInside = true;
+            }
+            if (pane.activeInvalidNom !== null) {
+                activeInvalidNomInside = true;
+            }
+            continue;
+        }
+        const rewritten = rewritePanePathsForFolderRename(pane, oldRelativePath, newRelativePath, {
+            deferDocumentRekey: true,
+        });
+        if (
+            (rewritten.docChanged || rewritten.fileChanged || rewritten.invalidNomChanged) &&
+            pane.document !== null &&
+            rewritten.rewrittenPath !== null
+        ) {
+            rekeyedDocuments.add(pane.document);
+            if (runtime.documentStore) {
+                runtime.documentStore.rekey(pane.document, {
+                    entityId: pane.document.state.entityId,
+                    kind: pane.document.state.kind,
+                    relativePath: rewritten.rewrittenPath,
+                });
+            } else {
+                pane.document.updateMetadata({ relativePath: rewritten.rewrittenPath });
+            }
+        }
         if (rewritten.fileChanged) {
             activeFileInside = true;
         }

@@ -23,6 +23,7 @@ import {
     SHELL_WORKSPACE_STATE_VERSION,
 } from "./shell_session_persistence.js";
 import {
+    isActivatingVault,
     prepareSessionForOpenVault,
     resetSavedSessionState,
     restoreAllPendingSessionPlugins,
@@ -59,7 +60,9 @@ export function createShellSessionStateController(options) {
 
     /** @type {import("./shell_session_restore.js").SessionRuntimeState} */
     const runtime = {
-        activatingVault: false,
+        activatingVaultEpoch: -1,
+        activatingVaultToken: 0,
+        activationTokenCounter: 0,
         cachedSnapshot: null,
         cachedVaultEpoch: -1,
         debounceTimer: null,
@@ -67,12 +70,15 @@ export function createShellSessionStateController(options) {
         dirtyShell: false,
         disposed: false,
         enabled: state.restoreWorkspaceState !== false,
+        flushGeneration: 0,
         inFlightFlush: null,
         pendingManualPayloads: new Map(),
+        preparingVaultToken: 0,
         providers: new Map(),
         queuedFlush: null,
         queuedFlushKeepalive: false,
         restoreDepth: 0,
+        writeQueueTail: null,
     };
 
     const isRestoring = () => runtime.restoreDepth > 0;
@@ -82,6 +88,34 @@ export function createShellSessionStateController(options) {
             clearTimeout(runtime.debounceTimer);
             runtime.debounceTimer = null;
         }
+    };
+
+    const enqueueSerializedWrite = (operation) => {
+        const prior = runtime.writeQueueTail;
+        const run =
+            prior === null
+                ? new Promise((resolve, reject) => {
+                      try {
+                          Promise.resolve(operation()).then(resolve, reject);
+                      } catch (error) {
+                          reject(error);
+                      }
+                  })
+                : prior.then(
+                      () => operation(),
+                      () => operation()
+                  );
+        const settled = run.then(
+            () => undefined,
+            () => undefined
+        );
+        runtime.writeQueueTail = settled;
+        void settled.then(() => {
+            if (runtime.writeQueueTail === settled) {
+                runtime.writeQueueTail = null;
+            }
+        });
+        return run;
     };
 
     const logUiWarning = (eventName, fields) => {
@@ -103,6 +137,7 @@ export function createShellSessionStateController(options) {
 
     const restoreDeps = {
         clearDebounceTimer,
+        enqueueSerializedWrite,
         ensureDefaultWindowOpen,
         logPluginWarning,
         logUiWarning,
@@ -153,12 +188,18 @@ export function createShellSessionStateController(options) {
         }
         const activeTransport = state.transport;
         const targetEpoch = batch.expectedVaultEpoch;
+        const flushGen = runtime.flushGeneration;
         const outcome = await persistBatchToTransport(activeTransport, batch, {
             keepalive,
             logPluginWarning,
             logUiWarning,
         });
-        if (outcome.savedAny) {
+        if (
+            outcome.savedAny &&
+            !runtime.disposed &&
+            runtime.flushGeneration === flushGen &&
+            state.activeVaultEpoch === targetEpoch
+        ) {
             runtime.cachedSnapshot = mergePersistedBatchIntoSnapshot(
                 runtime.cachedSnapshot,
                 runtime.cachedVaultEpoch,
@@ -169,41 +210,34 @@ export function createShellSessionStateController(options) {
         return outcome.savedAny;
     };
 
-    const startFlush = (keepalive) => {
-        const current = executeFlush(keepalive);
-        runtime.inFlightFlush = current;
-        return current.finally(() => {
-            if (runtime.inFlightFlush === current) {
-                runtime.inFlightFlush = null;
-            }
-        });
-    };
-
     const flush = (flushOptions = {}) => {
         clearDebounceTimer();
         const keepalive = Boolean(flushOptions?.keepalive);
         if (keepalive) {
             return executeFlush(true);
         }
-        if (runtime.inFlightFlush !== null) {
-            runtime.queuedFlushKeepalive = runtime.queuedFlushKeepalive || keepalive;
-            if (runtime.queuedFlush === null) {
-                const prior = runtime.inFlightFlush;
-                const nextRun = prior
-                    .catch(() => false)
-                    .then(() => {
-                        if (runtime.queuedFlush === nextRun) {
-                            runtime.queuedFlush = null;
-                        }
-                        const nextKeepalive = runtime.queuedFlushKeepalive;
-                        runtime.queuedFlushKeepalive = false;
-                        return startFlush(nextKeepalive);
-                    });
-                runtime.queuedFlush = nextRun;
-            }
+        if (runtime.queuedFlush !== null) {
             return runtime.queuedFlush;
         }
-        return startFlush(false);
+        const isBusy = runtime.writeQueueTail !== null;
+        /** @type {Promise<boolean> | null} */
+        let flushPromise = null;
+        flushPromise = enqueueSerializedWrite(() => {
+            if (flushPromise !== null && runtime.queuedFlush === flushPromise) {
+                runtime.queuedFlush = null;
+            }
+            const current = executeFlush(false);
+            runtime.inFlightFlush = current;
+            return current.finally(() => {
+                if (runtime.inFlightFlush === current) {
+                    runtime.inFlightFlush = null;
+                }
+            });
+        });
+        if (isBusy) {
+            runtime.queuedFlush = flushPromise;
+        }
+        return flushPromise;
     };
 
     const captureAndFlushAll = async () => {
@@ -231,6 +265,7 @@ export function createShellSessionStateController(options) {
             runtime.pendingManualPayloads.clear();
             runtime.cachedSnapshot = null;
             runtime.cachedVaultEpoch = -1;
+            runtime.flushGeneration += 1;
         } else if (
             state.vaultSnapshot !== null &&
             (runtime.cachedSnapshot === null || runtime.cachedVaultEpoch !== state.activeVaultEpoch)
@@ -251,7 +286,11 @@ export function createShellSessionStateController(options) {
         runtime.pendingManualPayloads.clear();
         runtime.cachedSnapshot = null;
         runtime.cachedVaultEpoch = -1;
-        runtime.activatingVault = false;
+        runtime.flushGeneration += 1;
+        runtime.activationTokenCounter += 1;
+        runtime.activatingVaultToken = 0;
+        runtime.preparingVaultToken = 0;
+        runtime.activatingVaultEpoch = -1;
         for (const provider of runtime.providers.values()) {
             provider.restoredVaultEpoch = -1;
             provider.lastRestoreSucceeded = false;
@@ -281,8 +320,13 @@ export function createShellSessionStateController(options) {
                     ? collectPendingBatch(runtime, restoreDeps)
                     : null;
             const finalTransport = state.transport;
-            const priorFlush = runtime.queuedFlush ?? runtime.inFlightFlush;
+            const priorFlush = runtime.writeQueueTail ?? runtime.queuedFlush ?? runtime.inFlightFlush;
             runtime.disposed = true;
+            runtime.flushGeneration += 1;
+            runtime.activationTokenCounter += 1;
+            runtime.activatingVaultToken = 0;
+            runtime.preparingVaultToken = 0;
+            runtime.activatingVaultEpoch = -1;
             clearDebounceTimer();
             runtime.dirtyShell = false;
             runtime.dirtyPlugins.clear();
@@ -317,34 +361,49 @@ export function createShellSessionStateController(options) {
 
 function buildPluginStateApi(runtime, restoreDeps, context) {
     const { isAlive, isRestoring, markPluginDirty, plugin, registrationDisposers } = context;
-    const { logPluginWarning, state } = restoreDeps;
+    const { enqueueSerializedWrite, logPluginWarning, state } = restoreDeps;
     const pluginId = plugin.id;
     const isCore = plugin.origin === "core";
 
     return Object.freeze({
-        async clear() {
+        clear() {
             if (!isAlive() || runtime.disposed || state.vaultSnapshot === null) {
-                return false;
+                return Promise.resolve(false);
             }
             runtime.dirtyPlugins.delete(pluginId);
             runtime.pendingManualPayloads.delete(pluginId);
             if (typeof state.transport?.pluginClearWorkspaceState !== "function") {
-                return false;
+                return Promise.resolve(false);
             }
             const targetEpoch = state.activeVaultEpoch;
-            const result = await state.transport.pluginClearWorkspaceState(pluginId, targetEpoch);
-            if (
-                !runtime.disposed &&
-                result?.saved &&
-                runtime.cachedVaultEpoch === targetEpoch &&
-                runtime.cachedSnapshot?.plugins &&
-                Object.hasOwn(runtime.cachedSnapshot.plugins, pluginId)
-            ) {
-                const nextPlugins = cloneNullPrototypePluginMap(runtime.cachedSnapshot.plugins);
-                delete nextPlugins[pluginId];
-                runtime.cachedSnapshot = { ...runtime.cachedSnapshot, plugins: nextPlugins };
-            }
-            return Boolean(result?.saved);
+            return enqueueSerializedWrite(async () => {
+                if (
+                    !isAlive() ||
+                    runtime.disposed ||
+                    state.vaultSnapshot === null ||
+                    state.activeVaultEpoch !== targetEpoch ||
+                    typeof state.transport?.pluginClearWorkspaceState !== "function"
+                ) {
+                    return false;
+                }
+                const result = await state.transport.pluginClearWorkspaceState(
+                    pluginId,
+                    targetEpoch
+                );
+                if (
+                    !runtime.disposed &&
+                    result?.saved &&
+                    state.activeVaultEpoch === targetEpoch &&
+                    runtime.cachedVaultEpoch === targetEpoch &&
+                    runtime.cachedSnapshot?.plugins &&
+                    Object.hasOwn(runtime.cachedSnapshot.plugins, pluginId)
+                ) {
+                    const nextPlugins = cloneNullPrototypePluginMap(runtime.cachedSnapshot.plugins);
+                    delete nextPlugins[pluginId];
+                    runtime.cachedSnapshot = { ...runtime.cachedSnapshot, plugins: nextPlugins };
+                }
+                return Boolean(result?.saved);
+            });
         },
         isEnabled: () => runtime.enabled,
         async load() {
@@ -355,6 +414,19 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
                 state.vaultSnapshot === null
             ) {
                 return null;
+            }
+            if (runtime.pendingManualPayloads.has(pluginId)) {
+                const pendingEntry = runtime.pendingManualPayloads.get(pluginId);
+                if (pendingEntry) {
+                    const clonedPending = cloneJsonValue(pendingEntry.data);
+                    if (clonedPending.ok) {
+                        return {
+                            data: clonedPending.value,
+                            updatedUtc: null,
+                            version: pendingEntry.version,
+                        };
+                    }
+                }
             }
             if (
                 runtime.cachedSnapshot !== null &&
@@ -380,7 +452,17 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
             if (typeof state.transport?.pluginGetWorkspaceState !== "function") {
                 return null;
             }
+            const targetEpoch = state.activeVaultEpoch;
             const loaded = await state.transport.pluginGetWorkspaceState(pluginId);
+            if (
+                !isAlive() ||
+                runtime.disposed ||
+                !runtime.enabled ||
+                state.vaultSnapshot === null ||
+                state.activeVaultEpoch !== targetEpoch
+            ) {
+                return null;
+            }
             return isValidWorkspaceStateEntry(loaded) ? loaded : null;
         },
         markDirty() {
@@ -433,14 +515,21 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
             const autoRestore = provider.autoRestore !== false;
             if (
                 autoRestore &&
-                !runtime.activatingVault &&
+                !isActivatingVault(runtime) &&
                 state.vaultSnapshot !== null &&
                 runtime.cachedSnapshot !== null &&
                 runtime.cachedVaultEpoch === state.activeVaultEpoch
             ) {
+                const expectedEpoch = state.activeVaultEpoch;
                 queueMicrotask(() => {
-                    if (!unregistered && !runtime.disposed && isAlive()) {
-                        void restoreSessionPlugin(runtime, restoreDeps, pluginId);
+                    if (
+                        !unregistered &&
+                        !runtime.disposed &&
+                        isAlive() &&
+                        !isActivatingVault(runtime) &&
+                        state.activeVaultEpoch === expectedEpoch
+                    ) {
+                        void restoreSessionPlugin(runtime, restoreDeps, pluginId, expectedEpoch);
                     }
                 });
             }
@@ -450,58 +539,77 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
             if (!isAlive()) {
                 return Promise.resolve(false);
             }
-            return restoreSessionPlugin(runtime, restoreDeps, pluginId);
+            return restoreSessionPlugin(
+                runtime,
+                restoreDeps,
+                pluginId,
+                state.activeVaultEpoch,
+                { allowDuringVaultOpened: true }
+            );
         },
-        async save(data, saveOptions = {}) {
+        save(data, saveOptions = {}) {
             if (
                 !isAlive() ||
                 runtime.disposed ||
                 !runtime.enabled ||
                 state.vaultSnapshot === null
             ) {
-                return false;
+                return Promise.resolve(false);
             }
             const cloned = cloneJsonValue(data);
             if (!cloned.ok) {
                 logPluginWarning(pluginId, "plugin.session_state.capture_failed", {
                     reason: "non_serializable_data",
                 });
-                return false;
+                return Promise.resolve(false);
             }
             const version = normalizeEntryVersion(saveOptions?.version);
             if (saveOptions?.immediate === false) {
                 if (isRestoring()) {
-                    return false;
+                    return Promise.resolve(false);
                 }
                 runtime.pendingManualPayloads.set(pluginId, { data: cloned.value, version });
                 markPluginDirty(pluginId);
-                return true;
+                return Promise.resolve(true);
             }
             if (typeof state.transport?.pluginSaveWorkspaceState !== "function") {
-                return false;
+                return Promise.resolve(false);
             }
             runtime.dirtyPlugins.delete(pluginId);
             runtime.pendingManualPayloads.delete(pluginId);
             const targetEpoch = state.activeVaultEpoch;
-            const result = await state.transport.pluginSaveWorkspaceState(
-                pluginId,
-                version,
-                cloned.value,
-                targetEpoch
-            );
-            if (
-                !runtime.disposed &&
-                result?.saved &&
-                runtime.cachedSnapshot !== null &&
-                runtime.cachedVaultEpoch === targetEpoch
-            ) {
-                const nextPlugins = cloneNullPrototypePluginMap(runtime.cachedSnapshot.plugins);
-                if (!isUnsafeObjectKey(pluginId)) {
-                    nextPlugins[pluginId] = { data: cloned.value, updatedUtc: null, version };
+            return enqueueSerializedWrite(async () => {
+                if (
+                    !isAlive() ||
+                    runtime.disposed ||
+                    !runtime.enabled ||
+                    state.vaultSnapshot === null ||
+                    state.activeVaultEpoch !== targetEpoch ||
+                    typeof state.transport?.pluginSaveWorkspaceState !== "function"
+                ) {
+                    return false;
                 }
-                runtime.cachedSnapshot = { ...runtime.cachedSnapshot, plugins: nextPlugins };
-            }
-            return Boolean(result?.saved);
+                const result = await state.transport.pluginSaveWorkspaceState(
+                    pluginId,
+                    version,
+                    cloned.value,
+                    targetEpoch
+                );
+                if (
+                    !runtime.disposed &&
+                    result?.saved &&
+                    state.activeVaultEpoch === targetEpoch &&
+                    runtime.cachedSnapshot !== null &&
+                    runtime.cachedVaultEpoch === targetEpoch
+                ) {
+                    const nextPlugins = cloneNullPrototypePluginMap(runtime.cachedSnapshot.plugins);
+                    if (!isUnsafeObjectKey(pluginId)) {
+                        nextPlugins[pluginId] = { data: cloned.value, updatedUtc: null, version };
+                    }
+                    runtime.cachedSnapshot = { ...runtime.cachedSnapshot, plugins: nextPlugins };
+                }
+                return Boolean(result?.saved);
+            });
         },
     });
 }

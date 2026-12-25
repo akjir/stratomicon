@@ -8,14 +8,21 @@
 import { parentFolderPath, rewriteFolderPrefix } from "./workspace_helpers.js";
 
 /**
- * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
+ * @typedef {import("./workspace_types.js").AppBasePaneRuntime & {
+ *   lastShellDirty?: boolean | null,
+ *   lastShellTitle?: string | null,
+ *   lastTabStripSignature?: string,
+ *   pluginHostRenderSeq?: number,
+ *   renamingFilePath?: string | null,
+ *   renamingFolderPath?: string | null,
+ * }} AppBasePaneRuntimeExtended
  */
 
 /**
  * Creates a fresh monomorphic runtime state record for one mounted `app-base` Tile Window.
  * @param {string} paneId Shell-assigned window ID.
  * @param {WindowShellApi | null} [windowShell] Frozen Window Shell capability handle.
- * @returns {AppBasePaneRuntime}
+ * @returns {AppBasePaneRuntimeExtended}
  */
 export function createWorkspacePaneRuntime(paneId, windowShell = null) {
     return {
@@ -67,10 +74,14 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         isCommittingInline: false,
         isPrimaryDom: false,
         lastSavedRawSource: "",
+        lastShellDirty: null,
+        lastShellTitle: null,
+        lastTabStripSignature: "",
         loadSequence: 0,
         outgoingFilter: "",
         outlineFilter: "",
         paneId,
+        pluginHostRenderSeq: 0,
         rawLineNumbersCache: {
             activeLine: 0,
             errorEndLine: 0,
@@ -81,6 +92,8 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         rawTextEditor: null,
         rawValidationSeq: 0,
         rawValidationTimerId: null,
+        renamingFilePath: null,
+        renamingFolderPath: null,
         viewId: `win:${paneId}`,
         viewport: null,
         windowShell,
@@ -89,7 +102,7 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
 
 /**
  * Returns true when `pane` holds no open `.nom` entity, invalid `.nom`, or non-`.nom` vault file.
- * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @param {AppBasePaneRuntimeExtended} pane Target window runtime.
  * @returns {boolean}
  */
 export function isPaneRuntimeEmpty(pane) {
@@ -101,10 +114,13 @@ export function isPaneRuntimeEmpty(pane) {
 }
 
 /**
- * Clears timers, plugin hosts, and document/file state on one window without detaching its DOM container.
- * @param {AppBasePaneRuntime} pane Target window runtime.
+ * Clears timers, active drags, plugin hosts, rename state, and document/file state on one window
+ * without detaching its DOM container.
+ * @param {AppBasePaneRuntimeExtended} pane Target window runtime.
  */
 export function resetPaneRuntimeState(pane) {
+    pane.blockDragController?.cancel();
+    pane.fileDragController?.cancel();
     if (pane.documentUnsubscribe !== null) {
         pane.documentUnsubscribe();
         pane.documentUnsubscribe = null;
@@ -125,6 +141,7 @@ export function resetPaneRuntimeState(pane) {
     }
     pane.rawValidationSeq += 1;
     pane.displayRenderSeq += 1;
+    pane.pluginHostRenderSeq = (pane.pluginHostRenderSeq ?? 0) + 1;
     pane.loadSequence += 1;
     pane.displayRenderPromise = null;
     pane.inlineBlurState.pendingTask = null;
@@ -156,6 +173,9 @@ export function resetPaneRuntimeState(pane) {
     pane.inlineTarget = null;
     pane.isCommittingInline = false;
     pane.lastSavedRawSource = "";
+    pane.lastShellDirty = null;
+    pane.lastShellTitle = null;
+    pane.lastTabStripSignature = "";
     pane.rawLineNumbersCache = {
         activeLine: 0,
         errorEndLine: 0,
@@ -164,6 +184,8 @@ export function resetPaneRuntimeState(pane) {
     };
     pane.rawMode = false;
     pane.rawTextEditor = null;
+    pane.renamingFilePath = null;
+    pane.renamingFolderPath = null;
     if (pane.viewport?.externalChangeBanner) {
         pane.viewport.externalChangeBanner.hidden = true;
     }
@@ -171,16 +193,19 @@ export function resetPaneRuntimeState(pane) {
 
 /**
  * Rewrites `pane`'s active vault file, invalid `.nom`, and `.nom` detail paths when inside a renamed folder.
- * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @param {AppBasePaneRuntimeExtended} pane Target window runtime.
  * @param {string} oldFolderPath Previous normalized relative folder path.
  * @param {string} newFolderPath Updated normalized relative folder path.
- * @param {{ hideMoveForm?: boolean }} [options] Optional UI behavior flags.
- * @returns {{ docChanged: boolean, fileChanged: boolean, invalidNomChanged: boolean }}
+ * @param {{ deferDocumentRekey?: boolean, hideMoveForm?: boolean }} [options] Optional UI and rekey behavior flags.
+ * @returns {{ docChanged: boolean, fileChanged: boolean, invalidNomChanged: boolean, rewrittenPath: string | null }}
  */
 export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPath, options = {}) {
     let fileChanged = false;
     let invalidNomChanged = false;
     let docChanged = false;
+    /** @type {string | null} */
+    let rewrittenPath = null;
+    const deferDocumentRekey = Boolean(options.deferDocumentRekey);
 
     if (pane.activeVaultFile !== null) {
         const rewrittenFilePath = rewriteFolderPrefix(
@@ -197,10 +222,12 @@ export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPa
                 nextActiveFile.folderPath = parentFolderPath(rewrittenFilePath);
             }
             pane.activeVaultFile = nextActiveFile;
-            pane.document?.updateMetadata({
-                relativePath: rewrittenFilePath,
-                vaultFile: nextActiveFile,
-            });
+            pane.document?.updateMetadata(
+                deferDocumentRekey
+                    ? { vaultFile: nextActiveFile }
+                    : { relativePath: rewrittenFilePath, vaultFile: nextActiveFile }
+            );
+            rewrittenPath = rewrittenFilePath;
             fileChanged = true;
         }
     }
@@ -216,13 +243,15 @@ export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPa
                 ...pane.activeInvalidNom,
                 relativePath: rewrittenInvalidPath,
             };
-            pane.document?.updateMetadata({
-                invalidNom: pane.activeInvalidNom,
-                relativePath: rewrittenInvalidPath,
-            });
+            pane.document?.updateMetadata(
+                deferDocumentRekey
+                    ? { invalidNom: pane.activeInvalidNom }
+                    : { invalidNom: pane.activeInvalidNom, relativePath: rewrittenInvalidPath }
+            );
             if (pane.viewport) {
                 pane.viewport.docPathButton.textContent = rewrittenInvalidPath;
             }
+            rewrittenPath = rewrittenInvalidPath;
             invalidNomChanged = true;
         }
     }
@@ -238,10 +267,11 @@ export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPa
                 ...pane.activeDetail,
                 relativePath: rewrittenDocPath,
             };
-            pane.document?.updateMetadata({
-                detail: pane.activeDetail,
-                relativePath: rewrittenDocPath,
-            });
+            pane.document?.updateMetadata(
+                deferDocumentRekey
+                    ? { detail: pane.activeDetail }
+                    : { detail: pane.activeDetail, relativePath: rewrittenDocPath }
+            );
             if (pane.viewport) {
                 pane.viewport.docPathButton.textContent = rewrittenDocPath;
                 pane.viewport.movePathInput.value = rewrittenDocPath;
@@ -249,9 +279,10 @@ export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPa
                     pane.viewport.moveFileForm.hidden = true;
                 }
             }
+            rewrittenPath = rewrittenDocPath;
             docChanged = true;
         }
     }
 
-    return { docChanged, fileChanged, invalidNomChanged };
+    return { docChanged, fileChanged, invalidNomChanged, rewrittenPath };
 }

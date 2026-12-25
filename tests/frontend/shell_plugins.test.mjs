@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
+import { createShellApiForPlugin } from "../../frontend/shell_plugin_api.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
@@ -537,5 +538,347 @@ test("plugins add and remove per-window drawers and header chrome dynamically wi
         assert.equal(transport.configWrites.length, 0);
     } finally {
         app.dispose();
+    }
+});
+
+test("external plugin shell API enforces focus on openSettings(tabId), focus+file:read on openEntity, Core-only nomViews overrides, and alive+epoch isCurrentEpoch", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const openedSettingsTabs = [];
+    const openedEntities = [];
+    let focusedPluginId = "other-plugin";
+    let activeSettingsPluginId = null;
+
+    const extBlockPlugin = {
+        active: true,
+        blockHandlers: [
+            { appliesTo: ["*"], directive: "ext_card", priority: 100, tagName: "ext-card-view" },
+        ],
+        enabled: true,
+        id: "ext-card-plugin",
+        name: "Ext card",
+        origin: "external",
+        permissions: ["file:read"],
+        ui: { entry: "ui/card.js", styles: null, tagName: null },
+        uiSlots: [],
+    };
+    const extCallerNoRead = {
+        active: true,
+        enabled: true,
+        id: "ext-no-read",
+        name: "Ext no read",
+        origin: "external",
+        permissions: [],
+        ui: { entry: "ui/caller.js", styles: null, tagName: null },
+        uiSlots: [],
+    };
+    const extCallerWithRead = {
+        active: true,
+        enabled: true,
+        id: "ext-with-read",
+        name: "Ext with read",
+        origin: "external",
+        permissions: ["file:read"],
+        ui: { entry: "ui/caller-read.js", styles: null, tagName: null },
+        uiSlots: [],
+    };
+
+    const state = {
+        activeVaultEpoch: 3,
+        disposed: false,
+        pluginDescriptors: new Map([
+            [extBlockPlugin.id, extBlockPlugin],
+            [extCallerNoRead.id, extCallerNoRead],
+            [extCallerWithRead.id, extCallerWithRead],
+        ]),
+        theme: "dark",
+        transport: {
+            kind: "http",
+            resolvePluginAssetUrl: (pluginId, assetPath) => `mock-plugin://${pluginId}/${assetPath}`,
+        },
+        vaultSnapshot: { vaultPath: "/tmp/demo" },
+    };
+
+    let hostFetchCalled = 0;
+    let hostIframeMountedCalled = 0;
+    let hostShellEventCalled = 0;
+    let callerFetchCalled = 0;
+    let callerIframeMountedCalled = 0;
+    let callerShellEventCalled = 0;
+
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-card-plugin": {
+                activate(ctx) {
+                    ctx.log.info("mounted");
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+
+    const baseContext = {
+        closeWindowById: async () => false,
+        contextMenu: { containsNode: () => false, isOpen: () => false, open() {} },
+        copyText: async () => false,
+        documentObject: doc,
+        emit() {},
+        fetchPluginAssetText: async (url) => {
+            hostFetchCalled += 1;
+            return harness.fetchPluginAssetText(url);
+        },
+        focusWindowById: () => false,
+        getFocusedPluginId: () => focusedPluginId,
+        globalObject: harness.globalObject,
+        importPluginModule: async () => ({}),
+        isModalOpen: () => false,
+        isPluginSettingsTabActive: (pluginId) => activeSettingsPluginId === pluginId,
+        notify() {},
+        on(topic, handler) {
+            hostShellEventCalled += 1;
+            return () => {
+                void topic;
+                void handler;
+            };
+        },
+        onSandboxIframeMounted(info) {
+            hostIframeMountedCalled += 1;
+            harness.onSandboxIframeMounted(info);
+        },
+        openEntity(entityId, blockId, openOptions) {
+            openedEntities.push({ blockId, entityId, openOptions });
+            return true;
+        },
+        openVaultPath: async () => null,
+        overlayController: null,
+        reconcileShellView() {},
+        renderRibbon() {},
+        renderTopBar() {},
+        setTheme() {},
+        settingsController: {
+            closeSettings() {},
+            openSettings(tabId) {
+                openedSettingsTabs.push(tabId);
+            },
+            registerPluginSection() {
+                return () => {};
+            },
+        },
+        spawnWindowByType: () => null,
+        state,
+        toggleTheme() {},
+        triggerRebuildIndex: async () => null,
+        vaultController: { openQuickSwitcher() {} },
+        workspaceStore: {
+            getActiveWorkspace: () => ({ focusedWindowId: null }),
+            getAllWindows: () => [],
+            getWindow: () => null,
+            getWindowType: () => null,
+        },
+    };
+
+    const disposersNoRead = new Set();
+    const apiNoRead = createShellApiForPlugin(baseContext, extCallerNoRead, disposersNoRead, null);
+    apiNoRead.registerSettingsSection({ id: "ext-no-read-tab", mount() {}, title: "Own" });
+
+    // 1. Unfocused external plugin calling openSettings(ownTab) must be blocked.
+    focusedPluginId = "other-plugin";
+    apiNoRead.openSettings("ext-no-read-tab");
+    assert.deepEqual(
+        openedSettingsTabs,
+        [],
+        "unfocused external plugin must not openSettings even for its own section tabId"
+    );
+
+    // Focused external plugin can open its own tab, but not foreign tabs.
+    focusedPluginId = "ext-no-read";
+    apiNoRead.openSettings("plugins");
+    assert.deepEqual(openedSettingsTabs, []);
+    apiNoRead.openSettings("ext-no-read-tab");
+    assert.deepEqual(openedSettingsTabs, ["ext-no-read-tab"]);
+
+    // 2. openEntity requires both interactive focus AND file:read for external plugins.
+    assert.equal(
+        apiNoRead.openEntity("4wElC0mE1a"),
+        false,
+        "external plugin without file:read must be denied openEntity even when focused"
+    );
+    const disposersWithRead = new Set();
+    const abortWithRead = new AbortController();
+    const apiWithRead = createShellApiForPlugin(
+        baseContext,
+        extCallerWithRead,
+        disposersWithRead,
+        abortWithRead.signal
+    );
+    focusedPluginId = "other-plugin";
+    assert.equal(
+        apiWithRead.openEntity("4wElC0mE1a"),
+        false,
+        "unfocused external plugin with file:read must be denied openEntity"
+    );
+    focusedPluginId = "ext-with-read";
+    assert.equal(apiWithRead.openEntity("4wElC0mE1a", "bLk1"), true);
+    assert.deepEqual(openedEntities, [{ blockId: "bLk1", entityId: "4wElC0mE1a", openOptions: {} }]);
+
+    // 3. External nomViews.mountBlockView must ignore caller fetchAssetText / onIframeMounted / onShellEvent overrides.
+    const hostContainer = doc.createElement("div");
+    doc.body.appendChild(hostContainer);
+    const mounted = await apiWithRead.nomViews.mountBlockView(
+        hostContainer,
+        "document",
+        "ext_card",
+        { theme: "dark", vaultEpoch: 3 },
+        {
+            fetchAssetText: async () => {
+                callerFetchCalled += 1;
+                return "export function activate() {}";
+            },
+            onIframeMounted() {
+                callerIframeMountedCalled += 1;
+            },
+            onShellEvent() {
+                callerShellEventCalled += 1;
+                return () => {};
+            },
+        }
+    );
+    assert.ok(mounted, "focused external plugin may mount external block view");
+    await settleSandboxMessages(25);
+    assert.equal(callerFetchCalled, 0, "external caller fetchAssetText override must be ignored");
+    assert.equal(callerIframeMountedCalled, 0, "external caller onIframeMounted override must be ignored");
+    assert.equal(callerShellEventCalled, 0, "external caller onShellEvent override must be ignored");
+    assert.ok(hostFetchCalled >= 1 && hostIframeMountedCalled >= 1 && hostShellEventCalled >= 1);
+
+    // 4. Mounted view's isCurrentEpoch must stay valid when another tiled window is focused,
+    //    and reject only when vaultEpoch changes or caller plugin unloads.
+    focusedPluginId = "another-tiled-window";
+    const fileHostContainer = doc.createElement("div");
+    doc.body.appendChild(fileHostContainer);
+    const filePlugin = {
+        active: true,
+        enabled: true,
+        fileHandlers: [{ extensions: [".bin"], mimeTypes: [], mode: "view", priority: 100 }],
+        id: "ext-file-viewer",
+        name: "Ext file viewer",
+        origin: "external",
+        permissions: ["file:read"],
+        ui: { entry: "ui/file.js", styles: null, tagName: "ext-file-view" },
+        uiSlots: [],
+    };
+    state.pluginDescriptors.set(filePlugin.id, filePlugin);
+    let fileRpcResult = null;
+    const fileHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-file-viewer": {
+                activate(ctx) {
+                    return {
+                        async dispose() {},
+                        ping: () => ctx.transport.getRuntimeStatus(),
+                    };
+                },
+            },
+        },
+    });
+    let statusCalls = 0;
+    state.transport.getRuntimeStatus = async () => {
+        statusCalls += 1;
+        return { health: "ready", vaultEpoch: state.activeVaultEpoch };
+    };
+    const fileApiContext = {
+        ...baseContext,
+        fetchPluginAssetText: fileHarness.fetchPluginAssetText,
+        globalObject: fileHarness.globalObject,
+        onSandboxIframeMounted: fileHarness.onSandboxIframeMounted,
+    };
+    const fileCallerAbort = new AbortController();
+    const fileCallerApi = createShellApiForPlugin(
+        fileApiContext,
+        extCallerWithRead,
+        new Set(),
+        fileCallerAbort.signal
+    );
+    focusedPluginId = "ext-with-read";
+    const fileMount = await fileCallerApi.fileViews.mountPluginHostView(
+        fileHostContainer,
+        {
+            fileName: "sample.bin",
+            handler: filePlugin.fileHandlers[0],
+            kind: "plugin_handled",
+            pluginId: filePlugin.id,
+            relativePath: "sample.bin",
+            sizeBytes: 12,
+        },
+        {}
+    );
+    await settleSandboxMessages(25);
+    // Shift focus to another tiled window while vaultEpoch stays 3: RPC must still succeed!
+    focusedPluginId = "different-window-plugin";
+    const frameWindow = fileHarness.frames[0].frameWindow;
+    assert.ok(frameWindow, "sandboxed file viewer iframe must mount");
+    // Send a bridge RPC from the sandboxed viewer while unfocused: verify via nomViews as well.
+    let rpcErrorCode = null;
+    const pingPortHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-card-plugin": {
+                registerNomComponents(winObj) {
+                    winObj.customElements?.define?.(
+                        "ext-card-view",
+                        class {
+                            async setPluginContext(ctx) {
+                                try {
+                                    fileRpcResult = await ctx.log.info("still_valid_when_unfocused");
+                                } catch (error) {
+                                    rpcErrorCode = error?.code ?? error?.message ?? "err";
+                                }
+                            }
+                        }
+                    );
+                },
+            },
+        },
+    });
+    state.transport.pluginLogEvent = async () => ({ recorded: true });
+    const nomContextUnfocused = {
+        ...baseContext,
+        fetchPluginAssetText: async (url) => {
+            // Focus moves away while asset fetch is in flight!
+            focusedPluginId = "other-tiled-window";
+            return pingPortHarness.fetchPluginAssetText(url);
+        },
+        globalObject: pingPortHarness.globalObject,
+        onSandboxIframeMounted: pingPortHarness.onSandboxIframeMounted,
+    };
+    const nomCallerApi = createShellApiForPlugin(
+        nomContextUnfocused,
+        extCallerWithRead,
+        new Set(),
+        new AbortController().signal
+    );
+    focusedPluginId = "ext-with-read";
+    const unfocusedNomContainer = doc.createElement("div");
+    doc.body.appendChild(unfocusedNomContainer);
+    let unfocusedNomHandle = null;
+    try {
+        unfocusedNomHandle = await nomCallerApi.nomViews.mountBlockView(
+            unfocusedNomContainer,
+            "document",
+            "ext_card",
+            { theme: "dark", vaultEpoch: 3 },
+            {}
+        );
+        await settleSandboxMessages(35);
+        assert.equal(
+            rpcErrorCode,
+            null,
+            `mounted view RPC must not fail with stale_vault_epoch when another tiled window is focused, got: ${rpcErrorCode}`
+        );
+        assert.deepEqual(fileRpcResult, { recorded: true });
+        assert.equal(statusCalls, 0);
+    } finally {
+        unfocusedNomHandle?.dispose();
+        fileMount.dispose();
+        mounted.dispose();
+        abortWithRead.abort();
+        fileCallerAbort.abort();
     }
 });

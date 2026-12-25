@@ -649,6 +649,11 @@ async function persistRawTextFileSnapshot(
         }
         pane.rawTextEditor.markSaved(submittedContent, saved.sizeBytes);
         syncSiblingPaneAfterRawTextSave(runtime, controllers, pane, saved);
+        if (typeof controllers.navigation?.pushTabsToShell === "function") {
+            controllers.navigation.pushTabsToShell(pane.paneId);
+        } else {
+            pane.windowShell?.setDirty?.(Boolean(pane.rawTextEditor?.isDirty()));
+        }
         if (userTypedDuringSave || (fromAutoSave && currentContent !== submittedContent)) {
             controllers.save.scheduleAutoSave(pane.paneId);
         }

@@ -39,7 +39,7 @@ import {
     closeOtherTabs,
     closeTab,
     moveTabBetweenPanes,
-    removeEntityFromWorkspace,
+    removeEntityFromWorkspace as removeEntityFromWorkspaceBase,
     removeVaultFileFromWorkspace,
     updateFolderPrefixInWorkspace,
     updateVaultFilePathInWorkspace,
@@ -90,7 +90,6 @@ export {
     navigateTabHistory,
     parentFolderPath,
     remapCollapsedFoldersForRename,
-    removeEntityFromWorkspace,
     removeVaultFileFromWorkspace,
     removeWindowPane,
     setActiveTabEditMode,
@@ -214,4 +213,43 @@ export function openVaultFileInWorkspace(workspace, relativePath, options = {}) 
     activeTab.highlightedBlockId = null;
     activeTab.vaultFilePath = normalizedPath;
     return { opened: true, paneId: targetPaneId, tab: activeTab };
+}
+
+/**
+ * Purges a deleted entity ID from all open tabs and history stacks across mounted windows,
+ * reporting panes whose active tab changed separately from background-only touched panes.
+ * @param {WorkspaceTabState} workspace Multi-window tab workspace state.
+ * @param {string} entityId Deleted entity ID.
+ * @returns {{ activeChangedPanes: Array<string>, activeEntityChanged: boolean, activeTab: WorkspaceTab | null, touchedPanes: Array<string> }}
+ */
+export function removeEntityFromWorkspace(workspace, entityId) {
+    /** @type {Map<string, { activeTabId: string, entityId: string | null }>} */
+    const beforeActiveByPane = new Map();
+    for (const [paneId, pane] of Object.entries(workspace.panes)) {
+        const activeTab = getActiveTab(workspace, paneId);
+        beforeActiveByPane.set(paneId, {
+            activeTabId: pane.activeTabId,
+            entityId: activeTab?.entityId ?? null,
+        });
+    }
+    const result = removeEntityFromWorkspaceBase(workspace, entityId);
+    /** @type {Array<string>} */
+    const activeChangedPanes = [];
+    for (const paneId of result.touchedPanes) {
+        const before = beforeActiveByPane.get(paneId);
+        const pane = workspace.panes[paneId];
+        const afterActiveTab = getActiveTab(workspace, paneId);
+        if (
+            !before ||
+            !pane ||
+            pane.activeTabId !== before.activeTabId ||
+            (afterActiveTab?.entityId ?? null) !== before.entityId
+        ) {
+            activeChangedPanes.push(paneId);
+        }
+    }
+    return {
+        ...result,
+        activeChangedPanes,
+    };
 }

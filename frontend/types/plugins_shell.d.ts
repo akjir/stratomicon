@@ -523,6 +523,7 @@ interface TilePresentationPolicy {
     headerMode: "hover-reveal" | "pinned" | "touch-bar";
     outerGapPx: number;
     ribbonPlacement: "bottom" | "left";
+    softKeyboardShrinkActive: boolean;
     splitWidthMultiplier: number;
 }
 

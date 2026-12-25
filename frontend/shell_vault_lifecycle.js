@@ -26,7 +26,7 @@ export const WINDOW_CLOSE_FLUSH_TIMEOUT_MS = 500;
 
 /**
  * Creates vault activation, open, rebuild, workspace-state setting, and window-close helpers.
- * @param {{ emitAsync: (eventName: string, payload?: unknown) => Promise<void>, flushPendingShellConfigWrites?: () => Promise<void>, getEventController: () => { applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined) => void }, getPluginManager: () => ShellPluginManager, getSessionStateController: () => { captureAndFlushAll: () => Promise<boolean>, flush: (options?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean>, prepareForOpenVault: () => Promise<void>, resetSavedState: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void } | null, getSettingsController: () => ShellSettingsController, getVaultController: () => ShellVaultController, notify: (message: string, tone?: string) => void, state: VaultLifecycleHostState }} context Vault lifecycle dependencies.
+ * @param {{ emitAsync: (eventName: string, payload?: unknown) => Promise<void>, flushPendingShellConfigWrites?: () => Promise<void>, getEventController: () => { applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined) => void }, getPluginManager: () => ShellPluginManager, getSessionStateController: () => { captureAndFlushAll: () => Promise<boolean>, flush: (options?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean>, prepareForOpenVault: () => Promise<void>, resetSavedState: () => Promise<boolean>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void } | null, getSettingsController: () => ShellSettingsController, getVaultController: () => ShellVaultController, notify: (message: string, tone?: string) => void, state: VaultLifecycleHostState }} context Vault lifecycle dependencies.
  * @returns {{ activateVaultSnapshot: (snapshot: VaultSnapshot, statusMessage?: string | null) => Promise<VaultSnapshot | null>, flushAndCloseWindow: () => Promise<void>, flushSessionStateBeforeVaultChange: () => Promise<void>, handleResetWorkspaceState: () => Promise<void>, handleRestoreWorkspaceStateChange: (nextEnabled: boolean) => Promise<void>, openVaultPath: (rawPath: string, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, triggerRebuildIndex: () => Promise<IndexStats | null> }}
  */
 export function createShellVaultLifecycle(context) {
@@ -56,42 +56,7 @@ export function createShellVaultLifecycle(context) {
         }
         const transitionGeneration = advanceVaultTransitionGeneration(state);
         state.vaultSnapshot = snapshot;
-        if (typeof state.transport?.getRuntimeStatus === "function") {
-            try {
-                const latestRuntime = await state.transport.getRuntimeStatus();
-                if (isStaleVaultTransition(state, transitionGeneration)) {
-                    return null;
-                }
-                if (Number.isFinite(latestRuntime?.eventSeq)) {
-                    state.lastCoreEventSeq = Math.max(
-                        state.lastCoreEventSeq,
-                        latestRuntime.eventSeq
-                    );
-                }
-                if (Number.isFinite(latestRuntime?.vaultEpoch)) {
-                    state.activeVaultEpoch = Math.max(
-                        state.activeVaultEpoch,
-                        latestRuntime.vaultEpoch
-                    );
-                }
-            } catch {
-                // Retain existing epoch and event sequence on transient runtime status lookup error.
-            }
-        }
-        if (typeof state.transport?.getConfig === "function") {
-            try {
-                const config = await state.transport.getConfig();
-                if (isStaleVaultTransition(state, transitionGeneration)) {
-                    return null;
-                }
-                getEventController().applyConfigSnapshotToShell(config);
-            } catch {
-                // Keep existing config snapshot on transient config fetch error.
-            }
-        }
-        if (isStaleVaultTransition(state, transitionGeneration)) {
-            return null;
-        }
+
         const vaultController = getVaultController();
         const settingsController = getSettingsController();
         const pluginManager = getPluginManager();
@@ -99,18 +64,30 @@ export function createShellVaultLifecycle(context) {
 
         vaultController.setVaultPath(snapshot.vaultPath);
         settingsController.setExternalPluginsPath(deriveExternalPluginsPath(snapshot.vaultPath));
-        await vaultController.refreshVaults();
+
+        const [latestRuntime, config, , plugins] = await Promise.all([
+            fetchOptionalRuntimeStatus(state.transport),
+            fetchOptionalConfigSnapshot(state.transport),
+            vaultController.refreshVaults(),
+            settingsController.refreshPluginsList(),
+            settingsController.refreshFileHandlers(),
+        ]);
         if (isStaleVaultTransition(state, transitionGeneration)) {
             return null;
         }
-        const plugins = await settingsController.refreshPluginsList();
-        if (isStaleVaultTransition(state, transitionGeneration)) {
-            return null;
+        if (latestRuntime !== null) {
+            if (Number.isFinite(latestRuntime?.eventSeq)) {
+                state.lastCoreEventSeq = Math.max(state.lastCoreEventSeq, latestRuntime.eventSeq);
+            }
+            if (Number.isFinite(latestRuntime?.vaultEpoch)) {
+                state.activeVaultEpoch = Math.max(state.activeVaultEpoch, latestRuntime.vaultEpoch);
+            }
         }
-        await settingsController.refreshFileHandlers();
-        if (isStaleVaultTransition(state, transitionGeneration)) {
-            return null;
+        if (config !== null) {
+            getEventController().applyConfigSnapshotToShell(config);
         }
+        vaultController.setVaultPath(snapshot.vaultPath);
+
         await pluginManager.reconcileUiPlugins(plugins, { skipDefaultWindow: true });
         if (isStaleVaultTransition(state, transitionGeneration)) {
             return null;
@@ -170,27 +147,45 @@ export function createShellVaultLifecycle(context) {
     };
 
     const triggerRebuildIndex = async () => {
-        if (!state.transport || typeof state.transport.rebuildIndex !== "function") {
+        if (
+            state.disposed ||
+            state.vaultSnapshot === null ||
+            !state.transport ||
+            typeof state.transport.rebuildIndex !== "function"
+        ) {
             return null;
         }
+        const initialEpoch = state.activeVaultEpoch;
+        const initialGeneration = state.vaultTransitionGeneration ?? 0;
+        const isStale = () =>
+            Boolean(state.disposed) ||
+            state.vaultSnapshot === null ||
+            state.activeVaultEpoch !== initialEpoch ||
+            (state.vaultTransitionGeneration ?? 0) !== initialGeneration;
         try {
             const stats = await state.transport.rebuildIndex();
-            if (state.disposed) {
+            if (isStale()) {
                 return null;
             }
-            if (state.vaultSnapshot) {
-                state.vaultSnapshot = { ...state.vaultSnapshot, stats };
-            }
+            state.vaultSnapshot = { ...state.vaultSnapshot, stats };
             await emitAsync("index:rebuilt", { stats });
+            if (isStale()) {
+                return null;
+            }
             notify("Rebuilt SQLite index from canonical .nom files.", "success");
             return stats;
         } catch (error) {
-            notify(formatShellError(error), "error");
+            if (!isStale()) {
+                notify(formatShellError(error), "error");
+            }
             return null;
         }
     };
 
     const handleRestoreWorkspaceStateChange = async (nextEnabled) => {
+        if (state.disposed) {
+            return;
+        }
         const normalized = Boolean(nextEnabled);
         const settingsController = getSettingsController();
         const sessionStateController = getSessionStateController();
@@ -205,18 +200,28 @@ export function createShellVaultLifecycle(context) {
             );
             return;
         }
+        const initialEpoch = state.activeVaultEpoch;
+        const initialGeneration = state.vaultTransitionGeneration ?? 0;
+        const isStale = () =>
+            Boolean(state.disposed) ||
+            state.vaultSnapshot === null ||
+            state.activeVaultEpoch !== initialEpoch ||
+            (state.vaultTransitionGeneration ?? 0) !== initialGeneration;
         try {
             await state.transport.setConfigOption(
                 { kind: "module", name: "app" },
                 "restore_workspace_state",
                 normalized
             );
-            if (state.disposed) {
+            if (isStale()) {
                 return;
             }
             sessionStateController.setEnabled(normalized);
             if (normalized) {
                 await sessionStateController.captureAndFlushAll();
+                if (isStale()) {
+                    return;
+                }
                 notify("Enabled workspace state restoration for this vault.", "success");
             } else {
                 notify(
@@ -225,24 +230,30 @@ export function createShellVaultLifecycle(context) {
                 );
             }
         } catch (error) {
-            settingsController.setRestoreWorkspaceState?.(
-                state.restoreWorkspaceState,
-                state.vaultSnapshot !== null
-            );
-            notify(formatShellError(error), "error");
+            if (!isStale()) {
+                settingsController.setRestoreWorkspaceState?.(
+                    state.restoreWorkspaceState,
+                    state.vaultSnapshot !== null
+                );
+                notify(formatShellError(error), "error");
+            }
         }
     };
 
     const handleResetWorkspaceState = async () => {
         const sessionStateController = getSessionStateController();
-        if (state.vaultSnapshot === null || sessionStateController === null) {
+        if (state.disposed || state.vaultSnapshot === null || sessionStateController === null) {
             return;
         }
         try {
-            await sessionStateController.resetSavedState();
-            notify("Cleared saved workspace state for this vault.", "info");
+            const ok = await sessionStateController.resetSavedState();
+            if (ok && !state.disposed) {
+                notify("Cleared saved workspace state for this vault.", "info");
+            }
         } catch (error) {
-            notify(formatShellError(error), "error");
+            if (!state.disposed) {
+                notify(formatShellError(error), "error");
+            }
         }
     };
 
@@ -353,4 +364,28 @@ export async function resolveStartupVaultTarget(runtime, vaultController) {
     }
 
     return null;
+}
+
+async function fetchOptionalConfigSnapshot(transport) {
+    if (typeof transport?.getConfig !== "function") {
+        return null;
+    }
+    try {
+        return await transport.getConfig();
+    } catch {
+        // Keep existing config snapshot on transient config fetch error.
+        return null;
+    }
+}
+
+async function fetchOptionalRuntimeStatus(transport) {
+    if (typeof transport?.getRuntimeStatus !== "function") {
+        return null;
+    }
+    try {
+        return await transport.getRuntimeStatus();
+    } catch {
+        // Retain existing epoch and event sequence on transient runtime status lookup error.
+        return null;
+    }
 }

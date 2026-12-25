@@ -5,7 +5,9 @@
 
 use std::collections::HashSet;
 
-use stratomicon_library::{is_valid_lowercase_identifier, ArgumentToken, BlockNode, FieldNode};
+use stratomicon_library::{
+    is_valid_lowercase_identifier, ArgumentToken, BlockMember, BlockNode, FieldNode,
+};
 
 use crate::error::PluginError;
 use crate::manifest::blocks::args::{self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_2, SEEN_BIT_3};
@@ -77,11 +79,14 @@ impl FileHandlerAccumulator {
 pub(crate) fn parse_block_handler_block(
     block: &BlockNode,
 ) -> Result<BlockHandlerSpec, PluginError> {
-    let fields = args::collect_block_fields(block)?;
+    args::ensure_no_sub_blocks(block)?;
     let mut seen_mask: u16 = 0;
     let mut accumulator = BlockHandlerAccumulator::new();
 
-    for field in fields {
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
         apply_block_handler_field(&mut accumulator, &mut seen_mask, field)?;
     }
 
@@ -105,11 +110,14 @@ pub(crate) fn parse_block_handler_block(
 pub(crate) fn parse_entity_handler_block(
     block: &BlockNode,
 ) -> Result<EntityHandlerSpec, PluginError> {
-    let fields = args::collect_block_fields(block)?;
+    args::ensure_no_sub_blocks(block)?;
     let mut seen_mask: u16 = 0;
     let mut accumulator = EntityHandlerAccumulator::new();
 
-    for field in fields {
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
         apply_entity_handler_field(&mut accumulator, &mut seen_mask, field)?;
     }
 
@@ -128,11 +136,14 @@ pub(crate) fn parse_entity_handler_block(
 
 /// Parses a `file_handler` Top-Level Block (`STRAT-PLUGIN-005`).
 pub(crate) fn parse_file_handler_block(block: &BlockNode) -> Result<FileHandlerSpec, PluginError> {
-    let fields = args::collect_block_fields(block)?;
+    args::ensure_no_sub_blocks(block)?;
     let mut seen_mask: u16 = 0;
     let mut accumulator = FileHandlerAccumulator::new();
 
-    for field in fields {
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
         apply_file_handler_field(&mut accumulator, &mut seen_mask, field)?;
     }
 

@@ -70,4 +70,113 @@ test("resolvePresentationPolicy auto-maximizes when tree overflows stage and hon
     });
     assert.equal(keyboardShrink.effectiveMode, "tiled");
     assert.equal(keyboardShrink.autoMaximizeReason, null);
+    assert.equal(keyboardShrink.softKeyboardShrinkActive, true);
+});
+
+test("resolvePresentationPolicy holds multi-frame soft-keyboard hysteresis until height recovers, focus blurs, or width changes", () => {
+    // Frame 1: initial soft-keyboard shrink enters hysteresis.
+    const frame1 = resolvePresentationPolicy({
+        baselineStageHeight: 760,
+        baselineStageWidth: 960,
+        headerVisibility: "auto",
+        isAndroid: false,
+        isCoarsePointer: true,
+        isEditableFocused: true,
+        layoutExceedsBounds: true,
+        previousEffectiveMode: "tiled",
+        previousSoftKeyboardShrinkActive: false,
+        previousStageHeight: 760,
+        previousStageWidth: 960,
+        stageHeight: 540,
+        stageWidth: 960,
+        userLayoutMode: "tiled",
+        viewportWidth: 1000,
+    });
+    assert.equal(frame1.effectiveMode, "tiled");
+    assert.equal(frame1.softKeyboardShrinkActive, true);
+
+    // Frame 2: subsequent reconcile at the same shrunken height keeps hysteresis active.
+    const frame2 = resolvePresentationPolicy({
+        baselineStageHeight: 760,
+        baselineStageWidth: 960,
+        headerVisibility: "auto",
+        isAndroid: false,
+        isCoarsePointer: true,
+        isEditableFocused: true,
+        layoutExceedsBounds: true,
+        previousEffectiveMode: frame1.effectiveMode,
+        previousSoftKeyboardShrinkActive: frame1.softKeyboardShrinkActive,
+        previousStageHeight: 540,
+        previousStageWidth: 960,
+        stageHeight: 540,
+        stageWidth: 960,
+        userLayoutMode: "tiled",
+        viewportWidth: 1000,
+    });
+    assert.equal(frame2.effectiveMode, "tiled");
+    assert.equal(frame2.softKeyboardShrinkActive, true);
+
+    // Frame 3: keyboard dismisses and height recovers (760 - 660 = 100 < 120) -> hysteresis clears.
+    const recovered = resolvePresentationPolicy({
+        baselineStageHeight: 760,
+        baselineStageWidth: 960,
+        headerVisibility: "auto",
+        isAndroid: false,
+        isCoarsePointer: true,
+        isEditableFocused: true,
+        layoutExceedsBounds: true,
+        previousEffectiveMode: frame2.effectiveMode,
+        previousSoftKeyboardShrinkActive: frame2.softKeyboardShrinkActive,
+        previousStageHeight: 540,
+        previousStageWidth: 960,
+        stageHeight: 660,
+        stageWidth: 960,
+        userLayoutMode: "tiled",
+        viewportWidth: 1000,
+    });
+    assert.equal(recovered.softKeyboardShrinkActive, false);
+    assert.equal(recovered.effectiveMode, "maximized-auto");
+    assert.equal(recovered.autoMaximizeReason, "overflow");
+
+    // Editable focus lost while shrunken clears hysteresis immediately.
+    const blurred = resolvePresentationPolicy({
+        baselineStageHeight: 760,
+        baselineStageWidth: 960,
+        headerVisibility: "auto",
+        isAndroid: false,
+        isCoarsePointer: true,
+        isEditableFocused: false,
+        layoutExceedsBounds: true,
+        previousEffectiveMode: frame2.effectiveMode,
+        previousSoftKeyboardShrinkActive: true,
+        previousStageHeight: 540,
+        previousStageWidth: 960,
+        stageHeight: 540,
+        stageWidth: 960,
+        userLayoutMode: "tiled",
+        viewportWidth: 1000,
+    });
+    assert.equal(blurred.softKeyboardShrinkActive, false);
+    assert.equal(blurred.effectiveMode, "maximized-auto");
+
+    // Stage width change clears hysteresis immediately.
+    const widthChanged = resolvePresentationPolicy({
+        baselineStageHeight: 760,
+        baselineStageWidth: 960,
+        headerVisibility: "auto",
+        isAndroid: false,
+        isCoarsePointer: true,
+        isEditableFocused: true,
+        layoutExceedsBounds: true,
+        previousEffectiveMode: frame2.effectiveMode,
+        previousSoftKeyboardShrinkActive: true,
+        previousStageHeight: 540,
+        previousStageWidth: 960,
+        stageHeight: 540,
+        stageWidth: 820,
+        userLayoutMode: "tiled",
+        viewportWidth: 900,
+    });
+    assert.equal(widthChanged.softKeyboardShrinkActive, false);
+    assert.equal(widthChanged.effectiveMode, "maximized-auto");
 });

@@ -45,23 +45,9 @@ export function chooseDwindleAxis(rect, splitWidthMultiplier = 1.0) {
 export function clampSplitRatioForBounds(splitNode, splitRect, desiredRatio, constraints = {}) {
     const gapPx = resolveNonNegativePx(constraints.gapPx, DEFAULT_GAP_PX);
     const axis = splitNode.axis === "column" ? "column" : "row";
-    const totalSpan = axis === "row" ? splitRect.width : splitRect.height;
-    const availableSpan = totalSpan - gapPx;
-    if (!Number.isFinite(availableSpan) || availableSpan <= 0) {
-        return 0.5;
-    }
     const firstMin = computeSubtreeMinSize(splitNode.first, constraints);
     const secondMin = computeSubtreeMinSize(splitNode.second, constraints);
-    const minFirstSpan = axis === "row" ? firstMin.width : firstMin.height;
-    const minSecondSpan = axis === "row" ? secondMin.width : secondMin.height;
-
-    const lowerRatio = Math.max(MIN_SPLIT_RATIO, minFirstSpan / availableSpan);
-    const upperRatio = Math.min(MAX_SPLIT_RATIO, 1 - minSecondSpan / availableSpan);
-    if (lowerRatio >= upperRatio) {
-        const proportional = minFirstSpan / Math.max(1, minFirstSpan + minSecondSpan);
-        return clampFiniteNumber(proportional, MIN_SPLIT_RATIO, MAX_SPLIT_RATIO, 0.5);
-    }
-    return clampFiniteNumber(desiredRatio, lowerRatio, upperRatio, 0.5);
+    return clampSplitRatioWithChildMins(axis, splitRect, desiredRatio, gapPx, firstMin, secondMin);
 }
 
 /**
@@ -103,7 +89,8 @@ export function computeStageLayout(root, stageRect, config = {}) {
     const innerY = outerGapPx;
     const innerWidth = Math.max(0, stageWidth - outerGapPx * 2);
     const innerHeight = Math.max(0, stageHeight - outerGapPx * 2);
-    const requiredSize = computeSubtreeMinSize(root, config);
+    const minSizeByNode = computeSubtreeMinSizeMap(root, config);
+    const requiredSize = minSizeByNode.get(root) ?? { height: 0, width: 0 };
     const exceedsStageBounds =
         requiredSize.width > innerWidth || requiredSize.height > innerHeight;
 
@@ -119,7 +106,16 @@ export function computeStageLayout(root, stageRect, config = {}) {
         }
         const axis = node.axis === "column" ? "column" : "row";
         splitRects.set(node.id, { axis, ...bounds });
-        const effectiveRatio = clampSplitRatioForBounds(node, bounds, node.ratio, config);
+        const firstMin = minSizeByNode.get(node.first) ?? { height: 0, width: 0 };
+        const secondMin = minSizeByNode.get(node.second) ?? { height: 0, width: 0 };
+        const effectiveRatio = clampSplitRatioWithChildMins(
+            axis,
+            bounds,
+            node.ratio,
+            gapPx,
+            firstMin,
+            secondMin
+        );
 
         if (axis === "row") {
             const availableWidth = Math.max(0, bounds.width - gapPx);
@@ -211,27 +207,31 @@ export function computeSubtreeMinSize(node, constraints = {}) {
         DEFAULT_MIN_TILE_HEIGHT_PX
     );
     const gapPx = resolveNonNegativePx(constraints.gapPx, DEFAULT_GAP_PX);
+    const minSizeByWindowId = constraints.minSizeByWindowId ?? null;
 
-    if (node.type === "leaf") {
-        const custom = constraints.minSizeByWindowId?.get(node.windowId) ?? null;
+    const visit = (current) => {
+        if (current.type === "leaf") {
+            const custom = minSizeByWindowId?.get(current.windowId) ?? null;
+            return {
+                height: Math.max(defaultHeight, resolveNonNegativePx(custom?.height, 0)),
+                width: Math.max(defaultWidth, resolveNonNegativePx(custom?.width, 0)),
+            };
+        }
+        const firstMin = visit(current.first);
+        const secondMin = visit(current.second);
+        if (current.axis === "column") {
+            return {
+                height: firstMin.height + secondMin.height + gapPx,
+                width: Math.max(firstMin.width, secondMin.width),
+            };
+        }
         return {
-            height: Math.max(defaultHeight, resolveNonNegativePx(custom?.height, 0)),
-            width: Math.max(defaultWidth, resolveNonNegativePx(custom?.width, 0)),
+            height: Math.max(firstMin.height, secondMin.height),
+            width: firstMin.width + secondMin.width + gapPx,
         };
-    }
-
-    const firstMin = computeSubtreeMinSize(node.first, constraints);
-    const secondMin = computeSubtreeMinSize(node.second, constraints);
-    if (node.axis === "column") {
-        return {
-            height: firstMin.height + secondMin.height + gapPx,
-            width: Math.max(firstMin.width, secondMin.width),
-        };
-    }
-    return {
-        height: Math.max(firstMin.height, secondMin.height),
-        width: firstMin.width + secondMin.width + gapPx,
     };
+
+    return visit(node);
 }
 
 /**
@@ -325,6 +325,24 @@ export function resolveDropZone(clientX, clientY, stageClientRect, leafRects, so
     return null;
 }
 
+function clampSplitRatioWithChildMins(axis, splitRect, desiredRatio, gapPx, firstMin, secondMin) {
+    const totalSpan = axis === "row" ? splitRect.width : splitRect.height;
+    const availableSpan = totalSpan - gapPx;
+    if (!Number.isFinite(availableSpan) || availableSpan <= 0) {
+        return 0.5;
+    }
+    const minFirstSpan = axis === "row" ? firstMin.width : firstMin.height;
+    const minSecondSpan = axis === "row" ? secondMin.width : secondMin.height;
+
+    const lowerRatio = Math.max(MIN_SPLIT_RATIO, minFirstSpan / availableSpan);
+    const upperRatio = Math.min(MAX_SPLIT_RATIO, 1 - minSecondSpan / availableSpan);
+    if (lowerRatio >= upperRatio) {
+        const proportional = minFirstSpan / Math.max(1, minFirstSpan + minSecondSpan);
+        return clampFiniteNumber(proportional, MIN_SPLIT_RATIO, MAX_SPLIT_RATIO, 0.5);
+    }
+    return clampFiniteNumber(desiredRatio, lowerRatio, upperRatio, 0.5);
+}
+
 function classifyLeafZone(localX, localY, rect) {
     const relativeX = rect.width > 0 ? (localX - rect.x) / rect.width : 0.5;
     const relativeY = rect.height > 0 ? (localY - rect.y) / rect.height : 0.5;
@@ -372,6 +390,50 @@ function computeLeafPreviewRect(rect, placement) {
         };
     }
     return { ...rect };
+}
+
+function computeSubtreeMinSizeMap(root, constraints) {
+    /** @type {Map<BspNode, { height: number, width: number }>} */
+    const minSizeByNode = new Map();
+    if (!root) {
+        return minSizeByNode;
+    }
+    const defaultWidth = resolveNonNegativePx(constraints.minTileWidth, DEFAULT_MIN_TILE_WIDTH_PX);
+    const defaultHeight = resolveNonNegativePx(
+        constraints.minTileHeight,
+        DEFAULT_MIN_TILE_HEIGHT_PX
+    );
+    const gapPx = resolveNonNegativePx(constraints.gapPx, DEFAULT_GAP_PX);
+    const minSizeByWindowId = constraints.minSizeByWindowId ?? null;
+
+    const visit = (node) => {
+        if (node.type === "leaf") {
+            const custom = minSizeByWindowId?.get(node.windowId) ?? null;
+            const size = {
+                height: Math.max(defaultHeight, resolveNonNegativePx(custom?.height, 0)),
+                width: Math.max(defaultWidth, resolveNonNegativePx(custom?.width, 0)),
+            };
+            minSizeByNode.set(node, size);
+            return size;
+        }
+        const firstMin = visit(node.first);
+        const secondMin = visit(node.second);
+        const size =
+            node.axis === "column"
+                ? {
+                      height: firstMin.height + secondMin.height + gapPx,
+                      width: Math.max(firstMin.width, secondMin.width),
+                  }
+                : {
+                      height: Math.max(firstMin.height, secondMin.height),
+                      width: firstMin.width + secondMin.width + gapPx,
+                  };
+        minSizeByNode.set(node, size);
+        return size;
+    };
+
+    visit(root);
+    return minSizeByNode;
 }
 
 function resolveNonNegativePx(value, fallback) {
@@ -455,7 +517,7 @@ function scoreDirectionalCandidate(origin, originCenterX, originCenterY, candida
 
     if (direction === "right") {
         const edgeGap = candidate.x - (origin.x + origin.width);
-        if (edgeGap < -2 && candidateCenterX <= originCenterX) {
+        if (edgeGap < -2) {
             return null;
         }
         const primary = Math.max(0, edgeGap);
@@ -465,7 +527,7 @@ function scoreDirectionalCandidate(origin, originCenterX, originCenterY, candida
     }
     if (direction === "left") {
         const edgeGap = origin.x - (candidate.x + candidate.width);
-        if (edgeGap < -2 && candidateCenterX >= originCenterX) {
+        if (edgeGap < -2) {
             return null;
         }
         const primary = Math.max(0, edgeGap);
@@ -475,7 +537,7 @@ function scoreDirectionalCandidate(origin, originCenterX, originCenterY, candida
     }
     if (direction === "down") {
         const edgeGap = candidate.y - (origin.y + origin.height);
-        if (edgeGap < -2 && candidateCenterY <= originCenterY) {
+        if (edgeGap < -2) {
             return null;
         }
         const primary = Math.max(0, edgeGap);
@@ -485,7 +547,7 @@ function scoreDirectionalCandidate(origin, originCenterX, originCenterY, candida
     }
     if (direction === "up") {
         const edgeGap = origin.y - (candidate.y + candidate.height);
-        if (edgeGap < -2 && candidateCenterY >= originCenterY) {
+        if (edgeGap < -2) {
             return null;
         }
         const primary = Math.max(0, edgeGap);

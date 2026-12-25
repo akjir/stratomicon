@@ -300,16 +300,16 @@ fn build_plugin_policy_sub_block(
     })
 }
 
-/// Returns true when `(scope, key)` encodes an enum stored as a `BareWord` in `STRAT-CONFIG 0.8.0`.
+/// Returns true when `(scope, key)` encodes an enum stored as a `BareWord` in `STRAT-CONFIG 0.9.0-draft`.
 fn is_bare_enum_core_field(scope: &ConfigScope, key: &str) -> bool {
+    let ConfigScope::Module(module) = scope else {
+        return false;
+    };
     matches!(
-        (scope, key),
-        (ConfigScope::Module(module), "window_frame") if module == "app"
-    ) || matches!(
-        (scope, key),
-        (ConfigScope::Module(module), "theme") if module == "global"
-    ) || matches!(
-        (scope, key),
-        (ConfigScope::Module(module), "level") if module == "logging"
+        (module.as_str(), key),
+        ("app", "window_frame" | "window_header_mode")
+            | ("global", "theme")
+            | ("logging", "level")
+            | ("sync", "webdav_sync_mode")
     )
 }

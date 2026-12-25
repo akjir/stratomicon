@@ -13,6 +13,9 @@ import {
     isSafeObjectKey,
 } from "./tile_types.js";
 
+const GENERATED_NODE_ID_PATTERN = /^(?:lf|sp)-(\d+)$/;
+const MAX_SAFE_NODE_COUNTER = Number.MAX_SAFE_INTEGER - 1_000_000;
+
 let fallbackNodeCounter = 0;
 
 /**
@@ -112,7 +115,7 @@ export function deserializeTreeFlat(flatPayload, allowedWindowIds) {
     }
     const visitedIds = new Set();
     const usedWindowIds = new Set();
-    return rebuildFlatNode(
+    const rebuilt = rebuildFlatNode(
         flatPayload.rootNodeId,
         nodeMap,
         allowedWindowIds,
@@ -120,6 +123,7 @@ export function deserializeTreeFlat(flatPayload, allowedWindowIds) {
         usedWindowIds,
         0
     );
+    return rebuilt ? normalizeRestoredNodeIds(rebuilt) : null;
 }
 
 /**
@@ -375,7 +379,8 @@ export function setSplitRatio(root, splitId, nextRatio) {
         return root;
     }
     if (root.id === splitId) {
-        return { ...root, ratio: clampSplitRatio(nextRatio) };
+        const clamped = clampSplitRatio(nextRatio);
+        return clamped === root.ratio ? root : { ...root, ratio: clamped };
     }
     const nextFirst = setSplitRatio(root.first, splitId, nextRatio);
     if (nextFirst !== root.first) {
@@ -473,13 +478,72 @@ export function wrapRootWithLeaf(root, windowId, rootEdge) {
         : createSplit(axis, root, newLeaf, 0.5);
 }
 
+function advanceNodeCounterFromTree(node) {
+    if (!node) {
+        return;
+    }
+    const match = GENERATED_NODE_ID_PATTERN.exec(node.id);
+    if (match) {
+        const parsed = parseSafeRestoredCounter(match[1]);
+        if (parsed !== null && parsed > fallbackNodeCounter) {
+            fallbackNodeCounter = parsed;
+        }
+    }
+    if (node.type === "split") {
+        advanceNodeCounterFromTree(node.first);
+        advanceNodeCounterFromTree(node.second);
+    }
+}
+
+function deduplicateAndSanitizeNodeIds(node, seenNodeIds) {
+    const match = GENERATED_NODE_ID_PATTERN.exec(node.id);
+    const unsafeGeneratedId = match !== null && parseSafeRestoredCounter(match[1]) === null;
+    let resolvedId = node.id;
+    if (unsafeGeneratedId || seenNodeIds.has(resolvedId)) {
+        const prefix = node.type === "leaf" ? "lf" : "sp";
+        resolvedId = nextNodeId(prefix);
+        while (seenNodeIds.has(resolvedId)) {
+            resolvedId = nextNodeId(prefix);
+        }
+    }
+    seenNodeIds.add(resolvedId);
+
+    if (node.type === "leaf") {
+        return resolvedId === node.id ? node : { ...node, id: resolvedId };
+    }
+    const nextFirst = deduplicateAndSanitizeNodeIds(node.first, seenNodeIds);
+    const nextSecond = deduplicateAndSanitizeNodeIds(node.second, seenNodeIds);
+    if (resolvedId === node.id && nextFirst === node.first && nextSecond === node.second) {
+        return node;
+    }
+    return {
+        ...node,
+        first: nextFirst,
+        id: resolvedId,
+        second: nextSecond,
+    };
+}
+
 function nextNodeId(prefix) {
     fallbackNodeCounter += 1;
     return `${prefix}-${fallbackNodeCounter}`;
 }
 
+function normalizeRestoredNodeIds(root) {
+    advanceNodeCounterFromTree(root);
+    return deduplicateAndSanitizeNodeIds(root, new Set());
+}
+
+function parseSafeRestoredCounter(rawDigits) {
+    const parsed = Number.parseInt(rawDigits, 10);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_SAFE_NODE_COUNTER) {
+        return null;
+    }
+    return parsed;
+}
+
 function rebuildFlatNode(nodeId, nodeMap, allowedWindowIds, visitedIds, usedWindowIds, depth) {
-    if (depth > MAX_SPLIT_DEPTH || !isSafeObjectKey(nodeId) || visitedIds.has(nodeId)) {
+    if (depth >= MAX_SPLIT_DEPTH || !isSafeObjectKey(nodeId) || visitedIds.has(nodeId)) {
         return null;
     }
     const raw = nodeMap.get(nodeId);

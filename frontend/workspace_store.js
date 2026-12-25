@@ -40,6 +40,8 @@ import {
     sanitizeLabel,
 } from "./tile_types.js";
 
+const WINDOW_SEQUENCE_ID_PATTERN = /^win-(\d+)$/;
+
 /**
  * Creates a reactive multi-workspace tiling state store with zero DOM dependencies.
  * @param {{ windowTypes?: Array<Record<string, any>> }} [options] Initial configuration.
@@ -184,12 +186,12 @@ export function createWorkspaceStore(options = {}) {
             if (workspaceId === null) {
                 continue;
             }
-            const seqMatch = /^win-(\d+)$/.exec(item.windowId);
+            const seqMatch = WINDOW_SEQUENCE_ID_PATTERN.exec(item.windowId);
             if (seqMatch) {
-                maxParsedSequence = Math.max(
-                    maxParsedSequence,
-                    Number.parseInt(seqMatch[1], 10) + 1
-                );
+                const parsed = Number.parseInt(seqMatch[1], 10);
+                if (Number.isSafeInteger(parsed) && parsed < Number.MAX_SAFE_INTEGER) {
+                    maxParsedSequence = Math.max(maxParsedSequence, parsed + 1);
+                }
             }
             nextWindows.set(item.windowId, {
                 badge: null,
@@ -233,11 +235,20 @@ export function createWorkspaceStore(options = {}) {
             }
             const leafIds = listLeafWindowIds(tree);
             const leafSet = new Set(leafIds);
-            const mru = Array.isArray(rawWorkspace.mruWindowIds)
-                ? rawWorkspace.mruWindowIds.filter((id) => leafSet.has(id))
-                : [];
+            /** @type {Array<string>} */
+            const mru = [];
+            const seenMruIds = new Set();
+            if (Array.isArray(rawWorkspace.mruWindowIds)) {
+                for (const id of rawWorkspace.mruWindowIds) {
+                    if (leafSet.has(id) && !seenMruIds.has(id)) {
+                        seenMruIds.add(id);
+                        mru.push(id);
+                    }
+                }
+            }
             for (const leafId of leafIds) {
-                if (!mru.includes(leafId)) {
+                if (!seenMruIds.has(leafId)) {
+                    seenMruIds.add(leafId);
                     mru.push(leafId);
                 }
             }
@@ -291,7 +302,9 @@ export function createWorkspaceStore(options = {}) {
         }
         nextWindowSequence = Math.max(
             maxParsedSequence,
-            Number.isSafeInteger(rawSnapshot.nextWindowSequence)
+            Number.isSafeInteger(rawSnapshot.nextWindowSequence) &&
+                rawSnapshot.nextWindowSequence > 0 &&
+                rawSnapshot.nextWindowSequence < Number.MAX_SAFE_INTEGER
                 ? rawSnapshot.nextWindowSequence
                 : 1
         );
@@ -463,6 +476,13 @@ export function createWorkspaceStore(options = {}) {
                 visibleWorkspaceCount = Math.max(visibleWorkspaceCount, activeWorkspaceId);
                 workspaceChanged = true;
             }
+            if (
+                !workspaceChanged &&
+                workspace.focusedWindowId === windowId &&
+                workspace.mruWindowIds[0] === windowId
+            ) {
+                return true;
+            }
             touchMru(workspace, windowId);
             emit(workspaceChanged ? "workspace" : "focus", record.workspaceId);
             return true;
@@ -549,7 +569,12 @@ export function createWorkspaceStore(options = {}) {
                 }
                 pushUndoSnapshot();
                 const detached = removeLeaf(workspace.root, sourceWindowId);
-                workspace.root = wrapRootWithLeaf(detached, sourceWindowId, dropTarget.placement);
+                const wrapped = wrapRootWithLeaf(detached, sourceWindowId, dropTarget.placement);
+                if (getTreeDepth(wrapped) > MAX_SPLIT_DEPTH) {
+                    undoStack.pop();
+                    return false;
+                }
+                workspace.root = wrapped;
                 touchMru(workspace, sourceWindowId);
                 emit("layout", workspace.id);
                 return true;
@@ -576,7 +601,7 @@ export function createWorkspaceStore(options = {}) {
                     dropTarget.targetWindowId,
                     dropTarget.placement
                 );
-                if (!moved.changed) {
+                if (!moved.changed || getTreeDepth(moved.tree) > MAX_SPLIT_DEPTH) {
                     undoStack.pop();
                     return false;
                 }
@@ -599,21 +624,25 @@ export function createWorkspaceStore(options = {}) {
             if (countLeaves(targetWorkspace.root) >= MAX_WINDOWS_PER_WORKSPACE) {
                 return false;
             }
-            pushUndoSnapshot();
-            removeWindowFromWorkspace(sourceWorkspace, windowId);
             const targetChoice = resolveSpawnTarget(
                 targetWorkspace,
                 targetWorkspace.focusedWindowId,
                 moveOptions.stageRect,
                 moveOptions.splitWidthMultiplier ?? 1.0
             );
-            targetWorkspace.root = insertLeaf(
+            const candidateTargetTree = insertLeaf(
                 targetWorkspace.root,
                 targetChoice.targetWindowId,
                 windowId,
                 "auto",
                 targetChoice.autoAxis
             );
+            if (getTreeDepth(candidateTargetTree) > MAX_SPLIT_DEPTH) {
+                return false;
+            }
+            pushUndoSnapshot();
+            removeWindowFromWorkspace(sourceWorkspace, windowId);
+            targetWorkspace.root = candidateTargetTree;
             record.workspaceId = normalizedTarget;
             touchMru(targetWorkspace, windowId);
             visibleWorkspaceCount = Math.max(visibleWorkspaceCount, normalizedTarget);
@@ -681,7 +710,11 @@ export function createWorkspaceStore(options = {}) {
             if (!workspace || !workspace.root) {
                 return false;
             }
-            workspace.root = setSplitRatio(workspace.root, splitId, nextRatio);
+            const nextTree = setSplitRatio(workspace.root, splitId, nextRatio);
+            if (nextTree === workspace.root) {
+                return false;
+            }
+            workspace.root = nextTree;
             emit("layout", workspaceId);
             return true;
         },
@@ -709,7 +742,6 @@ export function createWorkspaceStore(options = {}) {
                 return null;
             }
             const windowId = `win-${nextWindowSequence}`;
-            nextWindowSequence += 1;
 
             const existingSameTypeCount = this.getWindowCountByType(typeId);
             const defaultTitle =
@@ -746,6 +778,7 @@ export function createWorkspaceStore(options = {}) {
                 return null;
             }
 
+            nextWindowSequence += 1;
             windows.set(windowId, record);
             workspace.root = candidateTree;
             touchMru(workspace, windowId);
@@ -785,6 +818,9 @@ export function createWorkspaceStore(options = {}) {
             const normalized = normalizeWorkspaceId(workspaceId);
             if (normalized === null) {
                 return false;
+            }
+            if (normalized === activeWorkspaceId) {
+                return true;
             }
             activeWorkspaceId = normalized;
             visibleWorkspaceCount = Math.max(visibleWorkspaceCount, normalized);
@@ -872,7 +908,11 @@ export function createWorkspaceStore(options = {}) {
             if (!record || !patch || typeof patch !== "object") {
                 return false;
             }
-            record.drawerState = createDefaultDrawerState({ ...record.drawerState, ...patch });
+            const nextDrawerState = createDefaultDrawerState({ ...record.drawerState, ...patch });
+            if (areDrawerStatesEqual(record.drawerState, nextDrawerState)) {
+                return false;
+            }
+            record.drawerState = nextDrawerState;
             emit("window-meta", record.workspaceId);
             return true;
         },
@@ -882,24 +922,56 @@ export function createWorkspaceStore(options = {}) {
             if (!record || !patch || typeof patch !== "object") {
                 return false;
             }
-            if (typeof patch.title === "string") {
-                record.title = sanitizeLabel(patch.title, MAX_TITLE_LENGTH, record.title);
+            const nextTitle =
+                typeof patch.title === "string"
+                    ? sanitizeLabel(patch.title, MAX_TITLE_LENGTH, record.title)
+                    : record.title;
+            const nextDirty = typeof patch.dirty === "boolean" ? patch.dirty : record.dirty;
+            const nextIcon =
+                typeof patch.icon === "string" && patch.icon.length > 0 ? patch.icon : record.icon;
+            const nextBadge = "badge" in patch ? (patch.badge ?? null) : record.badge;
+            if (
+                nextTitle === record.title &&
+                nextDirty === record.dirty &&
+                nextIcon === record.icon &&
+                areBadgesEqual(record.badge, nextBadge)
+            ) {
+                return false;
             }
-            if (typeof patch.dirty === "boolean") {
-                record.dirty = patch.dirty;
-            }
-            if (typeof patch.icon === "string" && patch.icon.length > 0) {
-                record.icon = patch.icon;
-            }
-            if ("badge" in patch) {
-                record.badge = patch.badge ?? null;
-            }
+            record.title = nextTitle;
+            record.dirty = nextDirty;
+            record.icon = nextIcon;
+            record.badge = nextBadge;
             emit("window-meta", record.workspaceId);
             return true;
         },
     };
 
     return store;
+}
+
+function areBadgesEqual(leftBadge, rightBadge) {
+    if (leftBadge === rightBadge) {
+        return true;
+    }
+    if (!leftBadge || !rightBadge) {
+        return false;
+    }
+    return leftBadge.text === rightBadge.text && leftBadge.tone === rightBadge.tone;
+}
+
+function areDrawerStatesEqual(leftState, rightState) {
+    return (
+        leftState.activeBottomViewId === rightState.activeBottomViewId &&
+        leftState.activeLeftViewId === rightState.activeLeftViewId &&
+        leftState.activeRightViewId === rightState.activeRightViewId &&
+        leftState.bottomHeightPx === rightState.bottomHeightPx &&
+        leftState.bottomOpen === rightState.bottomOpen &&
+        leftState.leftOpen === rightState.leftOpen &&
+        leftState.leftWidthPx === rightState.leftWidthPx &&
+        leftState.rightOpen === rightState.rightOpen &&
+        leftState.rightWidthPx === rightState.rightWidthPx
+    );
 }
 
 function canComfortablySplit(rect) {

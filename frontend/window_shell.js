@@ -47,12 +47,24 @@ export function createWindowShell(options) {
     let externalDrawerMirror = null;
 
     let drawerState = { ...record.drawerState };
+    let lastSyncedRecordDrawerState = { ...record.drawerState };
     let currentWidthPx = 800;
     let currentHeightPx = 600;
     let headerMode = "hover-reveal";
     let isMaximized = false;
     let isDisposed = false;
-    /** @type {(() => void) | null} */
+    let isMountingPlugin = false;
+    let hasAppliedGeometry = false;
+    let lastLeftPx = Number.NaN;
+    let lastTopPx = Number.NaN;
+    let lastWidthPx = -1;
+    let lastHeightPx = -1;
+    let lastSizeClass = "wide";
+    let lastFocused = false;
+    let lastHidden = false;
+    let lastTitle = record.title;
+    let lastDirty = Boolean(record.dirty);
+    /** @type {(() => unknown) | null} */
     let pluginCleanup = null;
 
     const root = documentObject.createElement("section");
@@ -197,6 +209,37 @@ export function createWindowShell(options) {
         right: rightDrawer,
     };
 
+    const computeClampedDrawerWidths = (state) => ({
+        leftWidth: clampFiniteNumber(
+            state.leftWidthPx,
+            DRAWER_MIN_WIDTH_PX,
+            DRAWER_MAX_WIDTH_PX,
+            228
+        ),
+        rightWidth: clampFiniteNumber(
+            state.rightWidthPx,
+            DRAWER_MIN_WIDTH_PX,
+            DRAWER_MAX_WIDTH_PX,
+            236
+        ),
+    });
+
+    const shouldUseOverlaySideDrawers = (leftOpen, rightOpen, leftWidth, rightWidth) => {
+        const openSideWidthSum = (leftOpen ? leftWidth : 0) + (rightOpen ? rightWidth : 0);
+        const canDockBoth =
+            currentWidthPx >= WINDOW_WIDE_THRESHOLD_PX &&
+            currentWidthPx - openSideWidthSum >= MIN_CENTER_SURFACE_WIDTH_PX;
+        const canDockSingle =
+            currentWidthPx >= WINDOW_COMPACT_THRESHOLD_PX &&
+            currentWidthPx - Math.max(leftOpen ? leftWidth : 0, rightOpen ? rightWidth : 0) >=
+                MIN_CENTER_SURFACE_WIDTH_PX;
+        return (
+            currentWidthPx < WINDOW_COMPACT_THRESHOLD_PX ||
+            (leftOpen && rightOpen && !canDockBoth) ||
+            ((leftOpen || rightOpen) && !canDockSingle)
+        );
+    };
+
     const syncDrawerLayoutMode = () => {
         if (externalDrawerMirror !== null) {
             const avail = externalDrawerMirror.availability;
@@ -216,8 +259,20 @@ export function createWindowShell(options) {
             leftResizeHandle.hidden = true;
             rightResizeHandle.hidden = true;
             overlayScrim.hidden = true;
-            root.dataset.drawerMode =
-                currentWidthPx < WINDOW_COMPACT_THRESHOLD_PX ? "overlay" : "docked";
+            const mirrorDrawerMode =
+                /** @type {{ drawerMode?: string }} */ (externalDrawerMirror).drawerMode;
+            const mirrorOverlay =
+                mirrorDrawerMode === "overlay"
+                    ? true
+                    : mirrorDrawerMode === "docked"
+                      ? false
+                      : currentWidthPx < WINDOW_COMPACT_THRESHOLD_PX ||
+                        (avail.left &&
+                            extState.leftOpen &&
+                            avail.right &&
+                            extState.rightOpen &&
+                            currentWidthPx < WINDOW_WIDE_THRESHOLD_PX);
+            root.dataset.drawerMode = mirrorOverlay ? "overlay" : "docked";
             return;
         }
 
@@ -237,32 +292,13 @@ export function createWindowShell(options) {
         rightDrawerToggle.setAttribute("aria-pressed", String(rightOpen));
         bottomDrawerToggle.setAttribute("aria-pressed", String(bottomOpen));
 
-        const leftWidth = clampFiniteNumber(
-            drawerState.leftWidthPx,
-            DRAWER_MIN_WIDTH_PX,
-            DRAWER_MAX_WIDTH_PX,
-            228
+        const { leftWidth, rightWidth } = computeClampedDrawerWidths(drawerState);
+        const useOverlaySideDrawers = shouldUseOverlaySideDrawers(
+            leftOpen,
+            rightOpen,
+            leftWidth,
+            rightWidth
         );
-        const rightWidth = clampFiniteNumber(
-            drawerState.rightWidthPx,
-            DRAWER_MIN_WIDTH_PX,
-            DRAWER_MAX_WIDTH_PX,
-            236
-        );
-
-        const openSideWidthSum = (leftOpen ? leftWidth : 0) + (rightOpen ? rightWidth : 0);
-        const canDockBoth =
-            currentWidthPx >= WINDOW_WIDE_THRESHOLD_PX &&
-            currentWidthPx - openSideWidthSum >= MIN_CENTER_SURFACE_WIDTH_PX;
-        const canDockSingle =
-            currentWidthPx >= WINDOW_COMPACT_THRESHOLD_PX &&
-            currentWidthPx - Math.max(leftOpen ? leftWidth : 0, rightOpen ? rightWidth : 0) >=
-                MIN_CENTER_SURFACE_WIDTH_PX;
-
-        const useOverlaySideDrawers =
-            currentWidthPx < WINDOW_COMPACT_THRESHOLD_PX ||
-            (leftOpen && rightOpen && !canDockBoth) ||
-            ((leftOpen || rightOpen) && !canDockSingle);
 
         root.dataset.drawerMode = useOverlaySideDrawers ? "overlay" : "docked";
         root.style.setProperty("--tile-left-drawer-width", `${leftWidth}px`);
@@ -358,16 +394,25 @@ export function createWindowShell(options) {
             side === "left" ? "leftOpen" : side === "right" ? "rightOpen" : "bottomOpen";
         const nextOpen = explicitOpen === null ? !drawerState[openKey] : Boolean(explicitOpen);
         const patch = { [openKey]: nextOpen };
-        if (nextOpen && root.dataset.drawerMode === "overlay") {
-            if (side === "left" && drawerState.rightOpen) {
-                patch.rightOpen = false;
-            } else if (side === "right" && drawerState.leftOpen) {
-                patch.leftOpen = false;
+        if (nextOpen && (side === "left" || side === "right")) {
+            const nextLeftOpen =
+                side === "left" ? true : drawerViews.left.length > 0 && drawerState.leftOpen;
+            const nextRightOpen =
+                side === "right" ? true : drawerViews.right.length > 0 && drawerState.rightOpen;
+            const { leftWidth, rightWidth } = computeClampedDrawerWidths(drawerState);
+            if (shouldUseOverlaySideDrawers(nextLeftOpen, nextRightOpen, leftWidth, rightWidth)) {
+                if (side === "left" && drawerState.rightOpen) {
+                    patch.rightOpen = false;
+                } else if (side === "right" && drawerState.leftOpen) {
+                    patch.leftOpen = false;
+                }
             }
         }
         drawerState = { ...drawerState, ...patch };
         callbacks.onDrawerStateChange(windowId, patch);
-        syncDrawerLayoutMode();
+        if (!isMountingPlugin) {
+            syncDrawerLayoutMode();
+        }
         return true;
     };
 
@@ -532,7 +577,9 @@ export function createWindowShell(options) {
                       : "activeBottomViewId";
             drawerState[activeKey] = viewId;
             callbacks.onDrawerStateChange(windowId, { [activeKey]: viewId });
-            syncDrawerLayoutMode();
+            if (!isMountingPlugin) {
+                syncDrawerLayoutMode();
+            }
         },
         close() {
             if (!isDisposed) {
@@ -599,7 +646,9 @@ export function createWindowShell(options) {
                 const orderDiff = (left.order ?? 100) - (right.order ?? 100);
                 return orderDiff !== 0 ? orderDiff : left.id.localeCompare(right.id);
             });
-            syncDrawerLayoutMode();
+            if (!isMountingPlugin) {
+                syncDrawerLayoutMode();
+            }
             return () => {
                 const index = list.findIndex((entry) => entry.id === spec.id);
                 if (index >= 0) {
@@ -607,7 +656,9 @@ export function createWindowShell(options) {
                     if (mountedDrawerViewIds[side] === spec.id) {
                         disposeDrawerView(side);
                     }
-                    syncDrawerLayoutMode();
+                    if (!isMountingPlugin) {
+                        syncDrawerLayoutMode();
+                    }
                 }
             };
         },
@@ -615,8 +666,10 @@ export function createWindowShell(options) {
             if (isDisposed) {
                 return;
             }
-            dirtyDot.hidden = !dirty;
-            callbacks.onUpdateMeta(windowId, { dirty: Boolean(dirty) });
+            const nextDirty = Boolean(dirty);
+            lastDirty = nextDirty;
+            dirtyDot.hidden = !nextDirty;
+            callbacks.onUpdateMeta(windowId, { dirty: nextDirty });
         },
         setDrawerOpen(side, open) {
             if (!isDisposed && drawersBySide[side]) {
@@ -635,6 +688,7 @@ export function createWindowShell(options) {
                 return;
             }
             const text = String(nextTitle ?? "");
+            lastTitle = text;
             titleLabel.textContent = text;
             root.setAttribute("aria-label", text);
             callbacks.onUpdateMeta(windowId, { title: text });
@@ -643,12 +697,31 @@ export function createWindowShell(options) {
 
     return {
         applyGeometry(rect, optionsSnapshot) {
-            currentWidthPx = Math.max(0, Math.round(rect.width));
-            currentHeightPx = Math.max(0, Math.round(rect.height));
-            root.style.left = `${Math.round(rect.x)}px`;
-            root.style.top = `${Math.round(rect.y)}px`;
-            root.style.width = `${currentWidthPx}px`;
-            root.style.height = `${currentHeightPx}px`;
+            const nextLeft = Math.round(rect.x);
+            const nextTop = Math.round(rect.y);
+            const nextWidth = Math.max(0, Math.round(rect.width));
+            const nextHeight = Math.max(0, Math.round(rect.height));
+            const widthChanged = nextWidth !== lastWidthPx;
+
+            currentWidthPx = nextWidth;
+            currentHeightPx = nextHeight;
+
+            if (nextLeft !== lastLeftPx) {
+                lastLeftPx = nextLeft;
+                root.style.left = `${nextLeft}px`;
+            }
+            if (nextTop !== lastTopPx) {
+                lastTopPx = nextTop;
+                root.style.top = `${nextTop}px`;
+            }
+            if (widthChanged) {
+                lastWidthPx = nextWidth;
+                root.style.width = `${nextWidth}px`;
+            }
+            if (nextHeight !== lastHeightPx) {
+                lastHeightPx = nextHeight;
+                root.style.height = `${nextHeight}px`;
+            }
 
             const sizeClass =
                 currentWidthPx >= WINDOW_WIDE_THRESHOLD_PX
@@ -656,7 +729,10 @@ export function createWindowShell(options) {
                     : currentWidthPx >= WINDOW_COMPACT_THRESHOLD_PX
                       ? "medium"
                       : "compact";
-            root.dataset.sizeClass = sizeClass;
+            if (sizeClass !== lastSizeClass) {
+                lastSizeClass = sizeClass;
+                root.dataset.sizeClass = sizeClass;
+            }
 
             if (optionsSnapshot?.headerMode && optionsSnapshot.headerMode !== headerMode) {
                 headerMode = optionsSnapshot.headerMode;
@@ -678,7 +754,10 @@ export function createWindowShell(options) {
                     ? "Restore tiled layout (Ctrl+M)"
                     : "Maximize window (Ctrl+M)";
             }
-            syncDrawerLayoutMode();
+            if (!hasAppliedGeometry || widthChanged) {
+                hasAppliedGeometry = true;
+                syncDrawerLayoutMode();
+            }
         },
         async canClose() {
             for (const guard of [...beforeCloseGuards]) {
@@ -744,13 +823,33 @@ export function createWindowShell(options) {
             disposeDrawerView("left");
             disposeDrawerView("right");
             disposeDrawerView("bottom");
+            let cleanupResult = null;
             if (typeof pluginCleanup === "function") {
+                const cleanupFn = pluginCleanup;
+                pluginCleanup = null;
                 try {
-                    pluginCleanup();
+                    cleanupResult = cleanupFn();
                 } catch {
                     // Isolate plugin cleanup failures.
                 }
-                pluginCleanup = null;
+            }
+            if (
+                cleanupResult !== null &&
+                cleanupResult !== undefined &&
+                typeof (/** @type {{ then?: unknown }} */ (cleanupResult)).then === "function"
+            ) {
+                root.hidden = true;
+                root.classList.add("is-hidden-tile");
+                root.setAttribute("aria-hidden", "true");
+                if ("inert" in root) {
+                    root.inert = true;
+                }
+                void Promise.resolve(cleanupResult)
+                    .catch(() => {})
+                    .finally(() => {
+                        root.remove();
+                    });
+                return;
             }
             root.remove();
         },
@@ -770,32 +869,63 @@ export function createWindowShell(options) {
             if (typeof typeSpec?.mount !== "function") {
                 return;
             }
-            const cleanup = typeSpec.mount(
-                Object.freeze({
-                    container: surface,
-                    signal: abortController.signal,
-                    windowId,
-                    windowShell: windowShellApi,
-                    workspaceId,
-                })
-            );
-            pluginCleanup = normalizeCleanup(cleanup);
-            syncDrawerLayoutMode();
+            isMountingPlugin = true;
+            try {
+                const cleanup = typeSpec.mount(
+                    Object.freeze({
+                        container: surface,
+                        signal: abortController.signal,
+                        windowId,
+                        windowShell: windowShellApi,
+                        workspaceId,
+                    })
+                );
+                pluginCleanup = normalizeCleanup(cleanup);
+            } finally {
+                isMountingPlugin = false;
+                syncDrawerLayoutMode();
+            }
         },
         root,
         setDrawerWidthLive(side, nextWidthPx) {
+            const isDocked = root.dataset.drawerMode !== "overlay";
+            let maxAllowedWidth = DRAWER_MAX_WIDTH_PX;
+            if (isDocked && currentWidthPx > 0) {
+                const oppositeOpen =
+                    side === "left"
+                        ? drawerViews.right.length > 0 && drawerState.rightOpen
+                        : drawerViews.left.length > 0 && drawerState.leftOpen;
+                const oppositeWidth = oppositeOpen
+                    ? clampFiniteNumber(
+                          side === "left" ? drawerState.rightWidthPx : drawerState.leftWidthPx,
+                          DRAWER_MIN_WIDTH_PX,
+                          DRAWER_MAX_WIDTH_PX,
+                          side === "left" ? 236 : 228
+                      )
+                    : 0;
+                const centerBudgetMax =
+                    currentWidthPx - MIN_CENTER_SURFACE_WIDTH_PX - oppositeWidth;
+                maxAllowedWidth = Math.max(
+                    DRAWER_MIN_WIDTH_PX,
+                    Math.min(DRAWER_MAX_WIDTH_PX, centerBudgetMax)
+                );
+            }
             const clamped = clampFiniteNumber(
                 nextWidthPx,
                 DRAWER_MIN_WIDTH_PX,
-                DRAWER_MAX_WIDTH_PX,
-                228
+                maxAllowedWidth,
+                side === "left" ? 228 : 236
             );
             if (side === "left") {
-                drawerState.leftWidthPx = clamped;
-                root.style.setProperty("--tile-left-drawer-width", `${clamped}px`);
+                if (drawerState.leftWidthPx !== clamped) {
+                    drawerState.leftWidthPx = clamped;
+                    root.style.setProperty("--tile-left-drawer-width", `${clamped}px`);
+                }
             } else if (side === "right") {
-                drawerState.rightWidthPx = clamped;
-                root.style.setProperty("--tile-right-drawer-width", `${clamped}px`);
+                if (drawerState.rightWidthPx !== clamped) {
+                    drawerState.rightWidthPx = clamped;
+                    root.style.setProperty("--tile-right-drawer-width", `${clamped}px`);
+                }
             }
             return clamped;
         },
@@ -807,27 +937,73 @@ export function createWindowShell(options) {
             syncDrawerLayoutMode();
         },
         setFocused(focused) {
-            root.dataset.focused = focused ? "true" : "false";
+            const nextFocused = Boolean(focused);
+            if (nextFocused !== lastFocused) {
+                lastFocused = nextFocused;
+                root.dataset.focused = nextFocused ? "true" : "false";
+            }
         },
         setHidden(hidden) {
-            root.classList.toggle("is-hidden-tile", hidden);
-            root.setAttribute("aria-hidden", hidden ? "true" : "false");
-            if ("inert" in root) {
-                root.inert = hidden;
+            const nextHidden = Boolean(hidden);
+            if (nextHidden !== lastHidden) {
+                lastHidden = nextHidden;
+                root.classList.toggle("is-hidden-tile", nextHidden);
+                root.setAttribute("aria-hidden", nextHidden ? "true" : "false");
+                if ("inert" in root) {
+                    root.inert = nextHidden;
+                }
             }
         },
         syncRecord(nextRecord) {
-            titleLabel.textContent = nextRecord.title;
-            root.setAttribute("aria-label", nextRecord.title);
-            dirtyDot.hidden = !nextRecord.dirty;
-            drawerState = { ...nextRecord.drawerState };
-            syncDrawerLayoutMode();
+            if (nextRecord.title !== lastTitle) {
+                lastTitle = nextRecord.title;
+                titleLabel.textContent = nextRecord.title;
+                root.setAttribute("aria-label", nextRecord.title);
+            }
+            const nextDirty = Boolean(nextRecord.dirty);
+            if (nextDirty !== lastDirty) {
+                lastDirty = nextDirty;
+                dirtyDot.hidden = !nextDirty;
+            }
+            const nextDrawerState = nextRecord.drawerState;
+            const resolvedLeftWidthPx =
+                nextDrawerState.leftWidthPx === lastSyncedRecordDrawerState.leftWidthPx
+                    ? drawerState.leftWidthPx
+                    : nextDrawerState.leftWidthPx;
+            const resolvedRightWidthPx =
+                nextDrawerState.rightWidthPx === lastSyncedRecordDrawerState.rightWidthPx
+                    ? drawerState.rightWidthPx
+                    : nextDrawerState.rightWidthPx;
+            lastSyncedRecordDrawerState = { ...nextDrawerState };
+            const mergedDrawerState = {
+                ...nextDrawerState,
+                leftWidthPx: resolvedLeftWidthPx,
+                rightWidthPx: resolvedRightWidthPx,
+            };
+            if (!areDrawerStatesEqual(drawerState, mergedDrawerState)) {
+                drawerState = mergedDrawerState;
+                syncDrawerLayoutMode();
+            }
         },
         toggleDrawer,
         typeId: record.typeId,
         windowId,
         windowShellApi,
     };
+}
+
+function areDrawerStatesEqual(left, right) {
+    return (
+        left.activeBottomViewId === right.activeBottomViewId &&
+        left.activeLeftViewId === right.activeLeftViewId &&
+        left.activeRightViewId === right.activeRightViewId &&
+        left.bottomHeightPx === right.bottomHeightPx &&
+        left.bottomOpen === right.bottomOpen &&
+        left.leftOpen === right.leftOpen &&
+        left.leftWidthPx === right.leftWidthPx &&
+        left.rightOpen === right.rightOpen &&
+        left.rightWidthPx === right.rightWidthPx
+    );
 }
 
 function buildDrawerDom(documentObject, side) {
@@ -843,7 +1019,7 @@ function buildDrawerDom(documentObject, side) {
     body.className = "tile-drawer-body";
 
     root.append(tabs, body);
-    return { body, root, tabs };
+    return { body, lastTabSignature: "", root, tabs };
 }
 
 function buildDrawerResizeHandle(documentObject, side) {
@@ -881,6 +1057,14 @@ function normalizeCleanup(handle) {
 }
 
 function renderDrawerTabBar(documentObject, drawerDom, views, activeId, onSelect) {
+    const signature =
+        views.length <= 1
+            ? "single"
+            : `${activeId ?? ""}|${views.map((view) => `${view.id}:${view.title}:${view.icon ?? "folder"}`).join("\u001f")}`;
+    if (drawerDom.lastTabSignature === signature) {
+        return;
+    }
+    drawerDom.lastTabSignature = signature;
     drawerDom.tabs.hidden = views.length <= 1;
     if (views.length <= 1) {
         drawerDom.tabs.replaceChildren();

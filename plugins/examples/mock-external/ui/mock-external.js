@@ -29,9 +29,10 @@ export async function activate(context) {
     const disposers = [];
 
     const state = {
+        isRecordingPing: false,
         pingCount: 0,
         sectionRefs: null,
-        windowRefs: null,
+        windowRefs: new Set(),
     };
 
     const renderAllCounters = () => {
@@ -39,8 +40,17 @@ export async function activate(context) {
         if (state.sectionRefs) {
             state.sectionRefs.counterText.textContent = text;
         }
-        if (state.windowRefs) {
-            state.windowRefs.counterText.textContent = text;
+        for (const windowRef of state.windowRefs) {
+            windowRef.counterText.textContent = text;
+        }
+    };
+
+    const setPingButtonsDisabled = (disabled) => {
+        if (state.sectionRefs) {
+            state.sectionRefs.pingButton.disabled = disabled;
+        }
+        for (const windowRef of state.windowRefs) {
+            windowRef.pingButton.disabled = disabled;
         }
     };
 
@@ -64,9 +74,11 @@ export async function activate(context) {
     };
 
     const handleRecordTestPing = async () => {
-        if (lifecycleController.signal.aborted) {
+        if (lifecycleController.signal.aborted || state.isRecordingPing) {
             return;
         }
+        state.isRecordingPing = true;
+        setPingButtonsDisabled(true);
         const nextCount = Math.min(MAX_PING_COUNT, state.pingCount + 1);
         try {
             if (typeof context.config?.setOption === "function") {
@@ -104,6 +116,9 @@ export async function activate(context) {
             if (!lifecycleController.signal.aborted && typeof shell?.notify === "function") {
                 shell.notify(formatErrorMessage(error), "error");
             }
+        } finally {
+            state.isRecordingPing = false;
+            setPingButtonsDisabled(false);
         }
     };
 
@@ -114,6 +129,7 @@ export async function activate(context) {
                 'Stores its test counter strictly in plugin "mock-external" config scope and emits PLUGIN:mock-external diagnostic events.',
             heading: "Mock external plugin is active.",
         });
+        refs.pingButton.disabled = state.isRecordingPing;
         container.replaceChildren(refs.root);
         state.sectionRefs = refs;
         renderAllCounters();
@@ -166,8 +182,9 @@ export async function activate(context) {
         const wrap = documentObject.createElement("div");
         wrap.className = "mock-external-window-surface";
         wrap.appendChild(refs.root);
+        refs.pingButton.disabled = state.isRecordingPing;
         container.replaceChildren(wrap);
-        state.windowRefs = refs;
+        state.windowRefs.add(refs);
         renderAllCounters();
 
         attachAbortableListener(
@@ -216,10 +233,21 @@ export async function activate(context) {
         return () => {
             winController.abort();
             disposeDrawer();
-            state.windowRefs = null;
+            state.windowRefs.delete(refs);
             container.replaceChildren();
         };
     };
+
+    if (typeof shell?.on === "function") {
+        disposers.push(
+            shell.on("core:config:changed", (envelope) => {
+                const scope = envelope?.event?.scope ?? envelope?.scope ?? null;
+                if (scope?.kind === "plugin" && scope?.name === pluginId) {
+                    void loadPersistedPingCount();
+                }
+            })
+        );
+    }
 
     if (typeof shell?.registerWindowType === "function") {
         disposers.push(
@@ -259,7 +287,7 @@ export async function activate(context) {
         dispose() {
             lifecycleController.abort();
             state.sectionRefs = null;
-            state.windowRefs = null;
+            state.windowRefs.clear();
             for (const disposeRegistration of disposers) {
                 if (typeof disposeRegistration === "function") {
                     disposeRegistration();

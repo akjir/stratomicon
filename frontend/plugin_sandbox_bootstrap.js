@@ -34,12 +34,40 @@ const SANDBOX_BASE_STYLES = [
     "    --template: #ae89fa;",
     "    --template-soft: rgba(174, 137, 250, 0.15);",
     "    --shadow-popover: 0 10px 28px rgba(0, 0, 0, 0.42);",
+    "    --select-chevron: url(\"data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2016%2016'%20fill='none'%20stroke='%2393a1b5'%20stroke-width='1.8'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpolyline%20points='4%206%208%2010%2012%206'/%3E%3C/svg%3E\");",
     "    --workspace-bg: var(--bg);",
     "    --chrome-bg: var(--surface);",
     "    --radius: 8px;",
     "    --radius-sm: 6px;",
     "    --font-sans: system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif;",
     "    --font-mono: ui-monospace, \"JetBrains Mono\", \"Cascadia Code\", monospace;",
+    "}",
+    "html[data-theme=\"light\"] {",
+    "    color-scheme: light;",
+    "    --bg: #f1f4f8;",
+    "    --surface: #ffffff;",
+    "    --surface-alt: #f7f9fc;",
+    "    --surface-hover: #eef2f8;",
+    "    --border: #d5dde8;",
+    "    --border-subtle: rgba(24, 32, 44, 0.08);",
+    "    --text: #161e2a;",
+    "    --text-muted: #5a677a;",
+    "    --accent: #2260c4;",
+    "    --accent-soft: rgba(34, 96, 196, 0.11);",
+    "    --on-accent: #ffffff;",
+    "    --success: #1b8755;",
+    "    --success-soft: rgba(27, 135, 85, 0.11);",
+    "    --danger: #c63939;",
+    "    --danger-soft: rgba(198, 57, 57, 0.11);",
+    "    --on-danger: #ffffff;",
+    "    --warn: #9f6713;",
+    "    --warn-soft: rgba(159, 103, 19, 0.12);",
+    "    --template: #6942bf;",
+    "    --template-soft: rgba(105, 66, 191, 0.11);",
+    "    --shadow-popover: 0 10px 26px rgba(15, 23, 42, 0.14);",
+    "    --select-chevron: url(\"data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2016%2016'%20fill='none'%20stroke='%235a677a'%20stroke-width='1.8'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpolyline%20points='4%206%208%2010%2012%206'/%3E%3C/svg%3E\");",
+    "    --workspace-bg: var(--surface);",
+    "    --chrome-bg: var(--bg);",
     "}",
     "*, *::before, *::after { box-sizing: border-box; }",
     "[hidden] { display: none !important; }",
@@ -251,7 +279,10 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
     const NONCE_PREFIX = "#nonce=";
     const NONCE_REGEX = /^[0-9a-f]{32,64}$/;
     const RPC_CLIENT_TIMEOUT_MS = 16_000;
+    const STATE_SAVE_DEBOUNCE_MS = 150;
+    const FOCUS_DEDUP_WINDOW_MS = 50;
     const MAX_ERROR_CHARS = 512;
+    const INTERACTIVE_MODAL_RPC_METHODS = new Set(["shell.showConfirm", "shell.showPrompt"]);
 
     const extractNonce = () => {
         const rawHash = String(windowObject?.location?.hash ?? "");
@@ -309,6 +340,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
     let mountedElement = null;
     let activeNomBaseContext = null;
     let activeWindowController = null;
+    let stateSaveTimerId = null;
+    let lastFocusNotifyMs = -Infinity;
+    let lastFocusNotifyType = "";
     const lifecycleController = new AbortController();
     const pendingRequests = new Map();
     const eventListeners = new Map();
@@ -374,6 +408,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         if (typeof rootElement?.setAttribute === "function") {
             rootElement.setAttribute("data-theme", activeTheme);
         }
+        if (rootElement?.style) {
+            rootElement.style.colorScheme = activeTheme;
+        }
         const nextTokens = {};
         const tokenMap =
             snapshot.tokens && typeof snapshot.tokens === "object" ? snapshot.tokens : {};
@@ -397,17 +434,20 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         const requestId = nextRequestId;
         nextRequestId += 1;
         return new Promise((resolve, reject) => {
-            const timerId = setTimeout(() => {
-                pendingRequests.delete(requestId);
-                reject(
-                    Object.assign(new Error(`RPC request ${method} timed out.`), {
-                        code: "rpc_timeout",
-                    })
-                );
-            }, RPC_CLIENT_TIMEOUT_MS);
-            const timerHandle = /** @type {any} */ (timerId);
-            if (typeof timerHandle?.unref === "function") {
-                timerHandle.unref();
+            let timerId = null;
+            if (!INTERACTIVE_MODAL_RPC_METHODS.has(method)) {
+                timerId = setTimeout(() => {
+                    pendingRequests.delete(requestId);
+                    reject(
+                        Object.assign(new Error(`RPC request ${method} timed out.`), {
+                            code: "rpc_timeout",
+                        })
+                    );
+                }, RPC_CLIENT_TIMEOUT_MS);
+                const timerHandle = /** @type {any} */ (timerId);
+                if (typeof timerHandle?.unref === "function") {
+                    timerHandle.unref();
+                }
             }
             pendingRequests.set(requestId, { reject, resolve, timerId });
             try {
@@ -419,7 +459,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     type: "rpc:request",
                 });
             } catch {
-                clearTimeout(timerId);
+                if (timerId !== null) {
+                    clearTimeout(timerId);
+                }
                 pendingRequests.delete(requestId);
                 reject(
                     Object.assign(new Error("Plugin bridge channel is closed."), {
@@ -431,6 +473,252 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
     };
 
     const buildSafeUiKit = () => {
+        const ALLOWED_INPUT_TYPES = new Set(["email", "number", "search", "text", "url"]);
+        const BLOCKED_ATTR_NAMES = new Set([
+            "action",
+            "formaction",
+            "href",
+            "ping",
+            "poster",
+            "src",
+            "srcdoc",
+            "style",
+            "xlink:href",
+        ]);
+        const BADGE_TONES = Object.freeze({
+            accent: "skit-badge-accent",
+            danger: "skit-badge-danger",
+            neutral: "",
+            success: "skit-badge-success",
+            template: "skit-badge-template",
+            warn: "skit-badge-warn",
+        });
+        const BANNER_TONES = Object.freeze({
+            danger: "skit-banner-danger",
+            info: "skit-banner-info",
+            success: "skit-banner-success",
+            warn: "skit-banner-warn",
+        });
+        const BUTTON_VARIANTS = Object.freeze({
+            danger: "skit-btn-danger",
+            "danger-solid": "skit-btn-danger-solid",
+            default: "",
+            ghost: "skit-btn-ghost",
+            "ghost-danger": "skit-btn-ghost skit-btn-ghost-danger",
+            primary: "skit-btn-primary",
+            solid: "skit-btn-solid",
+        });
+        const CARD_PADDINGS = Object.freeze({
+            md: "",
+            none: "skit-card-flush",
+            sm: "skit-card-compact",
+        });
+        const SURFACE_PLANES = Object.freeze({
+            chrome: "skit-surface-chrome",
+            contained: "skit-surface-contained",
+            surface: "skit-surface-base",
+            workspace: "skit-surface-workspace",
+        });
+        const SANDBOX_UI_TOKENS = Object.freeze({
+            accent: "--accent",
+            accentSoft: "--accent-soft",
+            bg: "--bg",
+            border: "--border",
+            borderSubtle: "--border-subtle",
+            chromeBg: "--chrome-bg",
+            danger: "--danger",
+            dangerSoft: "--danger-soft",
+            fontMono: "--font-mono",
+            fontSans: "--font-sans",
+            onAccent: "--on-accent",
+            onDanger: "--on-danger",
+            radius: "--radius",
+            radiusSm: "--radius-sm",
+            selectChevron: "--select-chevron",
+            shadowPopover: "--shadow-popover",
+            success: "--success",
+            successSoft: "--success-soft",
+            surface: "--surface",
+            surfaceAlt: "--surface-alt",
+            surfaceHover: "--surface-hover",
+            template: "--template",
+            templateSoft: "--template-soft",
+            text: "--text",
+            textMuted: "--text-muted",
+            warn: "--warn",
+            warnSoft: "--warn-soft",
+            workspaceBg: "--workspace-bg",
+        });
+
+        const composeClasses = (...inputs) => {
+            const unique = new Set();
+            const addTokens = (raw) => {
+                const trimmed = raw.trim();
+                if (trimmed.length === 0) {
+                    return;
+                }
+                for (const token of trimmed.split(/\s+/)) {
+                    if (token.length > 0) {
+                        unique.add(token);
+                    }
+                }
+            };
+            for (const entry of inputs) {
+                if (typeof entry === "string") {
+                    addTokens(entry);
+                } else if (Array.isArray(entry)) {
+                    for (const item of entry) {
+                        if (typeof item === "string") {
+                            addTokens(item);
+                        }
+                    }
+                }
+            }
+            return Array.from(unique).join(" ");
+        };
+
+        const lookupClass = (table, key, fallback) =>
+            typeof key === "string" && Object.hasOwn(table, key) ? table[key] : fallback;
+
+        const isBlockedAttr = (name) =>
+            name.length === 0 ||
+            /\s/.test(name) ||
+            name.startsWith("on") ||
+            BLOCKED_ATTR_NAMES.has(name) ||
+            name === "__proto__" ||
+            name === "constructor" ||
+            name === "prototype";
+
+        const applySafeAttrs = (element, attrs) => {
+            if (!attrs || typeof attrs !== "object") {
+                return;
+            }
+            for (const key of Object.keys(attrs)) {
+                const value = attrs[key];
+                if (typeof value !== "string") {
+                    continue;
+                }
+                const trimmed = key.trim();
+                if (!isBlockedAttr(trimmed.toLowerCase())) {
+                    element.setAttribute(trimmed, value);
+                }
+            }
+        };
+
+        const attachListener = (target, eventType, handler, signal) => {
+            if (
+                signal &&
+                typeof signal === "object" &&
+                typeof signal.aborted === "boolean" &&
+                typeof signal.addEventListener === "function"
+            ) {
+                target.addEventListener(eventType, handler, { signal });
+                return;
+            }
+            target.addEventListener(eventType, handler);
+        };
+
+        const collectChildNodes = (doc, input, output, depth, seen) => {
+            if (input === null || input === undefined || input === false || depth > 16) {
+                return;
+            }
+            if (typeof input === "string" || typeof input === "number") {
+                output.push(doc.createTextNode(String(input)));
+                return;
+            }
+            if (typeof input !== "object") {
+                return;
+            }
+            if ("nodeType" in input) {
+                output.push(input);
+                return;
+            }
+            if (depth >= 16 || seen.has(input)) {
+                return;
+            }
+            const iteratorFn = input[Symbol.iterator];
+            if (typeof iteratorFn !== "function") {
+                return;
+            }
+            seen.add(input);
+            try {
+                for (const item of input) {
+                    collectChildNodes(doc, item, output, depth + 1, seen);
+                }
+            } finally {
+                seen.delete(input);
+            }
+        };
+
+        const appendSafeChildren = (doc, parent, children) => {
+            const nodes = [];
+            collectChildNodes(doc, children, nodes, 0, new Set());
+            if (nodes.length === 0) {
+                return;
+            }
+            if (nodes.length === 1) {
+                parent.appendChild(nodes[0]);
+                return;
+            }
+            const fragment = doc.createDocumentFragment();
+            for (const node of nodes) {
+                fragment.appendChild(node);
+            }
+            parent.appendChild(fragment);
+        };
+
+        const replaceChildrenSafe = (doc, parent, children) => {
+            const nodes = [];
+            collectChildNodes(doc, children, nodes, 0, new Set());
+            parent.replaceChildren(...nodes);
+        };
+
+        const createSafeElement = (doc, tagName, opts = {}) => {
+            const safe = opts ?? {};
+            const element = doc.createElement(tagName);
+            const cls = composeClasses(safe.className);
+            if (cls.length > 0) {
+                element.className = cls;
+            }
+            if (typeof safe.type === "string" && safe.type.length > 0) {
+                element.type = safe.type;
+            }
+            if (typeof safe.textContent === "string") {
+                element.textContent = safe.textContent;
+            }
+            if (typeof safe.value === "string") {
+                element.value = safe.value;
+            }
+            if (typeof safe.placeholder === "string") {
+                element.placeholder = safe.placeholder;
+            }
+            if (typeof safe.title === "string") {
+                element.title = safe.title;
+            }
+            if (safe.hidden === true) {
+                element.hidden = true;
+            }
+            if (safe.disabled === true) {
+                element.disabled = true;
+            }
+            applySafeAttrs(element, safe.attrs);
+            if (safe.children !== undefined && safe.children !== null) {
+                appendSafeChildren(doc, element, safe.children);
+            }
+            return element;
+        };
+
+        const resolveDocAndOptions = (firstArg, secondArg) => {
+            if (
+                firstArg &&
+                typeof firstArg === "object" &&
+                typeof firstArg.createElement === "function"
+            ) {
+                return { doc: firstArg, opts: secondArg ?? {} };
+            }
+            return { doc: documentObject, opts: firstArg ?? {} };
+        };
+
         const el = (tagName, attrs = {}, children = []) => {
             const node = documentObject.createElement(tagName);
             if (attrs && typeof attrs === "object") {
@@ -444,109 +732,701 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                         node.textContent = String(value);
                     } else if (key.startsWith("on") && typeof value === "function") {
                         node.addEventListener(key.slice(2).toLowerCase(), value);
-                    } else if (value === true) {
-                        node.setAttribute(key, "");
-                    } else {
-                        node.setAttribute(key, String(value));
+                    } else if (!isBlockedAttr(key.trim().toLowerCase())) {
+                        node.setAttribute(key, value === true ? "" : String(value));
                     }
                 }
             }
-            for (const child of Array.isArray(children) ? children : [children]) {
-                if (child === null || child === undefined || child === false) {
-                    continue;
-                }
-                if (typeof child === "string" || typeof child === "number") {
-                    node.appendChild(documentObject.createTextNode(String(child)));
-                } else {
-                    node.appendChild(child);
-                }
-            }
+            appendSafeChildren(documentObject, node, children);
             return node;
         };
+
         const clearChildren = (target) => {
             if (target && typeof target.replaceChildren === "function") {
                 target.replaceChildren();
             }
         };
+
         const dom = Object.freeze({
+            appendChildren: appendSafeChildren,
             clearChildren,
-            createElement: el,
+            composeClasses,
+            createElement: (docOrTag, tagOrOpts, maybeOpts) => {
+                if (typeof docOrTag === "string") {
+                    return el(docOrTag, tagOrOpts, maybeOpts);
+                }
+                return createSafeElement(docOrTag, tagOrOpts, maybeOpts);
+            },
             el,
+            replaceChildrenSafe,
             text: (value) => documentObject.createTextNode(String(value ?? "")),
         });
+
         const components = Object.freeze({
-            badge: (opts = {}) =>
-                el("span", {
-                    className: opts.tone ? `sui-badge sui-badge-${opts.tone}` : "sui-badge",
-                    text: opts.text ?? opts.label ?? "",
-                }),
-            button: (opts = {}) => {
-                const variantClass =
-                    opts.variant === "primary"
-                        ? "sui-btn sui-btn-primary"
-                        : opts.variant === "danger"
-                          ? "sui-btn sui-btn-danger"
-                          : opts.variant === "ghost"
-                            ? "sui-btn sui-btn-ghost"
-                            : "sui-btn";
-                const sizeClass = opts.size === "xs" ? " sui-btn-xs" : "";
-                const btn = el("button", {
-                    "aria-label": opts.ariaLabel,
-                    className: `${variantClass}${sizeClass}`,
-                    disabled: Boolean(opts.disabled),
-                    text: opts.label ?? opts.text ?? "",
+            createBadge(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const toneClass = lookupClass(BADGE_TONES, opts.tone, "");
+                const shapeClass = opts.mono ? "skit-chip" : "skit-badge";
+                return createSafeElement(doc, "span", {
+                    attrs: opts.attrs,
+                    className: composeClasses(
+                        shapeClass,
+                        toneClass,
+                        opts.tabular ? "skit-tabular" : "",
+                        opts.className
+                    ),
+                    textContent: String(opts.label ?? opts.text ?? ""),
                     title: opts.title,
-                    type: opts.type ?? "button",
                 });
-                if (typeof opts.onClick === "function") {
-                    btn.addEventListener("click", opts.onClick);
-                }
-                return btn;
             },
-            emptyState: (opts = {}) =>
-                el("div", { className: "sui-empty-state" }, [
-                    el("div", { className: "sui-empty-state-title", text: opts.title ?? "" }),
-                    opts.description
-                        ? el("p", { className: "sui-empty-state-desc", text: opts.description })
-                        : null,
-                ]),
-            input: (opts = {}) => {
-                const node = el("input", {
-                    "aria-label": opts.ariaLabel ?? opts.placeholder,
-                    className: "sui-input",
-                    placeholder: opts.placeholder ?? "",
-                    type: opts.type ?? "text",
+            createBanner(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const toneClass = lookupClass(BANNER_TONES, opts.tone, "skit-banner-info");
+                const root = createSafeElement(doc, "div", {
+                    attrs: {
+                        role: opts.tone === "danger" ? "alert" : "status",
+                        ...opts.attrs,
+                    },
+                    className: composeClasses("skit-banner", toneClass, opts.className),
                 });
-                if (opts.value !== undefined) {
-                    node.value = String(opts.value);
+                const content = createSafeElement(doc, "div", { className: "skit-banner-content" });
+                if (typeof opts.title === "string" && opts.title.length > 0) {
+                    content.appendChild(
+                        createSafeElement(doc, "div", {
+                            className: "skit-banner-title",
+                            textContent: opts.title,
+                        })
+                    );
+                }
+                if (typeof opts.message === "string" && opts.message.length > 0) {
+                    content.appendChild(
+                        createSafeElement(doc, "div", {
+                            className: "skit-banner-message",
+                            textContent: opts.message,
+                        })
+                    );
+                }
+                if (opts.children !== undefined && opts.children !== null) {
+                    appendSafeChildren(doc, content, opts.children);
+                }
+                root.appendChild(content);
+                if (opts.actions !== undefined && opts.actions !== null) {
+                    const actions = createSafeElement(doc, "div", {
+                        className: "skit-banner-actions",
+                    });
+                    appendSafeChildren(doc, actions, opts.actions);
+                    root.appendChild(actions);
+                }
+                return root;
+            },
+            createButton(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const variantClass = lookupClass(BUTTON_VARIANTS, opts.variant, "");
+                const sizeClass = opts.size === "xs" ? "skit-btn-xs" : "";
+                const extraAttrs = {};
+                if (typeof opts.pressed === "boolean") {
+                    extraAttrs["aria-pressed"] = String(opts.pressed);
+                }
+                if (typeof opts.ariaLabel === "string" && opts.ariaLabel.length > 0) {
+                    extraAttrs["aria-label"] = opts.ariaLabel;
+                }
+                const button = createSafeElement(doc, "button", {
+                    attrs: { ...extraAttrs, ...opts.attrs },
+                    className: composeClasses("skit-btn", variantClass, sizeClass, opts.className),
+                    disabled: Boolean(opts.disabled),
+                    title: opts.title,
+                    type: "button",
+                });
+                if (opts.icon && typeof opts.icon === "object" && "nodeType" in opts.icon) {
+                    button.appendChild(opts.icon);
+                }
+                const labelText =
+                    typeof opts.label === "string"
+                        ? opts.label
+                        : typeof opts.text === "string"
+                          ? opts.text
+                          : "";
+                if (labelText.length > 0) {
+                    button.appendChild(
+                        createSafeElement(doc, "span", { textContent: labelText })
+                    );
+                }
+                if (typeof opts.onClick === "function") {
+                    attachListener(button, "click", opts.onClick, opts.signal);
+                }
+                return button;
+            },
+            createCard(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const paddingClass = lookupClass(CARD_PADDINGS, opts.padding, "");
+                const stateAttrs = {};
+                if (typeof opts.selected === "boolean") {
+                    stateAttrs["data-selected"] = String(opts.selected);
+                }
+                const root = createSafeElement(doc, "div", {
+                    attrs: { ...stateAttrs, ...opts.attrs },
+                    className: composeClasses(
+                        "skit-card",
+                        paddingClass,
+                        opts.interactive ? "skit-card-interactive" : "",
+                        opts.className
+                    ),
+                });
+                if (opts.header !== undefined && opts.header !== null) {
+                    const header = createSafeElement(doc, "div", { className: "skit-card-header" });
+                    appendSafeChildren(doc, header, opts.header);
+                    root.appendChild(header);
+                }
+                if (opts.children !== undefined && opts.children !== null) {
+                    appendSafeChildren(doc, root, opts.children);
+                }
+                if (opts.footer !== undefined && opts.footer !== null) {
+                    const footer = createSafeElement(doc, "div", { className: "skit-card-footer" });
+                    appendSafeChildren(doc, footer, opts.footer);
+                    root.appendChild(footer);
+                }
+                return root;
+            },
+            createEmptyState(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const root = createSafeElement(doc, "div", {
+                    attrs: opts.attrs,
+                    className: composeClasses("skit-empty-state", opts.className),
+                });
+                if (opts.icon && typeof opts.icon === "object" && "nodeType" in opts.icon) {
+                    const iconWrap = createSafeElement(doc, "div", { className: "skit-empty-icon" });
+                    iconWrap.appendChild(opts.icon);
+                    root.appendChild(iconWrap);
+                }
+                if (typeof opts.title === "string" && opts.title.length > 0) {
+                    root.appendChild(
+                        createSafeElement(doc, "h3", {
+                            className: "skit-empty-title",
+                            textContent: opts.title,
+                        })
+                    );
+                }
+                if (typeof opts.description === "string" && opts.description.length > 0) {
+                    root.appendChild(
+                        createSafeElement(doc, "p", {
+                            className: "skit-empty-description",
+                            textContent: opts.description,
+                        })
+                    );
+                }
+                if (opts.actions !== undefined && opts.actions !== null) {
+                    const actions = createSafeElement(doc, "div", {
+                        className: "skit-empty-actions",
+                    });
+                    appendSafeChildren(doc, actions, opts.actions);
+                    root.appendChild(actions);
+                }
+                return root;
+            },
+            createField(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const root = createSafeElement(doc, "div", {
+                    attrs: opts.attrs,
+                    className: composeClasses("skit-field", opts.className),
+                });
+                const labelNode = createSafeElement(doc, "label", {
+                    className: "skit-field-label",
+                    textContent: String(opts.label ?? ""),
+                });
+                const controlElement =
+                    opts.control && typeof opts.control === "object" && "nodeType" in opts.control
+                        ? opts.control
+                        : null;
+                const existingControlId =
+                    controlElement && typeof controlElement.id === "string"
+                        ? controlElement.id.trim()
+                        : "";
+                const controlId =
+                    existingControlId.length > 0
+                        ? existingControlId
+                        : typeof opts.id === "string"
+                          ? opts.id.trim()
+                          : "";
+                if (controlId.length > 0) {
+                    labelNode.setAttribute("for", controlId);
+                    if (!("htmlFor" in labelNode) || labelNode.htmlFor !== controlId) {
+                        labelNode.htmlFor = controlId;
+                    }
+                    if (controlElement !== null && existingControlId.length === 0) {
+                        controlElement.setAttribute("id", controlId);
+                    }
+                }
+                root.appendChild(labelNode);
+                if (controlElement !== null) {
+                    root.appendChild(controlElement);
+                }
+                if (typeof opts.hint === "string" && opts.hint.length > 0) {
+                    root.appendChild(
+                        createSafeElement(doc, "div", {
+                            className: "skit-field-hint",
+                            textContent: opts.hint,
+                        })
+                    );
+                }
+                const errorNode = createSafeElement(doc, "div", {
+                    attrs: { role: "alert" },
+                    className: "skit-field-error",
+                    hidden: true,
+                });
+                root.appendChild(errorNode);
+                const setError = (message) => {
+                    const hasError = typeof message === "string" && message.length > 0;
+                    errorNode.textContent = hasError ? message : "";
+                    errorNode.hidden = !hasError;
+                    if (controlElement?.classList) {
+                        controlElement.classList.toggle("skit-input-invalid", hasError);
+                    }
+                };
+                if (typeof opts.error === "string" && opts.error.length > 0) {
+                    setError(opts.error);
+                }
+                return { errorNode, labelNode, root, setError };
+            },
+            createFramedCard(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const embedded = Boolean(opts.embeddedInBlockCard);
+                const root = createSafeElement(doc, "div", {
+                    attrs: opts.attrs,
+                    className: composeClasses(
+                        embedded ? "skit-framed-embedded" : "skit-framed",
+                        opts.className
+                    ),
+                });
+                const inner = createSafeElement(doc, "div", { className: "skit-framed-inner" });
+                const headerNode = createSafeElement(doc, "div", {
+                    className: "skit-framed-header",
+                });
+                const chipNode = createSafeElement(doc, "span", {
+                    className: "skit-framed-chip",
+                    hidden: typeof opts.chip !== "string" || opts.chip.length === 0,
+                    textContent: typeof opts.chip === "string" ? opts.chip : "",
+                });
+                const actionsNode = createSafeElement(doc, "div", {
+                    className: "skit-framed-actions",
+                });
+                if (opts.actions !== undefined && opts.actions !== null) {
+                    appendSafeChildren(doc, actionsNode, opts.actions);
+                }
+                headerNode.append(chipNode, actionsNode);
+                const bodyNode = createSafeElement(doc, "div", { className: "skit-framed-body" });
+                if (opts.body !== undefined && opts.body !== null) {
+                    appendSafeChildren(doc, bodyNode, opts.body);
+                }
+                const footerNode = createSafeElement(doc, "div", {
+                    className: "skit-framed-footer",
+                    hidden: opts.footer === undefined || opts.footer === null,
+                });
+                if (opts.footer !== undefined && opts.footer !== null) {
+                    appendSafeChildren(doc, footerNode, opts.footer);
+                }
+                inner.append(headerNode, bodyNode, footerNode);
+                root.appendChild(inner);
+                return {
+                    actionsNode,
+                    bodyNode,
+                    chipNode,
+                    footerNode,
+                    headerNode,
+                    root,
+                    setChip(label) {
+                        const text = typeof label === "string" ? label : "";
+                        chipNode.textContent = text;
+                        chipNode.hidden = text.length === 0;
+                    },
+                    setFooter(content) {
+                        const empty =
+                            content === null ||
+                            content === undefined ||
+                            content === false ||
+                            (typeof content === "string" && content.length === 0);
+                        replaceChildrenSafe(doc, footerNode, empty ? null : content);
+                        footerNode.hidden = empty;
+                    },
+                };
+            },
+            createIconButton(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const attrs = { "aria-label": String(opts.ariaLabel ?? "") };
+                if (typeof opts.pressed === "boolean") {
+                    attrs["aria-pressed"] = String(opts.pressed);
+                }
+                const button = createSafeElement(doc, "button", {
+                    attrs: { ...attrs, ...opts.attrs },
+                    className: composeClasses(
+                        "skit-icon-btn",
+                        opts.size === "sm" ? "skit-icon-btn-sm" : "",
+                        opts.activeTab ? "skit-icon-btn-tab" : "",
+                        opts.className
+                    ),
+                    disabled: Boolean(opts.disabled),
+                    title: opts.title ?? opts.ariaLabel,
+                    type: "button",
+                });
+                if (opts.icon && typeof opts.icon === "object" && "nodeType" in opts.icon) {
+                    button.appendChild(opts.icon);
+                }
+                if (typeof opts.onClick === "function") {
+                    attachListener(button, "click", opts.onClick, opts.signal);
+                }
+                return button;
+            },
+            createInput(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const resolvedType =
+                    typeof opts.type === "string" && ALLOWED_INPUT_TYPES.has(opts.type)
+                        ? opts.type
+                        : "text";
+                const attrs = {};
+                if (typeof opts.ariaLabel === "string" && opts.ariaLabel.length > 0) {
+                    attrs["aria-label"] = opts.ariaLabel;
+                }
+                const input = createSafeElement(doc, "input", {
+                    attrs: { ...attrs, ...opts.attrs },
+                    className: composeClasses(
+                        "skit-input",
+                        opts.mono ? "skit-mono" : "",
+                        opts.invalid ? "skit-input-invalid" : "",
+                        opts.className
+                    ),
+                    disabled: Boolean(opts.disabled),
+                    placeholder: opts.placeholder,
+                    title: opts.title,
+                    type: resolvedType,
+                    value: opts.value !== undefined ? String(opts.value) : "",
+                });
+                if (opts.readOnly === true) {
+                    input.readOnly = true;
                 }
                 if (typeof opts.onInput === "function") {
-                    node.addEventListener("input", (event) => opts.onInput(node.value, event));
+                    attachListener(input, "input", (ev) => opts.onInput(input.value, ev), opts.signal);
                 }
                 if (typeof opts.onChange === "function") {
-                    node.addEventListener("change", (event) => opts.onChange(node.value, event));
+                    attachListener(
+                        input,
+                        "change",
+                        (ev) => opts.onChange(input.value, ev),
+                        opts.signal
+                    );
                 }
-                return node;
+                return input;
             },
-            panelCard: (opts = {}) =>
-                el("section", { className: "sui-card" }, [
-                    opts.title
-                        ? el("div", { className: "sui-card-title", text: opts.title })
-                        : null,
-                    ...(Array.isArray(opts.children) ? opts.children : []),
-                ]),
-            sectionHeader: (opts = {}) =>
-                el("div", { className: "sui-section-header" }, [
-                    el("div", { className: "sui-section-title", text: opts.title ?? "" }),
-                    opts.subtitle
-                        ? el("p", { className: "muted-note", text: opts.subtitle })
-                        : null,
-                ]),
+            createListRow(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const attrs = {
+                    "aria-selected": String(Boolean(opts.selected)),
+                    "data-cursor": String(Boolean(opts.cursor)),
+                    "data-selected": String(Boolean(opts.selected)),
+                    role: "option",
+                };
+                const row = createSafeElement(doc, "div", {
+                    attrs: { ...attrs, ...opts.attrs },
+                    className: composeClasses(
+                        "skit-list-row",
+                        opts.disabled ? "skit-list-row-disabled" : "",
+                        opts.className
+                    ),
+                    title: opts.titleTooltip,
+                });
+                if (opts.leading !== undefined && opts.leading !== null) {
+                    const leading = createSafeElement(doc, "span", {
+                        className: "skit-list-row-leading",
+                    });
+                    appendSafeChildren(doc, leading, opts.leading);
+                    row.appendChild(leading);
+                }
+                const main = createSafeElement(doc, "div", { className: "skit-list-row-main" });
+                main.appendChild(
+                    createSafeElement(doc, "span", {
+                        className: "skit-list-row-title",
+                        textContent: String(opts.title ?? ""),
+                    })
+                );
+                if (typeof opts.subtitle === "string" && opts.subtitle.length > 0) {
+                    main.appendChild(
+                        createSafeElement(doc, "span", {
+                            className: "skit-list-row-subtitle",
+                            textContent: opts.subtitle,
+                        })
+                    );
+                }
+                row.appendChild(main);
+                if (opts.trailing !== undefined && opts.trailing !== null) {
+                    const trailing = createSafeElement(doc, "span", {
+                        className: "skit-list-row-trailing",
+                    });
+                    appendSafeChildren(doc, trailing, opts.trailing);
+                    row.appendChild(trailing);
+                }
+                if (typeof opts.onClick === "function" && !opts.disabled) {
+                    attachListener(row, "click", opts.onClick, opts.signal);
+                }
+                return row;
+            },
+            createSection(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const root = createSafeElement(doc, "section", {
+                    attrs: opts.attrs,
+                    className: composeClasses("skit-section", opts.className),
+                });
+                const headerNode = createSafeElement(doc, "div", {
+                    className: "skit-section-header",
+                });
+                const headingGroup = createSafeElement(doc, "div", {
+                    className: "skit-section-heading",
+                });
+                if (typeof opts.title === "string" && opts.title.length > 0) {
+                    headingGroup.appendChild(
+                        createSafeElement(doc, "h3", {
+                            className: "skit-section-title",
+                            textContent: opts.title,
+                        })
+                    );
+                }
+                if (typeof opts.description === "string" && opts.description.length > 0) {
+                    headingGroup.appendChild(
+                        createSafeElement(doc, "p", {
+                            className: "skit-section-description",
+                            textContent: opts.description,
+                        })
+                    );
+                }
+                headerNode.appendChild(headingGroup);
+                if (opts.actions !== undefined && opts.actions !== null) {
+                    const actions = createSafeElement(doc, "div", {
+                        className: "skit-section-actions",
+                    });
+                    appendSafeChildren(doc, actions, opts.actions);
+                    headerNode.appendChild(actions);
+                }
+                root.appendChild(headerNode);
+                const bodyNode = createSafeElement(doc, "div", { className: "skit-section-body" });
+                if (opts.children !== undefined && opts.children !== null) {
+                    appendSafeChildren(doc, bodyNode, opts.children);
+                }
+                root.appendChild(bodyNode);
+                return { bodyNode, headerNode, root };
+            },
+            createSelect(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const attrs = {};
+                if (typeof opts.ariaLabel === "string" && opts.ariaLabel.length > 0) {
+                    attrs["aria-label"] = opts.ariaLabel;
+                }
+                const select = createSafeElement(doc, "select", {
+                    attrs: { ...attrs, ...opts.attrs },
+                    className: composeClasses(
+                        "skit-select",
+                        opts.invalid ? "skit-input-invalid" : "",
+                        opts.className
+                    ),
+                    disabled: Boolean(opts.disabled),
+                    title: opts.title,
+                });
+                const fragment = doc.createDocumentFragment();
+                const choices = Array.isArray(opts.options) ? opts.options : [];
+                for (const choice of choices) {
+                    if (!choice || typeof choice !== "object") {
+                        continue;
+                    }
+                    fragment.appendChild(
+                        createSafeElement(doc, "option", {
+                            disabled: Boolean(choice.disabled),
+                            textContent: String(choice.label ?? choice.value ?? ""),
+                            value: String(choice.value ?? ""),
+                        })
+                    );
+                }
+                select.appendChild(fragment);
+                if (typeof opts.value === "string") {
+                    select.value = opts.value;
+                }
+                if (typeof opts.onChange === "function") {
+                    attachListener(
+                        select,
+                        "change",
+                        (ev) => opts.onChange(select.value, ev),
+                        opts.signal
+                    );
+                }
+                return select;
+            },
+            createSurface(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const planeClass = lookupClass(
+                    SURFACE_PLANES,
+                    opts.plane,
+                    "skit-surface-workspace"
+                );
+                return createSafeElement(doc, "div", {
+                    attrs: opts.attrs,
+                    children: opts.children,
+                    className: composeClasses("skit-surface", planeClass, opts.className),
+                });
+            },
+            createTextarea(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const attrs = {};
+                if (typeof opts.ariaLabel === "string" && opts.ariaLabel.length > 0) {
+                    attrs["aria-label"] = opts.ariaLabel;
+                }
+                if (Number.isSafeInteger(opts.rows) && opts.rows > 0) {
+                    attrs.rows = String(opts.rows);
+                }
+                const textarea = createSafeElement(doc, "textarea", {
+                    attrs: { ...attrs, ...opts.attrs },
+                    className: composeClasses(
+                        "skit-textarea",
+                        opts.mono ? "skit-mono" : "",
+                        opts.ltrCode ? "skit-code-ltr" : "",
+                        opts.invalid ? "skit-input-invalid" : "",
+                        opts.className
+                    ),
+                    disabled: Boolean(opts.disabled),
+                    placeholder: opts.placeholder,
+                    title: opts.title,
+                    value: opts.value !== undefined ? String(opts.value) : "",
+                });
+                if (opts.readOnly === true) {
+                    textarea.readOnly = true;
+                }
+                if (typeof opts.onInput === "function") {
+                    attachListener(
+                        textarea,
+                        "input",
+                        (ev) => opts.onInput(textarea.value, ev),
+                        opts.signal
+                    );
+                }
+                return textarea;
+            },
+            createToggle(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                let checked = Boolean(opts.checked);
+                const root = createSafeElement(doc, "div", {
+                    attrs: opts.attrs,
+                    className: composeClasses("skit-toggle-row", opts.className),
+                });
+                if (
+                    (typeof opts.label === "string" && opts.label.length > 0) ||
+                    (typeof opts.description === "string" && opts.description.length > 0)
+                ) {
+                    const info = createSafeElement(doc, "div", { className: "skit-toggle-info" });
+                    if (typeof opts.label === "string" && opts.label.length > 0) {
+                        info.appendChild(
+                            createSafeElement(doc, "span", {
+                                className: "skit-toggle-label",
+                                textContent: opts.label,
+                            })
+                        );
+                    }
+                    if (typeof opts.description === "string" && opts.description.length > 0) {
+                        info.appendChild(
+                            createSafeElement(doc, "span", {
+                                className: "skit-toggle-description",
+                                textContent: opts.description,
+                            })
+                        );
+                    }
+                    root.appendChild(info);
+                }
+                const button = createSafeElement(doc, "button", {
+                    attrs: {
+                        "aria-checked": String(checked),
+                        "aria-label": String(opts.ariaLabel ?? opts.label ?? "Toggle"),
+                        role: "switch",
+                    },
+                    className: "skit-toggle",
+                    type: "button",
+                });
+                button.appendChild(
+                    createSafeElement(doc, "span", { className: "skit-toggle-thumb" })
+                );
+                const setChecked = (nextChecked) => {
+                    checked = Boolean(nextChecked);
+                    button.setAttribute("aria-checked", String(checked));
+                };
+                const setDisabled = (nextDisabled) => {
+                    const isDisabled = Boolean(nextDisabled);
+                    button.disabled = isDisabled;
+                    if (isDisabled) {
+                        button.setAttribute("aria-disabled", "true");
+                    } else {
+                        button.removeAttribute("aria-disabled");
+                    }
+                };
+                setDisabled(Boolean(opts.disabled));
+                attachListener(
+                    button,
+                    "click",
+                    (ev) => {
+                        if (button.disabled) {
+                            return;
+                        }
+                        setChecked(!checked);
+                        if (typeof opts.onChange === "function") {
+                            opts.onChange(checked, ev);
+                        }
+                    },
+                    opts.signal
+                );
+                root.appendChild(button);
+                return {
+                    button,
+                    isChecked: () => checked,
+                    root,
+                    setChecked,
+                    setDisabled,
+                };
+            },
+            createToolbar(docOrOpts, maybeOpts) {
+                const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const root = createSafeElement(doc, "div", {
+                    attrs: { role: "toolbar", ...opts.attrs },
+                    className: composeClasses("skit-toolbar", opts.className),
+                });
+                if (opts.left !== undefined && opts.left !== null) {
+                    const leftGroup = createSafeElement(doc, "div", {
+                        className: "skit-toolbar-group skit-toolbar-left",
+                    });
+                    appendSafeChildren(doc, leftGroup, opts.left);
+                    root.appendChild(leftGroup);
+                }
+                if (opts.center !== undefined && opts.center !== null) {
+                    const centerGroup = createSafeElement(doc, "div", {
+                        className: "skit-toolbar-group skit-toolbar-center",
+                    });
+                    appendSafeChildren(doc, centerGroup, opts.center);
+                    root.appendChild(centerGroup);
+                }
+                if (opts.right !== undefined && opts.right !== null) {
+                    const rightGroup = createSafeElement(doc, "div", {
+                        className: "skit-toolbar-group skit-toolbar-right",
+                    });
+                    appendSafeChildren(doc, rightGroup, opts.right);
+                    root.appendChild(rightGroup);
+                }
+                return root;
+            },
         });
         const theme = Object.freeze({
+            UI_TOKENS: SANDBOX_UI_TOKENS,
             getActiveTheme: () => activeTheme,
             readThemeSnapshot: () => Object.freeze({ theme: activeTheme, tokens: activeTokens }),
-            readToken: (tokenVarName) => activeTokens[tokenVarName] ?? "",
+            readToken: (firstArg, secondArg) => {
+                const keyOrVar = typeof firstArg === "string" ? firstArg : secondArg;
+                if (typeof keyOrVar !== "string" || keyOrVar.length === 0) {
+                    return "";
+                }
+                const cssVar = Object.hasOwn(SANDBOX_UI_TOKENS, keyOrVar)
+                    ? SANDBOX_UI_TOKENS[keyOrVar]
+                    : keyOrVar;
+                return Object.hasOwn(activeTokens, cssVar) ? activeTokens[cssVar] : "";
+            },
         });
         return Object.freeze({
             components,
@@ -601,6 +1481,11 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             rightOpen: false,
         };
         const drawersBySide = { bottom: bottomDrawer, left: leftDrawer, right: rightDrawer };
+        const lastTabSignatures = { bottom: "", left: "", right: "" };
+        let lastSyncedSignature = "";
+
+        const computeOverlayMode = (leftOpen, rightOpen) =>
+            activeWidthPx < 520 || (leftOpen && rightOpen && activeWidthPx < 760);
 
         const syncToHost = () => {
             const availability = {
@@ -608,13 +1493,21 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 left: drawerViews.left.length > 0,
                 right: drawerViews.right.length > 0,
             };
+            const stateSnapshot = {
+                bottomOpen: availability.bottom && drawerState.bottomOpen,
+                leftOpen: availability.left && drawerState.leftOpen,
+                rightOpen: availability.right && drawerState.rightOpen,
+            };
+            const drawerMode = body.dataset.drawerMode === "overlay" ? "overlay" : "docked";
+            const signature = `${availability.left ? 1 : 0}${availability.right ? 1 : 0}${availability.bottom ? 1 : 0}|${stateSnapshot.leftOpen ? 1 : 0}${stateSnapshot.rightOpen ? 1 : 0}${stateSnapshot.bottomOpen ? 1 : 0}|${drawerMode}`;
+            if (signature === lastSyncedSignature) {
+                return;
+            }
+            lastSyncedSignature = signature;
             void sendRpcRequest("windowShell.syncDrawers", {
                 availability,
-                state: {
-                    bottomOpen: availability.bottom && drawerState.bottomOpen,
-                    leftOpen: availability.left && drawerState.leftOpen,
-                    rightOpen: availability.right && drawerState.rightOpen,
-                },
+                drawerMode,
+                state: stateSnapshot,
             }).catch(() => {});
         };
 
@@ -645,25 +1538,32 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 activeId = list[0]?.id ?? null;
                 drawerState[activeKey] = activeId;
             }
-            dom.tabs.hidden = list.length <= 1;
-            if (list.length > 1) {
-                const frag = documentObject.createDocumentFragment();
-                for (const view of list) {
-                    const btn = documentObject.createElement("button");
-                    btn.type = "button";
-                    btn.className = "tile-sandbox-drawer-tab";
-                    btn.setAttribute("role", "tab");
-                    btn.setAttribute("aria-selected", String(view.id === activeId));
-                    btn.textContent = view.title;
-                    btn.addEventListener("click", () => {
-                        drawerState[activeKey] = view.id;
-                        syncDrawersLayout();
-                    });
-                    frag.appendChild(btn);
+            const tabSignature =
+                list.length <= 1
+                    ? "single"
+                    : `${activeId ?? ""}|${list.map((view) => `${view.id}:${view.title}`).join("\u001f")}`;
+            if (lastTabSignatures[side] !== tabSignature) {
+                lastTabSignatures[side] = tabSignature;
+                dom.tabs.hidden = list.length <= 1;
+                if (list.length > 1) {
+                    const frag = documentObject.createDocumentFragment();
+                    for (const view of list) {
+                        const btn = documentObject.createElement("button");
+                        btn.type = "button";
+                        btn.className = "tile-sandbox-drawer-tab";
+                        btn.setAttribute("role", "tab");
+                        btn.setAttribute("aria-selected", String(view.id === activeId));
+                        btn.textContent = view.title;
+                        btn.addEventListener("click", () => {
+                            drawerState[activeKey] = view.id;
+                            syncDrawersLayout();
+                        });
+                        frag.appendChild(btn);
+                    }
+                    dom.tabs.replaceChildren(frag);
+                } else {
+                    dom.tabs.replaceChildren();
                 }
-                dom.tabs.replaceChildren(frag);
-            } else {
-                dom.tabs.replaceChildren();
             }
             if (!isOpen || activeId === null) {
                 return;
@@ -690,7 +1590,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             const leftOpen = drawerViews.left.length > 0 && drawerState.leftOpen;
             const rightOpen = drawerViews.right.length > 0 && drawerState.rightOpen;
             const bottomOpen = drawerViews.bottom.length > 0 && drawerState.bottomOpen;
-            const overlay = activeWidthPx < 520 || (leftOpen && rightOpen && activeWidthPx < 760);
+            const overlay = computeOverlayMode(leftOpen, rightOpen);
             body.dataset.drawerMode = overlay ? "overlay" : "docked";
             leftDrawer.root.hidden = !leftOpen;
             rightDrawer.root.hidden = !rightOpen;
@@ -710,8 +1610,13 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 side === "left" ? "leftOpen" : side === "right" ? "rightOpen" : "bottomOpen";
             const nextOpen =
                 explicitOpen === null ? !drawerState[openKey] : Boolean(explicitOpen);
+            const nextLeft =
+                side === "left" ? nextOpen : drawerViews.left.length > 0 && drawerState.leftOpen;
+            const nextRight =
+                side === "right" ? nextOpen : drawerViews.right.length > 0 && drawerState.rightOpen;
+            const postToggleOverlay = computeOverlayMode(nextLeft, nextRight);
             drawerState[openKey] = nextOpen;
-            if (nextOpen && body.dataset.drawerMode === "overlay") {
+            if (nextOpen && postToggleOverlay) {
                 if (side === "left") {
                     drawerState.rightOpen = false;
                 } else if (side === "right") {
@@ -834,11 +1739,20 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             return () => bucket.delete(handler);
         };
         const runSurfaceMount = (mountFunction, mountArg) => {
-            if (typeof mountFunction !== "function") {
+            if (disposed || typeof mountFunction !== "function") {
                 return () => {};
             }
             const cleanup = mountFunction(mountArg);
+            let cleaned = false;
             const disposer = () => {
+                if (cleaned) {
+                    return;
+                }
+                cleaned = true;
+                const index = mountedCleanups.indexOf(disposer);
+                if (index >= 0) {
+                    mountedCleanups.splice(index, 1);
+                }
                 if (typeof cleanup === "function") {
                     cleanup();
                 } else if (cleanup && typeof cleanup.dispose === "function") {
@@ -909,24 +1823,46 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             warn: (event, fields = {}, message = null) =>
                 sendRpcRequest("log.event", { event, fields, level: "warn", message }),
         });
+        const flushDirtyStateProviders = () => {
+            if (stateSaveTimerId !== null) {
+                clearTimeout(stateSaveTimerId);
+                stateSaveTimerId = null;
+            }
+            if (disposed || activePort === null || stateProviders.length === 0) {
+                return;
+            }
+            const epochAtCapture = activeVaultEpoch;
+            for (const provider of [...stateProviders]) {
+                try {
+                    const data = provider.capture();
+                    if (data !== undefined) {
+                        void sendRpcRequest("state.save", {
+                            data,
+                            expectedVaultEpoch: epochAtCapture,
+                            version: Number.isInteger(provider.version) ? provider.version : 1,
+                        }).catch(() => {});
+                    }
+                } catch {
+                    // Isolate capture failures.
+                }
+            }
+        };
         const state = Object.freeze({
             clear: (expectedVaultEpoch = null) =>
                 sendRpcRequest("state.clear", { expectedVaultEpoch }),
             isEnabled: () => true,
             load: () => sendRpcRequest("state.load", {}),
             markDirty: () => {
-                for (const provider of stateProviders) {
-                    try {
-                        const data = provider.capture();
-                        if (data !== undefined) {
-                            void sendRpcRequest("state.save", {
-                                data,
-                                version: Number.isInteger(provider.version) ? provider.version : 1,
-                            }).catch(() => {});
-                        }
-                    } catch {
-                        // Isolate capture failures.
-                    }
+                if (disposed || stateProviders.length === 0) {
+                    return;
+                }
+                if (stateSaveTimerId !== null) {
+                    clearTimeout(stateSaveTimerId);
+                }
+                stateSaveTimerId = setTimeout(flushDirtyStateProviders, STATE_SAVE_DEBOUNCE_MS);
+                const timerHandle = /** @type {any} */ (stateSaveTimerId);
+                if (typeof timerHandle?.unref === "function") {
+                    timerHandle.unref();
                 }
             },
             registerProvider: (provider) => {
@@ -941,7 +1877,13 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 if (provider.autoRestore !== false) {
                     void sendRpcRequest("state.load", {})
                         .then((entry) => {
-                            if (!disposed && entry && typeof entry === "object" && "data" in entry) {
+                            if (
+                                !disposed &&
+                                stateProviders.includes(provider) &&
+                                entry &&
+                                typeof entry === "object" &&
+                                "data" in entry
+                            ) {
                                 return provider.restore({
                                     data: entry.data,
                                     version: entry.version ?? 1,
@@ -960,10 +1902,13 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             },
             runRestore: async () => {
                 const entry = await sendRpcRequest("state.load", {});
-                if (!entry || typeof entry !== "object" || !("data" in entry)) {
+                if (disposed || !entry || typeof entry !== "object" || !("data" in entry)) {
                     return false;
                 }
-                for (const provider of stateProviders) {
+                for (const provider of [...stateProviders]) {
+                    if (disposed || !stateProviders.includes(provider)) {
+                        continue;
+                    }
                     await provider.restore({ data: entry.data, version: entry.version ?? 1 });
                 }
                 return true;
@@ -1118,19 +2063,47 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 sendRpcRequest("shell.openEntity", { blockId, entityId, options }),
             openSettings: (tabId) => sendRpcRequest("shell.openSettings", { tabId }),
             registerRibbonAction: (spec) => {
-                if (typeof spec?.onClick === "function") {
-                    slotActionHandlers.push({ id: spec.id, onClick: spec.onClick });
+                if (typeof spec?.onClick !== "function") {
+                    return () => {};
                 }
-                return () => {};
+                const entry = { id: spec.id, onClick: spec.onClick };
+                slotActionHandlers.push(entry);
+                let removed = false;
+                return () => {
+                    if (removed) {
+                        return;
+                    }
+                    removed = true;
+                    const index = slotActionHandlers.indexOf(entry);
+                    if (index >= 0) {
+                        slotActionHandlers.splice(index, 1);
+                    }
+                };
             },
             registerSettingsSection: (spec) => {
                 if (!matchesSlot("settings", spec?.id)) {
                     return () => {};
                 }
-                if (typeof spec?.onActivate === "function") {
-                    slotActivateHandlers.push(spec.onActivate);
+                const activateHandler =
+                    typeof spec?.onActivate === "function" ? spec.onActivate : null;
+                if (activateHandler !== null) {
+                    slotActivateHandlers.push(activateHandler);
                 }
-                return runSurfaceMount(spec?.mount, rootElement);
+                const disposeMount = runSurfaceMount(spec?.mount, rootElement);
+                let removed = false;
+                return () => {
+                    if (removed) {
+                        return;
+                    }
+                    removed = true;
+                    if (activateHandler !== null) {
+                        const index = slotActivateHandlers.indexOf(activateHandler);
+                        if (index >= 0) {
+                            slotActivateHandlers.splice(index, 1);
+                        }
+                    }
+                    disposeMount();
+                };
             },
             registerTopBarStatusItem: (spec) =>
                 matchesSlot("top_bar", spec?.id) ? runSurfaceMount(spec?.mount, rootElement) : () => {},
@@ -1200,7 +2173,20 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
     const onUnhandledRejection = (rejectionEvent) => {
         reportPluginError(rejectionEvent?.reason, false);
     };
-    const onInteractionFocus = () => {
+    const onInteractionFocus = (event) => {
+        if (event?.isTrusted !== true) {
+            return;
+        }
+        const nowMs = Date.now();
+        if (
+            event.type === "focusin" &&
+            lastFocusNotifyType === "pointerdown" &&
+            nowMs - lastFocusNotifyMs < FOCUS_DEDUP_WINDOW_MS
+        ) {
+            return;
+        }
+        lastFocusNotifyMs = nowMs;
+        lastFocusNotifyType = String(event.type ?? "");
         notifyHostFocus();
     };
 
@@ -1209,6 +2195,10 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             return;
         }
         disposed = true;
+        if (stateSaveTimerId !== null) {
+            clearTimeout(stateSaveTimerId);
+            stateSaveTimerId = null;
+        }
         windowObject.removeEventListener?.("message", handleInitMessage);
         windowObject.removeEventListener?.("error", onWindowError);
         windowObject.removeEventListener?.("unhandledrejection", onUnhandledRejection);
@@ -1220,7 +2210,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             // Continue cleanup even if abort handlers throw.
         }
         for (const pending of [...pendingRequests.values()]) {
-            clearTimeout(pending.timerId);
+            if (pending.timerId !== null) {
+                clearTimeout(pending.timerId);
+            }
             pending.reject(
                 Object.assign(new Error("Plugin sandbox unmounted."), { code: "plugin_unloaded" })
             );
@@ -1234,6 +2226,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             }
         }
         mountedCleanups.length = 0;
+        slotActionHandlers.length = 0;
+        slotActivateHandlers.length = 0;
         activeWindowController = null;
         if (mountedElement && typeof mountedElement.disconnectedCallback === "function") {
             try {
@@ -1272,7 +2266,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 return;
             }
             pendingRequests.delete(message.id);
-            clearTimeout(pending.timerId);
+            if (pending.timerId !== null) {
+                clearTimeout(pending.timerId);
+            }
             if (message.ok) {
                 pending.resolve(message.result);
                 return;
@@ -1304,13 +2300,25 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             return;
         }
         if (message.event === "resize") {
-            if (Number.isFinite(message.payload?.width)) {
+            const validWidth =
+                Number.isFinite(message.payload?.width) && message.payload.width > 0;
+            const validHeight =
+                Number.isFinite(message.payload?.height) && message.payload.height > 0;
+            if (!validWidth && !validHeight) {
+                return;
+            }
+            let changed = false;
+            if (validWidth && activeWidthPx !== message.payload.width) {
                 activeWidthPx = message.payload.width;
+                changed = true;
             }
-            if (Number.isFinite(message.payload?.height)) {
+            if (validHeight && activeHeightPx !== message.payload.height) {
                 activeHeightPx = message.payload.height;
+                changed = true;
             }
-            activeWindowController?.onResize();
+            if (changed) {
+                activeWindowController?.onResize();
+            }
             emitLocalEvent("resize", message.payload);
             return;
         }
@@ -1484,11 +2492,33 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             }
         } else if (typeof loadedModule?.activate === "function") {
             const activated = await loadedModule.activate(sandboxContext);
+            if (disposed) {
+                if (activated && typeof activated.dispose === "function") {
+                    try {
+                        activated.dispose();
+                    } catch {
+                        // Isolate cleanup errors on mid-activate disposal.
+                    }
+                }
+                return;
+            }
             if (activated && typeof activated.dispose === "function") {
                 mountedCleanups.push(() => activated.dispose());
             }
         } else if (typeof loadedModule?.mount === "function") {
             const mounted = await loadedModule.mount(rootElement, sandboxContext);
+            if (disposed) {
+                try {
+                    if (typeof mounted === "function") {
+                        mounted();
+                    } else if (mounted && typeof mounted.dispose === "function") {
+                        mounted.dispose();
+                    }
+                } catch {
+                    // Isolate cleanup errors on mid-mount disposal.
+                }
+                return;
+            }
             if (typeof mounted === "function") {
                 mountedCleanups.push(mounted);
             } else if (mounted && typeof mounted.dispose === "function") {

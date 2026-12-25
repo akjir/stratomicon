@@ -360,10 +360,11 @@ test("App Shell enforces event topic protection, window/settings ownership, and 
         assert.equal(focusedWindow?.typeId, "app-base:nom-workspace");
         assert.equal(doc.head.querySelector('[data-plugin-style="rogue-ext"]'), null);
 
-        // External plugin cannot emit reserved core:* or shell lifecycle topics over plugin-bridge/1.
+        // External plugin cannot emit reserved core:* or shell lifecycle topics (including logging:changed) over plugin-bridge/1.
         for (const reservedTopic of [
             "core:vault:opened",
             "config:changed",
+            "logging:changed",
             "plugins:changed",
             "vault:opened",
         ]) {
@@ -372,6 +373,8 @@ test("App Shell enforces event topic protection, window/settings ownership, and 
                 (err) => err?.code === "permission_denied"
             );
         }
+        // Core plugin remains allowed to emit logging:changed.
+        assert.doesNotThrow(() => capturedCoreContext.shell.emit("logging:changed", { enabled: true }));
 
         // External plugin cannot invoke Core-only global shell actions over plugin-bridge/1.
         for (const forbiddenMethod of [

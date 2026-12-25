@@ -1756,3 +1756,154 @@ test("external warning dialog and per-plugin external JS UI enablement require e
         app.dispose();
     }
 });
+
+test("reconcileUiPlugins serializes overlapping calls, skips side-effects for revoked candidates, and top_bar cleanup runs in finally", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = {
+        HTMLElement: MockElement,
+        addEventListener() {},
+        customElements: doc.customElements,
+        innerHeight: 860,
+        innerWidth: 1344,
+        removeEventListener() {},
+    };
+    const importedUrls = [];
+    let resolvePluginAImport = null;
+    let coreEventListener = null;
+
+    const makeCorePlugin = (id, order, extra = {}) => ({
+        active: true,
+        enabled: true,
+        fileHandlers: [],
+        id,
+        name: id,
+        origin: "core",
+        permissions: [],
+        required: false,
+        riskLevel: "low",
+        status: "active",
+        ui: { entry: `ui/${id}.js`, styles: `ui/${id}.css`, tagName: null },
+        uiSlots: [{ id: `${id}-slot`, order, region: "top_bar", title: id }],
+        version: "0.1.0",
+        wasmMode: "none",
+        ...extra,
+    });
+
+    let currentPlugins = [makeCorePlugin("throwing-pill", 5)];
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return structuredClone(currentPlugins);
+        },
+        subscribeEvents(handler) {
+            coreEventListener = handler;
+            return () => {
+                coreEventListener = null;
+            };
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject,
+        async importPluginModule(url) {
+            importedUrls.push(url);
+            if (url.includes("throwing-pill")) {
+                return {
+                    activate(context) {
+                        context.shell.registerTopBarStatusItem({
+                            id: "bad-pill",
+                            mount(container) {
+                                container.textContent = "Throwing pill";
+                                return () => {
+                                    throw new Error("top_bar cleanup failed");
+                                };
+                            },
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url.includes("plugin-a")) {
+                await new Promise((resolve) => {
+                    resolvePluginAImport = resolve;
+                });
+                return { activate: () => ({ dispose() {} }) };
+            }
+            if (url.includes("plugin-b")) {
+                return { activate: () => ({ dispose() {} }) };
+            }
+            if (url.includes("plugin-c")) {
+                return { activate: () => ({ dispose() {} }) };
+            }
+            return {};
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // 1. Throwing top_bar cleanup must still remove entry and hide #topbar-status-slot.
+        assert.ok(doc.getElementById("topbar-status-slot").textContent.includes("Throwing pill"));
+        currentPlugins = [];
+        coreEventListener({
+            event: { type: "plugins_changed" },
+            seq: 2,
+            source: "api",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        assert.equal(
+            doc.getElementById("topbar-status-slot").querySelector('[data-plugin-id="throwing-pill"]'),
+            null,
+            "throwing top_bar cleanup must still remove the status item container"
+        );
+        assert.equal(doc.getElementById("topbar-status-slot").hidden, true);
+
+        // 2. While plugin-a is mid-import, overlapping plugins_changed disables plugin-b and adds plugin-c:
+        //    plugin-b must NEVER attach stylesheet or call importPluginModule, and plugin-c must load after plugin-a finishes.
+        importedUrls.length = 0;
+        currentPlugins = [makeCorePlugin("plugin-a", 10), makeCorePlugin("plugin-b", 20)];
+        coreEventListener({
+            event: { type: "plugins_changed" },
+            seq: 3,
+            source: "api",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        assert.equal(typeof resolvePluginAImport, "function", "plugin-a import must be paused");
+
+        currentPlugins = [makeCorePlugin("plugin-a", 10), makeCorePlugin("plugin-c", 30)];
+        coreEventListener({
+            event: { type: "plugins_changed" },
+            seq: 4,
+            source: "api",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+
+        resolvePluginAImport();
+        await flushMicrotasks();
+        await flushMicrotasks();
+
+        assert.equal(
+            importedUrls.some((url) => url.includes("plugin-b")),
+            false,
+            "revoked candidate plugin-b must never trigger importPluginModule side-effect"
+        );
+        assert.equal(
+            doc.head.querySelector('[data-plugin-style="plugin-b"]'),
+            null,
+            "revoked candidate plugin-b must never attach stylesheet"
+        );
+        assert.equal(
+            importedUrls.some((url) => url.includes("plugin-c")),
+            true,
+            "coalesced follow-up reconcile must activate plugin-c cleanly"
+        );
+    } finally {
+        app.dispose();
+    }
+});

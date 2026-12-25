@@ -36,6 +36,10 @@ export function createSandboxTestHarness(options = {}) {
         typeof baseGlobal.addEventListener === "function"
             ? baseGlobal.addEventListener.bind(baseGlobal)
             : null;
+    const baseDispatchEvent =
+        typeof baseGlobal.dispatchEvent === "function"
+            ? baseGlobal.dispatchEvent.bind(baseGlobal)
+            : null;
     const baseRemoveListener =
         typeof baseGlobal.removeEventListener === "function"
             ? baseGlobal.removeEventListener.bind(baseGlobal)
@@ -53,6 +57,16 @@ export function createSandboxTestHarness(options = {}) {
             }
             hostListeners.get(type).add(handler);
             baseAddListener?.(type, handler, listenerOptions);
+        },
+        dispatchEvent(rawEvent) {
+            if (baseDispatchEvent !== null) {
+                return baseDispatchEvent(rawEvent);
+            }
+            const eventType = typeof rawEvent === "string" ? rawEvent : rawEvent?.type;
+            for (const handler of [...(hostListeners.get(eventType) ?? [])]) {
+                handler(rawEvent);
+            }
+            return rawEvent;
         },
         removeEventListener(type, handler, listenerOptions) {
             hostListeners.get(type)?.delete(handler);

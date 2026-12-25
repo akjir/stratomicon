@@ -482,3 +482,171 @@ test("closing one split view keeps the other active and closing the last view or
         app.dispose();
     }
 });
+
+test("split-view revert, cancel, raw-text dirty sync, scroll preservation, and concurrent sibling draft cloning work cleanly", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = createMockGlobalObject();
+    const transport = createObservedTransport({ includeRawTextFile: true });
+    const app = mountApp({
+        autoSaveDebounceMs: 500,
+        documentObject,
+        globalObject,
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Spawn Window 2 showing Welcome alongside Window 1.
+        documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const tileWindows = documentObject.querySelectorAll(".tile-window");
+        assert.equal(tileWindows.length, 2);
+        const firstWindowEl = tileWindows[0];
+        const secondWindowEl = tileWindows[1];
+        const secondWindowId = secondWindowEl.dataset.windowId;
+        const secondEl = (id) => documentObject.getElementById(`${secondWindowId}-${id}`);
+
+        // 1. Sibling Display scrollTop is preserved across live edits in Window 1, and canceling inline edit clears sibling draft and dirty dot.
+        secondEl("workspace-scroll").scrollTop = 185;
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-text-body")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const firstTextarea = documentObject
+            .getElementById("display-blocks")
+            .querySelector("textarea");
+        firstTextarea.value = "Temporary inline draft to cancel";
+        firstTextarea.dispatchEvent({ type: "input" });
+        await flushMicrotasks();
+
+        assert.ok(
+            secondEl("display-blocks").textContent.includes("Temporary inline draft to cancel"),
+            "sibling Display must reflect live draft"
+        );
+        assert.equal(
+            secondEl("workspace-scroll").scrollTop,
+            185,
+            "sibling Display update must preserve scrollTop"
+        );
+        assert.equal(
+            secondWindowEl.querySelector(".tile-window-dirty-dot").hidden,
+            false,
+            "sibling WindowShell dirty dot must show dirty shared document"
+        );
+
+        // Starting inline edit in Window 2 while Window 1 holds an unsaved draft must clone shared draftFile instead of clobbering it.
+        secondEl("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        secondEl("display-blocks")
+            .querySelectorAll(".block-card")[0]
+            .querySelector(".inline-editable-cell")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.ok(
+            secondEl("display-blocks").textContent.includes("Temporary inline draft to cancel"),
+            "starting inline edit in sibling window must preserve unsaved shared draftFile"
+        );
+
+        // Cancel inline edit in Window 1 -> reverts sibling Display text and clears sibling dirty dot.
+        firstTextarea.dispatchEvent({ key: "Escape", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(
+            secondEl("display-blocks").textContent.includes("Temporary inline draft to cancel"),
+            false,
+            "canceling inline edit must propagate revert to sibling view"
+        );
+        assert.equal(
+            secondWindowEl.querySelector(".tile-window-dirty-dot").hidden,
+            true,
+            "canceling inline edit must clear sibling WindowShell dirty dot"
+        );
+
+        // 2. Raw .nom edit + Revert in Window 1 propagates clean source and clears WindowShell dirty dot on BOTH windows.
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        secondEl("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const firstRaw = documentObject.getElementById("raw-nom-editor");
+        const secondRaw = secondEl("raw-nom-editor");
+        const savedRawSnapshot = firstRaw.value;
+        firstRaw.value = `${savedRawSnapshot}// unsaved raw line\n`;
+        firstRaw.dispatchEvent({ type: "input" });
+        await flushMicrotasks();
+        assert.equal(secondRaw.value, firstRaw.value, "raw edit must mirror into sibling raw editor");
+        assert.equal(firstWindowEl.querySelector(".tile-window-dirty-dot").hidden, false);
+        assert.equal(secondWindowEl.querySelector(".tile-window-dirty-dot").hidden, false);
+
+        documentObject.getElementById("raw-revert-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(firstRaw.value, savedRawSnapshot);
+        assert.equal(
+            secondRaw.value,
+            savedRawSnapshot,
+            "reverting Raw .nom must restore sibling Raw .nom editor value"
+        );
+        assert.equal(
+            firstWindowEl.querySelector(".tile-window-dirty-dot").hidden,
+            true,
+            "reverting Raw .nom must clear origin WindowShell dirty dot"
+        );
+        assert.equal(
+            secondWindowEl.querySelector(".tile-window-dirty-dot").hidden,
+            true,
+            "reverting Raw .nom must clear sibling WindowShell dirty dot"
+        );
+
+        // 3. Raw .txt file dirty dot syncs on sibling edit and clears on both origin & sibling save.
+        const rawTextTreeItem = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
+        assert.ok(rawTextTreeItem);
+        rawTextTreeItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        secondWindowEl.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const secondRawTextTreeItem = secondEl("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
+        assert.ok(secondRawTextTreeItem);
+        secondRawTextTreeItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const firstTxtArea = documentObject
+            .getElementById("raw-text-file-pane")
+            .querySelector("textarea");
+        const secondTxtArea = secondEl("raw-text-file-pane").querySelector("textarea");
+        assert.ok(firstTxtArea && secondTxtArea);
+        firstTxtArea.value = "Updated notes across split panes";
+        firstTxtArea.dispatchEvent({ type: "input" });
+        await flushMicrotasks();
+        assert.equal(secondTxtArea.value, "Updated notes across split panes");
+        assert.equal(firstWindowEl.querySelector(".tile-window-dirty-dot").hidden, false);
+        assert.equal(
+            secondWindowEl.querySelector(".tile-window-dirty-dot").hidden,
+            false,
+            "raw_text edit must update sibling WindowShell dirty dot"
+        );
+
+        // Save via Ctrl+S in Window 1 -> clears dirty dot in BOTH Window 1 and Window 2.
+        firstWindowEl.dispatchEvent({ type: "mousedown" });
+        documentObject.dispatchEvent({ ctrlKey: true, key: "s", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(
+            firstWindowEl.querySelector(".tile-window-dirty-dot").hidden,
+            true,
+            "saving raw_text must clear origin WindowShell dirty dot"
+        );
+        assert.equal(
+            secondWindowEl.querySelector(".tile-window-dirty-dot").hidden,
+            true,
+            "saving raw_text must clear sibling WindowShell dirty dot"
+        );
+    } finally {
+        app.dispose();
+    }
+});
