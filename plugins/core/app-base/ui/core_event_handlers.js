@@ -38,7 +38,7 @@ import {
     normalizeVaultRelativePath,
 } from "./workspace_helpers.js";
 import {
-    createTabWorkspace,
+    createWorkspaceState,
     ensureWindowPane,
     parentFolderPath,
     remapCollapsedFoldersForRename,
@@ -153,7 +153,7 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
 }
 
 /**
- * Clears all workspace documents, files, tabs, splits, timers, and overlays when the active vault closes.
+ * Clears all workspace documents, files, window views, timers, and overlays when the active vault closes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  */
@@ -217,7 +217,7 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     state.collapsedFolders.clear();
     state.entityPathLookup?.clear();
     state.entityRevisions.clear();
-    state.workspace = createTabWorkspace();
+    state.workspace = createWorkspaceState();
     for (const windowId of runtime.windows.keys()) {
         ensureWindowPane(state.workspace, windowId);
     }
@@ -231,12 +231,12 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
 }
 
 /**
- * Reloads any mounted windows whose active tabs changed from a deletion while updating background tab strips.
+ * Reloads any mounted windows whose active views changed from a deletion while refreshing affected history controls.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {{ activeChangedPanes?: Array<string>, touchedPanes: Array<string> }} removed Workspace removal outcome.
  */
-function applyRemovedTabsToPanes(runtime, controllers, removed) {
+function applyRemovedViewsToPanes(runtime, controllers, removed) {
     const activeChangedSet = new Set(
         Array.isArray(removed.activeChangedPanes)
             ? removed.activeChangedPanes
@@ -246,14 +246,15 @@ function applyRemovedTabsToPanes(runtime, controllers, removed) {
     let reloadedAny = false;
     for (const pane of runtime.getVisiblePanes()) {
         if (activeChangedSet.has(pane.paneId) || isPaneRuntimeEmpty(pane)) {
-            void controllers.navigation.loadActiveTabFromBackend(pane.paneId, false);
+            void controllers.navigation.loadActiveViewFromBackend(pane.paneId, false);
             reloadedAny = true;
         } else if (touchedSet.has(pane.paneId)) {
-            controllers.navigation.pushTabsToShell(pane.paneId);
+            controllers.navigation.refreshHistoryButtons(pane.paneId);
+            controllers.navigation.syncWindowShellMeta(pane.paneId);
         }
     }
     if (!reloadedAny && touchedSet.size === 0) {
-        controllers.navigation.pushTabsToShell();
+        controllers.navigation.syncWindowShellMeta();
     }
 }
 
@@ -349,7 +350,7 @@ function handleCoreEntityCreated(runtime, controllers, envelope) {
 }
 
 /**
- * Handles a `core:entity:deleted` envelope by clearing removed active entities across panes and updating tabs.
+ * Handles a `core:entity:deleted` envelope by clearing removed active entities across panes and updating window state.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
@@ -369,7 +370,7 @@ function handleCoreEntityDeleted(runtime, controllers, envelope) {
             removed.activeChangedPanes.length > 0 ||
             removed.touchedPanes.length > 0
         ) {
-            applyRemovedTabsToPanes(runtime, controllers, removed);
+            applyRemovedViewsToPanes(runtime, controllers, removed);
         }
     }
 }
@@ -618,8 +619,8 @@ function handleCoreFileChanged(runtime, controllers, envelope) {
 }
 
 /**
- * Handles external deletion of a non-`.nom` or invalid-`.nom` vault file by closing all matching
- * tabs across both panes, clearing matching active pane state, and pushing updated tabs to the shell.
+ * Handles external deletion of a non-`.nom` or invalid-`.nom` vault file by clearing matching
+ * window views and active pane state across mounted windows.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} relativePath Deleted vault-relative file path.
@@ -632,7 +633,7 @@ function handleCoreFileDeleted(runtime, controllers, relativePath) {
     clearDeletedVaultFileFromPanes(runtime, controllers, normalizedPath);
     const removed = removeVaultFileFromWorkspace(runtime.state.workspace, normalizedPath);
     if (removed.removedAny || removed.touchedPanes.length > 0) {
-        applyRemovedTabsToPanes(runtime, controllers, removed);
+        applyRemovedViewsToPanes(runtime, controllers, removed);
         runtime.markSessionStateDirty();
     }
 }
@@ -665,7 +666,7 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
     let matchedFile = false;
     let matchedInvalidNom = false;
     if (typeof oldRelativePath === "string" && typeof newRelativePath === "string") {
-        const tabsChanged = updateVaultFilePathInWorkspace(
+        const viewsChanged = updateVaultFilePathInWorkspace(
             state.workspace,
             oldRelativePath,
             newRelativePath
@@ -715,8 +716,8 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
                 controllers.renderer.syncEntityChrome(pane.paneId, false);
             }
         }
-        if (matchedFile || tabsChanged) {
-            controllers.navigation.pushTabsToShell();
+        if (matchedFile || viewsChanged) {
+            controllers.navigation.syncWindowShellMeta();
         }
     }
 
@@ -744,7 +745,7 @@ function handleCoreFolderCreated(runtime, controllers, envelope) {
 
 /**
  * Handles a `core:folder:deleted` envelope by pruning the deleted folder subtree from the catalog,
- * active panes, and open tabs without a full catalog reload.
+ * active panes, and window views without a full catalog reload.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
@@ -773,7 +774,7 @@ function handleCoreFolderDeleted(runtime, controllers, envelope) {
     /** @type {Set<string>} */
     const touchedPanes = new Set();
     let clearedAnyPane = false;
-    let removedAnyTab = false;
+    let removedAnyView = false;
 
     for (const deletedId of delta.deletedEntityIds ?? []) {
         if (clearDeletedEntityFromPanes(runtime, controllers, deletedId)) {
@@ -781,7 +782,7 @@ function handleCoreFolderDeleted(runtime, controllers, envelope) {
         }
         const removed = removeEntityFromWorkspace(state.workspace, deletedId);
         if (removed.activeChangedPanes.length > 0 || removed.touchedPanes.length > 0) {
-            removedAnyTab = true;
+            removedAnyView = true;
             for (const paneId of removed.touchedPanes) {
                 touchedPanes.add(paneId);
             }
@@ -800,7 +801,7 @@ function handleCoreFolderDeleted(runtime, controllers, envelope) {
         }
         const removed = removeVaultFileFromWorkspace(state.workspace, normalizedPath);
         if (removed.removedAny || removed.touchedPanes.length > 0) {
-            removedAnyTab = true;
+            removedAnyView = true;
             for (const paneId of removed.touchedPanes) {
                 touchedPanes.add(paneId);
                 activeChangedPanes.add(paneId);
@@ -808,19 +809,19 @@ function handleCoreFolderDeleted(runtime, controllers, envelope) {
         }
     }
 
-    if (clearedAnyPane || removedAnyTab || touchedPanes.size > 0 || activeChangedPanes.size > 0) {
-        applyRemovedTabsToPanes(runtime, controllers, {
+    if (clearedAnyPane || removedAnyView || touchedPanes.size > 0 || activeChangedPanes.size > 0) {
+        applyRemovedViewsToPanes(runtime, controllers, {
             activeChangedPanes: [...activeChangedPanes],
             touchedPanes: [...touchedPanes],
         });
         runtime.markSessionStateDirty();
     }
-    commitCatalogDeltaUi(runtime, controllers, delta, { skipTabPush: true });
+    commitCatalogDeltaUi(runtime, controllers, delta, { skipShellMetaSync: true });
 }
 
 /**
  * Handles a `core:folder:renamed` envelope by rewriting the affected subtree in the catalog,
- * tabs, active panes, and collapsed folder paths without triggering a full catalog reload.
+ * window views, active panes, and collapsed folder paths without triggering a full catalog reload.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
@@ -837,7 +838,7 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
 
     const isOwnUiRename = envelope?.source === "ui";
     remapCollapsedFoldersForRename(state.collapsedFolders, oldRelativePath, newRelativePath);
-    const tabsChanged = updateFolderPrefixInWorkspace(
+    const viewsChanged = updateFolderPrefixInWorkspace(
         state.workspace,
         oldRelativePath,
         newRelativePath
@@ -891,8 +892,8 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
     }
 
     commitCatalogDeltaUi(runtime, controllers, delta);
-    if (activeFileInside || activeInvalidNomInside || tabsChanged) {
-        controllers.navigation.pushTabsToShell();
+    if (activeFileInside || activeInvalidNomInside || viewsChanged) {
+        controllers.navigation.syncWindowShellMeta();
     }
 
     scheduleReactiveSync(runtime, controllers, {
@@ -989,7 +990,7 @@ async function handleIndexRebuiltEvent(runtime, controllers) {
             continue;
         }
         if (pane.activeDetail !== null || pane.activeInvalidNom !== null) {
-            await controllers.navigation.loadActiveTabFromBackend(pane.paneId, false);
+            await controllers.navigation.loadActiveViewFromBackend(pane.paneId, false);
             if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
                 return;
             }
@@ -1022,7 +1023,7 @@ async function handlePluginsChangedEvent(runtime, controllers) {
                     vaultGeneration: runtime.state.vaultGeneration,
                 });
             }
-            await controllers.navigation.loadVaultFileIntoActiveTab(
+            await controllers.navigation.loadVaultFileIntoActiveView(
                 activeVaultFile.relativePath,
                 pane.paneId
             );

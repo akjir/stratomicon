@@ -15,7 +15,7 @@ import {
 } from "./raw_editor_editing.js";
 import { syncAutoSizeTextareas } from "./views.js";
 import { computeCursorLineColumn, focusAndPlaceCaret } from "./workspace_helpers.js";
-import { getActiveTab } from "./workspace_model.js";
+import { getActiveWindowView } from "./workspace_model.js";
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
@@ -195,7 +195,7 @@ export function bindSearchPaneListeners(runtime, controllers, pane, disposers) {
 }
 
 /**
- * Wires viewport tab bar, header controls, external-change banner actions, block adders, and raw editor events for `pane`.
+ * Wires viewport header controls, external-change banner actions, block adders, and raw editor events for `pane`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Mounted window runtime.
@@ -261,7 +261,7 @@ function bindViewportBodyListeners(runtime, controllers, pane) {
 }
 
 /**
- * Tracks passive viewport scroll changes onto the active tab and marks workspace state dirty.
+ * Tracks passive viewport scroll changes onto the active window view and marks workspace state dirty.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBasePaneRuntime} pane Mounted window runtime.
  */
@@ -272,9 +272,9 @@ function bindWorkspaceScrollTracking(runtime, pane) {
     }
     let scrollTimerId = null;
     const handleScroll = () => {
-        const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
-        if (activeTab !== null && Number.isFinite(scrollContainer.scrollTop)) {
-            activeTab.scrollTop = Math.max(0, Math.round(scrollContainer.scrollTop));
+        const activeView = getActiveWindowView(runtime.state.workspace, pane.paneId);
+        if (activeView !== null && Number.isFinite(scrollContainer.scrollTop)) {
+            activeView.scrollTop = Math.max(0, Math.round(scrollContainer.scrollTop));
         }
         if (scrollTimerId !== null) {
             clearTimeout(scrollTimerId);
@@ -363,7 +363,7 @@ function bindRawEditorListeners(runtime, controllers, pane) {
             controllers.save.refreshRawMetrics(paneId);
             controllers.save.syncRawEditorVisuals({ skipLineNumbers: true }, paneId);
             controllers.save.scheduleRawValidation(paneId);
-            controllers.navigation.pushTabsToShell(paneId);
+            controllers.navigation.syncWindowShellMeta(paneId);
         },
         pane.disposers
     );
@@ -528,7 +528,7 @@ function handleRawEditorKeydown(runtime, controllers, pane, event) {
 }
 
 /**
- * Wires tab strip, empty-tab actions, navigation history, move/delete controls, mode buttons, split button, and conflict actions.
+ * Wires empty-window actions, navigation history, move/delete controls, mode buttons, split button, and conflict actions.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Mounted window runtime.
  */
@@ -537,25 +537,19 @@ function bindViewportHeaderListeners(controllers, pane) {
     const paneId = pane.paneId;
 
     addListener(
-        viewport.tabAddButton,
-        "click",
-        () => void controllers.navigation.handleNewEmptyTab(paneId),
-        pane.disposers
-    );
-    addListener(
-        viewport.newTabNoteButton,
+        viewport.emptyWindowNoteButton,
         "click",
         () => controllers.explorer.openCreateDrawer("entity:document", "", paneId),
         pane.disposers
     );
     addListener(
-        viewport.newTabTemplateButton,
+        viewport.emptyWindowTemplateButton,
         "click",
         () => controllers.explorer.openCreateDrawer("entity:template", "", paneId),
         pane.disposers
     );
     addListener(
-        viewport.newTabSwitcherButton,
+        viewport.emptyWindowSwitcherButton,
         "click",
         () => controllers.explorer.openQuickSwitcher(),
         pane.disposers
@@ -655,7 +649,7 @@ function bindViewportHeaderListeners(controllers, pane) {
     addListener(
         viewport.splitViewportButton,
         "click",
-        () => void controllers.navigation.handleSplitPane(paneId, null, "right"),
+        () => controllers.navigation.handleSplitPane(paneId, "right"),
         pane.disposers
     );
     addListener(

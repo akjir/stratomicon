@@ -293,6 +293,7 @@ test("Display mode renders selectable links that copy display text and omits mut
         assert.ok(linkLabels.some((label) => label.includes("Copy")));
         assert.ok(linkLabels.includes("Copy link text"));
         assert.ok(linkLabels.includes("Open link"));
+        assert.ok(linkLabels.includes("Open link in new window"));
         assert.equal(linkLabels.includes("Edit block"), false);
         assert.equal(linkLabels.includes("Remove block"), false);
 
@@ -301,6 +302,28 @@ test("Display mode renders selectable links that copy display text and omits mut
             .dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.deepEqual(copied, ["Architecture Guide"]);
+
+        // Clicking "Open link in new window" opens the linked entity in a second tiled window
+        links[1].dispatchEvent({ clientX: 320, clientY: 220, type: "contextmenu" });
+        menu.querySelectorAll(".context-menu-item")
+            .find((item) => item.textContent === "Open link in new window")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const linkSpawnedWindows = documentObject.querySelectorAll(
+            '.tile-window[data-type-id="app-base:nom-workspace"]'
+        );
+        assert.equal(
+            linkSpawnedWindows.length,
+            2,
+            "Open link in new window must spawn a second tiled app-base window"
+        );
+        const linkedWindowId = linkSpawnedWindows[1].dataset.windowId;
+        assert.equal(
+            documentObject.getElementById(`${linkedWindowId}-doc-id-badge`).textContent,
+            CORE_DESIGN_ENTITY_ID
+        );
+        linkSpawnedWindows[1].querySelector(".tile-window-close-btn").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
 
         // Right-clicking a block card in Display mode copies plain display text (links as display text)
         selectionRef.text = "";
@@ -630,23 +653,26 @@ test("switching Edit -> Display saves dirty inline edits, guards validation erro
         assert.equal(modeRawButton.getAttribute("aria-pressed"), "true");
         assert.equal(documentObject.getElementById("raw-nom-editor").readOnly, false);
 
+        // Ctrl+Click opens Core architecture in a new tiled window in Display mode while Window 1 stays Edit + Raw ON
         const coreFileButton = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
         coreFileButton.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
-        assert.equal(modeToggleButton.textContent, "Edit");
-        assert.equal(modeToggleButton.dataset.mode, "display");
-        assert.equal(modeRawButton.getAttribute("aria-pressed"), "false");
-        assert.equal(documentObject.getElementById("display-pane").hidden, false);
 
-        // Switching back to Tab 1 restores Edit + Raw ON
-        documentObject
-            .querySelector(".app-base-tabbar")
-            .querySelectorAll(".app-base-tab")[0]
-            .dispatchEvent({ type: "click" });
-        await flushMicrotasks();
+        const tiledWindows = documentObject.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]');
+        assert.equal(tiledWindows.length, 2, "Ctrl+Click must open the file in a new tiled window");
+        const secondWindowId = tiledWindows[1].dataset.windowId;
+        assert.equal(documentObject.getElementById(`${secondWindowId}-mode-toggle-button`).textContent, "Edit");
+        assert.equal(documentObject.getElementById(`${secondWindowId}-mode-toggle-button`).dataset.mode, "display");
+        assert.equal(
+            documentObject.getElementById(`${secondWindowId}-mode-raw-button`).getAttribute("aria-pressed"),
+            "false"
+        );
+        assert.equal(documentObject.getElementById(`${secondWindowId}-display-pane`).hidden, false);
+
+        // Window 1 keeps Edit + Raw ON independently
         assert.equal(modeToggleButton.textContent, "Display");
         assert.equal(modeToggleButton.dataset.mode, "edit");
         assert.equal(modeRawButton.getAttribute("aria-pressed"), "true");
@@ -895,23 +921,16 @@ test("setEditMode and setRawMode abort cleanly if vaultGeneration changes or pan
                 vaultGeneration: 1,
                 workspace: {
                     focusedPaneId: "win-1",
-                    nextTabNumber: 2,
                     panes: {
                         "win-1": {
-                            activeTabId: "tab-1",
-                            tabs: [
-                                {
-                                    editMode: true,
-                                    entityId: WELCOME_ENTITY_ID,
-                                    highlightedBlockId: null,
-                                    history: [WELCOME_ENTITY_ID],
-                                    historyIndex: 0,
-                                    id: "tab-1",
-                                    rawMode: false,
-                                    scrollTop: 0,
-                                    vaultFilePath: null,
-                                },
-                            ],
+                            editMode: true,
+                            entityId: WELCOME_ENTITY_ID,
+                            highlightedBlockId: null,
+                            history: [WELCOME_ENTITY_ID],
+                            historyIndex: 0,
+                            rawMode: false,
+                            scrollTop: 0,
+                            vaultFilePath: null,
                         },
                     },
                 },

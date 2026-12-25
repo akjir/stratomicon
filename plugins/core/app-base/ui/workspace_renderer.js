@@ -86,7 +86,7 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
                 vaultGeneration: runtime.state.vaultGeneration,
             });
             controllers.save.scheduleAutoSave(paneId);
-            controllers.navigation.pushTabsToShell(paneId);
+            controllers.navigation.syncWindowShellMeta(paneId);
         },
         onDraftTitleChange: (nextValue) => {
             pane.draftTitle = nextValue;
@@ -249,7 +249,7 @@ function mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile) {
                         vaultGeneration: runtime.state.vaultGeneration,
                     });
                     controllers.save.scheduleAutoSave(paneId);
-                    controllers.navigation.pushTabsToShell(paneId);
+                    controllers.navigation.syncWindowShellMeta(paneId);
                 },
                 onOpenExternally: (filePath) => {
                     void controllers.navigation.openExternalVaultFile(filePath);
@@ -369,12 +369,12 @@ function renderActiveVaultFilePane(runtime, controllers, paneId) {
     mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile);
     controllers.explorer.syncRightPanelViews(pane.paneId);
     controllers.explorer.renderFileTree(pane.paneId);
-    controllers.navigation.pushTabsToShell(pane.paneId);
+    controllers.navigation.syncWindowShellMeta(pane.paneId);
     controllers.navigation.refreshHistoryButtons(pane.paneId);
 }
 
 /**
- * Renders the active `.nom` workspace pane, right-drawer views, explorer selection, and tab chrome for `paneId`.
+ * Renders the active `.nom` workspace pane, right-drawer views, explorer selection, and window shell chrome for `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} [paneId] Target window ID (defaults to focused window).
@@ -396,8 +396,8 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
     }
     const syncRawText = optionsObject.syncRawText ?? false;
     syncEntityChrome(runtime, controllers, pane.paneId, syncRawText, {
-        skipPushTabs: true,
         skipRawChrome: true,
+        skipShellMetaSync: true,
     });
 
     const detail = pane.activeDetail;
@@ -405,7 +405,7 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
     if (detail === null && invalidNom === null) {
         controllers.explorer.syncRightPanelViews(pane.paneId);
         controllers.explorer.renderFileTree(pane.paneId);
-        controllers.navigation.pushTabsToShell(pane.paneId);
+        controllers.navigation.syncWindowShellMeta(pane.paneId);
         return;
     }
 
@@ -500,7 +500,7 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
 
     controllers.explorer.syncRightPanelViews(pane.paneId);
     controllers.explorer.renderFileTree(pane.paneId);
-    controllers.navigation.pushTabsToShell(pane.paneId);
+    controllers.navigation.syncWindowShellMeta(pane.paneId);
 }
 
 /**
@@ -523,7 +523,7 @@ function updateActiveWorkspaceTheme(runtime, paneId, nextTheme) {
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} [paneId] Target window ID (defaults to focused window).
  * @param {boolean} [syncRawText] Whether to overwrite the Raw `.nom` textarea with persisted source.
- * @param {{ skipPushTabs?: boolean, skipRawChrome?: boolean }} [options] Internal deduplication options.
+ * @param {{ skipRawChrome?: boolean, skipShellMetaSync?: boolean }} [options] Internal deduplication options.
  */
 function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, options = {}) {
     const pane = runtime.getPane(paneId);
@@ -541,7 +541,7 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, opt
     }
 
     viewport.vaultFilePane.hidden = true;
-    viewport.viewHeaderEmptyTitle.textContent = "New tab";
+    viewport.viewHeaderEmptyTitle.textContent = "No file open";
     viewport.emptyState.hidden = hasEntity;
     viewport.workspaceBody.hidden = !hasEntity;
     syncWorkspaceScrollFill(viewport, hasEntity && pane.rawMode);
@@ -552,8 +552,8 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, opt
 
     if (!hasEntity) {
         viewport.moveFileForm.hidden = true;
-        if (!options.skipPushTabs) {
-            controllers.navigation.pushTabsToShell(pane.paneId);
+        if (!options.skipShellMetaSync) {
+            controllers.navigation.syncWindowShellMeta(pane.paneId);
         }
         return;
     }
@@ -615,8 +615,8 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, opt
         syncRawPaneMode(viewport, pane.editMode, updatedLocked, countLayer2Diagnostics(pane));
         updateModeButtons(viewport, pane.editMode, pane.rawMode, updatedLocked);
     }
-    if (!options.skipPushTabs) {
-        controllers.navigation.pushTabsToShell(pane.paneId);
+    if (!options.skipShellMetaSync) {
+        controllers.navigation.syncWindowShellMeta(pane.paneId);
     }
 }
 

@@ -49,8 +49,8 @@ import {
     buildVaultFileTree,
     collectFolderPaths,
     openEntityInWorkspace,
-    setActiveTabEditMode,
-    setActiveTabRawMode,
+    setActiveViewEditMode,
+    setActiveViewRawMode,
 } from "./workspace_model.js";
 
 /**
@@ -515,8 +515,8 @@ async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created
         blockId: null,
         paneId: targetPane.paneId,
     });
-    setActiveTabEditMode(state.workspace, true, targetPane.paneId);
-    setActiveTabRawMode(state.workspace, false, targetPane.paneId);
+    setActiveViewEditMode(state.workspace, true, targetPane.paneId);
+    setActiveViewRawMode(state.workspace, false, targetPane.paneId);
 
     recordEntityRevision(state, created);
     targetPane.rawTextEditor = null;
@@ -640,15 +640,15 @@ function renderFileTreeForPane(runtime, controllers, pane) {
                     paneId
                 );
             },
-            onSelectEntity: (entityId, openInNewTab) => {
+            onSelectEntity: (entityId, openInNewWindow) => {
                 void controllers.navigation.openEntityById(entityId, null, {
-                    inNewTab: openInNewTab,
+                    inNewWindow: openInNewWindow,
                     paneId,
                 });
             },
-            onSelectVaultFile: (relativePath, openInNewTab) => {
+            onSelectVaultFile: (relativePath, openInNewWindow) => {
                 void controllers.navigation.openVaultFileByPath(relativePath, {
-                    inNewTab: openInNewTab,
+                    inNewWindow: openInNewWindow,
                     paneId,
                 });
             },

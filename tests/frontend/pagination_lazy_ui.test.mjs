@@ -336,7 +336,7 @@ test("File tree renders bounded leaf windows, expands on Show more, auto-reveals
                 );
             },
         },
-        navigation: { pushTabsToShell: () => {} },
+        navigation: { syncWindowShellMeta: () => {} },
     };
     const delta = applyEntityDetailCatalogDelta(state, {
         file: {

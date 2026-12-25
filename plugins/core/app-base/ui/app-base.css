@@ -9,99 +9,6 @@
     overflow: hidden;
 }
 
-/* Per-window internal document tab strip */
-.app-base-tabbar {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    min-height: 30px;
-    padding: 3px 6px 0;
-    background: var(--surface-alt);
-    border-bottom: 1px solid var(--border-subtle);
-    flex-shrink: 0;
-}
-
-.app-base-tab-list {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    overflow-x: auto;
-    scrollbar-width: none;
-}
-
-.app-base-tab-list::-webkit-scrollbar {
-    display: none;
-}
-
-.app-base-tab {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    max-width: 196px;
-    min-width: 68px;
-    height: 26px;
-    padding: 0 8px 0 10px;
-    border: 1px solid transparent;
-    border-bottom: none;
-    border-radius: 6px 6px 0 0;
-    background: transparent;
-    color: var(--text-muted);
-    font: inherit;
-    font-size: 12px;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: background-color 100ms ease, color 100ms ease;
-}
-
-.app-base-tab:hover {
-    background: var(--surface-hover);
-    color: var(--text);
-}
-
-.app-base-tab[aria-selected="true"] {
-    background: var(--surface);
-    border-color: var(--border-subtle);
-    color: var(--text);
-    font-weight: 500;
-}
-
-.app-base-tab-title {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    text-align: left;
-}
-
-.app-base-tab-close {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 16px;
-    height: 16px;
-    padding: 0;
-    border: none;
-    border-radius: 3px;
-    background: transparent;
-    color: inherit;
-    opacity: 0.65;
-    cursor: pointer;
-    flex-shrink: 0;
-}
-
-.app-base-tab-close:hover {
-    background: var(--surface-hover);
-    opacity: 1;
-}
-
-.app-base-tab-add {
-    flex-shrink: 0;
-    margin-bottom: 2px;
-}
-
 /* Explorer & Search Left Panel Views */
 .explorer-toolbar {
     display: flex;
@@ -506,7 +413,7 @@ body.is-dragging-file {
     margin: 0;
 }
 
-/* View sub-header directly under active tab */
+/* View sub-header directly under Window Shell header */
 .view-header {
     min-height: 38px;
     display: flex;
@@ -647,8 +554,8 @@ body.is-dragging-file {
     border-color: var(--danger);
 }
 
-/* New tab centered screen modeled after Obsidian */
-.new-tab-view {
+/* Empty window centered quick-actions screen */
+.empty-window-view {
     min-height: 100%;
     display: flex;
     align-items: center;
@@ -656,7 +563,7 @@ body.is-dragging-file {
     padding: 32px 16px;
 }
 
-.new-tab-actions {
+.empty-window-actions {
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -664,7 +571,7 @@ body.is-dragging-file {
     max-width: 248px;
 }
 
-.new-tab-action-button {
+.empty-window-action-button {
     width: 100%;
     display: flex;
     align-items: center;
@@ -682,12 +589,12 @@ body.is-dragging-file {
     transition: border-color 120ms ease, background-color 120ms ease;
 }
 
-.new-tab-action-button:hover {
+.empty-window-action-button:hover {
     border-color: var(--accent);
     background: var(--surface-alt);
 }
 
-.new-tab-action-label {
+.empty-window-action-label {
     display: inline-flex;
     align-items: center;
     gap: 8px;

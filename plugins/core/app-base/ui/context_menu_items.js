@@ -19,8 +19,6 @@ import {
     buildVaultFileMenuItems,
 } from "./context_menu_tree.js";
 
-export { buildTabMenuItems } from "./context_menu_tree.js";
-
 /**
  * @typedef {import("./workspace_model.js").AppBaseContextMenuActions} AppBaseContextMenuActions
  * @typedef {import("./workspace_model.js").AppBasePaneRuntime} AppBasePaneRuntime

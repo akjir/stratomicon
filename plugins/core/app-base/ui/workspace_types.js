@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Shared JSDoc type contracts for `app-base` multi-window tabs, file tree nodes, per-window
+ * Shared JSDoc type contracts for `app-base` multi-window views, file tree nodes, per-window
  * runtimes, and cross-controller interfaces.
  */
 
@@ -13,26 +13,17 @@
  *   highlightedBlockId: string | null,
  *   history: Array<string>,
  *   historyIndex: number,
- *   id: string,
  *   rawMode: boolean,
  *   scrollTop: number,
  *   vaultFilePath: string | null,
- * }} WorkspaceTab
- */
-
-/**
- * @typedef {{
- *   activeTabId: string,
- *   tabs: Array<WorkspaceTab>,
- * }} WorkspaceTabPane
+ * }} WorkspaceWindowView
  */
 
 /**
  * @typedef {{
  *   focusedPaneId: string | null,
- *   nextTabNumber: number,
- *   panes: Record<string, WorkspaceTabPane>,
- * }} WorkspaceTabState
+ *   panes: Record<string, WorkspaceWindowView>,
+ * }} WorkspaceWindowState
  */
 
 /**
@@ -88,9 +79,11 @@
 
 /**
  * @typedef {{
+ *   announceBlock?: boolean,
  *   editMode?: boolean,
  *   entityId?: string | null,
  *   highlightedBlockId?: string | null,
+ *   preloadedVaultFile?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | OpenedInvalidNomFile | null,
  *   rawMode?: boolean,
  *   vaultFilePath?: string | null,
  * }} AppBaseWindowSeed
@@ -168,7 +161,6 @@
  *   lastSavedRawSource: string,
  *   lastShellDirty: boolean | null,
  *   lastShellTitle: string | null,
- *   lastTabStripSignature: string | null,
  *   loadSequence: number,
  *   outgoingFilter: string,
  *   outlineFilter: string,
@@ -200,8 +192,6 @@
  * @typedef {{
  *   addBlock: (blockDirective: string, insertAfterIndex: number | null, paneId?: string) => void,
  *   applyInlineFormat: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "italic" | "link") => boolean,
- *   closeOtherTabs: (paneId: string, keepTabId: string) => void,
- *   closeTab: (paneId: string, tabId: string) => void,
  *   closeWindow: (paneId: string) => void,
  *   copyInterlink: (token: string) => void,
  *   copyText: (text: string, label?: string) => void,
@@ -211,16 +201,16 @@
  *   formatRawSource: (paneId?: string) => void,
  *   jumpToRawError: (paneId?: string) => void,
  *   moveBlock: (blockIndex: number, delta: number, paneId?: string) => void,
- *   navigateLink: (targetId: string, blockId: string | null, paneId?: string) => void,
- *   newTab: (paneId?: string) => void,
+ *   navigateLink: (targetId: string, blockId: string | null, paneId?: string, inNewWindow?: boolean) => void,
+ *   newWindow: (sourcePaneId?: string) => void,
  *   openCreateDrawer: (preset: string, folderPath?: string, paneId?: string) => void,
  *   openEditorSettings: () => void,
- *   openEntity: (entityId: string, inNewTab: boolean, paneId?: string) => void,
- *   openEntityToSide: (entityId: string, placement?: "bottom" | "right", sourcePaneId?: string) => void,
+ *   openEntity: (entityId: string, paneId?: string) => void,
+ *   openEntityInNewWindow: (entityId: string, placement?: "auto" | "bottom" | "right", sourcePaneId?: string, blockId?: string | null) => void,
  *   openFolderDrawer: (folderPath: string, paneId?: string) => void,
  *   openQuickSwitcher: () => void,
- *   openVaultFile: (relativePath: string, inNewTab: boolean, paneId?: string) => void,
- *   openVaultFileToSide: (relativePath: string, placement?: "bottom" | "right", sourcePaneId?: string) => void,
+ *   openVaultFile: (relativePath: string, paneId?: string) => void,
+ *   openVaultFileInNewWindow: (relativePath: string, placement?: "auto" | "bottom" | "right", sourcePaneId?: string) => void,
  *   rebuildIndex: () => void,
  *   removeBlock: (blockIndex: number, paneId?: string) => void,
  *   revealInExplorer: (relativePath: string) => void,
@@ -228,7 +218,7 @@
  *   saveRawEntity: (paneId?: string) => void,
  *   setEditMode: (editMode: boolean, paneId?: string) => void,
  *   setRawMode: (rawMode: boolean, paneId?: string) => void,
- *   splitPane: (sourcePaneId: string, tabId?: string | null, placement?: "bottom" | "right") => void,
+ *   splitPane: (sourcePaneId?: string, placement?: "bottom" | "right") => void,
  *   startInlineBlock: (blockId: string, paneId?: string) => void,
  *   startInlineFileRename: (relativePath: string, paneId?: string) => void,
  *   startInlineFolderRename: (folderPath: string, paneId?: string) => void,
@@ -307,7 +297,7 @@
  *   vaultFiles: Array<VaultFileEntry>,
  *   vaultFolders: Array<string>,
  *   vaultGeneration: number,
- *   workspace: WorkspaceTabState,
+ *   workspace: WorkspaceWindowState,
  * }} AppBaseState
  */
 
@@ -413,25 +403,22 @@
 /**
  * @typedef {{
  *   deleteEntityById: (targetId: string) => Promise<void>,
- *   handleActivateTab: (paneId: string, tabId: string) => Promise<void>,
- *   handleCloseOtherTabs: (paneId: string, keepTabId: string) => Promise<void>,
- *   handleCloseTab: (paneId: string, tabId: string) => Promise<void>,
  *   handleNavigateHistory: (delta: number, paneId?: string) => Promise<void>,
- *   handleNavigateLink: (targetId: string, blockId: string | null, paneId?: string) => void,
- *   handleNewEmptyTab: (paneId?: string) => Promise<void>,
- *   handleSplitPane: (sourcePaneId?: string, sourceTabId?: string | null, placement?: "bottom" | "right") => Promise<void>,
+ *   handleNavigateLink: (targetId: string, blockId: string | null, paneId?: string, inNewWindow?: boolean) => void,
+ *   handleNewEmptyWindow: (sourcePaneId?: string | null) => void,
+ *   handleSplitPane: (sourcePaneId?: string | null, placement?: "bottom" | "right") => void,
  *   handleToggleAlwaysOpenExternally: (extension: string, enabled: boolean, checkboxElement: HTMLInputElement, paneId?: string) => Promise<void>,
- *   loadActiveTabFromBackend: (paneId?: string, announceBlock?: boolean, loadOptions?: { fromRestore?: boolean }) => Promise<void>,
- *   loadVaultFileIntoActiveTab: (relativePath: string, paneId?: string, loadOptions?: { fromRestore?: boolean }) => Promise<void>,
- *   openEntityById: (entityId: string, blockId?: string | null, openOptions?: { announceBlock?: boolean, inNewTab?: boolean, paneId?: string }) => Promise<void>,
- *   openEntityToSide: (entityId: string, placement?: "bottom" | "right", sourcePaneId?: string) => void,
+ *   loadActiveViewFromBackend: (paneId?: string, announceBlock?: boolean, loadOptions?: { fromRestore?: boolean }) => Promise<void>,
+ *   loadVaultFileIntoActiveView: (relativePath: string, paneId?: string, loadOptions?: { fromRestore?: boolean }) => Promise<void>,
+ *   openEntityById: (entityId: string, blockId?: string | null, openOptions?: { announceBlock?: boolean, inNewWindow?: boolean, paneId?: string, placement?: "auto" | "bottom" | "right" }) => Promise<void>,
+ *   openEntityInNewWindow: (entityId: string, placement?: "auto" | "bottom" | "right", sourcePaneId?: string, blockId?: string | null, announceBlock?: boolean) => void,
  *   openExternalVaultFile: (relativePath: string) => Promise<void>,
- *   openVaultFileByPath: (relativePath: string, openOptions?: { inNewTab?: boolean, paneId?: string }) => Promise<void>,
- *   openVaultFileToSide: (relativePath: string, placement?: "bottom" | "right", sourcePaneId?: string) => void,
- *   pushTabsToShell: (paneId?: string) => void,
+ *   openVaultFileByPath: (relativePath: string, openOptions?: { inNewWindow?: boolean, paneId?: string, placement?: "auto" | "bottom" | "right" }) => Promise<void>,
+ *   openVaultFileInNewWindow: (relativePath: string, placement?: "auto" | "bottom" | "right", sourcePaneId?: string) => Promise<void>,
  *   refreshHistoryButtons: (paneId?: string) => void,
  *   setEditMode: (nextEditMode: boolean, paneId?: string) => Promise<void>,
  *   setRawMode: (nextRawMode: boolean, paneId?: string) => Promise<void>,
+ *   syncWindowShellMeta: (paneId?: string) => void,
  *   toggleEditMode: (paneId?: string) => Promise<void>,
  *   toggleRawMode: (paneId?: string) => Promise<void>,
  * }} AppBaseNavigationController
@@ -442,7 +429,7 @@
  *   applyVaultSnapshot: (snapshot: VaultSnapshot | null | undefined) => Promise<void>,
  *   clearReactiveRefreshTimer: () => void,
  *   hideExternalChangeBanner: (paneId?: string | "all") => void,
- *   openDefaultInitialTab: () => Promise<void>,
+ *   openDefaultInitialView: () => Promise<void>,
  *   registerCoreEventHandlers: (disposers: Array<() => void>) => void,
  *   reloadActiveEntityFromDisk: (reloadOptions?: { force?: boolean, paneId?: string }) => Promise<void>,
  *   reloadActiveVaultFileFromDisk: (reloadOptions?: { force?: boolean, paneId?: string }) => Promise<void>,

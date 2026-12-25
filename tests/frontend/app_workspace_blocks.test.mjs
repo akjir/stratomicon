@@ -396,23 +396,25 @@ test("workspace-scroll-fill toggles cleanly across Display, Raw .nom, raw text f
         await flushMicrotasks();
         assert.equal(workspaceScroll.classList.contains("workspace-scroll-fill"), true);
 
-        documentObject.querySelector(".app-base-tab-add").dispatchEvent({ type: "click" });
+        // Opening a new empty tiled window clears workspace-scroll-fill on the new window while Window 1 stays filled
+        const workspaceContextTarget = documentObject.getElementById("workspace-scroll");
+        workspaceContextTarget.dispatchEvent({ clientX: 520, clientY: 420, type: "contextmenu" });
+        const menu = documentObject.body.querySelector(".context-menu");
+        menu.querySelectorAll(".context-menu-item")
+            .find((item) => item.textContent === "New window")
+            .dispatchEvent({ type: "click" });
         await flushMicrotasks();
+        const emptyWin = documentObject.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]')[1];
+        assert.ok(emptyWin, "New window action must spawn an empty tiled window");
         assert.equal(
-            workspaceScroll.classList.contains("workspace-scroll-fill"),
+            documentObject.getElementById(`${emptyWin.dataset.windowId}-workspace-scroll`).classList.contains("workspace-scroll-fill"),
             false,
-            "Empty New tab must clear workspace-scroll-fill"
+            "Empty tiled window must clear workspace-scroll-fill"
         );
-
-        const firstTabButton = documentObject
-            .querySelector(".app-base-tabbar")
-            .querySelector(".app-base-tab");
-        firstTabButton.dispatchEvent({ type: "click" });
-        await flushMicrotasks();
         assert.equal(
             workspaceScroll.classList.contains("workspace-scroll-fill"),
             true,
-            "Switching back to a tab in Raw mode must restore workspace-scroll-fill"
+            "Window 1 in Raw mode must keep workspace-scroll-fill"
         );
 
         // Non-.nom raw text file enables fill; binary fallback clears it

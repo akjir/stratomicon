@@ -45,7 +45,7 @@ const VAULT_TREE_DOM_CACHE = new WeakMap();
  * @param {HTMLElement} container File tree container element.
  * @param {VaultTreeRoot} tree Root vault file tree.
  * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, maxVisibleFilesPerFolder?: number, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
- * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
+ * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewWindow: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewWindow: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  */
 export function renderVaultFileTree(container, tree, viewState, callbacks) {
     const cache = acquireVaultTreeCache(container, callbacks);
@@ -139,7 +139,7 @@ function acquireVaultTreeCache(container, callbacks) {
  * @param {Node} targetContainer Destination DOM node or fragment.
  * @param {VaultTreeRoot | VaultTreeFolder} treeNode Current folder or root node.
  * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, maxVisibleFilesPerFolder?: number, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
- * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
+ * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewWindow: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewWindow: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  * @param {VaultFileTreeDomCache} cache Tree DOM cache indexing rendered leaf rows for O(1) active updates.
  * @param {string} folderPath Relative folder path (`""` for vault root).
  */
@@ -231,15 +231,15 @@ function bindDelegatedTreeListeners(container, cache) {
         if (cache.callbacks.shouldSuppressClick?.()) {
             return;
         }
-        const openInNewTab = Boolean(event.ctrlKey || event.metaKey);
+        const openInNewWindow = Boolean(event.ctrlKey || event.metaKey);
         const entityId = targetButton.getAttribute("data-entity-id");
         if (entityId !== null) {
-            cache.callbacks.onSelectEntity?.(entityId, openInNewTab);
+            cache.callbacks.onSelectEntity?.(entityId, openInNewWindow);
             return;
         }
         const vaultFilePath = targetButton.getAttribute("data-vault-file-path");
         if (vaultFilePath !== null) {
-            cache.callbacks.onSelectVaultFile?.(vaultFilePath, openInNewTab);
+            cache.callbacks.onSelectVaultFile?.(vaultFilePath, openInNewWindow);
         }
     });
 
@@ -364,7 +364,7 @@ function buildTreeFileElement(documentObject, summary, viewState, callbacks, cac
  * @param {Document} documentObject DOM document factory.
  * @param {VaultTreeFolder} folder Folder tree node.
  * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
- * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
+ * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewWindow: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewWindow: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  * @param {VaultFileTreeDomCache} cache Tree DOM cache recording rendered rows.
  * @returns {HTMLDivElement}
  */

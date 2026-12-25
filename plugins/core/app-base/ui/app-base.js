@@ -81,7 +81,7 @@ export function activate(context) {
             context.state.registerProvider({
                 autoRestore: false,
                 capture: () => captureAppBaseWorkspaceState(runtime),
-                resetToDefault: () => controllers.reactive.openDefaultInitialTab(),
+                resetToDefault: () => controllers.reactive.openDefaultInitialView(),
                 restore: (saved) => controllers.reactive.restoreSavedWorkspaceState(saved),
                 version: APP_BASE_STATE_VERSION,
             })

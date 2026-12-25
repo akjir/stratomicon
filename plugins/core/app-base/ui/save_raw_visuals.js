@@ -214,9 +214,9 @@ export function revertRawEntity(runtime, controllers, paneId) {
                 paneId: pane.paneId,
             });
         } else if (pane.activeDetail !== null) {
-            void controllers.navigation?.loadActiveTabFromBackend?.(pane.paneId, false);
+            void controllers.navigation?.loadActiveViewFromBackend?.(pane.paneId, false);
         } else if (pane.activeInvalidNom !== null) {
-            void controllers.navigation?.loadVaultFileIntoActiveTab?.(
+            void controllers.navigation?.loadVaultFileIntoActiveView?.(
                 pane.activeInvalidNom.relativePath,
                 pane.paneId
             );
@@ -270,8 +270,8 @@ export function revertRawEntity(runtime, controllers, paneId) {
         { scrollToError: pane.activeNomDiagnostic !== null, skipLineNumbers: true },
         pane.paneId
     );
-    if (typeof controllers.navigation?.pushTabsToShell === "function") {
-        controllers.navigation.pushTabsToShell(pane.paneId);
+    if (typeof controllers.navigation?.syncWindowShellMeta === "function") {
+        controllers.navigation.syncWindowShellMeta(pane.paneId);
     } else {
         pane.windowShell?.setDirty?.(false);
     }

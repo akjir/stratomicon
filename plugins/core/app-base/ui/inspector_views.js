@@ -276,7 +276,7 @@ export function renderBlockOutline(
  * @param {HTMLElement} container List container element.
  * @param {Array<EntitySummary>} entities Newly loaded entity summaries.
  * @param {string | null} activeEntityId Currently selected entity ID.
- * @param {(entityId: string, openInNewTab: boolean) => void} onSelectEntity Click handler.
+ * @param {(entityId: string, openInNewWindow: boolean) => void} onSelectEntity Click handler.
  * @param {{ hasMore?: boolean, loadedCount?: number, loadingMore?: boolean, onLoadMore?: () => void, totalCount?: number } | null} [pagination] Optional pagination footer state.
  */
 export function appendEntityListPage(
@@ -302,11 +302,11 @@ export function appendEntityListPage(
 }
 
 /**
- * Renders flat search results into `container` for the Search sidebar tab.
+ * Renders flat search results into `container` for the Search drawer view.
  * @param {HTMLElement} container List container element.
  * @param {Array<EntitySummary>} entities Indexed entity summaries.
  * @param {string | null} activeEntityId Currently selected entity ID.
- * @param {(entityId: string, openInNewTab: boolean) => void} onSelectEntity Click handler.
+ * @param {(entityId: string, openInNewWindow: boolean) => void} onSelectEntity Click handler.
  * @param {{ hasMore?: boolean, loadedCount?: number, loadingMore?: boolean, onLoadMore?: () => void, totalCount?: number } | null} [pagination] Optional pagination footer state.
  */
 export function renderEntityList(
@@ -458,7 +458,7 @@ export function syncBlockOutlineHighlight(container, nextHighlightedBlockId) {
  * @param {Document} documentObject DOM document factory.
  * @param {EntitySummary} summary Indexed entity summary.
  * @param {string | null} activeEntityId Selected entity ID.
- * @param {(entityId: string, openInNewTab: boolean) => void} onSelectEntity Click handler.
+ * @param {(entityId: string, openInNewWindow: boolean) => void} onSelectEntity Click handler.
  * @returns {HTMLButtonElement}
  */
 function buildEntityListItem(documentObject, summary, activeEntityId, onSelectEntity) {

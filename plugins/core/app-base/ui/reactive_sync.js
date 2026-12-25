@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Vault snapshot application, initial multi-window tab bootstrap, workspace session state restoration,
+ * Vault snapshot application, initial multi-window bootstrap, workspace session state restoration,
  * and assembly of the `app-base` reactive synchronization controller.
  */
 
@@ -16,7 +16,7 @@ import {
     showExternalChangeBanner,
 } from "./external_conflict_sync.js";
 import { invalidateSearchCache, isSearchCacheCurrent } from "./search_inspector_controller.js";
-import { createTabWorkspace, ensureWindowPane, getActiveTab } from "./workspace_model.js";
+import { createWorkspaceState, ensureWindowPane, getActiveWindowView } from "./workspace_model.js";
 import { resetPaneRuntimeState } from "./workspace_pane_state.js";
 import {
     APP_BASE_STATE_VERSION,
@@ -43,7 +43,7 @@ export function createReactiveSyncController(runtime, controllers) {
         clearReactiveRefreshTimer: () => clearReactiveRefreshTimer(runtime),
         hideExternalChangeBanner: (paneId) =>
             hideExternalChangeBanner(runtime, controllers, paneId),
-        openDefaultInitialTab: () => openDefaultInitialTab(runtime, controllers),
+        openDefaultInitialView: () => openDefaultInitialView(runtime, controllers),
         registerCoreEventHandlers: (disposers) =>
             registerCoreEventHandlers(runtime, controllers, disposers),
         reloadActiveEntityFromDisk: (reloadOptions = {}) =>
@@ -68,13 +68,13 @@ export function createReactiveSyncController(runtime, controllers) {
  */
 function applyRestoredPaneScrollTop(runtime, paneId) {
     const pane = runtime.getPane(paneId);
-    const activeTab = getActiveTab(runtime.state.workspace, paneId);
+    const activeView = getActiveWindowView(runtime.state.workspace, paneId);
     const scrollElement = pane?.viewport?.workspaceScroll;
-    if (!scrollElement || activeTab === null || activeTab.highlightedBlockId !== null) {
+    if (!scrollElement || activeView === null || activeView.highlightedBlockId !== null) {
         return;
     }
-    if (Number.isFinite(activeTab.scrollTop) && activeTab.scrollTop > 0) {
-        scrollElement.scrollTop = activeTab.scrollTop;
+    if (Number.isFinite(activeView.scrollTop) && activeView.scrollTop > 0) {
+        scrollElement.scrollTop = activeView.scrollTop;
     }
 }
 
@@ -126,7 +126,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.searchResults = [];
     state.searchTotalCount = 0;
     invalidateSearchCache(state);
-    state.workspace = createTabWorkspace();
+    state.workspace = createWorkspaceState();
     for (const windowId of runtime.windows.keys()) {
         ensureWindowPane(state.workspace, windowId);
     }
@@ -143,17 +143,17 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
         await runtime.stateApi.runRestore();
         return;
     }
-    await openDefaultInitialTab(runtime, controllers);
+    await openDefaultInitialView(runtime, controllers);
 }
 
 /**
- * Opens the default initial tab for the active vault (starter note, first entity, first invalid
- * `.nom`, or an empty tab) in the primary mounted `app-base` window.
+ * Opens the default initial document (starter note, first entity, first invalid `.nom`, or
+ * empty window) in the primary mounted `app-base` window.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
  */
-async function openDefaultInitialTab(runtime, controllers) {
+async function openDefaultInitialView(runtime, controllers) {
     const { state } = runtime;
     for (const pane of runtime.getVisiblePanes()) {
         resetPaneRuntimeState(pane);
@@ -172,7 +172,7 @@ async function openDefaultInitialTab(runtime, controllers) {
     state.searchResults = [];
     state.searchTotalCount = 0;
     invalidateSearchCache(state);
-    state.workspace = createTabWorkspace();
+    state.workspace = createWorkspaceState();
     for (const windowId of runtime.windows.keys()) {
         ensureWindowPane(state.workspace, windowId);
     }
@@ -208,7 +208,7 @@ async function openDefaultInitialTab(runtime, controllers) {
             paneId: primaryPane.paneId,
         });
     } else {
-        await controllers.navigation.loadActiveTabFromBackend(primaryPane.paneId, false);
+        await controllers.navigation.loadActiveViewFromBackend(primaryPane.paneId, false);
     }
     if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
         return;
@@ -216,7 +216,7 @@ async function openDefaultInitialTab(runtime, controllers) {
 
     for (const pane of runtime.getVisiblePanes()) {
         if (pane !== primaryPane) {
-            await controllers.navigation.loadActiveTabFromBackend(pane.paneId, false);
+            await controllers.navigation.loadActiveViewFromBackend(pane.paneId, false);
             if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
                 return;
             }
@@ -225,8 +225,8 @@ async function openDefaultInitialTab(runtime, controllers) {
 }
 
 /**
- * Reconciles and restores a persisted multi-window `app-base` workspace session snapshot (`version: 2`).
- * Returns `false` when the saved payload is incompatible or no tabs survive disk reconciliation.
+ * Reconciles and restores a persisted multi-window `app-base` workspace session snapshot (`version: 3`).
+ * Returns `false` when the saved payload is incompatible or no window views survive disk reconciliation.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {{ data: unknown, version: number }} saved Persisted state envelope entry.
@@ -270,8 +270,7 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
     state.searchResults = [];
     state.searchTotalCount = 0;
     invalidateSearchCache(state);
-    state.workspace = createTabWorkspace();
-    state.workspace.nextTabNumber = Math.max(1, reconciled.nextTabNumber);
+    state.workspace = createWorkspaceState();
 
     const remainingSavedEntries = new Map(Object.entries(reconciled.windows));
     /** @type {Array<{ paneId: string }>} */
@@ -282,10 +281,7 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
         const exact = remainingSavedEntries.get(pane.paneId);
         if (exact) {
             remainingSavedEntries.delete(pane.paneId);
-            state.workspace.panes[pane.paneId] = {
-                activeTabId: exact.activeTabId,
-                tabs: exact.tabs,
-            };
+            state.workspace.panes[pane.paneId] = exact.view;
             pane.backlinksFilter = exact.rightPanelFilters.backlinks;
             pane.outgoingFilter = exact.rightPanelFilters.outgoing;
             pane.outlineFilter = exact.rightPanelFilters.outline;
@@ -293,7 +289,7 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
         }
     }
 
-    // Second pass: assign remaining saved window tab sets to any unmatched mounted windows.
+    // Second pass: assign remaining saved window views to any unmatched mounted windows.
     const fallbackQueue = [...remainingSavedEntries.values()];
     for (const pane of mountedPanes) {
         if (Object.hasOwn(state.workspace.panes, pane.paneId)) {
@@ -301,10 +297,7 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
         }
         const fallback = fallbackQueue.shift() ?? null;
         if (fallback !== null) {
-            state.workspace.panes[pane.paneId] = {
-                activeTabId: fallback.activeTabId,
-                tabs: fallback.tabs,
-            };
+            state.workspace.panes[pane.paneId] = fallback.view;
             pane.backlinksFilter = fallback.rightPanelFilters.backlinks;
             pane.outgoingFilter = fallback.rightPanelFilters.outgoing;
             pane.outlineFilter = fallback.rightPanelFilters.outline;
@@ -325,10 +318,10 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
 
     syncFilterInputsFromState(runtime);
     controllers.explorer.syncSearchFilters();
-    controllers.navigation.pushTabsToShell();
+    controllers.navigation.syncWindowShellMeta();
 
     for (const pane of mountedPanes) {
-        await controllers.navigation.loadActiveTabFromBackend(pane.paneId, false, {
+        await controllers.navigation.loadActiveViewFromBackend(pane.paneId, false, {
             fromRestore: true,
         });
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
@@ -359,7 +352,7 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
     state.collapsedFolders = new Set(reconciled.collapsedFolders);
     controllers.explorer.syncRightPanelViews();
     controllers.explorer.renderFileTree();
-    controllers.navigation.pushTabsToShell();
+    controllers.navigation.syncWindowShellMeta();
     if (
         runtime.getVisiblePanes().some((pane) => pane.drawers.search !== null) &&
         !isSearchCacheCurrent(state)

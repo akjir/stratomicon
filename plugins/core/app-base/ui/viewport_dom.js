@@ -169,47 +169,47 @@ export function buildViewportDisplayPane(documentObject, elementId) {
 }
 
 /**
- * Builds the centered New tab empty-state view inside the viewport scroll container.
+ * Builds the centered empty-window quick-actions view inside the viewport scroll container.
  * @param {Document} documentObject DOM document factory.
  * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
  * @param {(baseId: string) => string} elementId Pane-scoped element ID builder.
- * @returns {{ emptyState: HTMLDivElement, newTabNoteButton: HTMLButtonElement, newTabSwitcherButton: HTMLButtonElement, newTabTemplateButton: HTMLButtonElement }}
+ * @returns {{ emptyState: HTMLDivElement, emptyWindowNoteButton: HTMLButtonElement, emptyWindowSwitcherButton: HTMLButtonElement, emptyWindowTemplateButton: HTMLButtonElement }}
  */
 export function buildViewportEmptyState(documentObject, createIcon, elementId) {
     const emptyState = documentObject.createElement("div");
-    emptyState.className = "new-tab-view";
+    emptyState.className = "empty-window-view";
     emptyState.id = elementId("empty-state");
 
-    const newTabActions = documentObject.createElement("div");
-    newTabActions.className = "new-tab-actions";
-    const newTabNoteButton = buildNewTabAction(documentObject, createIcon, {
+    const emptyWindowActions = documentObject.createElement("div");
+    emptyWindowActions.className = "empty-window-actions";
+    const emptyWindowNoteButton = buildEmptyWindowAction(documentObject, createIcon, {
         icon: "edit",
-        id: elementId("new-tab-note-button"),
+        id: elementId("empty-window-note-button"),
         label: "New document",
         shortcut: "Ctrl + N",
     });
-    const newTabTemplateButton = buildNewTabAction(documentObject, createIcon, {
+    const emptyWindowTemplateButton = buildEmptyWindowAction(documentObject, createIcon, {
         icon: "template",
-        id: elementId("new-tab-template-button"),
+        id: elementId("empty-window-template-button"),
         label: "New template",
         shortcut: null,
     });
-    const newTabSwitcherButton = buildNewTabAction(documentObject, createIcon, {
+    const emptyWindowSwitcherButton = buildEmptyWindowAction(documentObject, createIcon, {
         icon: "search",
-        id: elementId("new-tab-switcher-button"),
+        id: elementId("empty-window-switcher-button"),
         label: "Go to file",
         shortcut: "Ctrl + O",
     });
-    newTabActions.appendChild(newTabNoteButton);
-    newTabActions.appendChild(newTabTemplateButton);
-    newTabActions.appendChild(newTabSwitcherButton);
-    emptyState.appendChild(newTabActions);
+    emptyWindowActions.appendChild(emptyWindowNoteButton);
+    emptyWindowActions.appendChild(emptyWindowTemplateButton);
+    emptyWindowActions.appendChild(emptyWindowSwitcherButton);
+    emptyState.appendChild(emptyWindowActions);
 
     return {
         emptyState,
-        newTabNoteButton,
-        newTabSwitcherButton,
-        newTabTemplateButton,
+        emptyWindowNoteButton,
+        emptyWindowSwitcherButton,
+        emptyWindowTemplateButton,
     };
 }
 
@@ -409,20 +409,20 @@ export function syncAddBlockBar(documentObject, viewport, blockRules, onAddBlock
 }
 
 /**
- * Builds one centered New tab action pill button.
+ * Builds one centered empty-window action pill button.
  * @param {Document} documentObject DOM document factory.
  * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
  * @param {{ icon: string, id: string, label: string, shortcut: string | null }} spec Action configuration.
  * @returns {HTMLButtonElement}
  */
-function buildNewTabAction(documentObject, createIcon, spec) {
+function buildEmptyWindowAction(documentObject, createIcon, spec) {
     const button = documentObject.createElement("button");
     button.type = "button";
-    button.className = "new-tab-action-button";
+    button.className = "empty-window-action-button";
     button.id = spec.id;
 
     const labelSpan = documentObject.createElement("span");
-    labelSpan.className = "new-tab-action-label";
+    labelSpan.className = "empty-window-action-label";
     labelSpan.appendChild(createIcon(spec.icon));
     const textNode = documentObject.createElement("span");
     textNode.textContent = spec.label;

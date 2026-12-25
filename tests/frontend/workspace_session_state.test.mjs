@@ -26,9 +26,9 @@ import {
 import { createShellVaultLifecycle } from "../../frontend/shell_vault_lifecycle.js";
 import * as appBasePluginModule from "../../plugins/core/app-base/ui/app-base.js";
 import {
-    createTabWorkspace,
+    createWorkspaceState,
     ensureWindowPane,
-    navigateTabHistory,
+    navigateWindowHistory,
     openEntityInWorkspace,
     openVaultFileInWorkspace,
 } from "../../plugins/core/app-base/ui/workspace_model.js";
@@ -575,13 +575,13 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
         const doc = sessionOne.doc;
         const globalOne = sessionOne.globalObject;
 
-        // Open Core architecture in a second tab inside Window 1.
+        // Open Core architecture inside Window 1.
         const designTreeItem = doc.querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`);
         assert.ok(designTreeItem, "Core architecture tree item must render");
-        designTreeItem.dispatchEvent({ ctrlKey: true, type: "click" });
+        designTreeItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        // Switch Window 1 active tab to Edit + Raw mode and collapse projects folder.
+        // Switch Window 1 to Edit + Raw mode and collapse projects folder.
         doc.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         doc.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
@@ -687,9 +687,9 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
             "Window 1 left drawer width must restore"
         );
         assert.equal(
-            winOne.querySelectorAll(".app-base-tab").length,
-            2,
-            "Window 1 must restore both open tabs"
+            winOne.querySelector("#doc-id-badge").textContent,
+            CORE_DESIGN_ENTITY_ID,
+            "Window 1 must restore its active document"
         );
         assert.equal(
             winOne.querySelector("#mode-raw-button").getAttribute("aria-pressed"),
@@ -703,9 +703,9 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
         );
 
         assert.equal(
-            winTwo.querySelectorAll(".app-base-tab").length,
-            1,
-            "Window 2 must restore its open tab"
+            winTwo.querySelector(`#${winTwo.dataset.windowId}-doc-id-badge`).textContent,
+            TASK_TEMPLATE_ENTITY_ID,
+            "Window 2 must restore its active document"
         );
         assert.equal(
             winTwo.querySelector(".workspace-scroll").scrollTop,
@@ -747,7 +747,7 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
         const doc = session.doc;
         const globalObj = session.globalObject;
 
-        // Customize Vault A: open Core architecture in a second tab and resize Window 1 left drawer.
+        // Customize Vault A: open Core architecture in a second tiled window and resize Window 1 left drawer.
         doc.querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`).dispatchEvent({
             ctrlKey: true,
             type: "click",
@@ -769,7 +769,7 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
         vaultBItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        // Vault A saved state must exist; Vault B starts fresh with default drawer width and 1 tab.
+        // Vault A saved state must exist; Vault B starts fresh with default drawer width and 1 window.
         assert.ok(transport.vaults.get("/tmp/vault-a").state.plugins["app-base"]);
         assert.equal(
             doc.querySelector(".tile-window").style.getPropertyValue("--tile-left-drawer-width"),
@@ -777,14 +777,14 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
             "Vault B must not inherit Vault A drawer widths"
         );
 
-        // Customize Vault B: open Task template in new tab.
+        // Customize Vault B: open Task template in a second tiled window.
         doc.querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`).dispatchEvent({
             ctrlKey: true,
             type: "click",
         });
         await flushMicrotasks();
 
-        // Switch back to Vault A -> restores Vault A's 2 tabs and 308px drawer width.
+        // Switch back to Vault A -> restores Vault A's 2 tiled windows and 308px drawer width.
         doc.getElementById("ribbon-vault-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const vaultAItem = [...doc.getElementById("vault-switcher-popover").querySelectorAll("button")].find(
@@ -792,7 +792,7 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
         );
         vaultAItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(doc.querySelectorAll(".app-base-tab").length, 2);
+        assert.equal(doc.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]').length, 2);
         assert.equal(
             doc.querySelector(".tile-window").style.getPropertyValue("--tile-left-drawer-width"),
             "308px"
@@ -831,9 +831,9 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
             false
         );
         assert.equal(
-            doc.querySelectorAll(".app-base-tab").length,
+            doc.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]').length,
             1,
-            "disabled vault must start with default single tab"
+            "disabled vault must start with default single window"
         );
         assert.equal(
             doc.querySelector(".tile-window").style.getPropertyValue("--tile-left-drawer-width"),
@@ -887,26 +887,21 @@ test("reconcileAppBaseWorkspaceState survives external .nom moves via stable ID,
             explorer: { filterDirective: "document", searchQuery: "arch" },
             windows: {
                 "win-1": {
-                    activeTabIndex: 1,
                     rightPanelFilters: { backlinks: "arch", outgoing: "", outline: "" },
-                    tabs: [
-                        { entityId: "dElEtEd001", kind: "entity", relativePath: "Gone.nom" },
-                        {
-                            editMode: true,
-                            entityId: CORE_DESIGN_ENTITY_ID,
-                            history: ["dElEtEd001", CORE_DESIGN_ENTITY_ID],
-                            historyIndex: 1,
-                            kind: "entity",
-                            rawMode: false,
-                            relativePath: "projects/Core architecture.nom",
-                            scrollTop: 180,
-                        },
-                    ],
+                    view: {
+                        editMode: true,
+                        entityId: CORE_DESIGN_ENTITY_ID,
+                        history: ["dElEtEd001", CORE_DESIGN_ENTITY_ID],
+                        historyIndex: 1,
+                        kind: "entity",
+                        rawMode: false,
+                        relativePath: "projects/Core architecture.nom",
+                        scrollTop: 180,
+                    },
                 },
                 "win-2": {
-                    activeTabIndex: 0,
                     rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
-                    tabs: [{ kind: "vault_file", vaultFilePath: "scratch/deleted.txt" }],
+                    view: { kind: "vault_file", vaultFilePath: "scratch/deleted.txt" },
                 },
             },
         },
@@ -915,20 +910,18 @@ test("reconcileAppBaseWorkspaceState survives external .nom moves via stable ID,
 
     assert.ok(reconciled);
     assert.equal(reconciled.windows["win-2"], undefined, "emptied window entry must be dropped");
-    assert.equal(reconciled.windows["win-1"].tabs.length, 1);
-    assert.equal(reconciled.windows["win-1"].tabs[0].entityId, CORE_DESIGN_ENTITY_ID);
-    assert.deepEqual(reconciled.windows["win-1"].tabs[0].history, [CORE_DESIGN_ENTITY_ID]);
-    assert.equal(reconciled.windows["win-1"].tabs[0].historyIndex, 0);
+    assert.equal(reconciled.windows["win-1"].view.entityId, CORE_DESIGN_ENTITY_ID);
+    assert.deepEqual(reconciled.windows["win-1"].view.history, [CORE_DESIGN_ENTITY_ID]);
+    assert.equal(reconciled.windows["win-1"].view.historyIndex, 0);
     assert.equal(reconciled.windows["win-1"].rightPanelFilters.backlinks, "arch");
     assert.deepEqual(reconciled.collapsedFolders, ["archive"]);
 
-    // When all saved tabs point to deleted targets, reconciliation returns null to trigger resetToDefault.
+    // When all saved window views point to deleted targets, reconciliation returns null to trigger resetToDefault.
     const emptyResult = reconcileAppBaseWorkspaceState(
         {
             windows: {
                 "win-1": {
-                    activeTabIndex: 0,
-                    tabs: [{ entityId: "mIsSiNg001", kind: "entity", relativePath: "Missing.nom" }],
+                    view: { entityId: "mIsSiNg001", kind: "entity", relativePath: "Missing.nom" },
                 },
             },
         },
@@ -1215,7 +1208,7 @@ test("compact Android viewport preserves saved desktop tiled state without overw
     });
     await transport.saveWorkspaceStateBatch({
         expectedVaultEpoch: null,
-        plugins: { "app-base": { data: { windows: { "win-1": { activeTabIndex: 0, tabs: [] } } }, version: APP_BASE_STATE_VERSION } },
+        plugins: { "app-base": { data: { windows: { "win-1": { view: { kind: "empty" } } } }, version: APP_BASE_STATE_VERSION } },
         shell: {
             data: savedDesktopShell.data,
             version: SHELL_WORKSPACE_STATE_VERSION,
@@ -1255,12 +1248,12 @@ test("compact Android viewport preserves saved desktop tiled state without overw
     );
     assert.deepEqual(
         stored.plugins["app-base"].data,
-        { windows: { "win-1": { activeTabIndex: 0, tabs: [] } } },
+        { windows: { "win-1": { view: { kind: "empty" } } } },
         "bare skeleton mode must never clobber saved plugin state"
     );
 });
 
-test("late app-base activation against an open vault restores saved tabs instead of wiping state", async () => {
+test("late app-base activation against an open vault restores saved window view instead of wiping state", async () => {
     const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: false });
     transport.vaults.get("/tmp/vault-a").state = {
         plugins: {
@@ -1270,30 +1263,17 @@ test("late app-base activation against an open vault restores saved tabs instead
                     explorer: { filterDirective: "all", searchQuery: "" },
                     windows: {
                         "win-1": {
-                            activeTabIndex: 1,
                             rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
-                            tabs: [
-                                {
-                                    editMode: false,
-                                    entityId: WELCOME_ENTITY_ID,
-                                    history: [WELCOME_ENTITY_ID],
-                                    historyIndex: 0,
-                                    kind: "entity",
-                                    rawMode: false,
-                                    scrollTop: 0,
-                                    vaultFilePath: null,
-                                },
-                                {
-                                    editMode: false,
-                                    entityId: CORE_DESIGN_ENTITY_ID,
-                                    history: [CORE_DESIGN_ENTITY_ID],
-                                    historyIndex: 0,
-                                    kind: "entity",
-                                    rawMode: false,
-                                    scrollTop: 180,
-                                    vaultFilePath: null,
-                                },
-                            ],
+                            view: {
+                                editMode: false,
+                                entityId: CORE_DESIGN_ENTITY_ID,
+                                history: [WELCOME_ENTITY_ID, CORE_DESIGN_ENTITY_ID],
+                                historyIndex: 1,
+                                kind: "entity",
+                                rawMode: false,
+                                scrollTop: 180,
+                                vaultFilePath: null,
+                            },
                         },
                     },
                 },
@@ -1353,8 +1333,11 @@ test("late app-base activation against an open vault restores saved tabs instead
             transport.vaults.get("/tmp/vault-a").state.plugins["app-base"],
             "late app-base activation must not delete its own saved state on disk"
         );
-        const restoredTabs = session.doc.querySelectorAll(".app-base-tab");
-        assert.equal(restoredTabs.length, 2, "both saved tabs must survive late reactivation");
+        assert.equal(
+            session.doc.getElementById("doc-id-badge")?.textContent,
+            CORE_DESIGN_ENTITY_ID,
+            "saved window document must survive late reactivation"
+        );
     } finally {
         session.app.dispose();
     }
@@ -1667,20 +1650,17 @@ test("restoring an external_open file tab displays fallback without launching ex
                     explorer: { filterDirective: "all", searchQuery: "" },
                     windows: {
                         "win-1": {
-                            activeTabIndex: 0,
                             rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
-                            tabs: [
-                                {
-                                    editMode: false,
-                                    entityId: null,
-                                    history: [],
-                                    historyIndex: -1,
-                                    kind: "vault_file",
-                                    rawMode: false,
-                                    scrollTop: 0,
-                                    vaultFilePath: "files/report.bin",
-                                },
-                            ],
+                            view: {
+                                editMode: false,
+                                entityId: null,
+                                history: [],
+                                historyIndex: -1,
+                                kind: "vault_file",
+                                rawMode: false,
+                                scrollTop: 0,
+                                vaultFilePath: "files/report.bin",
+                            },
                         },
                     },
                 },
@@ -1710,22 +1690,22 @@ test("restoring an external_open file tab displays fallback without launching ex
     }
 });
 
-test("inactive restored tab applies saved scrollTop on activation and same-tab navigation resets scrollTop", async () => {
-    // Pure model verification: navigating existing tab resets scrollTop to 0.
-    const model = createTabWorkspace();
+test("restored window applies saved scrollTop and same-window navigation resets scrollTop", async () => {
+    // Pure model verification: navigating an existing window resets scrollTop to 0.
+    const model = createWorkspaceState();
     ensureWindowPane(model, "win-1");
     openEntityInWorkspace(model, WELCOME_ENTITY_ID, { paneId: "win-1" });
-    model.panes["win-1"].tabs[0].scrollTop = 420;
+    model.panes["win-1"].scrollTop = 420;
     openEntityInWorkspace(model, CORE_DESIGN_ENTITY_ID, { paneId: "win-1" });
-    assert.equal(model.panes["win-1"].tabs[0].scrollTop, 0, "navigating entity must reset scrollTop");
-    model.panes["win-1"].tabs[0].scrollTop = 310;
-    navigateTabHistory(model, -1, "win-1");
-    assert.equal(model.panes["win-1"].tabs[0].scrollTop, 0, "history navigation must reset scrollTop");
-    model.panes["win-1"].tabs[0].scrollTop = 190;
+    assert.equal(model.panes["win-1"].scrollTop, 0, "navigating entity must reset scrollTop");
+    model.panes["win-1"].scrollTop = 310;
+    navigateWindowHistory(model, -1, "win-1");
+    assert.equal(model.panes["win-1"].scrollTop, 0, "history navigation must reset scrollTop");
+    model.panes["win-1"].scrollTop = 190;
     openVaultFileInWorkspace(model, "notes/readme.txt", { paneId: "win-1" });
-    assert.equal(model.panes["win-1"].tabs[0].scrollTop, 0, "opening vault file must reset scrollTop");
+    assert.equal(model.panes["win-1"].scrollTop, 0, "opening vault file must reset scrollTop");
 
-    // End-to-end tab switch applies restored scrollTop for previously inactive tab.
+    // End-to-end restore applies saved scrollTop to each restored tiled window.
     const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: false });
     transport.vaults.get("/tmp/vault-a").state = {
         plugins: {
@@ -1735,30 +1715,17 @@ test("inactive restored tab applies saved scrollTop on activation and same-tab n
                     explorer: { filterDirective: "all", searchQuery: "" },
                     windows: {
                         "win-1": {
-                            activeTabIndex: 0,
                             rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
-                            tabs: [
-                                {
-                                    editMode: false,
-                                    entityId: WELCOME_ENTITY_ID,
-                                    history: [WELCOME_ENTITY_ID],
-                                    historyIndex: 0,
-                                    kind: "entity",
-                                    rawMode: false,
-                                    scrollTop: 95,
-                                    vaultFilePath: null,
-                                },
-                                {
-                                    editMode: false,
-                                    entityId: CORE_DESIGN_ENTITY_ID,
-                                    history: [CORE_DESIGN_ENTITY_ID],
-                                    historyIndex: 0,
-                                    kind: "entity",
-                                    rawMode: false,
-                                    scrollTop: 540,
-                                    vaultFilePath: null,
-                                },
-                            ],
+                            view: {
+                                editMode: false,
+                                entityId: WELCOME_ENTITY_ID,
+                                history: [WELCOME_ENTITY_ID],
+                                historyIndex: 0,
+                                kind: "entity",
+                                rawMode: false,
+                                scrollTop: 95,
+                                vaultFilePath: null,
+                            },
                         },
                     },
                 },
@@ -1777,15 +1744,16 @@ test("inactive restored tab applies saved scrollTop on activation and same-tab n
         const scrollContainer = session.doc.querySelector(".workspace-scroll");
         assert.equal(scrollContainer.scrollTop, 95);
 
-        // Click the second (previously inactive) restored tab -> must apply its saved scrollTop=540.
-        const tabs = session.doc.querySelectorAll(".app-base-tab");
-        assert.equal(tabs.length, 2);
-        tabs[1].dispatchEvent({ type: "click" });
+        // Navigating to Core architecture inside the same window resets scrollTop to 0.
+        session.doc
+            .getElementById("document-list")
+            .querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`)
+            .dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(
             scrollContainer.scrollTop,
-            540,
-            "activating an inactive restored tab must apply its persisted scrollTop"
+            0,
+            "navigating to a different entity in the same window must reset scrollTop to 0"
         );
     } finally {
         session.app.dispose();

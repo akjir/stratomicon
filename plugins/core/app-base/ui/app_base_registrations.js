@@ -12,6 +12,7 @@ import { buildStatusConflictIndicator } from "./conflict_view.js";
 import { resolveContextMenuItems } from "./context_menu_items.js";
 import { createEditorSettingsController } from "./editor_settings_view.js";
 import { createFileTreeDragController } from "./file_tree_drag.js";
+import { displayOpenedInvalidNom, displayOpenedVaultFile } from "./pane_loader.js";
 import { openOrRenderCachedSearch } from "./search_inspector_controller.js";
 import {
     addListener,
@@ -33,7 +34,7 @@ import {
 } from "./workspace_helpers.js";
 import {
     ensureWindowPane,
-    getActiveTab,
+    getActiveWindowView,
     removeWindowPane,
 } from "./workspace_model.js";
 import {
@@ -164,7 +165,7 @@ export function bindQuickSwitcherListeners(runtime, controllers, disposers) {
 }
 
 /**
- * Builds the context-menu action callback map consumed by `resolveContextMenuItems` and `buildTabMenuItems`.
+ * Builds the context-menu action callback map consumed by `resolveContextMenuItems`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {AppBaseContextMenuActions}
@@ -175,9 +176,6 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.inline.handleDisplayAddBlock(blockType, insertAfterIndex, paneId),
         applyInlineFormat: (inputElement, formatKind) =>
             runtime.autocomplete.applyFormatToField(inputElement, formatKind),
-        closeOtherTabs: (paneId, keepTabId) =>
-            void controllers.navigation.handleCloseOtherTabs(paneId, keepTabId),
-        closeTab: (paneId, tabId) => void controllers.navigation.handleCloseTab(paneId, tabId),
         closeWindow: (paneId) => void runtime.shell.closeWindow(paneId),
         copyInterlink: (token) => void controllers.explorer.copyInterlinkToken(token),
         copyText: (text, label) => void controllers.explorer.copyPlainText(text, label),
@@ -194,9 +192,9 @@ export function buildContextMenuActions(runtime, controllers) {
         },
         moveBlock: (blockIndex, delta, paneId) =>
             void controllers.inline.handleQuickMoveBlock(blockIndex, delta, paneId),
-        navigateLink: (targetId, blockId, paneId) =>
-            controllers.navigation.handleNavigateLink(targetId, blockId, paneId),
-        newTab: (paneId) => void controllers.navigation.handleNewEmptyTab(paneId),
+        navigateLink: (targetId, blockId, paneId, inNewWindow = false) =>
+            controllers.navigation.handleNavigateLink(targetId, blockId, paneId, inNewWindow),
+        newWindow: (sourcePaneId) => controllers.navigation.handleNewEmptyWindow(sourcePaneId),
         openCreateDrawer: (preset, folderPath, paneId) =>
             controllers.explorer.openCreateDrawer(preset, folderPath, paneId),
         openEditorSettings: () => {
@@ -204,17 +202,21 @@ export function buildContextMenuActions(runtime, controllers) {
                 runtime.shell.openSettings("editor");
             }
         },
-        openEntity: (entityId, inNewTab, paneId) =>
-            void controllers.navigation.openEntityById(entityId, null, { inNewTab, paneId }),
-        openEntityToSide: (entityId, placement = "right", sourcePaneId) =>
-            controllers.navigation.openEntityToSide(entityId, placement, sourcePaneId),
+        openEntity: (entityId, paneId) =>
+            void controllers.navigation.openEntityById(entityId, null, { paneId }),
+        openEntityInNewWindow: (entityId, placement = "auto", sourcePaneId, blockId = null) =>
+            controllers.navigation.openEntityInNewWindow(entityId, placement, sourcePaneId, blockId),
         openFolderDrawer: (folderPath, paneId) =>
             controllers.explorer.openFolderDrawer(folderPath, paneId),
         openQuickSwitcher: () => controllers.explorer.openQuickSwitcher(),
-        openVaultFile: (relativePath, inNewTab, paneId) =>
-            void controllers.navigation.openVaultFileByPath(relativePath, { inNewTab, paneId }),
-        openVaultFileToSide: (relativePath, placement = "right", sourcePaneId) =>
-            controllers.navigation.openVaultFileToSide(relativePath, placement, sourcePaneId),
+        openVaultFile: (relativePath, paneId) =>
+            void controllers.navigation.openVaultFileByPath(relativePath, { paneId }),
+        openVaultFileInNewWindow: (relativePath, placement = "auto", sourcePaneId) =>
+            void controllers.navigation.openVaultFileInNewWindow(
+                relativePath,
+                placement,
+                sourcePaneId
+            ),
         rebuildIndex: () => {
             void (async () => {
                 for (const pane of runtime.getVisiblePanes()) {
@@ -238,8 +240,8 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.navigation.setEditMode(nextEditMode, paneId),
         setRawMode: (nextRawMode, paneId) =>
             void controllers.navigation.setRawMode(nextRawMode, paneId),
-        splitPane: (sourcePaneId, tabId = null, placement = "right") =>
-            void controllers.navigation.handleSplitPane(sourcePaneId, tabId, placement),
+        splitPane: (sourcePaneId, placement = "right") =>
+            controllers.navigation.handleSplitPane(sourcePaneId, placement),
         startInlineBlock: (blockId, paneId) =>
             void controllers.inline.startInlineEdit(
                 { blockId, focusHint: null, kind: "block" },
@@ -370,7 +372,7 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                     runtime.pendingWindowSeed = null;
                     applyWindowSeed(runtime, controllers, pane, seed);
                 } else if (shouldOpenDefault) {
-                    void openDefaultTabInPane(runtime, controllers, pane);
+                    void openDefaultViewInPane(runtime, controllers, pane);
                 } else {
                     controllers.renderer.renderActiveWorkspace(windowId, { syncRawText: true });
                 }
@@ -422,25 +424,36 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
 }
 
 /**
- * Seeds a freshly spawned tiled `app-base` window from a split or "Open to the right" request.
+ * Seeds a freshly spawned tiled `app-base` window from a split or "Open in new window" request.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Newly mounted window runtime.
  * @param {import("./workspace_types.js").AppBaseWindowSeed} seed Seeded document or file descriptor.
  */
 function applyWindowSeed(runtime, controllers, pane, seed) {
-    const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
-    if (activeTab === null) {
+    const activeView = getActiveWindowView(runtime.state.workspace, pane.paneId);
+    if (activeView === null) {
         return;
     }
-    activeTab.entityId = seed.entityId ?? null;
-    activeTab.vaultFilePath = seed.vaultFilePath ?? null;
-    activeTab.highlightedBlockId = seed.highlightedBlockId ?? null;
-    activeTab.editMode = Boolean(seed.editMode);
-    activeTab.rawMode = Boolean(seed.rawMode);
-    activeTab.history = seed.entityId ? [seed.entityId] : [];
-    activeTab.historyIndex = seed.entityId ? 0 : -1;
-    void controllers.navigation.loadActiveTabFromBackend(pane.paneId, false);
+    activeView.entityId = seed.entityId ?? null;
+    activeView.vaultFilePath = seed.vaultFilePath ?? null;
+    activeView.highlightedBlockId = seed.highlightedBlockId ?? null;
+    activeView.editMode = Boolean(seed.editMode);
+    activeView.rawMode = Boolean(seed.rawMode);
+    activeView.history = seed.entityId ? [seed.entityId] : [];
+    activeView.historyIndex = seed.entityId ? 0 : -1;
+    if (seed.preloadedVaultFile) {
+        if (seed.preloadedVaultFile.kind === "invalid_nom") {
+            displayOpenedInvalidNom(runtime, controllers, pane.paneId, seed.preloadedVaultFile);
+        } else {
+            displayOpenedVaultFile(runtime, controllers, pane.paneId, seed.preloadedVaultFile);
+        }
+        return;
+    }
+    void controllers.navigation.loadActiveViewFromBackend(
+        pane.paneId,
+        Boolean(seed.announceBlock)
+    );
 }
 
 /**
@@ -648,7 +661,7 @@ function registerWindowRightDrawer(runtime, controllers, pane, idPrefix, descrip
 }
 
 /**
- * Handles global workspace keyboard shortcuts (`Escape`, `Ctrl/Cmd + O/T/W/N/S`) when an `app-base` window is focused.
+ * Handles global workspace keyboard shortcuts (`Escape`, `Ctrl/Cmd + O/N/S`) when an `app-base` window is focused.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {KeyboardEvent} event Keydown event.
@@ -676,15 +689,6 @@ function handleGlobalKeydown(runtime, controllers, event) {
     if (key === "o") {
         event.preventDefault();
         controllers.explorer.openQuickSwitcher();
-    } else if (key === "t") {
-        event.preventDefault();
-        void controllers.navigation.handleNewEmptyTab(focusedPane.paneId);
-    } else if (key === "w") {
-        event.preventDefault();
-        const activeTab = getActiveTab(state.workspace, focusedPane.paneId);
-        if (activeTab !== null) {
-            void controllers.navigation.handleCloseTab(focusedPane.paneId, activeTab.id);
-        }
     } else if (key === "n") {
         event.preventDefault();
         controllers.explorer.openCreateDrawer("entity:document", "", focusedPane.paneId);
@@ -740,7 +744,7 @@ function handleQuickSwitcherKeydown(runtime, controllers, event) {
         if (chosen !== null) {
             controllers.explorer.closeQuickSwitcher();
             void controllers.navigation.openEntityById(chosen.id, null, {
-                inNewTab: Boolean(event.ctrlKey || event.metaKey),
+                inNewWindow: Boolean(event.ctrlKey || event.metaKey),
             });
         }
     }
@@ -769,14 +773,14 @@ function isTargetInsideContainers(containers, targetNode) {
 }
 
 /**
- * Opens the vault's default initial document or empty tab inside one newly mounted window
+ * Opens the vault's default initial document or empty view inside one newly mounted window
  * without resetting or disturbing existing sibling windows.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Newly mounted window runtime.
  * @returns {Promise<void>}
  */
-async function openDefaultTabInPane(runtime, controllers, pane) {
+async function openDefaultViewInPane(runtime, controllers, pane) {
     const { state } = runtime;
     if (pane.windowShell?.getMetrics?.()?.sizeClass !== "compact") {
         pane.windowShell?.setDrawerOpen("left", true);
@@ -798,7 +802,7 @@ async function openDefaultTabInPane(runtime, controllers, pane) {
             paneId: pane.paneId,
         });
     } else {
-        await controllers.navigation.loadActiveTabFromBackend(pane.paneId, false);
+        await controllers.navigation.loadActiveViewFromBackend(pane.paneId, false);
     }
 }
 

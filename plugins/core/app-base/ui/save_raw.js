@@ -40,7 +40,7 @@ import {
     syncRawEditorVisuals,
 } from "./save_raw_visuals.js";
 import { computeUtf8ByteLength, extractVaultFileName } from "./workspace_helpers.js";
-import { getActiveTab } from "./workspace_model.js";
+import { getActiveWindowView } from "./workspace_model.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -206,11 +206,11 @@ function applyInvalidRawSave(
         pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
         pane.rawMode = true;
-        const activeTab = getActiveTab(state.workspace, pane.paneId);
-        if (activeTab !== null) {
-            activeTab.entityId = null;
-            activeTab.vaultFilePath = outcome.relativePath;
-            activeTab.highlightedBlockId = null;
+        const activeView = getActiveWindowView(state.workspace, pane.paneId);
+        if (activeView !== null) {
+            activeView.entityId = null;
+            activeView.vaultFilePath = outcome.relativePath;
+            activeView.highlightedBlockId = null;
         }
     }
     commitCatalogDeltaUi(
@@ -320,18 +320,18 @@ function applyValidRawSave(
         pane.inlineTarget = null;
         pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
-        const activeTab = getActiveTab(state.workspace, pane.paneId);
-        if (activeTab !== null && activeTab.vaultFilePath === saved.relativePath) {
-            activeTab.entityId = saved.file.entity.id;
-            activeTab.vaultFilePath = null;
-            if (activeTab.history[activeTab.historyIndex] !== saved.file.entity.id) {
+        const activeView = getActiveWindowView(state.workspace, pane.paneId);
+        if (activeView !== null && activeView.vaultFilePath === saved.relativePath) {
+            activeView.entityId = saved.file.entity.id;
+            activeView.vaultFilePath = null;
+            if (activeView.history[activeView.historyIndex] !== saved.file.entity.id) {
                 const truncated =
-                    activeTab.historyIndex >= 0
-                        ? activeTab.history.slice(0, activeTab.historyIndex + 1)
+                    activeView.historyIndex >= 0
+                        ? activeView.history.slice(0, activeView.historyIndex + 1)
                         : [];
                 truncated.push(saved.file.entity.id);
-                activeTab.history = truncated;
-                activeTab.historyIndex = truncated.length - 1;
+                activeView.history = truncated;
+                activeView.historyIndex = truncated.length - 1;
             }
         }
         clearRawError(runtime, pane.paneId);
@@ -646,8 +646,8 @@ async function persistRawTextFileSnapshot(
         }
         syncSiblingPaneAfterRawTextSave(runtime, controllers, pane, saved);
         if (paneOwnsTarget) {
-            if (typeof controllers.navigation?.pushTabsToShell === "function") {
-                controllers.navigation.pushTabsToShell(pane.paneId);
+            if (typeof controllers.navigation?.syncWindowShellMeta === "function") {
+                controllers.navigation.syncWindowShellMeta(pane.paneId);
             } else {
                 pane.windowShell?.setDirty?.(Boolean(pane.rawTextEditor?.isDirty()));
             }

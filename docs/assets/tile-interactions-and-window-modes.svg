@@ -128,7 +128,7 @@
   <line x1="757" y1="282" x2="757" y2="302" class="pipe-blue" marker-end="url(#arrow-blue)" />
 
   <rect x="642" y="306" width="230" height="98" rx="5" class="sub-card" />
-  <text x="654" y="326" class="label-muted">• Own drawers &amp; internal tabs</text>
+  <text x="654" y="326" class="label-muted">• Own drawers &amp; active view</text>
   <text x="654" y="344" class="label-muted">• Tile 2 notes or boards side</text>
   <text x="654" y="360" class="label-muted">  by side effortlessly</text>
   <text x="654" y="380" class="mono">• app-base shares DocumentStore</text>

@@ -11,7 +11,6 @@ import { parentFolderPath, rewriteFolderPrefix } from "./workspace_helpers.js";
  * @typedef {import("./workspace_types.js").AppBasePaneRuntime & {
  *   lastShellDirty?: boolean | null,
  *   lastShellTitle?: string | null,
- *   lastTabStripSignature?: string,
  *   pluginHostRenderSeq?: number,
  *   renamingFilePath?: string | null,
  *   renamingFolderPath?: string | null,
@@ -76,7 +75,6 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         lastSavedRawSource: "",
         lastShellDirty: null,
         lastShellTitle: null,
-        lastTabStripSignature: "",
         loadSequence: 0,
         outgoingFilter: "",
         outlineFilter: "",
@@ -179,7 +177,6 @@ export function resetPaneRuntimeState(pane) {
     pane.lastSavedRawSource = "";
     pane.lastShellDirty = null;
     pane.lastShellTitle = null;
-    pane.lastTabStripSignature = "";
     pane.rawLineNumbersCache = {
         activeLine: 0,
         errorEndLine: 0,

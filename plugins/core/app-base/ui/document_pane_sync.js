@@ -9,7 +9,7 @@
 
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile, extractTitleFromRelativePath, nomFilesEqual } from "./editor_model.js";
-import { getActiveTab } from "./workspace_model.js";
+import { getActiveWindowView } from "./workspace_model.js";
 
 /**
  * @typedef {import("./document_state_machine.js").DocumentTransitionEvent} DocumentTransitionEvent
@@ -336,14 +336,14 @@ function renderSiblingDisplayPreservingScroll(controllers, pane, renderOptions =
 }
 
 /**
- * Synchronizes a sibling pane's window-shell dirty indicator (via tab push when wired, or directly).
+ * Synchronizes a sibling pane's window-shell dirty indicator (via shell meta sync when wired, or directly).
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Sibling viewport pane runtime.
  * @param {boolean} isDirty Whether the shared document currently holds unsaved changes.
  */
 function syncSiblingDirtyIndicator(controllers, pane, isDirty) {
-    if (typeof controllers.navigation?.pushTabsToShell === "function") {
-        controllers.navigation.pushTabsToShell(pane.paneId);
+    if (typeof controllers.navigation?.syncWindowShellMeta === "function") {
+        controllers.navigation.syncWindowShellMeta(pane.paneId);
     } else {
         pane.windowShell?.setDirty?.(isDirty);
     }
@@ -416,7 +416,7 @@ function syncSiblingViewOnMetadataUpdated(controllers, pane, doc) {
             pane.viewport
         ) {
             pane.viewport.viewHeaderEmptyTitle.textContent = doc.state.vaultFile.relativePath;
-            controllers.navigation?.pushTabsToShell?.(pane.paneId);
+            controllers.navigation?.syncWindowShellMeta?.(pane.paneId);
         } else {
             controllers.renderer?.renderActiveVaultFilePane(pane.paneId);
         }
@@ -453,7 +453,7 @@ function syncSiblingViewOnSaveSucceeded(runtime, controllers, pane, doc, result)
         return;
     }
 
-    const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
+    const activeView = getActiveWindowView(runtime.state.workspace, pane.paneId);
     if (docState.kind === "invalid_nom" && docState.invalidNom !== null) {
         controllers.renderer?.disposeActiveDisplayView(pane.paneId);
         pane.inlineTarget = null;
@@ -461,10 +461,10 @@ function syncSiblingViewOnSaveSucceeded(runtime, controllers, pane, doc, result)
         pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
         pane.rawMode = true;
-        if (activeTab !== null) {
-            activeTab.entityId = null;
-            activeTab.vaultFilePath = docState.invalidNom.relativePath;
-            activeTab.highlightedBlockId = null;
+        if (activeView !== null) {
+            activeView.entityId = null;
+            activeView.vaultFilePath = docState.invalidNom.relativePath;
+            activeView.highlightedBlockId = null;
         }
         controllers.renderer?.renderActiveWorkspace(pane.paneId, { syncRawText: isClean });
         return;
@@ -480,9 +480,9 @@ function syncSiblingViewOnSaveSucceeded(runtime, controllers, pane, doc, result)
                 pane.draftFile = cloneNomFile(docState.detail.file);
             }
         }
-        if (activeTab !== null && activeTab.vaultFilePath === docState.detail.relativePath) {
-            activeTab.entityId = docState.detail.file.entity.id;
-            activeTab.vaultFilePath = null;
+        if (activeView !== null && activeView.vaultFilePath === docState.detail.relativePath) {
+            activeView.entityId = docState.detail.file.entity.id;
+            activeView.vaultFilePath = null;
         }
         renderSiblingDisplayPreservingScroll(controllers, pane, { syncRawText: isClean });
     }
@@ -497,16 +497,16 @@ function syncSiblingViewOnSaveSucceeded(runtime, controllers, pane, doc, result)
  */
 function syncViewOnLoadSucceeded(runtime, controllers, pane, doc) {
     const docState = doc.state;
-    const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
+    const activeView = getActiveWindowView(runtime.state.workspace, pane.paneId);
     pane.inlineTarget = null;
     pane.draftTitle = null;
     pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
 
     if (docState.kind === "nom_entity" && docState.detail !== null) {
-        if (activeTab !== null && activeTab.vaultFilePath === docState.detail.relativePath) {
-            activeTab.entityId = docState.detail.file.entity.id;
-            activeTab.vaultFilePath = null;
+        if (activeView !== null && activeView.vaultFilePath === docState.detail.relativePath) {
+            activeView.entityId = docState.detail.file.entity.id;
+            activeView.vaultFilePath = null;
         }
         renderSiblingDisplayPreservingScroll(controllers, pane, { syncRawText: true });
         return;
@@ -515,10 +515,10 @@ function syncViewOnLoadSucceeded(runtime, controllers, pane, doc) {
     if (docState.kind === "invalid_nom" && docState.invalidNom !== null) {
         controllers.renderer?.disposeActiveDisplayView(pane.paneId);
         pane.rawMode = true;
-        if (activeTab !== null) {
-            activeTab.entityId = null;
-            activeTab.vaultFilePath = docState.invalidNom.relativePath;
-            activeTab.highlightedBlockId = null;
+        if (activeView !== null) {
+            activeView.entityId = null;
+            activeView.vaultFilePath = docState.invalidNom.relativePath;
+            activeView.highlightedBlockId = null;
         }
         controllers.renderer?.renderActiveWorkspace(pane.paneId, {
             scrollToError: false,

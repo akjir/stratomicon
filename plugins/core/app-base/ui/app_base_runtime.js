@@ -9,7 +9,7 @@ import { createLinkAutocomplete } from "./autocomplete.js";
 import { createDocumentStore } from "./document_store.js";
 import { DEFAULT_EDITOR_CONFIG } from "./raw_editor_editing.js";
 import { buildQuickSwitcherDom } from "./workspace_dom.js";
-import { createTabWorkspace } from "./workspace_model.js";
+import { createWorkspaceState } from "./workspace_model.js";
 
 const DEFAULT_AUTO_SAVE_DEBOUNCE_MS = 450;
 
@@ -73,7 +73,7 @@ export function createWorkspaceRuntime(context) {
             vaultFiles: [],
             vaultFolders: [],
             vaultGeneration: 0,
-            workspace: createTabWorkspace(),
+            workspace: createWorkspaceState(),
         })
     );
 

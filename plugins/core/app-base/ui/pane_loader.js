@@ -17,7 +17,7 @@ import { recordEntityRevision } from "./save_queue.js";
 import { syncSearchActiveSelection } from "./search_inspector_controller.js";
 import { formatErrorMessage, uncollapseAncestorFolders } from "./workspace_helpers.js";
 import {
-    getActiveTab,
+    getActiveWindowView,
     openEntityInWorkspace,
     openVaultFileInWorkspace,
 } from "./workspace_model.js";
@@ -26,51 +26,34 @@ import {
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
  * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
- * @typedef {import("./workspace_types.js").WorkspaceTab} WorkspaceTab
+ * @typedef {import("./workspace_types.js").WorkspaceWindowView} WorkspaceWindowView
  */
 
 /**
- * Applies `activeTab.scrollTop` (or resets scroll to `0`) on `pane`'s scroll container when no
+ * Applies `activeView.scrollTop` (or resets scroll to `0`) on `pane`'s scroll container when no
  * deep-linked block scroll overrides it.
  * @param {AppBasePaneRuntime} pane Target window runtime.
- * @param {WorkspaceTab | null} activeTab Active tab state in `pane`.
+ * @param {WorkspaceWindowView | null} activeView Active view state in `pane`.
  */
-export function applyActiveTabScrollTop(pane, activeTab) {
+export function applyActiveViewScrollTop(pane, activeView) {
     const scrollElement = pane.viewport?.workspaceScroll;
-    if (!scrollElement || activeTab?.highlightedBlockId) {
+    if (!scrollElement || activeView?.highlightedBlockId) {
         return;
     }
     const targetScrollTop =
-        activeTab !== null && Number.isFinite(activeTab.scrollTop) && activeTab.scrollTop > 0
-            ? Math.round(activeTab.scrollTop)
+        activeView !== null && Number.isFinite(activeView.scrollTop) && activeView.scrollTop > 0
+            ? Math.round(activeView.scrollTop)
             : 0;
     scrollElement.scrollTop = targetScrollTop;
 }
 
 /**
- * Snapshots the live scroll offset of `paneId`'s active tab before switching tabs.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {string} paneId Source window ID.
- */
-export function capturePaneScrollTop(runtime, paneId) {
-    const pane = runtime.getPane(paneId);
-    if (pane === null) {
-        return;
-    }
-    const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
-    const scrollTop = pane.viewport?.workspaceScroll?.scrollTop;
-    if (activeTab !== null && Number.isFinite(scrollTop)) {
-        activeTab.scrollTop = Math.max(0, Math.round(scrollTop));
-    }
-}
-
-/**
- * Resets entity-specific editor state when switching onto an empty workspace tab in `paneId`.
+ * Resets entity-specific editor state when clearing `paneId` to an empty window view.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} [paneId] Target window ID (defaults to focused window).
  */
-export function clearEmptyTabWorkspaceState(runtime, controllers, paneId) {
+export function clearEmptyWindowWorkspaceState(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
     if (pane === null) {
         return;
@@ -165,8 +148,8 @@ export function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
         pane.activeNomDiagnostic = opened.diagnostic;
         controllers.reactive.hideExternalChangeBanner(pane.paneId);
     }
-    const activeTab = getActiveTab(state.workspace, pane.paneId);
-    pane.editMode = Boolean(activeTab?.editMode);
+    const activeView = getActiveWindowView(state.workspace, pane.paneId);
+    pane.editMode = Boolean(activeView?.editMode);
     pane.rawMode = true;
     syncPaneConflictBannerDom(pane);
     if (pane.viewport) {
@@ -265,13 +248,13 @@ export function displayOpenedVaultFile(runtime, controllers, paneId, opened) {
     ) {
         pane.rawTextEditor.textarea.value = pane.document.state.draftRawText;
     }
-    applyActiveTabScrollTop(pane, getActiveTab(state.workspace, pane.paneId));
+    applyActiveViewScrollTop(pane, getActiveWindowView(state.workspace, pane.paneId));
     syncSearchActiveSelection(runtime, pane.paneId);
 }
 
 /**
- * Loads the active tab's `.nom` document or vault file for `paneId` from the backend with
- * monotonic `pane.loadSequence` cancellation so slower stale loads never overwrite newer tabs.
+ * Loads the active `.nom` document or vault file for `paneId` from the backend with
+ * monotonic `pane.loadSequence` cancellation so slower stale loads never overwrite newer navigation.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} [paneId] Target window ID (defaults to focused window).
@@ -279,7 +262,7 @@ export function displayOpenedVaultFile(runtime, controllers, paneId, opened) {
  * @param {{ fromRestore?: boolean }} [loadOptions] Optional restore-mode flags.
  * @returns {Promise<void>}
  */
-export async function loadActiveTabFromBackend(
+export async function loadActiveViewFromBackend(
     runtime,
     controllers,
     paneId,
@@ -291,12 +274,12 @@ export async function loadActiveTabFromBackend(
         return;
     }
     const { state, transport } = runtime;
-    const activeTab = getActiveTab(state.workspace, pane.paneId);
-    if (activeTab !== null && activeTab.vaultFilePath) {
-        await loadVaultFileIntoActiveTab(
+    const activeView = getActiveWindowView(state.workspace, pane.paneId);
+    if (activeView !== null && activeView.vaultFilePath) {
+        await loadVaultFileIntoActiveView(
             runtime,
             controllers,
-            activeTab.vaultFilePath,
+            activeView.vaultFilePath,
             pane.paneId,
             loadOptions
         );
@@ -306,16 +289,16 @@ export async function loadActiveTabFromBackend(
     pane.activeVaultFile = null;
     pane.rawTextEditor = null;
 
-    if (activeTab === null || activeTab.entityId === null) {
-        clearEmptyTabWorkspaceState(runtime, controllers, pane.paneId);
-        applyActiveTabScrollTop(pane, activeTab);
+    if (activeView === null || activeView.entityId === null) {
+        clearEmptyWindowWorkspaceState(runtime, controllers, pane.paneId);
+        applyActiveViewScrollTop(pane, activeView);
         return;
     }
 
     pane.loadSequence += 1;
     const requestSequence = pane.loadSequence;
     const capturedGeneration = state.vaultGeneration;
-    const requestedEntityId = activeTab.entityId;
+    const requestedEntityId = activeView.entityId;
     const documentStore = runtime.documentStore ?? null;
 
     if (documentStore === null) {
@@ -338,7 +321,7 @@ export async function loadActiveTabFromBackend(
             runtime,
             controllers,
             pane,
-            activeTab,
+            activeView,
             doc.state.detail,
             capturedGeneration,
             requestSequence,
@@ -361,7 +344,7 @@ export async function loadActiveTabFromBackend(
                 runtime,
                 controllers,
                 pane,
-                activeTab,
+                activeView,
                 doc.state.detail,
                 capturedGeneration,
                 requestSequence,
@@ -418,7 +401,7 @@ export async function loadActiveTabFromBackend(
             runtime,
             controllers,
             pane,
-            activeTab,
+            activeView,
             detail,
             capturedGeneration,
             requestSequence,
@@ -463,9 +446,9 @@ export async function loadActiveTabFromBackend(
                         relativePath: opened.relativePath,
                     });
                     if (loadCurrent) {
-                        activeTab.entityId = null;
-                        activeTab.vaultFilePath = opened.relativePath;
-                        activeTab.rawMode = true;
+                        activeView.entityId = null;
+                        activeView.vaultFilePath = opened.relativePath;
+                        activeView.rawMode = true;
                         displayOpenedInvalidNom(runtime, controllers, pane.paneId, opened);
                         return;
                     }
@@ -527,7 +510,7 @@ export async function loadActiveTabFromBackend(
 }
 
 /**
- * Resolves and renders a non-`.nom` vault file inside `paneId`'s active tab, guarding against
+ * Resolves and renders a non-`.nom` vault file inside `paneId`, guarding against
  * superseded loads via monotonic `pane.loadSequence` and `state.vaultGeneration`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
@@ -536,7 +519,7 @@ export async function loadActiveTabFromBackend(
  * @param {{ fromRestore?: boolean }} [loadOptions] Optional restore-mode flags preventing automatic OS launches.
  * @returns {Promise<void>}
  */
-export async function loadVaultFileIntoActiveTab(
+export async function loadVaultFileIntoActiveView(
     runtime,
     controllers,
     relativePath,
@@ -618,10 +601,10 @@ export async function loadVaultFileIntoActiveTab(
                 });
             }
             if (loadCurrent) {
-                const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
-                if (activeTab !== null && activeTab.vaultFilePath === relativePath) {
-                    activeTab.entityId = opened.detail.file.entity.id;
-                    activeTab.vaultFilePath = null;
+                const activeView = getActiveWindowView(runtime.state.workspace, pane.paneId);
+                if (activeView !== null && activeView.vaultFilePath === relativePath) {
+                    activeView.entityId = opened.detail.file.entity.id;
+                    activeView.vaultFilePath = null;
                 }
                 await openEntityById(runtime, controllers, opened.detail.file.entity.id, null, {
                     paneId: pane.paneId,
@@ -757,27 +740,38 @@ export async function loadVaultFileIntoActiveTab(
 }
 
 /**
- * Opens a `.nom` entity by ID in the target window's current or new tab (spawning a window if none is open).
+ * Opens a `.nom` entity by ID in the target window or spawns a new tiled window when requested or none is open.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} entityId Stable entity ID.
  * @param {string | null} blockId Optional block ID to highlight and scroll into view.
- * @param {{ announceBlock?: boolean, inNewTab?: boolean, paneId?: string }} [openOptions] Tab opening options.
+ * @param {{ announceBlock?: boolean, inNewWindow?: boolean, paneId?: string, placement?: "auto" | "bottom" | "right" }} [openOptions] Window opening options.
  * @returns {Promise<void>}
  */
 export async function openEntityById(runtime, controllers, entityId, blockId, openOptions = {}) {
     const { shell, state } = runtime;
-    const inNewTab = Boolean(openOptions.inNewTab);
     const explicitPaneId =
         typeof openOptions.paneId === "string" && openOptions.paneId.length > 0
             ? openOptions.paneId
             : null;
+    if (Boolean(openOptions.inNewWindow)) {
+        controllers.navigation.openEntityInNewWindow(
+            entityId,
+            openOptions.placement ?? "auto",
+            explicitPaneId ?? undefined,
+            blockId ?? null,
+            openOptions.announceBlock ?? blockId !== null
+        );
+        return;
+    }
+
     const targetPane = runtime.getPane(explicitPaneId);
     if (targetPane === null) {
         if (explicitPaneId !== null) {
             return;
         }
         runtime.pendingWindowSeed = {
+            announceBlock: openOptions.announceBlock ?? blockId !== null,
             editMode: false,
             entityId,
             highlightedBlockId: blockId ?? null,
@@ -794,7 +788,6 @@ export async function openEntityById(runtime, controllers, entityId, blockId, op
     const targetPaneId = targetPane.paneId;
     const capturedGeneration = state.vaultGeneration;
     const isSwitchingEntity =
-        inNewTab ||
         targetPane.activeInvalidNom !== null ||
         targetPane.activeVaultFile !== null ||
         (targetPane.activeDetail !== null && targetPane.activeDetail.file.entity.id !== entityId);
@@ -812,14 +805,12 @@ export async function openEntityById(runtime, controllers, entityId, blockId, op
     shell.focusWindow(targetPaneId);
     const result = openEntityInWorkspace(state.workspace, entityId, {
         blockId,
-        inNewTab,
         paneId: targetPaneId,
     });
     if (!result.opened || result.paneId === null) {
-        controllers.save.setNotice("Maximum number of open tabs reached.", "error");
         return;
     }
-    await loadActiveTabFromBackend(
+    await loadActiveViewFromBackend(
         runtime,
         controllers,
         result.paneId,
@@ -836,11 +827,11 @@ export async function openEntityById(runtime, controllers, entityId, blockId, op
 }
 
 /**
- * Routes a clicked vault file through native `.nom`, external OS launch, or workspace file panes.
+ * Routes a clicked vault file through native `.nom`, external OS launch, or tiled workspace windows.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} relativePath Vault-relative file path.
- * @param {{ inNewTab?: boolean, paneId?: string }} [openOptions] Tab opening options.
+ * @param {{ inNewWindow?: boolean, paneId?: string, placement?: "auto" | "bottom" | "right" }} [openOptions] Window opening options.
  * @returns {Promise<void>}
  */
 export async function openVaultFileByPath(runtime, controllers, relativePath, openOptions = {}) {
@@ -848,12 +839,14 @@ export async function openVaultFileByPath(runtime, controllers, relativePath, op
     if (typeof transport.openVaultFile !== "function") {
         return;
     }
+    const inNewWindow = Boolean(openOptions.inNewWindow);
+    const placement = openOptions.placement ?? "auto";
     const explicitPaneId =
         typeof openOptions.paneId === "string" && openOptions.paneId.length > 0
             ? openOptions.paneId
             : null;
     const targetPane = runtime.getPane(explicitPaneId);
-    if (targetPane === null && explicitPaneId !== null) {
+    if (!inNewWindow && targetPane === null && explicitPaneId !== null) {
         return;
     }
     const capturedGeneration = state.vaultGeneration;
@@ -885,7 +878,7 @@ export async function openVaultFileByPath(runtime, controllers, relativePath, op
                 );
                 return;
             }
-            await openExternalFallbackTab(
+            await openExternalFallbackView(
                 runtime,
                 controllers,
                 relativePath,
@@ -895,18 +888,11 @@ export async function openVaultFileByPath(runtime, controllers, relativePath, op
             );
             return;
         }
-        if (targetPane === null) {
-            runtime.pendingWindowSeed = {
-                editMode: false,
-                entityId: null,
-                highlightedBlockId: null,
-                rawMode: opened.kind === "invalid_nom",
-                vaultFilePath: relativePath,
-            };
-            const spawnedId = shell.spawnWindow("app-base:nom-workspace");
-            if (spawnedId === null) {
-                runtime.pendingWindowSeed = null;
-            }
+        if (inNewWindow || targetPane === null) {
+            spawnWindowForVaultFile(runtime, controllers, relativePath, opened, {
+                placement,
+                targetWindowId: targetPane?.paneId,
+            });
             return;
         }
         const targetPaneId = targetPane.paneId;
@@ -925,11 +911,9 @@ export async function openVaultFileByPath(runtime, controllers, relativePath, op
         }
         shell.focusWindow(targetPaneId);
         const result = openVaultFileInWorkspace(state.workspace, relativePath, {
-            inNewTab: Boolean(openOptions.inNewTab),
             paneId: targetPaneId,
         });
         if (!result.opened || result.paneId === null) {
-            controllers.save.setNotice("Maximum number of open tabs reached.", "error");
             return;
         }
         if (opened.kind === "invalid_nom") {
@@ -971,7 +955,7 @@ function buildExternalFallbackFile(opened) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Target window runtime.
- * @param {WorkspaceTab} activeTab Active tab state in `pane`.
+ * @param {WorkspaceWindowView} activeView Active view state in `pane`.
  * @param {EntityDetail} detail Hydrated entity detail.
  * @param {number} capturedGeneration Vault generation captured when the load began.
  * @param {number} requestSequence Monotonic load sequence captured when the load began.
@@ -982,7 +966,7 @@ async function finalizeLoadedEntityPane(
     runtime,
     controllers,
     pane,
-    activeTab,
+    activeView,
     detail,
     capturedGeneration,
     requestSequence,
@@ -991,9 +975,9 @@ async function finalizeLoadedEntityPane(
     const { autocomplete, state } = runtime;
     controllers.save.clearRawValidationTimer(pane.paneId);
     autocomplete.close();
-    pane.highlightedBlockId = activeTab.highlightedBlockId;
-    pane.editMode = Boolean(activeTab.editMode);
-    pane.rawMode = Boolean(activeTab.rawMode);
+    pane.highlightedBlockId = activeView.highlightedBlockId;
+    pane.editMode = Boolean(activeView.editMode);
+    pane.rawMode = Boolean(activeView.rawMode);
     pane.inlineTarget = null;
     pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
@@ -1025,16 +1009,16 @@ async function finalizeLoadedEntityPane(
             return;
         }
     }
-    if (activeTab.highlightedBlockId !== null) {
-        controllers.explorer.scrollToBlock(activeTab.highlightedBlockId, pane.paneId);
+    if (activeView.highlightedBlockId !== null) {
+        controllers.explorer.scrollToBlock(activeView.highlightedBlockId, pane.paneId);
         if (announceBlock) {
             controllers.save.setNotice(
-                `Opened ${detail.file.entity.id}:${activeTab.highlightedBlockId}.`,
+                `Opened ${detail.file.entity.id}:${activeView.highlightedBlockId}.`,
                 "info"
             );
         }
     } else {
-        applyActiveTabScrollTop(pane, activeTab);
+        applyActiveViewScrollTop(pane, activeView);
     }
 }
 
@@ -1077,16 +1061,16 @@ async function launchExternalVaultFile(runtime, opened) {
 }
 
 /**
- * Opens a fallback binary file tab when external OS launch fails for an `external_open` file.
+ * Opens a fallback binary file view when external OS launch fails for an `external_open` file.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} relativePath Vault-relative file path.
  * @param {OpenedExternalOpenFile} opened Original `openVaultFile` response.
  * @param {unknown} error External launch failure.
- * @param {{ inNewTab?: boolean, paneId?: string }} openOptions Tab opening options.
+ * @param {{ inNewWindow?: boolean, paneId?: string, placement?: "auto" | "bottom" | "right" }} openOptions Window opening options.
  * @returns {Promise<void>}
  */
-async function openExternalFallbackTab(
+async function openExternalFallbackView(
     runtime,
     controllers,
     relativePath,
@@ -1095,7 +1079,16 @@ async function openExternalFallbackTab(
     openOptions
 ) {
     const { shell, state } = runtime;
+    const fallbackFile = buildExternalFallbackFile(opened);
     const targetPane = runtime.getPane(openOptions.paneId ?? null);
+    if (Boolean(openOptions.inNewWindow)) {
+        spawnWindowForVaultFile(runtime, controllers, relativePath, fallbackFile, {
+            placement: openOptions.placement ?? "auto",
+            targetWindowId: targetPane?.paneId,
+        });
+        controllers.save.setNotice(formatErrorMessage(error), "error");
+        return;
+    }
     if (targetPane === null) {
         controllers.save.setNotice(formatErrorMessage(error), "error");
         return;
@@ -1113,20 +1106,42 @@ async function openExternalFallbackTab(
         return;
     }
     shell.focusWindow(targetPaneId);
-    const fallbackTab = openVaultFileInWorkspace(state.workspace, relativePath, {
-        inNewTab: Boolean(openOptions.inNewTab),
+    const fallbackView = openVaultFileInWorkspace(state.workspace, relativePath, {
         paneId: targetPaneId,
     });
-    if (!fallbackTab.opened || fallbackTab.paneId === null) {
-        controllers.save.setNotice("Maximum number of open tabs reached.", "error");
+    if (!fallbackView.opened || fallbackView.paneId === null) {
         return;
     }
-    displayOpenedVaultFile(
-        runtime,
-        controllers,
-        fallbackTab.paneId,
-        buildExternalFallbackFile(opened)
-    );
+    displayOpenedVaultFile(runtime, controllers, fallbackView.paneId, fallbackFile);
     controllers.save.setNotice(formatErrorMessage(error), "error");
+    runtime.markSessionStateDirty();
+}
+
+/**
+ * Spawns a new tiled `app-base:nom-workspace` window pre-seeded with an already-opened vault file.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} relativePath Vault-relative file path.
+ * @param {(OpenedVaultFile & { alwaysOpenExternally?: boolean }) | OpenedInvalidNomFile} opened Preloaded file payload.
+ * @param {{ placement?: "auto" | "bottom" | "right", targetWindowId?: string }} spawnOptions Spawn placement options.
+ */
+function spawnWindowForVaultFile(runtime, controllers, relativePath, opened, spawnOptions) {
+    runtime.pendingWindowSeed = {
+        editMode: false,
+        entityId: null,
+        highlightedBlockId: null,
+        preloadedVaultFile: opened,
+        rawMode: opened.kind === "invalid_nom",
+        vaultFilePath: relativePath,
+    };
+    const spawnedId = runtime.shell.spawnWindow("app-base:nom-workspace", {
+        placement: spawnOptions.placement ?? "auto",
+        targetWindowId: spawnOptions.targetWindowId,
+    });
+    if (spawnedId === null) {
+        runtime.pendingWindowSeed = null;
+        controllers.save.setNotice("Could not open new window.", "error");
+        return;
+    }
     runtime.markSessionStateDirty();
 }

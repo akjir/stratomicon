@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Integration tests for workspace tabs, file explorer, history, quick switcher, drawers, right panel, ribbon, and embedded server controls.
+ * Integration tests for tab-free tiled workspace windows, file explorer, history, quick switcher, drawers, right panel, ribbon, and embedded server controls.
  */
 
 import assert from "node:assert/strict";
@@ -22,9 +22,9 @@ import {
     syncRightPanelViews,
     syncSearchFilters,
 } from "../../plugins/core/app-base/ui/search_inspector_controller.js";
-import { pushTabsToShell } from "../../plugins/core/app-base/ui/tab_controller.js";
+import { syncWindowShellMeta } from "../../plugins/core/app-base/ui/window_controller.js";
 import {
-    createTabWorkspace,
+    createWorkspaceState,
     ensureWindowPane,
     openEntityInWorkspace,
     removeEntityFromWorkspace,
@@ -47,7 +47,7 @@ import {
     flushMicrotasks,
 } from "./helpers/mock_dom.mjs";
 
-test("Obsidian-style tabs, file tree, history navigation, and quick switcher manage multi-document workflow", async () => {
+test("tab-free tiled workspace windows, file tree, history navigation, and quick switcher manage multi-document workflow", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport();
     const app = mountApp({
@@ -59,28 +59,56 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
     try {
         await app.ready;
 
-        // 1. Initial tab shows Welcome document and hierarchical tree shows folders + root file
-        const tabBar = () => documentObject.querySelector(".app-base-tabbar");
-        const initialTabs = tabBar().querySelectorAll(".app-base-tab");
-        assert.equal(initialTabs.length, 1);
-        assert.ok(initialTabs[0].textContent.includes("Welcome to Stratomicon"));
+        // 1. Initial window renders Welcome document directly without an internal tabbar and tree shows folders + root file.
+        assert.equal(
+            documentObject.querySelector(".app-base-tabbar"),
+            null,
+            "app-base must not render an internal tabbar"
+        );
+        assert.ok(
+            documentObject.querySelector(".tile-window-title")?.textContent.includes("Welcome to Stratomicon")
+        );
 
         const folderButtons = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-folder-row");
         assert.ok(folderButtons.length >= 2, "Sidebar file tree must render folders for nested paths");
 
-        // 2. Clicking '+' opens an Obsidian-style empty New tab with quick actions
-        tabBar().querySelector(".app-base-tab-add").dispatchEvent({ type: "click" });
+        // 2. Spawning a new workspace window via workspace context menu -> "New window" shows empty-window quick actions.
+        documentObject.getElementById("workspace-scroll").dispatchEvent({
+            clientX: 480,
+            clientY: 320,
+            type: "contextmenu",
+        });
+        const menu = documentObject.body.querySelector(".context-menu");
+        const workspaceMenuItems = menu.querySelectorAll(".context-menu-item");
+        assert.equal(
+            workspaceMenuItems.some((item) => item.textContent === "New tab"),
+            false,
+            "workspace context menu must not offer New tab"
+        );
+        workspaceMenuItems
+            .find((item) => item.textContent === "New window")
+            .dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(tabBar().querySelectorAll(".app-base-tab").length, 2);
-        assert.equal(documentObject.getElementById("empty-state").hidden, false);
-        assert.equal(documentObject.getElementById("workspace-body").hidden, true);
-        assert.ok(documentObject.getElementById("new-tab-note-button"));
-        assert.ok(documentObject.getElementById("new-tab-switcher-button"));
 
-        // 3. Quick switcher (Go to file) opens a document in the active tab
-        documentObject.getElementById("new-tab-switcher-button").dispatchEvent({ type: "click" });
+        const tiledWindows = () =>
+            documentObject.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]');
+        assert.equal(tiledWindows().length, 2, "New window must spawn a second tiled app-base window");
+        const winTwoId = tiledWindows()[1].dataset.windowId;
+        assert.equal(documentObject.getElementById(`${winTwoId}-empty-state`).hidden, false);
+        assert.equal(documentObject.getElementById(`${winTwoId}-workspace-body`).hidden, true);
+        assert.equal(
+            documentObject.getElementById(`${winTwoId}-view-header-empty-title`).textContent,
+            "No file open"
+        );
+        assert.ok(documentObject.getElementById(`${winTwoId}-empty-window-note-button`));
+        assert.ok(documentObject.getElementById(`${winTwoId}-empty-window-switcher-button`));
+
+        // 3. Quick switcher (Go to file) opens a document in the focused new window.
+        documentObject
+            .getElementById(`${winTwoId}-empty-window-switcher-button`)
+            .dispatchEvent({ type: "click" });
         const switcherOverlay = documentObject.getElementById("quick-switcher-overlay");
         assert.equal(switcherOverlay.hidden, false);
         const switcherInput = documentObject.getElementById("quick-switcher-input");
@@ -90,42 +118,53 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
         await flushMicrotasks();
 
         assert.equal(switcherOverlay.hidden, true);
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
-        assert.equal(documentObject.getElementById("workspace-body").hidden, false);
+        assert.equal(
+            documentObject.getElementById(`${winTwoId}-doc-id-badge`).textContent,
+            CORE_DESIGN_ENTITY_ID
+        );
+        assert.equal(documentObject.getElementById(`${winTwoId}-workspace-body`).hidden, false);
 
-        // 4. Navigating to another entity inside tab 2 enables Back/Forward history
+        // 4. Navigating to another entity inside Window 2 enables Back/Forward history.
+        tiledWindows()[1].querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const templateFileButton = documentObject
-            .getElementById("document-list")
+            .getElementById(`${winTwoId}-document-list`)
             .querySelectorAll(".tree-file-item")
             .find((button) => button.textContent.includes("Structured task"));
         templateFileButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, TASK_TEMPLATE_ENTITY_ID);
+        assert.equal(
+            documentObject.getElementById(`${winTwoId}-doc-id-badge`).textContent,
+            TASK_TEMPLATE_ENTITY_ID
+        );
 
-        const backButton = documentObject.getElementById("history-back-button");
-        const forwardButton = documentObject.getElementById("history-forward-button");
+        const backButton = documentObject.getElementById(`${winTwoId}-history-back-button`);
+        const forwardButton = documentObject.getElementById(`${winTwoId}-history-forward-button`);
         assert.equal(backButton.disabled, false);
         assert.equal(forwardButton.disabled, true);
 
         backButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
+        assert.equal(
+            documentObject.getElementById(`${winTwoId}-doc-id-badge`).textContent,
+            CORE_DESIGN_ENTITY_ID
+        );
         assert.equal(forwardButton.disabled, false);
 
         forwardButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, TASK_TEMPLATE_ENTITY_ID);
+        assert.equal(
+            documentObject.getElementById(`${winTwoId}-doc-id-badge`).textContent,
+            TASK_TEMPLATE_ENTITY_ID
+        );
 
-        // 5. Closing active tab returns to tab 1 (WELCOME_ENTITY_ID)
-        const activeCloseButton = tabBar()
-            .querySelector('.app-base-tab[aria-selected="true"]')
-            .querySelector(".app-base-tab-close");
-        activeCloseButton.dispatchEvent({ type: "click" });
+        // 5. Closing Window 2 leaves Window 1 active on WELCOME_ENTITY_ID.
+        tiledWindows()[1].querySelector(".tile-window-close-btn").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(tabBar().querySelectorAll(".app-base-tab").length, 1);
+        assert.equal(tiledWindows().length, 1);
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
-        // 6. Ctrl+Click on a file in the tree opens it in a new tab while preserving tab 1's view mode
+        // 6. Ctrl+Click on a file in the tree opens it in a new tiled window while preserving Window 1's view mode.
         documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
@@ -136,54 +175,17 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
             .find((button) => button.textContent.includes("Core architecture"));
         ctrlClickTarget.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
-        assert.equal(tabBar().querySelectorAll(".app-base-tab").length, 2);
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
-        assert.equal(documentObject.getElementById("display-pane").hidden, false);
-
-        const firstTabElement = tabBar().querySelectorAll(".app-base-tab")[0];
-        const firstTabTitle = firstTabElement.querySelector(".app-base-tab-title");
-        firstTabTitle.dispatchEvent({
-            bubbles: true,
-            button: 0,
-            clientX: 340,
-            clientY: 20,
-            pointerId: 5,
-            type: "pointerdown",
-        });
-        documentObject.dispatchEvent({ clientX: 340, clientY: 20, pointerId: 5, type: "pointerup" });
-        const clickTarget =
-            firstTabElement.capturedPointers.length > 0 ? firstTabElement : firstTabTitle;
-        clickTarget.dispatchEvent({ bubbles: true, type: "click" });
-        await flushMicrotasks();
+        assert.equal(tiledWindows().length, 2, "Ctrl+Click must open a new tiled window");
+        const thirdWinId = tiledWindows()[1].dataset.windowId;
+        assert.equal(
+            documentObject.getElementById(`${thirdWinId}-doc-id-badge`).textContent,
+            CORE_DESIGN_ENTITY_ID
+        );
+        assert.equal(documentObject.getElementById(`${thirdWinId}-display-pane`).hidden, false);
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
 
-        // Switching back to Tab 2 via full pointer sequence also succeeds.
-        const secondTabElement = tabBar().querySelectorAll(".app-base-tab")[1];
-        const secondTabTitle = secondTabElement.querySelector(".app-base-tab-title");
-        secondTabTitle.dispatchEvent({
-            bubbles: true,
-            button: 0,
-            clientX: 460,
-            clientY: 20,
-            pointerId: 6,
-            type: "pointerdown",
-        });
-        documentObject.dispatchEvent({ clientX: 460, clientY: 20, pointerId: 6, type: "pointerup" });
-        const secondClickTarget =
-            secondTabElement.capturedPointers.length > 0 ? secondTabElement : secondTabTitle;
-        secondClickTarget.dispatchEvent({ bubbles: true, type: "click" });
-        await flushMicrotasks();
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
-        assert.equal(documentObject.getElementById("display-pane").hidden, false);
-
-        // Return to Tab 1 to keep subsequent assertions aligned.
-        tabBar().querySelectorAll(".app-base-tab")[0].dispatchEvent({ type: "click" });
-        await flushMicrotasks();
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
-        assert.equal(documentObject.getElementById("raw-pane").hidden, false);
-
-        // 7. Collapse/expand all folders toggles nested file visibility cleanly
+        // 7. Collapse/expand all folders toggles nested file visibility cleanly.
         const collapseButton = documentObject.getElementById("toggle-collapse-folders-button");
         collapseButton.dispatchEvent({ type: "click" });
         assert.equal(
@@ -196,7 +198,7 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
             3
         );
 
-        // 8. Switching window Left drawer tab to Search mounts search pane cleanly
+        // 8. Switching window Left drawer tab to Search mounts search pane cleanly.
         documentObject
             .querySelector('.tile-drawer-tab[data-drawer-view-id="search"]')
             .dispatchEvent({ type: "click" });
@@ -207,7 +209,7 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
     }
 });
 
-test("sidepanel creates empty folders and new empty files and custom context menu works across tree, tabs, and blocks", async () => {
+test("sidepanel creates empty folders and new empty files and custom context menu opens files in new windows and works across tree and blocks", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport();
     const app = mountApp({
@@ -298,7 +300,7 @@ test("sidepanel creates empty folders and new empty files and custom context men
         assert.equal(transport.calls.createEntity.length, 2);
         assert.equal(transport.calls.createEntity[1].relativePath, "projects/Untitled.nom");
 
-        // 4. Right-click on a file item in the sidepanel -> "Open in new tab"
+        // 4. Right-click on a file item in the sidepanel -> "Open in new window" (no "Open in new tab").
         const welcomeTreeItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
@@ -311,42 +313,44 @@ test("sidepanel creates empty folders and new empty files and custom context men
         });
         assert.equal(fileContextEvent.defaultPrevented, true);
         assert.equal(menu.hidden, false);
+        const fileMenuLabels = menu
+            .querySelectorAll(".context-menu-item")
+            .map((item) => item.textContent);
+        assert.equal(
+            fileMenuLabels.includes("Open in new tab"),
+            false,
+            "file context menu must not offer Open in new tab"
+        );
+        assert.ok(
+            fileMenuLabels.includes("Open in new window"),
+            "file context menu must offer Open in new window"
+        );
+        assert.ok(
+            fileMenuLabels.includes("Open to the right"),
+            "file context menu must offer Open to the right"
+        );
         menu.querySelectorAll(".context-menu-item")
-            .find((item) => item.textContent === "Open in new tab")
+            .find((item) => item.textContent === "Open in new window")
             .dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        assert.equal(
-            documentObject.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab").length,
-            2
+        const tiledAfterOpen = documentObject.querySelectorAll(
+            '.tile-window[data-type-id="app-base:nom-workspace"]'
         );
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
-
-        // 5. Right-click on active workspace tab -> "Close other tabs"
-        const activeTab = documentObject
-            .querySelector(".app-base-tabbar")
-            .querySelector('.app-base-tab[aria-selected="true"]');
-        const tabContextEvent = activeTab.dispatchEvent({
-            clientX: 340,
-            clientY: 20,
-            type: "contextmenu",
-        });
-        assert.equal(tabContextEvent.defaultPrevented, true);
-        assert.equal(menu.hidden, false);
-        menu.querySelectorAll(".context-menu-item")
-            .find((item) => item.textContent === "Close other tabs")
-            .dispatchEvent({ type: "click" });
-        await flushMicrotasks();
-
         assert.equal(
-            documentObject.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab").length,
-            1
+            tiledAfterOpen.length,
+            2,
+            "Open in new window must spawn a second tiled app-base window"
         );
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
+        const newWinId = tiledAfterOpen[1].dataset.windowId;
+        assert.equal(
+            documentObject.getElementById(`${newWinId}-doc-id-badge`).textContent,
+            WELCOME_ENTITY_ID
+        );
 
-        // 6. Right-click on a block card -> Display omits edit actions; Edit exposes block edit actions
+        // 5. Right-click on a block card in the newly opened Display window -> omits edit actions; Edit restores them
         const firstBlockCard = documentObject
-            .getElementById("display-blocks")
+            .getElementById(`${newWinId}-display-blocks`)
             .querySelector(".block-card");
         const readonlyBlockEvent = firstBlockCard.dispatchEvent({
             clientX: 480,
@@ -363,10 +367,12 @@ test("sidepanel creates empty folders and new empty files and custom context men
         documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
         assert.equal(menu.hidden, true, "Escape must dismiss open context menu");
 
-        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        documentObject
+            .getElementById(`${newWinId}-mode-toggle-button`)
+            .dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const editBlockCard = documentObject
-            .getElementById("display-blocks")
+            .getElementById(`${newWinId}-display-blocks`)
             .querySelector(".block-card");
         const blockContextEvent = editBlockCard.dispatchEvent({
             clientX: 480,
@@ -385,7 +391,15 @@ test("sidepanel creates empty folders and new empty files and custom context men
         documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
         assert.equal(menu.hidden, true, "Escape must dismiss open context menu");
 
-        // 7. Right-click on workspace exposes Display mode, Edit mode, and Raw .nom view without manual Save
+        // Close the second window before testing Window 1 workspace and empty Files drawer menus.
+        tiledAfterOpen[1].querySelector(".tile-window-close-btn").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]').length,
+            1
+        );
+
+        // 6. Right-click on workspace exposes Display mode, Edit mode, Raw .nom view, and New window without manual Save
         const workspaceScroll = documentObject.getElementById("workspace-scroll");
         workspaceScroll.dispatchEvent({ clientX: 520, clientY: 420, type: "contextmenu" });
         assert.equal(menu.hidden, false);
@@ -395,6 +409,7 @@ test("sidepanel creates empty folders and new empty files and custom context men
         assert.ok(workspaceMenuLabels.includes("Display mode"));
         assert.ok(workspaceMenuLabels.includes("Edit mode"));
         assert.ok(workspaceMenuLabels.includes("Raw .nom view"));
+        assert.ok(workspaceMenuLabels.includes("New window"));
         assert.equal(
             workspaceMenuLabels.some((label) => label.includes("Save document")),
             false
@@ -822,32 +837,24 @@ test("clicking an already-highlighted block in Blocks outline toggles the viewpo
         assert.equal(scrollIntoViewCount, 1, "toggling off again must not scroll");
         assert.equal(displayBlocks.querySelector(".block-card-highlighted"), null);
 
-        // 4. Switching tabs and returning preserves the cleared highlight state.
-        doc.querySelector(".app-base-tab-add").dispatchEvent({ type: "click" });
+        // 4. Navigating to another document and returning via history preserves the cleared highlight state.
+        const coreTreeItem = doc
+            .getElementById("document-list")
+            .querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`);
+        coreTreeItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(doc.getElementById("empty-state").hidden, false);
-        const firstTab = doc.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab")[0];
-        firstTab.dispatchEvent({ type: "click" });
+        assert.equal(doc.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
+        doc.getElementById("history-back-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(
-            doc.getElementById("empty-state").hidden,
-            true,
-            "clicking first .app-base-tab must hide empty-state and restore the initial document tab"
-        );
-        assert.equal(
-            doc.getElementById("workspace-body").hidden,
-            false,
-            "clicking first .app-base-tab must show workspace-body for the initial document tab"
-        );
         assert.equal(
             doc.getElementById("doc-id-badge").textContent,
             WELCOME_ENTITY_ID,
-            "clicking first .app-base-tab must switch back to the initial document tab"
+            "navigating back must restore the initial document"
         );
         assert.equal(
             displayBlocks.querySelector(".block-card-highlighted"),
             null,
-            "returning to a tab after toggling off outline highlight must keep highlight cleared"
+            "returning via history after toggling off outline highlight must keep highlight cleared"
         );
     } finally {
         app.dispose();
@@ -917,7 +924,7 @@ test("slow async tab load cannot overwrite a newer tab selected before it resolv
     }
 });
 
-test("external deletion of a non-.nom file closes matching tabs and updates shell tab strip", async () => {
+test("external deletion of a non-.nom file clears the matching window without disturbing sibling windows", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const baseTransport = createFakeTransport({ includeRawTextFile: true });
     let subscribedHandler = null;
@@ -940,7 +947,7 @@ test("external deletion of a non-.nom file closes matching tabs and updates shel
         await app.ready;
         await flushMicrotasks();
 
-        // Open scratch/notes.txt in a second tab.
+        // Open scratch/notes.txt in a second tiled window via Ctrl+Click.
         const rawTextItem = doc
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
@@ -949,8 +956,10 @@ test("external deletion of a non-.nom file closes matching tabs and updates shel
         rawTextItem.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
 
-        assert.equal(doc.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab").length, 2);
-        assert.equal(doc.getElementById("vault-file-pane").hidden, false);
+        const windows = doc.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]');
+        assert.equal(windows.length, 2, "Ctrl+Click on non-.nom file must open it in a new tiled window");
+        const secondWinId = windows[1].dataset.windowId;
+        assert.equal(doc.getElementById(`${secondWinId}-vault-file-pane`).hidden, false);
 
         // Emit external deletion event for scratch/notes.txt.
         subscribedHandler({
@@ -961,16 +970,20 @@ test("external deletion of a non-.nom file closes matching tabs and updates shel
         });
         await flushMicrotasks();
 
-        const remainingTabs = doc.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab");
         assert.equal(
-            remainingTabs.length,
-            1,
-            "external deletion of a non-.nom file must close its open tab rather than leaving an orphan"
+            doc.getElementById(`${secondWinId}-empty-state`).hidden,
+            false,
+            "external deletion of a non-.nom file must clear its open window to empty state"
+        );
+        assert.equal(
+            doc.getElementById(`${secondWinId}-vault-file-pane`).hidden,
+            true,
+            "external deletion must hide the deleted file pane"
         );
         assert.equal(
             doc.getElementById("doc-id-badge").textContent,
             WELCOME_ENTITY_ID,
-            "closing the deleted vault file tab must restore the neighboring tab"
+            "sibling window viewing an unrelated document must remain unaffected"
         );
     } finally {
         app.dispose();
@@ -1089,7 +1102,7 @@ test("multi-window isolation guards getPane, broadcast helpers, rename state, dr
             setTitleCalls += 1;
         },
     };
-    pane1.viewport = { tabList: doc.createElement("div") };
+    pane1.viewport = {};
     pane1.drawers.files = {
         createTemplateSelect: doc.createElement("select"),
         documentList: doc.createElement("div"),
@@ -1120,14 +1133,14 @@ test("multi-window isolation guards getPane, broadcast helpers, rename state, dr
     assert.equal(runtime.getPane(null) === pane1, true, "null paneId must resolve focused pane");
     assert.equal(runtime.getPane(undefined) === pane1, true, "undefined paneId must resolve focused pane");
 
-    // 2. Explicit missing paneId never broadcasts to sibling windows in pushTabsToShell / syncRightPanelViews / syncSearchFilters / renderFileTree.
+    // 2. Explicit missing paneId never broadcasts to sibling windows in syncWindowShellMeta / syncRightPanelViews / syncSearchFilters / renderFileTree.
     const dummyControllers = {
         explorer: { renderFileTree() {}, updateQuickSwitcherList() {} },
-        navigation: { handleNavigateLink() {}, pushTabsToShell() {} },
+        navigation: { handleNavigateLink() {}, syncWindowShellMeta() {} },
         save: { isPaneNomDirty: () => false },
     };
-    pushTabsToShell(runtime, dummyControllers, "win-closed");
-    assert.equal(setTitleCalls, 0, "pushTabsToShell with closed paneId must not touch sibling win-1");
+    syncWindowShellMeta(runtime, dummyControllers, "win-closed");
+    assert.equal(setTitleCalls, 0, "syncWindowShellMeta with closed paneId must not touch sibling win-1");
     pane1.drawers.backlinks.countNode.textContent = "keep";
     syncRightPanelViews(runtime, dummyControllers, "win-closed");
     assert.equal(pane1.drawers.backlinks.countNode.textContent, "keep");
@@ -1177,22 +1190,21 @@ test("multi-window isolation guards getPane, broadcast helpers, rename state, dr
         "pane2 template select must update on template delta"
     );
 
-    // 5. removeEntityFromWorkspace returns activeChangedPanes separately from background touchedPanes.
-    const workspace = createTabWorkspace();
+    // 5. removeEntityFromWorkspace returns activeChangedPanes separately from history-only touchedPanes.
+    const workspace = createWorkspaceState();
     ensureWindowPane(workspace, "win-a");
     ensureWindowPane(workspace, "win-b");
+    openEntityInWorkspace(workspace, CORE_DESIGN_ENTITY_ID, { paneId: "win-a" });
     openEntityInWorkspace(workspace, WELCOME_ENTITY_ID, { paneId: "win-a" });
-    openEntityInWorkspace(workspace, CORE_DESIGN_ENTITY_ID, { inNewTab: true, paneId: "win-a" });
-    // Activate tab 1 (WELCOME) in win-a so CORE_DESIGN is a background tab only!
-    workspace.panes["win-a"].activeTabId = workspace.panes["win-a"].tabs[0].id;
     openEntityInWorkspace(workspace, CORE_DESIGN_ENTITY_ID, { paneId: "win-b" });
     const removed = removeEntityFromWorkspace(workspace, CORE_DESIGN_ENTITY_ID);
-    assert.deepEqual(removed.touchedPanes.sort(), ["win-a", "win-b"]);
     assert.deepEqual(
         removed.activeChangedPanes,
         ["win-b"],
-        "background-only removal in win-a must not mark win-a as activeChanged"
+        "history-only removal in win-a must not mark win-a as activeChanged"
     );
+    assert.deepEqual(workspace.panes["win-a"].history, [WELCOME_ENTITY_ID]);
+    assert.equal(workspace.panes["win-b"].entityId, null);
 
     // 6. scrollToBlock matches [data-block-id] safely via dataset.blockId even with CSS metacharacters.
     const scrollHost = doc.createElement("div");
@@ -1261,7 +1273,7 @@ test("multi-window isolation guards getPane, broadcast helpers, rename state, dr
     hostPane.activeVaultFile = sharedPluginFile;
     const hostControllers = {
         explorer: { renderFileTree() {}, syncRightPanelViews() {} },
-        navigation: { openExternalVaultFile() {}, pushTabsToShell() {}, refreshHistoryButtons() {} },
+        navigation: { openExternalVaultFile() {}, refreshHistoryButtons() {}, syncWindowShellMeta() {} },
         save: {
             setNotice(msg, tone) {
                 noticeMessages.push({ msg, tone });
@@ -1289,7 +1301,7 @@ test("multi-window isolation guards getPane, broadcast helpers, rename state, dr
     runtime.autocomplete.dispose();
 });
 
-test("end-to-end app-base fixes: Quick Switcher shortcut guard, Search drawer unmount & caching, per-pane rename, vault close reset, scoped delete/move, and memoized tab strip", async () => {
+test("end-to-end app-base fixes: Quick Switcher shortcut guard, Search drawer unmount & caching, per-pane rename, vault close reset, scoped delete/move, and memoized window title", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const baseTransport = createFakeTransport({ includeRawTextFile: true });
     let listEntitiesPageCalls = 0;
@@ -1327,16 +1339,22 @@ test("end-to-end app-base fixes: Quick Switcher shortcut guard, Search drawer un
         await app.ready;
         await flushMicrotasks();
 
-        // 1. Quick Switcher open blocks background Ctrl+T / Ctrl+W shortcuts while Escape still closes it.
+        // 1. Quick Switcher open blocks background Ctrl+N / Ctrl+T shortcuts while Escape still closes it.
         doc.dispatchEvent({ ctrlKey: true, key: "o", type: "keydown" });
         assert.equal(doc.getElementById("quick-switcher-overlay").hidden, false);
-        const tabsBefore = doc.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab").length;
+        const windowsBefore = doc.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]').length;
         doc.dispatchEvent({ ctrlKey: true, key: "t", type: "keydown" });
+        doc.dispatchEvent({ ctrlKey: true, key: "n", type: "keydown" });
         await flushMicrotasks();
         assert.equal(
-            doc.querySelector(".app-base-tabbar").querySelectorAll(".app-base-tab").length,
-            tabsBefore,
-            "Ctrl+T must not open a background tab while Quick Switcher is open"
+            doc.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]').length,
+            windowsBefore,
+            "Ctrl+T must not spawn a window or tab while Quick Switcher is open"
+        );
+        assert.equal(
+            doc.getElementById("create-doc-drawer").hidden,
+            true,
+            "Ctrl+N must not open Create drawer while Quick Switcher is open"
         );
         doc.dispatchEvent({ key: "Escape", type: "keydown" });
         assert.equal(doc.getElementById("quick-switcher-overlay").hidden, true);
@@ -1424,7 +1442,7 @@ test("end-to-end app-base fixes: Quick Switcher shortcut guard, Search drawer un
             type: "keydown",
         });
 
-        // 4. Unsaved Raw .txt buffer in Window 2 survives moving an unrelated file in Window 1 AND per-keystroke Raw input skips rebuilding tab strip DOM!
+        // 4. Unsaved Raw .txt buffer in Window 2 survives moving an unrelated file in Window 1 AND per-keystroke Raw input skips redundant title rewrites!
         const winTwoTxtItem = winTwoEl("document-list")
             .querySelectorAll(".tree-file-item")
             .find((item) => item.dataset.vaultFilePath === "scratch/notes.txt");
@@ -1432,15 +1450,25 @@ test("end-to-end app-base fixes: Quick Switcher shortcut guard, Search drawer un
         winTwoTxtItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const winTwoTxtArea = winTwoEl("raw-text-file-pane").querySelector("textarea");
-        const tabElBeforeTyping = winTwoEl("app-base-tab-list").querySelector(".app-base-tab");
+        const winTwoTitleEl = winTwo.querySelector(".tile-window-title");
+        let winTwoTitleWrites = 0;
+        let currentWinTwoTitle = winTwoTitleEl.textContent;
+        Object.defineProperty(winTwoTitleEl, "textContent", {
+            configurable: true,
+            get: () => currentWinTwoTitle,
+            set: (value) => {
+                winTwoTitleWrites += 1;
+                currentWinTwoTitle = String(value);
+            },
+        });
         winTwoTxtArea.value = "Unsaved raw text buffer in Window 2";
         winTwoTxtArea.dispatchEvent({ type: "input" });
         winTwoTxtArea.value = "Unsaved raw text buffer in Window 2 still editing";
         winTwoTxtArea.dispatchEvent({ type: "input" });
         assert.equal(
-            winTwoEl("app-base-tab-list").querySelector(".app-base-tab") === tabElBeforeTyping,
-            true,
-            "per-keystroke input must memoize tab strip and avoid rebuilding tab DOM nodes"
+            winTwoTitleWrites,
+            0,
+            "per-keystroke input must memoize Window Shell title and avoid rewriting unchanged title text"
         );
 
         // Move Welcome.nom in Window 1 -> Window 2's unsaved raw text buffer must remain untouched!
@@ -1463,22 +1491,19 @@ test("end-to-end app-base fixes: Quick Switcher shortcut guard, Search drawer un
             "moving/renaming an unrelated file in Window 1 must not clobber Window 2's unsaved .txt buffer"
         );
 
-        // 5. Deleting an entity open ONLY in a background tab of Window 1 does not reload Window 1 or hide its delete confirm UI.
-        // Open Task Template in Window 1 tab 2, switch back to tab 1 (Core Design), show delete confirm on Core Design, then delete Task Template from context menu.
+        // 5. Deleting an entity open ONLY in a sibling window does not reload Window 1 or hide its delete confirm UI.
         const templateItem = doc
             .getElementById("document-list")
             .querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`);
         templateItem.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
-        doc.getElementById("app-base-tab-list").querySelectorAll(".app-base-tab")[0].dispatchEvent({
-            type: "click",
-        });
-        await flushMicrotasks();
+        const winThree = doc.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]')[2];
+        assert.ok(winThree, "Ctrl+Click must open Task Template in a third window");
         assert.equal(doc.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
         doc.getElementById("delete-doc-button").dispatchEvent({ type: "click" });
         assert.equal(doc.getElementById("delete-confirm-group").hidden, false);
 
-        const winOneCardBeforeBgDelete = doc.getElementById("display-blocks").querySelector(".block-card");
+        const winOneCardBeforeDelete = doc.getElementById("display-blocks").querySelector(".block-card");
         const templateTreeBtn = doc
             .getElementById("document-list")
             .querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`);
@@ -1491,9 +1516,9 @@ test("end-to-end app-base fixes: Quick Switcher shortcut guard, Search drawer un
         await flushMicrotasks();
 
         assert.equal(
-            doc.getElementById("app-base-tab-list").querySelectorAll(".app-base-tab").length,
-            1,
-            "background tab for deleted entity must close"
+            doc.getElementById(`${winThree.dataset.windowId}-empty-state`).hidden,
+            false,
+            "window viewing the deleted entity must clear to empty state"
         );
         assert.equal(
             doc.getElementById("delete-confirm-group").hidden,
@@ -1502,9 +1527,9 @@ test("end-to-end app-base fixes: Quick Switcher shortcut guard, Search drawer un
         );
         assert.equal(
             doc.getElementById("display-blocks").querySelector(".block-card") ===
-                winOneCardBeforeBgDelete,
+                winOneCardBeforeDelete,
             true,
-            "background-only entity removal must not reload Window 1's active tab"
+            "deleting an entity open only in a sibling window must not reload Window 1"
         );
 
         // 6. Vault close clears searchQuery, searchResults, and mounted Search / Right drawer DOM.
@@ -1612,9 +1637,9 @@ test("folder rename rekeys DocumentStore, pluginHostRenderSeq disposes stale hos
         },
         inline: { clearPendingInlineBlur: () => {} },
         navigation: {
-            loadActiveTabFromBackend: async () => {},
-            pushTabsToShell: () => {},
+            loadActiveViewFromBackend: async () => {},
             refreshHistoryButtons: () => {},
+            syncWindowShellMeta: () => {},
         },
         reactive: {
             applyVaultSnapshot: async () => {},
@@ -1719,24 +1744,20 @@ test("folder rename rekeys DocumentStore, pluginHostRenderSeq disposes stale hos
         data: {
             collapsedFolders: [],
             explorer: { filterDirective: "all", searchQuery: "readme" },
-            nextTabNumber: 2,
             windows: {
                 "win-1": {
-                    activeTabIndex: 0,
                     rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
-                    tabs: [
-                        {
-                            editMode: false,
-                            kind: "vault_file",
-                            rawMode: false,
-                            scrollTop: 0,
-                            vaultFilePath: "archive/readme.txt",
-                        },
-                    ],
+                    view: {
+                        editMode: false,
+                        kind: "vault_file",
+                        rawMode: false,
+                        scrollTop: 0,
+                        vaultFilePath: "archive/readme.txt",
+                    },
                 },
             },
         },
-        version: 2,
+        version: 3,
     });
     assert.equal(restored, true);
     assert.equal(
@@ -1763,4 +1784,130 @@ test("folder rename rekeys DocumentStore, pluginHostRenderSeq disposes stale hos
         null,
         "scheduleReactiveSync must be a no-op once runtime.disposed is true"
     );
+});
+
+test("non-.nom file context menu, middle-click, Quick Switcher Ctrl+Enter open new tiled windows and Ctrl+T/W tab shortcuts are removed", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport();
+    const openVaultFileCalls = [];
+    const transport = {
+        ...baseTransport,
+        async listVaultFiles() {
+            const baseFiles = await baseTransport.listVaultFiles();
+            return [
+                ...baseFiles,
+                {
+                    entityDirective: null,
+                    entityId: null,
+                    fileName: "scratch.txt",
+                    isNom: false,
+                    relativePath: "notes/scratch.txt",
+                    sizeBytes: 12,
+                },
+            ];
+        },
+        async openVaultFile(relativePath) {
+            openVaultFileCalls.push(relativePath);
+            if (relativePath === "notes/scratch.txt") {
+                return {
+                    content: "Hello window",
+                    fileName: "scratch.txt",
+                    folderPath: "notes",
+                    kind: "raw_text",
+                    relativePath: "notes/scratch.txt",
+                    revision: "rev-scratch-1",
+                    sizeBytes: 12,
+                };
+            }
+            return baseTransport.openVaultFile(relativePath);
+        },
+    };
+    const app = mountApp({ documentObject, transport });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // 1. Ctrl+T and Ctrl+W no longer trigger internal tab actions in app-base.
+        const ctrlT = documentObject.dispatchEvent({ ctrlKey: true, key: "t", type: "keydown" });
+        const ctrlW = documentObject.dispatchEvent({ ctrlKey: true, key: "w", type: "keydown" });
+        assert.equal(ctrlT.defaultPrevented, false, "Ctrl+T must not be hijacked as New tab");
+        assert.equal(ctrlW.defaultPrevented, false, "Ctrl+W must not be hijacked as Close tab");
+        assert.equal(
+            documentObject.querySelectorAll('.tile-window[data-type-id="app-base:nom-workspace"]').length,
+            1
+        );
+
+        // 2. Right-click on non-.nom vault file exposes Open in new window + Open to the right (no Open in new tab).
+        const vaultFileButton = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "notes/scratch.txt");
+        assert.ok(vaultFileButton, "scratch.txt must render in the file tree");
+        vaultFileButton.dispatchEvent({ clientX: 160, clientY: 220, type: "contextmenu" });
+        const menu = documentObject.body.querySelector(".context-menu");
+        const vaultMenuLabels = menu
+            .querySelectorAll(".context-menu-item")
+            .map((item) => item.textContent);
+        assert.ok(vaultMenuLabels.includes("Open"));
+        assert.ok(vaultMenuLabels.includes("Open in new window"));
+        assert.ok(vaultMenuLabels.includes("Open to the right"));
+        assert.equal(vaultMenuLabels.includes("Open in new tab"), false);
+
+        menu.querySelectorAll(".context-menu-item")
+            .find((item) => item.textContent === "Open in new window")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const afterVaultOpen = documentObject.querySelectorAll(
+            '.tile-window[data-type-id="app-base:nom-workspace"]'
+        );
+        assert.equal(afterVaultOpen.length, 2, "Open in new window must spawn a second tiled window");
+        assert.deepEqual(
+            openVaultFileCalls,
+            ["notes/scratch.txt"],
+            "Preloaded vault file seed must avoid double-fetching openVaultFile"
+        );
+        assert.equal(afterVaultOpen[1].querySelector(".tile-window-title")?.textContent, "scratch");
+        const spawnedWinId = afterVaultOpen[1].dataset.windowId;
+        assert.equal(
+            documentObject.getElementById(`${spawnedWinId}-vault-file-pane`).querySelector("textarea")
+                ?.value,
+            "Hello window"
+        );
+
+        // 3. Middle-click on a .nom file tree item opens a new tiled window.
+        const coreButton = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
+        coreButton.dispatchEvent({ button: 1, type: "auxclick" });
+        await flushMicrotasks();
+        const afterAuxClick = documentObject.querySelectorAll(
+            '.tile-window[data-type-id="app-base:nom-workspace"]'
+        );
+        assert.equal(afterAuxClick.length, 3, "Middle-click on file tree must spawn a new tiled window");
+        const auxWinId = afterAuxClick[2].dataset.windowId;
+        assert.equal(
+            documentObject.getElementById(`${auxWinId}-doc-id-badge`).textContent,
+            CORE_DESIGN_ENTITY_ID
+        );
+
+        // 4. Quick Switcher Ctrl+Enter opens the selected document in a new tiled window.
+        documentObject.dispatchEvent({ ctrlKey: true, key: "o", type: "keydown" });
+        const switcherInput = documentObject.getElementById("quick-switcher-input");
+        switcherInput.value = "Core architecture";
+        switcherInput.dispatchEvent({ type: "input" });
+        switcherInput.dispatchEvent({ ctrlKey: true, key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+        const afterQuickSwitcher = documentObject.querySelectorAll(
+            '.tile-window[data-type-id="app-base:nom-workspace"]'
+        );
+        assert.equal(
+            afterQuickSwitcher.length,
+            4,
+            "Quick Switcher Ctrl+Enter must spawn a new tiled window"
+        );
+    } finally {
+        app.dispose();
+    }
 });

@@ -289,7 +289,7 @@ export async function reloadActiveVaultFileFromDisk(runtime, controllers, reload
             continue;
         }
         hideExternalChangeBanner(runtime, controllers, pane.paneId);
-        await controllers.navigation.loadVaultFileIntoActiveTab(reloadPath, pane.paneId);
+        await controllers.navigation.loadVaultFileIntoActiveView(reloadPath, pane.paneId);
     }
 }
 
@@ -539,7 +539,7 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
         } else {
             hideExternalChangeBanner(runtime, controllers, pane.paneId);
         }
-        await controllers.navigation.loadVaultFileIntoActiveTab(invalidPath, pane.paneId);
+        await controllers.navigation.loadVaultFileIntoActiveView(invalidPath, pane.paneId);
         return;
     }
     if (pane.activeDetail === null) {
@@ -727,7 +727,7 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
                         return;
                     }
                     hideExternalChangeBanner(runtime, controllers, pane.paneId);
-                    await controllers.navigation.loadVaultFileIntoActiveTab(
+                    await controllers.navigation.loadVaultFileIntoActiveView(
                         activeRelativePath,
                         pane.paneId
                     );

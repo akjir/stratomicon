@@ -8,7 +8,7 @@
 import { cloneNomFile } from "./editor_model.js";
 import { normalizeEditorConfig } from "./raw_editor_editing.js";
 import { isPaneNomDirty } from "./save_queue.js";
-import { getActiveTab } from "./workspace_model.js";
+import { getActiveWindowView } from "./workspace_model.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -96,7 +96,7 @@ export async function refreshCatalogAndStats(runtime, controllers) {
             return;
         }
     }
-    controllers.navigation.pushTabsToShell();
+    controllers.navigation.syncWindowShellMeta();
 }
 
 /**
@@ -206,10 +206,10 @@ export function syncSiblingPaneAfterEntitySave(runtime, controllers, sourcePane,
         siblingPane.inlineTarget = null;
         siblingPane.inlineOriginFile = null;
         siblingPane.inlineAutoSaved = false;
-        const siblingTab = getActiveTab(runtime.state.workspace, siblingPaneId);
-        if (siblingTab !== null && siblingTab.vaultFilePath === savedDetail.relativePath) {
-            siblingTab.entityId = savedDetail.file.entity.id;
-            siblingTab.vaultFilePath = null;
+        const siblingView = getActiveWindowView(runtime.state.workspace, siblingPaneId);
+        if (siblingView !== null && siblingView.vaultFilePath === savedDetail.relativePath) {
+            siblingView.entityId = savedDetail.file.entity.id;
+            siblingView.vaultFilePath = null;
         }
         controllers.reactive.hideExternalChangeBanner(siblingPaneId);
         controllers.renderer.renderActiveWorkspace(siblingPaneId, { syncRawText: true });
@@ -262,11 +262,11 @@ export function syncSiblingPaneAfterInvalidNomSave(runtime, controllers, sourceP
         siblingPane.activeInvalidNom = invalidPayload;
         siblingPane.activeNomDiagnostic = invalidPayload.diagnostic;
         siblingPane.rawMode = true;
-        const siblingTab = getActiveTab(runtime.state.workspace, siblingPaneId);
-        if (siblingTab !== null) {
-            siblingTab.entityId = null;
-            siblingTab.vaultFilePath = invalidPayload.relativePath;
-            siblingTab.highlightedBlockId = null;
+        const siblingView = getActiveWindowView(runtime.state.workspace, siblingPaneId);
+        if (siblingView !== null) {
+            siblingView.entityId = null;
+            siblingView.vaultFilePath = invalidPayload.relativePath;
+            siblingView.highlightedBlockId = null;
         }
         controllers.reactive.hideExternalChangeBanner(siblingPaneId);
         controllers.renderer.renderActiveWorkspace(siblingPaneId, { syncRawText: true });

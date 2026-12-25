@@ -886,7 +886,7 @@ export function applyVaultFileMovedCatalogDelta(
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CatalogDeltaOutcome} delta Delta outcome returned by an `apply*CatalogDelta` function.
- * @param {{ skipTabPush?: boolean } | null} [options] Optional commit behavior overrides.
+ * @param {{ skipShellMetaSync?: boolean } | null} [options] Optional commit behavior overrides.
  */
 export function commitCatalogDeltaUi(runtime, controllers, delta, options = null) {
     const { documentObject, state } = runtime;
@@ -913,8 +913,8 @@ export function commitCatalogDeltaUi(runtime, controllers, delta, options = null
             }
         }
         controllers.explorer?.renderFileTree?.();
-        if (!options?.skipTabPush) {
-            controllers.navigation?.pushTabsToShell?.();
+        if (!options?.skipShellMetaSync) {
+            controllers.navigation?.syncWindowShellMeta?.();
         }
     }
     if (state.quickSwitcherOpen) {

@@ -25,7 +25,7 @@ import {
     focusAndPlaceCaret,
     formatErrorMessage,
 } from "./workspace_helpers.js";
-import { getActiveTab } from "./workspace_model.js";
+import { getActiveWindowView } from "./workspace_model.js";
 
 const LAST_SEARCH_CACHE_KEY = new WeakMap();
 const MAX_CLIPBOARD_NOTICE_LABEL_LENGTH = 64;
@@ -157,9 +157,9 @@ export async function loadMoreSearchResults(runtime, controllers) {
                 searchElements.searchResultsList,
                 newlyLoaded,
                 pane.activeDetail?.file.entity.id ?? null,
-                (entityId, openInNewTab) => {
+                (entityId, openInNewWindow) => {
                     void controllers.navigation.openEntityById(entityId, null, {
-                        inNewTab: openInNewTab,
+                        inNewWindow: openInNewWindow,
                         paneId: pane.paneId,
                     });
                 },
@@ -483,10 +483,10 @@ export function updateQuickSwitcherList(runtime, controllers) {
         elements.quickSwitcher.quickSwitcherList,
         state.quickSwitcherCandidates,
         state.quickSwitcherIndex,
-        (entityId, openInNewTab) => {
+        (entityId, openInNewWindow) => {
             closeQuickSwitcher(runtime);
             void controllers.navigation.openEntityById(entityId, null, {
-                inNewTab: openInNewTab,
+                inNewWindow: openInNewWindow,
             });
         }
     );
@@ -598,9 +598,9 @@ function renderCachedSearchIntoPane(runtime, controllers, pane) {
         searchElements.searchResultsList,
         runtime.state.searchResults,
         pane.activeDetail?.file.entity.id ?? null,
-        (entityId, openInNewTab) => {
+        (entityId, openInNewWindow) => {
             void controllers.navigation.openEntityById(entityId, null, {
-                inNewTab: openInNewTab,
+                inNewWindow: openInNewWindow,
                 paneId: pane.paneId,
             });
         },
@@ -682,9 +682,9 @@ function syncOutlineView(runtime, pane) {
 function toggleOutlineBlockHighlight(runtime, pane, blockId) {
     const nextBlockId = pane.highlightedBlockId === blockId ? null : blockId;
     pane.highlightedBlockId = nextBlockId;
-    const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
-    if (activeTab !== null) {
-        activeTab.highlightedBlockId = nextBlockId;
+    const activeView = getActiveWindowView(runtime.state.workspace, pane.paneId);
+    if (activeView !== null) {
+        activeView.highlightedBlockId = nextBlockId;
     }
 
     const displayBlocks = pane.viewport?.displayBlocks ?? null;

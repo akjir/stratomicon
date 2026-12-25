@@ -682,9 +682,9 @@ test("incremental Create, Rename, Move, Folder Rename/Delete, and Delete update 
             "renamed document must update explorer node label"
         );
         assert.equal(
-            harness.doc.querySelector(".app-base-tabbar")?.textContent.includes("Welcome Renamed"),
+            harness.doc.querySelector(".tile-window-title")?.textContent.includes("Welcome Renamed"),
             true,
-            "open tab title must update on incremental rename"
+            "open window header title must update on incremental rename"
         );
 
         // 3. External entity_moved moves EXTRA_ENTITY_ID from projects/ to archive/.
@@ -1238,7 +1238,7 @@ test("catalog_store pure reducer handles invalid .nom transitions, template flag
     assert.equal(state.entityLookup.get("4eXtErN002")?.blockCount, 3);
 });
 
-test("folder_deleted event skips redundant tab strip pushes when no open pane or tab is inside the deleted folder", async () => {
+test("folder_deleted event skips redundant window title updates when no open window is inside the deleted folder", async () => {
     const harness = createCountingReactiveHarness();
     const folderPaths = [];
     for (let index = 1; index <= 6; index += 1) {
@@ -1269,16 +1269,22 @@ test("folder_deleted event skips redundant tab strip pushes when no open pane or
         await app.ready;
         await flushMicrotasks();
 
-        const tabList = harness.doc.querySelector(".app-base-tab-list");
-        assert.ok(tabList, "mounted window must render .app-base-tab-list");
-        let tabStripRedraws = 0;
-        const originalReplaceChildren = tabList.replaceChildren.bind(tabList);
-        tabList.replaceChildren = (...nodes) => {
-            tabStripRedraws += 1;
-            return originalReplaceChildren(...nodes);
-        };
+        const titleEl = harness.doc.querySelector(".tile-window-title");
+        assert.ok(titleEl, "mounted window must render .tile-window-title");
+        assert.equal(harness.doc.querySelector(".app-base-tabbar"), null, "app-base must not render internal tabbar");
+        const initialTitle = titleEl.textContent;
+        let titleWrites = 0;
+        let currentTitle = initialTitle;
+        Object.defineProperty(titleEl, "textContent", {
+            configurable: true,
+            get: () => currentTitle,
+            set: (value) => {
+                titleWrites += 1;
+                currentTitle = String(value);
+            },
+        });
 
-        // Delete folder `disposable` containing 6 entities and 1 non-.nom file, none open in any tab.
+        // Delete folder `disposable` containing 6 entities and 1 non-.nom file, none open in any window.
         for (let index = 1; index <= 6; index += 1) {
             harness.entitiesById.delete(`9bUlKdE00${index}`);
         }
@@ -1289,9 +1295,9 @@ test("folder_deleted event skips redundant tab strip pushes when no open pane or
         await flushMicrotasks();
 
         assert.equal(
-            tabStripRedraws,
+            titleWrites,
             0,
-            "deleting a folder with no open tabs or active panes must perform zero redundant pushTabsToShell redraws"
+            "deleting a folder with no open windows inside it must perform zero redundant window title rewrites"
         );
         assert.equal(
             harness.doc.getElementById("document-list")?.querySelector('[data-folder-path="disposable"]'),

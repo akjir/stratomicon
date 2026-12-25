@@ -327,7 +327,7 @@ Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when 
 ### Mandatory Core Multi-Window Workspace: `app-base` (`plugins/core/app-base/`)
 
 - **100% pure plugin:** Declares `region window` (`id nom-workspace`, `window_mode multi`, `capabilities nom_entity_host`, `default true`), `region top_bar` (`sync-conflicts`), and `region settings` (`editor-settings`). Zero hardcoded references in `frontend/`.
-- **Shared vault services + independent window instances:** Maintains shared `CatalogStore`, `DocumentStore`, `SaveQueue`, `ConflictController`, and Top Bar pills once per activation. Each tiled `app-base` window owns its own internal document tabs, Left drawers (`Files`, `Search`), and Right drawers (`Backlinks`, `Outgoing links`, `Outline`). Editing the same `.nom` file in two tiled `app-base` windows stays synchronized live through `DocumentStore.retain(windowId)`.
+- **Shared vault services + independent window instances:** Maintains shared `CatalogStore`, `DocumentStore`, `SaveQueue`, `ConflictController`, and Top Bar pills once per activation. Each tiled `app-base` window hosts one active document or vault file view with per-window history (no internal document tabs), Left drawers (`Files`, `Search`), and Right drawers (`Backlinks`, `Outgoing links`, `Outline`). Editing the same `.nom` file in two tiled `app-base` windows stays synchronized live through `DocumentStore.retain(windowId)`.
 
 ### Mandatory Core Single-Window Diagnostics: `app-log` (`plugins/core/app-log/`)
 

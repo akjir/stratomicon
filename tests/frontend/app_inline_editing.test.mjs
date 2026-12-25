@@ -837,8 +837,8 @@ test("filename-as-title renames .nom files preserving parent folder and stable I
             "File tree must display renamed filename stem"
         );
         assert.ok(
-            documentObject.querySelector(".app-base-tabbar")?.textContent.includes("System Architecture"),
-            "Active tab must display renamed filename stem"
+            documentObject.querySelector(".tile-window-title")?.textContent.includes("System Architecture"),
+            "Active window header title must display renamed filename stem"
         );
 
         // 5. Navigating back to Welcome renders [[CORE_DESIGN_ENTITY_ID]] with the new filename immediately
@@ -1297,7 +1297,7 @@ test("save serializer executes 3 overlapping saves strictly sequentially in FIFO
     const { createWorkspacePaneRuntime } = await import(
         "../../plugins/core/app-base/ui/workspace_pane_state.js"
     );
-    const { createTabWorkspace } = await import(
+    const { createWorkspaceState } = await import(
         "../../plugins/core/app-base/ui/workspace_model.js"
     );
 
@@ -1354,7 +1354,7 @@ test("save serializer executes 3 overlapping saves strictly sequentially in FIFO
             vaultFiles: [],
             vaultFolders: [],
             vaultGeneration: 1,
-            workspace: createTabWorkspace(),
+            workspace: createWorkspaceState(),
         },
         transport,
     };
@@ -1362,7 +1362,7 @@ test("save serializer executes 3 overlapping saves strictly sequentially in FIFO
     const controllers = {
         explorer: { rebuildLookupAndSelectors() {}, syncRightPanelViews() {} },
         inline: null,
-        navigation: { pushTabsToShell() {} },
+        navigation: { syncWindowShellMeta() {} },
         reactive: { hideExternalChangeBanner() {} },
         renderer: { renderActiveWorkspace() {} },
         save: null,

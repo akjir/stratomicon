@@ -12,7 +12,7 @@ import { resolveEntityDirectiveBadge } from "./block_ui_helpers.js";
  * @param {HTMLElement} container Quick switcher results container.
  * @param {Array<EntitySummary>} candidates Filtered entity summaries.
  * @param {number} selectedIndex Highlighted candidate index.
- * @param {(entityId: string, openInNewTab: boolean) => void} onSelect Selection callback.
+ * @param {(entityId: string, openInNewWindow: boolean) => void} onSelect Selection callback.
  */
 export function renderQuickSwitcherList(container, candidates, selectedIndex, onSelect) {
     const documentObject = container.ownerDocument;

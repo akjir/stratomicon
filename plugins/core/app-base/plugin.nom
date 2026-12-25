@@ -5,7 +5,7 @@ plugin 4bAsE1mN9p 2026-12-24T00:00:00Z {
     id app-base
     name "Workspace"
     version 0.1.0
-    description "Mandatory core multi-window visual workspace providing per-window file explorer, search, internal document tabs, .nom block and raw editing, backlinks, outgoing links, and blocks outline."
+    description "Mandatory core multi-window visual workspace providing per-window file explorer, search, .nom block and raw editing, backlinks, outgoing links, and blocks outline."
     origin core
     required true
     permissions config:read config:write file:read file:write

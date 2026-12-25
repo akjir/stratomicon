@@ -237,10 +237,16 @@ export function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
             });
         }
         if (targetId.length > 0) {
-            items.push({
-                label: "Open link",
-                onSelect: () => actions.navigateLink(targetId, targetBlockId, paneId),
-            });
+            items.push(
+                {
+                    label: "Open link",
+                    onSelect: () => actions.navigateLink(targetId, targetBlockId, paneId, false),
+                },
+                {
+                    label: "Open link in new window",
+                    onSelect: () => actions.navigateLink(targetId, targetBlockId, paneId, true),
+                }
+            );
         }
     }
     if (blockDisplayText.length > 0) {
@@ -289,7 +295,7 @@ export function buildWorkspaceMenuItems(context) {
     items.push(
         { label: "New empty file", onSelect: () => actions.createEmptyFile("", paneId) },
         { label: "New folder", onSelect: () => actions.openFolderDrawer("", paneId) },
-        { label: "New tab", onSelect: () => actions.newTab(paneId), shortcut: "Ctrl+T" },
+        { label: "New window", onSelect: () => actions.newWindow(paneId) },
         { label: "Go to file", onSelect: () => actions.openQuickSwitcher(), shortcut: "Ctrl+O" }
     );
     const hasNomFile = pane.activeDetail !== null || pane.activeInvalidNom !== null;

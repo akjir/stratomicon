@@ -9,9 +9,9 @@
 import { isRawModeLocked } from "./raw_editor.js";
 import { formatErrorMessage } from "./workspace_helpers.js";
 import {
-    getActiveTab,
-    setActiveTabEditMode,
-    setActiveTabRawMode,
+    getActiveWindowView,
+    setActiveViewEditMode,
+    setActiveViewRawMode,
 } from "./workspace_model.js";
 
 /**
@@ -136,16 +136,16 @@ export async function setEditMode(runtime, controllers, nextEditMode, paneId) {
         pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
         pane.highlightedBlockId = null;
-        const activeTab = getActiveTab(state.workspace, pane.paneId);
-        if (activeTab !== null) {
-            activeTab.highlightedBlockId = null;
+        const activeView = getActiveWindowView(state.workspace, pane.paneId);
+        if (activeView !== null) {
+            activeView.highlightedBlockId = null;
         }
         if (pane.viewport) {
             pane.viewport.moveFileForm.hidden = true;
         }
     }
     pane.editMode = nextEditMode;
-    setActiveTabEditMode(state.workspace, nextEditMode, pane.paneId);
+    setActiveViewEditMode(state.workspace, nextEditMode, pane.paneId);
     controllers.renderer.renderActiveWorkspace(pane.paneId, {
         syncRawText: pane.rawMode && !nextEditMode,
     });
@@ -209,7 +209,7 @@ export async function setRawMode(runtime, controllers, nextRawMode, paneId) {
     pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
     pane.rawMode = nextRawMode;
-    setActiveTabRawMode(state.workspace, nextRawMode, pane.paneId);
+    setActiveViewRawMode(state.workspace, nextRawMode, pane.paneId);
     controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: nextRawMode });
     runtime.markSessionStateDirty();
 }

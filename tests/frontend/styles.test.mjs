@@ -1018,7 +1018,7 @@ test("App Shell and Core plugin stylesheets enforce clean CSS ownership boundari
     );
 });
 
-test("Tile Shell and app-base stylesheets define tiling stage, window shell, drop-preview, and internal tabbar selectors", () => {
+test("Tile Shell and app-base stylesheets define tiling stage, window shell, drop-preview, and tab-free viewport selectors", () => {
     const shellStyles = readShellStylesheet();
     const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
 
@@ -1044,9 +1044,7 @@ test("Tile Shell and app-base stylesheets define tiling stage, window shell, dro
     }
 
     for (const requiredAppBaseSelector of [
-        ".app-base-tabbar",
-        ".app-base-tab",
-        ".app-base-tab-add",
+        ".empty-window-view",
         ".view-header-end",
         ".view-header-pane-actions",
         ".workspace-scroll-fill .raw-pane",
@@ -1055,6 +1053,18 @@ test("Tile Shell and app-base stylesheets define tiling stage, window shell, dro
         assert.ok(
             appBaseStyles.includes(requiredAppBaseSelector),
             `app-base.css must define ${requiredAppBaseSelector}`
+        );
+    }
+
+    for (const removedTabSelector of [
+        ".app-base-tabbar",
+        ".app-base-tab-list",
+        ".app-base-tab-add",
+    ]) {
+        assert.equal(
+            appBaseStyles.includes(removedTabSelector),
+            false,
+            `app-base.css must omit removed internal tab selector ${removedTabSelector}`
         );
     }
 });

@@ -351,21 +351,26 @@ test("sidepanel hides extensions, renames .nom and non-.nom inline, drags onto f
         assert.ok(renamedRawButton);
         assert.equal(renamedRawButton.querySelector(".tree-file-label").textContent, "meeting notes");
 
-        // 5. Open renamed non-.nom file in a tab -> tab hides .txt extension and tab context menu offers Rename + Reveal.
+        // 5. Open renamed non-.nom file -> Window Shell title hides .txt extension and file context menu offers Open in new window, Rename, and Reveal.
         renamedRawButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const activeTab = documentObject
-            .querySelector(".app-base-tabbar")
-            .querySelector('.app-base-tab[aria-selected="true"]');
-        assert.ok(activeTab.textContent.includes("meeting notes"));
-        assert.equal(activeTab.textContent.includes(".txt"), false);
+        const activeWindowTitle = documentObject.querySelector(".tile-window-title");
+        assert.ok(activeWindowTitle.textContent.includes("meeting notes"));
+        assert.equal(activeWindowTitle.textContent.includes(".txt"), false);
 
-        activeTab.dispatchEvent({ clientX: 300, clientY: 20, type: "contextmenu" });
-        const tabLabels = menu.querySelectorAll(".context-menu-item").map((item) => item.textContent);
-        assert.ok(tabLabels.includes("Rename"));
-        assert.ok(tabLabels.includes("Reveal in system explorer"));
-        assert.equal(tabLabels.includes("Move"), false);
-        assert.equal(tabLabels.includes("Rename or move"), false);
+        const refreshedRenamedRawButton = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/meeting notes.txt");
+        refreshedRenamedRawButton.dispatchEvent({ clientX: 140, clientY: 220, type: "contextmenu" });
+        const rawFileLabels = menu
+            .querySelectorAll(".context-menu-item")
+            .map((item) => item.textContent);
+        assert.ok(rawFileLabels.includes("Open in new window"));
+        assert.equal(rawFileLabels.includes("Open in new tab"), false);
+        assert.ok(rawFileLabels.includes("Rename"));
+        assert.ok(rawFileLabels.includes("Reveal in system explorer"));
+        assert.equal(rawFileLabels.includes("Move"), false);
+        assert.equal(rawFileLabels.includes("Rename or move"), false);
         documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
 
         // 6. Drag-and-drop Start Guide.nom onto projects folder moves via pluginMoveVaultFile.
@@ -564,11 +569,9 @@ test("reactive vault_file_moved core events update open non-.nom tab paths and d
         });
         await flushMicrotasks();
 
-        const activeTab = documentObject
-            .querySelector(".app-base-tabbar")
-            .querySelector('.app-base-tab[aria-selected="true"]');
-        assert.ok(activeTab.textContent.includes("external-moved"));
-        assert.equal(activeTab.textContent.includes(".txt"), false);
+        const activeWindowTitle = documentObject.querySelector(".tile-window-title");
+        assert.ok(activeWindowTitle.textContent.includes("external-moved"));
+        assert.equal(activeWindowTitle.textContent.includes(".txt"), false);
     } finally {
         app.dispose();
     }
@@ -629,31 +632,21 @@ test("pure folder rename helpers validate names, rewrite prefixes strictly, and 
         "templates",
     ]);
 
-    const tabWorkspace = {
-        focusedPaneId: "left",
-        nextTabNumber: 5,
+    const windowWorkspace = {
+        focusedPaneId: "win-1",
         panes: {
-            left: {
-                activeTabId: "tab-1",
-                tabs: [
-                    { entityId: WELCOME_ENTITY_ID, id: "tab-1", vaultFilePath: null },
-                    { entityId: null, id: "tab-2", vaultFilePath: "projects/sub/notes.txt" },
-                    { entityId: null, id: "tab-3", vaultFilePath: "projects-extra/notes.txt" },
-                ],
-            },
-            right: {
-                activeTabId: "tab-4",
-                tabs: [{ entityId: null, id: "tab-4", vaultFilePath: "projects/brief.pdf" }],
-            },
+            "win-1": { entityId: WELCOME_ENTITY_ID, vaultFilePath: null },
+            "win-2": { entityId: null, vaultFilePath: "projects/sub/notes.txt" },
+            "win-3": { entityId: null, vaultFilePath: "projects-extra/notes.txt" },
+            "win-4": { entityId: null, vaultFilePath: "projects/brief.pdf" },
         },
-        split: true,
     };
-    assert.equal(updateFolderPrefixInWorkspace(tabWorkspace, "projects", "initiatives"), true);
-    assert.equal(tabWorkspace.panes.left.tabs[0].vaultFilePath, null);
-    assert.equal(tabWorkspace.panes.left.tabs[1].vaultFilePath, "initiatives/sub/notes.txt");
-    assert.equal(tabWorkspace.panes.left.tabs[2].vaultFilePath, "projects-extra/notes.txt");
-    assert.equal(tabWorkspace.panes.right.tabs[0].vaultFilePath, "initiatives/brief.pdf");
-    assert.equal(updateFolderPrefixInWorkspace(tabWorkspace, "projects", "projects"), false);
+    assert.equal(updateFolderPrefixInWorkspace(windowWorkspace, "projects", "initiatives"), true);
+    assert.equal(windowWorkspace.panes["win-1"].vaultFilePath, null);
+    assert.equal(windowWorkspace.panes["win-2"].vaultFilePath, "initiatives/sub/notes.txt");
+    assert.equal(windowWorkspace.panes["win-3"].vaultFilePath, "projects-extra/notes.txt");
+    assert.equal(windowWorkspace.panes["win-4"].vaultFilePath, "initiatives/brief.pdf");
+    assert.equal(updateFolderPrefixInWorkspace(windowWorkspace, "projects", "projects"), false);
 });
 
 test("sidepanel folder context menu and F2 rename folders inline and handle file, folder, and validation errors cleanly", async () => {

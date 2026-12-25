@@ -8,7 +8,7 @@ import { TransportError } from "../../frontend/transport_errors.js";
 import { createWorkspacePaneRuntime } from "../../plugins/core/app-base/ui/workspace_pane_state.js";
 import { createSaveController } from "../../plugins/core/app-base/ui/save_controller.js";
 import { buildViewportDom } from "../../plugins/core/app-base/ui/workspace_dom.js";
-import { createTabWorkspace } from "../../plugins/core/app-base/ui/workspace_model.js";
+import { createWorkspaceState } from "../../plugins/core/app-base/ui/workspace_model.js";
 import {
     WELCOME_ENTITY_ID,
     computeFakeRevision,
@@ -73,7 +73,7 @@ function createTestRuntime(transport, initialDetail) {
             vaultFiles: [],
             vaultFolders: [],
             vaultGeneration: 1,
-            workspace: createTabWorkspace(),
+            workspace: createWorkspaceState(),
         },
         transport,
     };
@@ -81,7 +81,7 @@ function createTestRuntime(transport, initialDetail) {
     const controllers = {
         explorer: { rebuildLookupAndSelectors() {}, syncRightPanelViews() {} },
         inline: null,
-        navigation: { pushTabsToShell() {} },
+        navigation: { syncWindowShellMeta() {} },
         reactive: {
             hideExternalChangeBanner(paneId) {
                 const target = runtime.getPane(paneId);

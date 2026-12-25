@@ -26,7 +26,7 @@ flowchart TD
 
     Mode -->|"multi (e.g. Workspace, Task board, External)"| SpawnMulti["Spawn a NEW independent window\nin the active workspace"]
     SpawnMulti --> Split["Auto-split focused tile\nalong its longest axis"]
-    Split --> Independent["New window gets its own windowId,\nits own drawers, and its own internal tabs"]
+    Split --> Independent["New window gets its own windowId,\nits own drawers, and its own active view"]
 
     Mode -->|"single (e.g. Diagnostic logs)"| Exists{"Does an instance\nalready exist?"}
     Exists -->|"No (0 open)"| SpawnSingle["Spawn the 1 allowed instance\nin the active workspace"]
@@ -41,7 +41,7 @@ flowchart TD
 
 Every workspace (`1..9`) stores a **Binary Space Partitioning (BSP) tree**:
 - Each **Split node** divides a rectangle horizontally (`row`) or vertically (`column`) at a draggable `ratio` (`0.15..0.85`).
-- Each **Leaf node** holds **exactly one window** (no Shell-level window tab stacks). Individual plugins such as `app-base` remain completely free to draw their own internal document tabs inside their central surface.
+- Each **Leaf node** holds **exactly one window** (no Shell-level window tab stacks). Individual plugins remain free to draw internal tabs inside their central surface when needed, while `app-base` opens additional documents in new tiled windows.
 
 Dragging any window by its **header grip** (or holding `Alt+Drag` anywhere inside the window) reveals six live drop zones plus the `16px` outer stage perimeter dock:
 

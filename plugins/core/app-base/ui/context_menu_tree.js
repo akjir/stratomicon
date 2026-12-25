@@ -2,10 +2,10 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Context menu builders for per-window workspace tabs, file explorer rows, folders, and empty drawer space.
+ * Context menu builders for file explorer rows, non-`.nom` vault files, folders, and empty drawer space.
  */
 
-import { collectFolderPaths, getPaneTabs, parentFolderPath } from "./workspace_model.js";
+import { collectFolderPaths, parentFolderPath } from "./workspace_model.js";
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseContextMenuActions} AppBaseContextMenuActions
@@ -25,11 +25,14 @@ export function buildFileMenuItems(entityId, context) {
     const folderPath = relativePath ? parentFolderPath(relativePath) : "";
     /** @type {Array<ContextMenuItem>} */
     const items = [
-        { label: "Open", onSelect: () => actions.openEntity(entityId, false, paneId) },
-        { label: "Open in new tab", onSelect: () => actions.openEntity(entityId, true, paneId) },
+        { label: "Open", onSelect: () => actions.openEntity(entityId, paneId) },
+        {
+            label: "Open in new window",
+            onSelect: () => actions.openEntityInNewWindow(entityId, "auto", paneId),
+        },
         {
             label: "Open to the right",
-            onSelect: () => actions.openEntityToSide(entityId, "right", paneId),
+            onSelect: () => actions.openEntityInNewWindow(entityId, "right", paneId),
         },
         { type: "separator" },
         {
@@ -114,55 +117,6 @@ export function buildSidebarEmptyMenuItems(context) {
 }
 
 /**
- * Builds context menu items for a workspace tab inside `paneId`.
- * @param {string} paneId Window ID owning the right-clicked tab.
- * @param {string} tabId Target tab ID.
- * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, state: AppBaseState }} context Workspace state and callbacks.
- * @returns {Array<ContextMenuItem>}
- */
-export function buildTabMenuItems(paneId, tabId, context) {
-    const { actions, canRevealInExplorer, state } = context;
-    const paneTabs = getPaneTabs(state.workspace, paneId);
-    const tab = paneTabs.find((entry) => entry.id === tabId) ?? null;
-    /** @type {Array<ContextMenuItem>} */
-    const items = [
-        {
-            label: "Close tab",
-            onSelect: () => actions.closeTab(paneId, tabId),
-            shortcut: "Ctrl+W",
-        },
-        {
-            disabled: paneTabs.length <= 1,
-            label: "Close other tabs",
-            onSelect: () => actions.closeOtherTabs(paneId, tabId),
-        },
-        {
-            label: "New tab",
-            onSelect: () => actions.newTab(paneId),
-            shortcut: "Ctrl+T",
-        },
-        { type: "separator" },
-        {
-            label: "Split right",
-            onSelect: () => actions.splitPane(paneId, tabId, "right"),
-            shortcut: "Alt+\\",
-        },
-        {
-            label: "Split below",
-            onSelect: () => actions.splitPane(paneId, tabId, "bottom"),
-        },
-        {
-            label: "Close window",
-            onSelect: () => actions.closeWindow(paneId),
-            shortcut: "Alt+Q",
-        },
-    ];
-
-    appendTabTargetActions(items, state, tab, canRevealInExplorer, paneId, actions);
-    return items;
-}
-
-/**
  * Builds context menu items for a non-`.nom` vault file entry in the left drawer tree.
  * @param {string} relativePath Vault-relative file path.
  * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
@@ -173,14 +127,14 @@ export function buildVaultFileMenuItems(relativePath, context) {
     const folderPath = parentFolderPath(relativePath);
     /** @type {Array<ContextMenuItem>} */
     const items = [
-        { label: "Open", onSelect: () => actions.openVaultFile(relativePath, false, paneId) },
+        { label: "Open", onSelect: () => actions.openVaultFile(relativePath, paneId) },
         {
-            label: "Open in new tab",
-            onSelect: () => actions.openVaultFile(relativePath, true, paneId),
+            label: "Open in new window",
+            onSelect: () => actions.openVaultFileInNewWindow(relativePath, "auto", paneId),
         },
         {
             label: "Open to the right",
-            onSelect: () => actions.openVaultFileToSide(relativePath, "right", paneId),
+            onSelect: () => actions.openVaultFileInNewWindow(relativePath, "right", paneId),
         },
         { type: "separator" },
         {
@@ -200,60 +154,4 @@ export function buildVaultFileMenuItems(relativePath, context) {
         { label: "New folder", onSelect: () => actions.openFolderDrawer(folderPath, paneId) }
     );
     return items;
-}
-
-/**
- * Appends entity or vault-file actions (interlink, rename, explorer reveal) onto a tab menu.
- * @param {Array<ContextMenuItem>} items Output menu item array.
- * @param {AppBaseState} state Workspace state.
- * @param {{ entityId?: string | null, vaultFilePath?: string | null } | null} tab Target tab entry.
- * @param {boolean | undefined} canRevealInExplorer Whether desktop system explorer reveal is supported.
- * @param {string} paneId Owning window ID.
- * @param {AppBaseContextMenuActions} actions Action callbacks.
- */
-function appendTabTargetActions(items, state, tab, canRevealInExplorer, paneId, actions) {
-    if (tab?.entityId) {
-        const entityId = tab.entityId;
-        const summary = state.entityLookup.get(entityId) ?? null;
-        const relativePath = summary?.relativePath ?? null;
-        items.push(
-            { type: "separator" },
-            {
-                label: "Copy interlink",
-                onSelect: () => actions.copyInterlink(`[[${entityId}]]`),
-            },
-            {
-                disabled: relativePath === null,
-                label: "Rename",
-                onSelect: () => {
-                    if (relativePath !== null) {
-                        actions.startInlineFileRename(relativePath, paneId);
-                    }
-                },
-            }
-        );
-        if (canRevealInExplorer && relativePath !== null) {
-            items.push({
-                label: "Reveal in system explorer",
-                onSelect: () => actions.revealInExplorer(relativePath),
-            });
-        }
-        return;
-    }
-    if (tab?.vaultFilePath) {
-        const vaultFilePath = tab.vaultFilePath;
-        items.push(
-            { type: "separator" },
-            {
-                label: "Rename",
-                onSelect: () => actions.startInlineFileRename(vaultFilePath, paneId),
-            }
-        );
-        if (canRevealInExplorer) {
-            items.push({
-                label: "Reveal in system explorer",
-                onSelect: () => actions.revealInExplorer(vaultFilePath),
-            });
-        }
-    }
 }

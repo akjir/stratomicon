@@ -2,12 +2,12 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Thin facade assembling the `app-base` multi-window navigation, tab lifecycle, tile split, and loader controller.
+ * Thin facade assembling the `app-base` multi-window navigation, tile split, and loader controller.
  */
 
 import {
-    loadActiveTabFromBackend,
-    loadVaultFileIntoActiveTab,
+    loadActiveViewFromBackend,
+    loadVaultFileIntoActiveView,
     openEntityById,
     openVaultFileByPath,
 } from "./pane_loader.js";
@@ -19,18 +19,15 @@ import {
 } from "./pane_mode_actions.js";
 import {
     deleteEntityById,
-    handleActivateTab,
-    handleCloseOtherTabs,
-    handleCloseTab,
     handleNavigateHistory,
     handleNavigateLink,
-    handleNewEmptyTab,
+    handleNewEmptyWindow,
     handleSplitPane,
-    openEntityToSide,
-    openVaultFileToSide,
-    pushTabsToShell,
+    openEntityInNewWindow,
+    openVaultFileInNewWindow,
     refreshHistoryButtons,
-} from "./tab_controller.js";
+    syncWindowShellMeta,
+} from "./window_controller.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -39,7 +36,7 @@ import {
  */
 
 /**
- * Creates the navigation, tab lifecycle, tile split, and vault-file routing controller for `app-base`.
+ * Creates the navigation, tiled window spawning, and vault-file routing controller for `app-base`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime state and host handles.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {AppBaseNavigationController}
@@ -47,17 +44,14 @@ import {
 export function createNavigationController(runtime, controllers) {
     return {
         deleteEntityById: (targetId) => deleteEntityById(runtime, controllers, targetId),
-        handleActivateTab: (paneId, tabId) => handleActivateTab(runtime, controllers, paneId, tabId),
-        handleCloseOtherTabs: (paneId, keepTabId) =>
-            handleCloseOtherTabs(runtime, controllers, paneId, keepTabId),
-        handleCloseTab: (paneId, tabId) => handleCloseTab(runtime, controllers, paneId, tabId),
         handleNavigateHistory: (delta, paneId) =>
             handleNavigateHistory(runtime, controllers, delta, paneId),
-        handleNavigateLink: (targetId, blockId, paneId) =>
-            handleNavigateLink(runtime, controllers, targetId, blockId, paneId),
-        handleNewEmptyTab: (paneId) => handleNewEmptyTab(runtime, controllers, paneId),
-        handleSplitPane: (sourcePaneId, sourceTabId = null, placement = "right") =>
-            handleSplitPane(runtime, controllers, sourcePaneId, sourceTabId, placement),
+        handleNavigateLink: (targetId, blockId, paneId, inNewWindow = false) =>
+            handleNavigateLink(runtime, controllers, targetId, blockId, paneId, inNewWindow),
+        handleNewEmptyWindow: (sourcePaneId = null) =>
+            handleNewEmptyWindow(runtime, controllers, sourcePaneId),
+        handleSplitPane: (sourcePaneId = null, placement = "right") =>
+            handleSplitPane(runtime, controllers, sourcePaneId, placement),
         handleToggleAlwaysOpenExternally: (extension, enabled, checkboxElement, paneId) =>
             handleToggleAlwaysOpenExternally(
                 runtime,
@@ -67,25 +61,39 @@ export function createNavigationController(runtime, controllers) {
                 checkboxElement,
                 paneId
             ),
-        loadActiveTabFromBackend: (paneId, announceBlock = false, loadOptions = {}) =>
-            loadActiveTabFromBackend(runtime, controllers, paneId, announceBlock, loadOptions),
-        loadVaultFileIntoActiveTab: (relativePath, paneId, loadOptions = {}) =>
-            loadVaultFileIntoActiveTab(runtime, controllers, relativePath, paneId, loadOptions),
+        loadActiveViewFromBackend: (paneId, announceBlock = false, loadOptions = {}) =>
+            loadActiveViewFromBackend(runtime, controllers, paneId, announceBlock, loadOptions),
+        loadVaultFileIntoActiveView: (relativePath, paneId, loadOptions = {}) =>
+            loadVaultFileIntoActiveView(runtime, controllers, relativePath, paneId, loadOptions),
         openEntityById: (entityId, blockId, openOptions = {}) =>
             openEntityById(runtime, controllers, entityId, blockId, openOptions),
-        openEntityToSide: (entityId, placement = "right", sourcePaneId) =>
-            openEntityToSide(runtime, entityId, placement, sourcePaneId),
+        openEntityInNewWindow: (
+            entityId,
+            placement = "auto",
+            sourcePaneId,
+            blockId = null,
+            announceBlock = false
+        ) =>
+            openEntityInNewWindow(
+                runtime,
+                controllers,
+                entityId,
+                placement,
+                sourcePaneId,
+                blockId,
+                announceBlock
+            ),
         openExternalVaultFile: (relativePath) =>
             openExternalVaultFile(runtime, controllers, relativePath),
         openVaultFileByPath: (relativePath, openOptions = {}) =>
             openVaultFileByPath(runtime, controllers, relativePath, openOptions),
-        openVaultFileToSide: (relativePath, placement = "right", sourcePaneId) =>
-            openVaultFileToSide(runtime, relativePath, placement, sourcePaneId),
-        pushTabsToShell: (paneId) => pushTabsToShell(runtime, controllers, paneId),
+        openVaultFileInNewWindow: (relativePath, placement = "auto", sourcePaneId) =>
+            openVaultFileInNewWindow(runtime, controllers, relativePath, placement, sourcePaneId),
         refreshHistoryButtons: (paneId) => refreshHistoryButtons(runtime, paneId),
         setEditMode: (nextEditMode, paneId) =>
             setEditMode(runtime, controllers, nextEditMode, paneId),
         setRawMode: (nextRawMode, paneId) => setRawMode(runtime, controllers, nextRawMode, paneId),
+        syncWindowShellMeta: (paneId) => syncWindowShellMeta(runtime, controllers, paneId),
         toggleEditMode: (paneId) => {
             const pane = runtime.getPane(paneId);
             if (!pane) {

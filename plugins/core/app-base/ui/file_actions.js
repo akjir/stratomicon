@@ -631,11 +631,11 @@ function rerenderVisiblePanesAfterMove(runtime, controllers, affectedPaneIds) {
             });
         }
     }
-    controllers.navigation.pushTabsToShell();
+    controllers.navigation.syncWindowShellMeta();
 }
 
 /**
- * Rewrites open non-`.nom` tabs and active pane resources inside a renamed folder across all visible panes,
+ * Rewrites open non-`.nom` window views and active pane resources inside a renamed folder across all visible panes,
  * returning the exact window IDs whose active resource was rewritten.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {string} oldFolderPath Previous normalized relative folder path.
@@ -677,7 +677,7 @@ function syncWorkspaceAfterFolderRename(runtime, oldFolderPath, newFolderPath) {
 }
 
 /**
- * Updates active document, active non-`.nom` file, and open tabs in memory across panes after a file move or rename,
+ * Updates active document, active non-`.nom` file, and window views in memory across panes after a file move or rename,
  * returning the exact window IDs whose active resource moved or renamed.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {MovedVaultFile} moved Backend move outcome DTO.
