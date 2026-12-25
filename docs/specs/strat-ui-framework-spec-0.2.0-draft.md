@@ -31,7 +31,7 @@ For visual design tokens, contrast, radii, stacking tiers, and `.nom` block arch
   - `window_mode: "single"` (`singleton: true`): Hard cap of at most 1 live instance across all workspaces (`1..9`). Click (and `Shift+Click` / `spawnWindow`) focuses the existing instance, switching to its workspace if needed; spawns the single instance only when none exists.
 - **Utility & Core Bottom Zone:**
   - Core-only `placement: "bottom"` launchers (such as `app-log` when `logging.enabled == true`) mount directly above the anchored Shell footer controls.
-  - Desktop Balance splits button (`Alt+B` / `Ctrl+Shift+B`) resets all split ratios in the active workspace to `0.5`.
+  - Desktop Balance splits button (`Alt+B`) resets all split ratios in the active workspace to `0.5`.
 - **Anchored Shell Footer (Always Present):** Vault switcher button (`Vault`, opening the Vault switcher popover and Vault manager) and Settings button (`Settings`, opening the Settings modal).
 
 ### 2.2 Region B: Top Bar (`frontend/top_bar.js`)
@@ -44,12 +44,12 @@ Single compact horizontal bar (`38px` desktop, `44px` mobile):
    - Double-clicking a workspace pill renames it inline (`<= 24` chars, persisted in `workspace_state.json`).
    - Every workspace pill exposes `[data-workspace-drop-target="<id>"]` so dragging any window header onto a pill transfers that window into the target workspace cleanly.
 2. **Center Cluster (Active Window & Layout Controls + Frameless OS Drag):**
-   - **Active Window Fast Switcher Pill (`4A`):** Shows `<icon> <window title> (<position>/<total>)` in Maximum/Auto-max modes and quick switcher access on all sizes; clicking opens the Fast Switcher (`Ctrl+Tab` / `Ctrl+P` / `Alt+P`).
+   - **Active Window Fast Switcher Pill (`4A`):** Shows `<icon> <window title> (<position>/<total>)` in Maximum/Auto-max modes and quick switcher access on all sizes; clicking opens the Fast Switcher (`Alt+P`).
    - **Layout Mode Toggle:** Cycles Tiled vs Maximized mode (displaying `Auto-max` indicator when forced below `720px`).
    - **Header Visibility Toggle (`6B`):** Toggles desktop window headers between `pinned` (default) and `auto` (`hover-reveal`) (persisted via `app.window_header_mode` in `config.nom`; hidden on touch devices where `touch-bar` is always active).
    - **Frameless OS Drag Spacer:** On desktop Tauri (`app.window_frame == "custom"`), empty space initiates native OS window dragging (`startWindowDragging`) and double-click toggles OS maximize (`toggleWindowMaximize`).
 3. **Right Cluster (Status Pills, Utility Controls, OS Window Controls):**
-   - **Plugin Top Bar Status Pills (`region top_bar`, `8A`):** Compact status/sync/conflict indicators (for example `app-base` Sync conflicts badge and Vault stats pill) sorted by `(order, id)`.
+   - **Plugin Top Bar Status Pills (`region top_bar`, `8A`):** Compact status/sync/conflict indicators (for example `app-base` Sync conflicts badge) sorted by `(order, id)`.
    - **Shortcuts (`?`)** and **Theme toggle (Dark / Light)**.
    - **Pinned Desktop OS Window Controls (`114px` = `3 x 38px`):** Minimize, Maximize/Restore, and Close controls displayed only on desktop Tauri with `app.window_frame == "custom"` (hidden in native frame mode, browser debug mode, and Android).
 
@@ -130,7 +130,7 @@ For sandboxed External JS UI plugins (`STRAT-PLUGIN-022`), `plugin_sandbox_boots
 ## 5. First-Party Core Plugins and Declarative Views on the Tile Shell
 
 1. **`app-base` (100% Pure Multi-Window Core Plugin):**
-   - Declares `region window` (`id nom-workspace`, `window_mode multi`, `capabilities nom_entity_host`, `default true`), `region top_bar` (`sync-conflicts`, `vault-stats`), and `region settings` (`editor-settings`).
+   - Declares `region window` (`id nom-workspace`, `window_mode multi`, `capabilities nom_entity_host`, `default true`), `region top_bar` (`sync-conflicts`), and `region settings` (`editor-settings`).
    - Maintains shared vault-level services (`CatalogStore`, `DocumentStore`, `SaveQueue`, `ConflictController`, reactive event bridge) once per activation.
    - Each spawned `app-base` window owns its own independent internal document tab bar inside its central surface, its own Left drawers (`Files`, `Search`), its own Right drawers (`Backlinks`, `Outgoing links`, `Blocks outline`), its own Display/Edit/Raw state, and its own `DocumentStore.retain(windowId)` subscription so viewing the same `.nom` file in two tiled windows stays synchronized live.
 2. **`app-log` (100% Pure Single-Window Core Plugin):**
@@ -142,24 +142,24 @@ For sandboxed External JS UI plugins (`STRAT-PLUGIN-022`), `plugin_sandbox_boots
 
 ## 6. Keyboard Shortcuts (`7A`)
 
-Primary desktop bindings (`Ctrl`) pair with browser-safe `Alt` aliases (skipped while typing in editable inputs unless `Ctrl`/`Alt` navigation overrides apply, and suspended while host modals are open):
+Shell navigation, tiling, and window-shell actions use dedicated `Alt+` bindings without duplicate `Ctrl+` alternatives (keeping `Ctrl+` free for in-document and editor shortcuts; suspended while host modals are open):
 
-| Action | Desktop Primary | Browser-Safe Alias |
-| :--- | :--- | :--- |
-| Switch to workspace `1..9` | `Ctrl+1`..`9` | `Alt+1`..`9` |
-| Move focused window to workspace `1..9` | `Ctrl+Shift+1`..`9` | `Alt+Shift+1`..`9` |
-| Open Fast Switcher (MRU) | `Ctrl+Tab` / `Ctrl+P` | `Alt+P` |
-| Toggle Maximum Mode | `Ctrl+M` | `Alt+M` |
-| Split focused window (or flip direction) | `Ctrl+\` / `Ctrl+R` | `Alt+\` / `Alt+R` |
-| Balance all split ratios (`0.5`) | `Ctrl+Shift+B` | `Alt+B` |
-| Toggle window headers (`pinned` / `auto`) | None | `Alt+H` |
-| Focus directional neighbor | None | `Alt+Arrow` |
-| Swap with directional neighbor | None | `Alt+Shift+Arrow` |
-| Toggle focused window Left / Right drawer | `Ctrl+[` / `Ctrl+]` | `Alt+[` / `Alt+]` |
-| Resize or reset focused split gutter | `Arrow` / `Shift+Arrow` / `Enter` (`0`) | Same (on focused split gutter) |
-| Close focused window | `Ctrl+Shift+W` | `Alt+Q` |
-| Undo last workspace/window layout action | None | `Alt+Z` |
-| Show keyboard shortcuts cheat sheet | `?` | `?` |
+| Action | Shortcut |
+| :--- | :--- |
+| Switch to workspace `1..9` | `Alt+1`..`9` |
+| Move focused window to workspace `1..9` | `Alt+Shift+1`..`9` |
+| Open Fast Switcher (MRU) | `Alt+P` |
+| Toggle Maximum Mode | `Alt+M` |
+| Split focused window (or flip direction) | `Alt+\` / `Alt+R` |
+| Balance all split ratios (`0.5`) | `Alt+B` |
+| Toggle window headers (`pinned` / `auto`) | `Alt+H` |
+| Focus directional neighbor | `Alt+Arrow` |
+| Swap with directional neighbor | `Alt+Shift+Arrow` |
+| Toggle focused window Left / Right drawer | `Alt+[` / `Alt+]` |
+| Resize or reset focused split gutter | `Arrow` / `Shift+Arrow` / `Enter` (`0`) |
+| Close focused window | `Alt+Q` |
+| Undo last workspace/window layout action | `Alt+Z` |
+| Show keyboard shortcuts cheat sheet | `?` |
 
 ## 7. Disposable Per-Vault Session Persistence (`workspace_state.json`, `version: 2`)
 

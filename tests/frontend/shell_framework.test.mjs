@@ -146,11 +146,24 @@ test("index.html defines a pure 3-region Tile App Shell skeleton without legacy 
         'id="settings-pane-diagnostics"',
         'id="settings-logging-enabled"',
         'id="vault-drawer"',
+        'id="transport-badge"',
     ]) {
         assert.equal(
             html.includes(removedId),
             false,
             `index.html skeleton must not include removed or plugin-owned ${removedId}`
+        );
+    }
+
+    assert.equal(
+        html.includes("Ctrl+"),
+        false,
+        "index.html shell tooltips must not list removed Ctrl+ shortcut alternatives"
+    );
+    for (const altHint of ["(Alt+P)", "(Alt+M)", "(Alt+H)", "(Alt+B)"]) {
+        assert.ok(
+            html.includes(altHint),
+            `index.html shell tooltip must advertise ${altHint}`
         );
     }
 });

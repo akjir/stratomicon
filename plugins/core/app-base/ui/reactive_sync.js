@@ -112,7 +112,6 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.allEntities = Array.isArray(snapshot.entities) ? snapshot.entities : [];
     state.vaultFiles = Array.isArray(snapshot.files) ? snapshot.files : [];
     state.vaultFolders = Array.isArray(snapshot.folders) ? snapshot.folders : [];
-    state.stats = snapshot.stats ?? null;
     state.syncConflicts = [];
     controllers.conflict?.syncIndicators();
     state.collapsedFolders.clear();
@@ -137,7 +136,6 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
         return;
     }
     controllers.explorer.rebuildLookupAndSelectors();
-    controllers.save.refreshStatsBar();
     void controllers.save.refreshEditorConfig();
     void controllers.conflict?.refreshSyncConflicts();
 

@@ -346,7 +346,6 @@ export function queryShellElements(documentObject) {
         stage: documentObject.getElementById("tile-stage"),
         toastHost: documentObject.getElementById("tile-toast-host"),
         topBar: documentObject.getElementById("tile-topbar"),
-        transportBadge: documentObject.getElementById("transport-badge"),
         vaultCreateOpenButton: documentObject.getElementById("vault-create-open-button"),
         vaultLanguageSelect: documentObject.getElementById("vault-language-select"),
         vaultLogoHost: documentObject.getElementById("vault-logo-host"),

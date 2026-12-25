@@ -1628,7 +1628,6 @@ test("folder rename rekeys DocumentStore, pluginHostRenderSeq disposes stale hos
             clearRawValidationTimer: () => {},
             refreshActiveSchema: async () => {},
             refreshEditorConfig: async () => {},
-            refreshStatsBar: () => {},
             setNotice: (message, tone) => notices.push({ message, tone }),
         },
     };

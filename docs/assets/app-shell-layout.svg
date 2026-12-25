@@ -91,7 +91,7 @@
     <!-- Active Window Fast Switcher Pill (4A) -->
     <rect x="312" y="85" width="224" height="30" rx="6" class="slot-win" />
     <text x="324" y="104" class="label-sm">Workspace · Welcome (1/3)</text>
-    <text x="518" y="104" text-anchor="end" class="mono">Ctrl+P</text>
+    <text x="518" y="104" text-anchor="end" class="mono">Alt+P</text>
 
     <!-- Layout & Header toggles (6B) -->
     <rect x="546" y="85" width="70" height="30" rx="6" class="slot-shell" />
@@ -105,7 +105,7 @@
 
     <!-- Top Bar Plugin Status Pills (8A) -->
     <rect x="810" y="85" width="168" height="30" rx="6" class="slot-global" />
-    <text x="894" y="104" text-anchor="middle" class="mono-green">top_bar: 14 docs · sync</text>
+    <text x="894" y="104" text-anchor="middle" class="mono-green">top_bar: sync status</text>
 
     <!-- ? + Theme -->
     <rect x="986" y="85" width="60" height="30" rx="6" class="slot-shell" />

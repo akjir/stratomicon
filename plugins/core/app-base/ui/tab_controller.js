@@ -65,12 +65,10 @@ export async function deleteEntityById(runtime, controllers, targetId) {
         return;
     }
     try {
-        const nextStats = await transport.deleteEntity(targetId);
+        await transport.deleteEntity(targetId);
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return;
         }
-        state.stats = nextStats;
-        controllers.save.refreshStatsBar();
         const deletedDoc = runtime.documentStore?.findByEntityId(targetId) ?? null;
         /** @type {Set<string>} */
         const clearedPaneIds = new Set();

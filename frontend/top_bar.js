@@ -49,9 +49,6 @@ export function createTopBar(options) {
     const pluginStatusSlot =
         container.querySelector("#topbar-status-slot") ??
         createChild(documentObject, "div", "tile-topbar-status-slot");
-    const transportBadge = /** @type {HTMLElement | null} */ (
-        container.querySelector("#transport-badge")
-    );
     const shortcutsBtn =
         container.querySelector("#tile-shortcuts-btn") ??
         createChild(documentObject, "button", "tile-topbar-icon-btn");
@@ -76,8 +73,6 @@ export function createTopBar(options) {
     let lastShowCustomControls = /** @type {boolean | null} */ (null);
     let lastSwitcherKey = "";
     let lastThemeIcon = "";
-    let lastTransportText = /** @type {string | null} */ (null);
-    let lastTransportTone = "";
     let lastWindowMaximized = /** @type {boolean | null} */ (null);
 
     const bind = (target, eventName, handler) => {
@@ -210,8 +205,8 @@ export function createTopBar(options) {
             const occupied = windowCount > 0;
             const label = workspace?.label ?? null;
             const title = label
-                ? `Workspace ${id}: ${label} (Ctrl+${id} / Alt+${id}; double-click to rename)`
-                : `Workspace ${id} (Ctrl+${id} / Alt+${id}; double-click to rename)`;
+                ? `Workspace ${id}: ${label} (Alt+${id}; double-click to rename)`
+                : `Workspace ${id} (Alt+${id}; double-click to rename)`;
 
             const entry = getOrCreateWorkspacePill(id);
             if (entry.occupied !== occupied) {
@@ -339,21 +334,6 @@ export function createTopBar(options) {
         },
         render,
         renderStatusItems,
-        setTransportBadge(text, isError = false) {
-            if (!transportBadge) {
-                return;
-            }
-            const nextText = String(text ?? "");
-            const nextTone = isError ? "error" : "info";
-            if (lastTransportText !== nextText) {
-                transportBadge.textContent = nextText;
-                lastTransportText = nextText;
-            }
-            if (lastTransportTone !== nextTone) {
-                transportBadge.dataset.tone = nextTone;
-                lastTransportTone = nextTone;
-            }
-        },
         syncWindowControls,
     };
 }

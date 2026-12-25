@@ -3,7 +3,7 @@
 
 /**
  * FIFO serialized save queue, per-pane persistence timer clearing, dirty-state predicates,
- * toast notification reporting with generation-guarded Undo, and Top Bar stats formatting for `app-base`.
+ * and toast notification reporting with generation-guarded Undo for `app-base`.
  */
 
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
@@ -286,26 +286,6 @@ export function recordEntityRevision(state, detail) {
     ) {
         state?.entityRevisions?.set(entityId, revision);
     }
-}
-
-/**
- * Updates the Status Bar vault summary text from the latest index statistics.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- */
-export function refreshStatsBar(runtime) {
-    const statsNode = runtime.elements.statsNode;
-    if (!statsNode) {
-        return;
-    }
-    const stats = runtime.state.stats;
-    if (stats === null) {
-        statsNode.textContent = "Index not loaded";
-        return;
-    }
-    const brokenSuffix = stats.brokenLinkCount > 0 ? ` · ${stats.brokenLinkCount} broken` : "";
-    statsNode.textContent =
-        `${stats.entityCount} entities · ${stats.blockCount} blocks · ` +
-        `${stats.linkCount} links${brokenSuffix}`;
 }
 
 /**

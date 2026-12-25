@@ -819,8 +819,7 @@ export function createShellHost(options) {
                     notify(`Moved window to workspace ${workspaceId}.`, "info");
                 }
             },
-            openFastSwitcher: (preselectSecond) =>
-                fastSwitcher.open({ initialScope: "workspace", preselectSecond }),
+            openFastSwitcher: () => fastSwitcher.open({ initialScope: "workspace" }),
             openShortcuts: openShortcutsModal,
             splitFocused: splitFocusedWindow,
             swapNeighbor: (direction) =>
@@ -1161,7 +1160,6 @@ export function createShellHost(options) {
         dispose: () => disposeShellHost(hostDeps),
         elements,
         setBackendUnavailable(error) {
-            topBar.setTransportBadge("Backend unavailable", true);
             notify(formatShellError(error), "error");
         },
         workspaceStore,
@@ -1335,7 +1333,6 @@ async function bootstrapShellHost(hostDeps, transport) {
         reconcileShellView,
         settingsController,
         state,
-        topBar,
         vaultController,
         vaultLifecycle,
         windowChrome,
@@ -1355,11 +1352,6 @@ async function bootstrapShellHost(hostDeps, transport) {
     settingsController.setExternalPluginsPath(
         runtime.externalPluginsPath ??
             (runtime.vaultState === "open" ? deriveExternalPluginsPath(runtime.vaultPath) : null)
-    );
-    topBar.setTransportBadge(
-        transport.kind === "tauri"
-            ? `Tauri IPC · v${runtime.coreVersion}`
-            : `HTTP · v${runtime.coreVersion}`
     );
 
     const [, , config, plugins] = await Promise.all([

@@ -145,7 +145,7 @@ export function buildTabMenuItems(paneId, tabId, context) {
         {
             label: "Split right",
             onSelect: () => actions.splitPane(paneId, tabId, "right"),
-            shortcut: "Ctrl+\\",
+            shortcut: "Alt+\\",
         },
         {
             label: "Split below",
@@ -154,7 +154,7 @@ export function buildTabMenuItems(paneId, tabId, context) {
         {
             label: "Close window",
             onSelect: () => actions.closeWindow(paneId),
-            shortcut: "Ctrl+Shift+W",
+            shortcut: "Alt+Q",
         },
     ];
 

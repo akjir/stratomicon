@@ -1335,7 +1335,7 @@ test("save serializer executes 3 overlapping saves strictly sequentially in FIFO
     const runtime = {
         autoSaveDebounceMs: 20,
         disposed: false,
-        elements: { statsNode: null },
+        elements: {},
         getFocusedPane: () => leftPane,
         getMountedPanes: () => [],
         getPane: (paneId) => (paneId === "right" ? rightPane : leftPane),
@@ -1351,7 +1351,6 @@ test("save serializer executes 3 overlapping saves strictly sequentially in FIFO
             entityRevisions: new Map([[initialDetail.file.entity.id, initialDetail.revision]]),
             inFlightSavePromise: null,
             saveQueueTail: Promise.resolve(),
-            stats: initialDetail.stats,
             vaultFiles: [],
             vaultFolders: [],
             vaultGeneration: 1,

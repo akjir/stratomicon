@@ -794,10 +794,13 @@ fn bundled_core_app_base_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .ui_slots
         .iter()
         .any(|slot| slot.region == UiRegion::TopBar && slot.id == "sync-conflicts"));
-    assert!(app_base
-        .ui_slots
-        .iter()
-        .any(|slot| slot.region == UiRegion::TopBar && slot.id == "vault-stats"));
+    assert!(
+        !app_base
+            .ui_slots
+            .iter()
+            .any(|slot| slot.region == UiRegion::TopBar && slot.id == "vault-stats"),
+        "app-base must not declare removed vault-stats top_bar slot"
+    );
     assert!(app_base
         .ui_slots
         .iter()

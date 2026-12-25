@@ -275,26 +275,6 @@ body.tile-is-resizing-column {
     color: var(--warn);
 }
 
-.tile-status-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 24px;
-    padding: 0 8px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--surface-alt);
-    font-size: 11px;
-    color: var(--text-muted);
-    white-space: nowrap;
-}
-
-.tile-status-pill[data-tone="error"] {
-    border-color: var(--danger);
-    background: var(--danger-soft);
-    color: var(--danger);
-}
-
 .tile-topbar-icon-btn {
     width: 28px;
     height: 28px;
@@ -516,7 +496,6 @@ body.tile-is-resizing-column {
 
 .tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-desktop-only,
 .tile-app-shell[data-breakpoint="mobile"] .tile-topbar-desktop-only,
-.tile-app-shell[data-breakpoint="tablet"] .tile-status-pill,
 .tile-app-shell[data-breakpoint="tablet"] .tile-os-window-controls {
     display: none;
 }

@@ -21,7 +21,6 @@ import {
     isStructuredDirty,
     isTagsDirty,
     isTitleDirty,
-    refreshStatsBar,
     setNotice,
     waitForInFlightSave,
 } from "./save_queue.js";
@@ -76,7 +75,6 @@ export function createSaveController(runtime, controllers) {
         refreshCatalogAndStats: () => runCoalescedCatalogResync(runtime, controllers),
         refreshEditorConfig: () => refreshEditorConfig(runtime, controllers),
         refreshRawMetrics: (paneId) => refreshRawMetrics(runtime, paneId),
-        refreshStatsBar: () => refreshStatsBar(runtime),
         revertRawEntity: (paneId) => revertRawEntity(runtime, controllers, paneId),
         saveActiveRawTextFile: (saveOptions, paneId) =>
             saveActiveRawTextFile(runtime, controllers, saveOptions, paneId),

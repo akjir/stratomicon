@@ -253,7 +253,7 @@ function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
         icon: "split-vertical",
         id: elementId("split-viewport-button"),
         label: "Split right",
-        title: "Open in new tiled window to the right (Ctrl+\\)",
+        title: "Open in new tiled window to the right (Alt+\\)",
     });
     viewHeaderPaneActions.appendChild(splitViewportButton);
 

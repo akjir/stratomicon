@@ -81,7 +81,7 @@ export function isPaneDirty(controllers, pane) {
 }
 
 /**
- * Refreshes backlinks, outgoing links, Layer 2 diagnostics, and stats for open entities across visible panes.
+ * Refreshes backlinks, outgoing links, and Layer 2 diagnostics for open entities across visible panes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
@@ -138,8 +138,6 @@ export async function refreshActiveEntityLinks(runtime, controllers) {
                 pane.activeLayer2Validation = refreshed.validation ?? null;
                 pane.activeRulesetErrors = refreshed.rulesetErrors ?? [];
             }
-            state.stats = refreshed.stats;
-            controllers.save.refreshStatsBar();
             const targetPanes = doc !== null ? getPanesForDocument(runtime, doc) : [pane];
             for (const targetPane of targetPanes) {
                 if (!targetPane.rawMode && targetPane.viewport?.displayValidationBanner) {
@@ -626,7 +624,6 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
         controllers.save.clearRawValidationTimer(pane.paneId);
         autocomplete.close();
         recordEntityRevision(state, refreshed);
-        state.stats = refreshed.stats;
         if (doc !== null && doc.status === DOCUMENT_STATES.LOADING) {
             doc.transition({
                 detail: refreshed,
@@ -647,7 +644,6 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
                 vaultFile: null,
                 vaultGeneration: capturedGeneration,
             });
-            controllers.save.refreshStatsBar();
             return;
         }
         pane.activeDetail = refreshed;
@@ -661,7 +657,6 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
         pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
         hideExternalChangeBanner(runtime, controllers, pane.paneId);
-        controllers.save.refreshStatsBar();
         controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
     } catch (error) {
         if (

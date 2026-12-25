@@ -64,7 +64,7 @@
   <text x="244" y="159" text-anchor="middle" class="label-muted">5</text>
   <rect x="266" y="144" width="28" height="22" rx="4" class="pill-ws" />
   <text x="280" y="159" text-anchor="middle" class="label-md">+</text>
-  <text x="312" y="159" class="mono-purple">Keyboard: Ctrl/Alt+Shift+1..9</text>
+  <text x="312" y="159" class="mono-purple">Keyboard: Alt+Shift+1..9</text>
 
   <!-- Outer 16px Root Perimeter Dock -->
   <rect x="44" y="190" width="534" height="378" rx="8" class="zone-root" />

@@ -3,8 +3,8 @@
 
 /**
  * Tile Shell registrations (`app-base:nom-workspace` multi-window type with per-window
- * Left/Right drawers, Top Bar status items, Editor settings section), context-menu action map,
- * and global keyboard/overlay listeners for `app-base`.
+ * Left/Right drawers, Top Bar conflict status item, Editor settings section), context-menu
+ * action map, and global keyboard/overlay listeners for `app-base`.
  */
 
 import { createBlockDragController } from "./block_drag.js";
@@ -286,7 +286,7 @@ export function registerEditorSettings(runtime, controllers, disposers) {
 }
 
 /**
- * Registers the compact Top Bar conflict indicator and vault statistics items (Region A).
+ * Registers the compact Top Bar conflict indicator item.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {Array<() => void>} disposers Disposer bucket.
@@ -308,22 +308,6 @@ export function registerTopBarStatusItems(runtime, controllers, disposers) {
                 };
             },
             order: 10,
-        }),
-        shell.registerTopBarStatusItem({
-            id: "vault-stats",
-            mount(container) {
-                const span = documentObject.createElement("span");
-                span.className = "status-meta";
-                span.id = "stats-summary";
-                span.textContent = "Loading index...";
-                container.replaceChildren(span);
-                elements.statsNode = span;
-                controllers.save.refreshStatsBar();
-                return () => {
-                    elements.statsNode = null;
-                };
-            },
-            order: 20,
         })
     );
 }
@@ -664,7 +648,7 @@ function registerWindowRightDrawer(runtime, controllers, pane, idPrefix, descrip
 }
 
 /**
- * Handles global workspace keyboard shortcuts (`Escape`, `Ctrl/Cmd + O/T/W/N/S/\`) when an `app-base` window is focused.
+ * Handles global workspace keyboard shortcuts (`Escape`, `Ctrl/Cmd + O/T/W/N/S`) when an `app-base` window is focused.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {KeyboardEvent} event Keydown event.
@@ -701,9 +685,6 @@ function handleGlobalKeydown(runtime, controllers, event) {
         if (activeTab !== null) {
             void controllers.navigation.handleCloseTab(focusedPane.paneId, activeTab.id);
         }
-    } else if (key === "\\") {
-        event.preventDefault();
-        void controllers.navigation.handleSplitPane(focusedPane.paneId, null, "right");
     } else if (key === "n") {
         event.preventDefault();
         controllers.explorer.openCreateDrawer("entity:document", "", focusedPane.paneId);

@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Conflict-safe keyboard shortcut dispatcher supporting primary Tauri bindings (`Ctrl+1..9`,
- * `Ctrl+M`, `Ctrl+Tab`, `Ctrl+P`) alongside browser-safe `Alt` aliases (`Alt+1..9`, `Alt+M`,
- * `Alt+P`, `Alt+Q`, `Alt+H`) plus cheat-sheet modal rendering.
+ * Conflict-safe keyboard shortcut dispatcher using dedicated `Alt+` bindings (`Alt+1..9`,
+ * `Alt+Shift+1..9`, `Alt+P`, `Alt+M`, `Alt+Arrow`, `Alt+\`, `Alt+R`, `Alt+B`, `Alt+[`,
+ * `Alt+]`, `Alt+H`, `Alt+Q`, `Alt+Z`) plus `?` cheat-sheet modal rendering.
  */
 
 import { createShellIcon } from "./shell_icons.js";
@@ -12,13 +12,13 @@ import { createShellIcon } from "./shell_icons.js";
 export const SHORTCUT_CHEAT_SHEET = Object.freeze([
     {
         items: [
-            { description: "Switch to workspace 1 through 9", keys: ["Ctrl+1..9", "Alt+1..9"] },
+            { description: "Switch to workspace 1 through 9", keys: ["Alt+1..9"] },
             {
                 description: "Move focused window to workspace 1..9",
-                keys: ["Ctrl+Shift+1..9", "Alt+Shift+1..9"],
+                keys: ["Alt+Shift+1..9"],
             },
-            { description: "Open fast window switcher", keys: ["Ctrl+Tab", "Ctrl+P", "Alt+P"] },
-            { description: "Toggle Maximum Mode", keys: ["Ctrl+M", "Alt+M"] },
+            { description: "Open fast window switcher", keys: ["Alt+P"] },
+            { description: "Toggle Maximum Mode", keys: ["Alt+M"] },
         ],
         title: "Workspaces and navigation",
     },
@@ -26,19 +26,19 @@ export const SHORTCUT_CHEAT_SHEET = Object.freeze([
         items: [
             { description: "Focus spatial neighbor tile", keys: ["Alt+Arrow"] },
             { description: "Swap focused tile with neighbor", keys: ["Alt+Shift+Arrow"] },
-            { description: "Split focused tile horizontally", keys: ["Ctrl+\\", "Alt+\\"] },
-            { description: "Flip split direction (row / column)", keys: ["Ctrl+R", "Alt+R"] },
-            { description: "Balance all split ratios to 50/50", keys: ["Ctrl+Shift+B", "Alt+B"] },
+            { description: "Split focused tile horizontally", keys: ["Alt+\\"] },
+            { description: "Flip split direction (row / column)", keys: ["Alt+R"] },
+            { description: "Balance all split ratios to 50/50", keys: ["Alt+B"] },
             { description: "Drag any tile directly (Hyprland move)", keys: ["Alt+Drag"] },
         ],
         title: "Window tiling",
     },
     {
         items: [
-            { description: "Toggle focused window left drawer", keys: ["Ctrl+[", "Alt+["] },
-            { description: "Toggle focused window right drawer", keys: ["Ctrl+]", "Alt+]"] },
+            { description: "Toggle focused window left drawer", keys: ["Alt+["] },
+            { description: "Toggle focused window right drawer", keys: ["Alt+]"] },
             { description: "Toggle pinned vs hover-reveal window headers", keys: ["Alt+H"] },
-            { description: "Close focused window", keys: ["Ctrl+Shift+W", "Alt+Q"] },
+            { description: "Close focused window", keys: ["Alt+Q"] },
             { description: "Undo last layout or close action", keys: ["Alt+Z"] },
             { description: "Show this shortcut reference", keys: ["?"] },
         ],
@@ -68,11 +68,20 @@ export function bindTileShortcuts(options) {
             return;
         }
 
-        const primaryCtrl = Boolean(event.ctrlKey || event.metaKey) && !event.altKey;
-        const altOnly = Boolean(event.altKey) && !event.ctrlKey && !event.metaKey;
-        const digit = resolveDigitKey(event);
+        const inEditable = isEditableElement(event);
+        if (!inEditable && !event.ctrlKey && !event.metaKey && !event.altKey && event.key === "?") {
+            event.preventDefault();
+            actions.openShortcuts();
+            return;
+        }
 
-        if (digit !== null && (primaryCtrl || altOnly)) {
+        const altOnly = Boolean(event.altKey) && !event.ctrlKey && !event.metaKey;
+        if (!altOnly) {
+            return;
+        }
+
+        const digit = resolveDigitKey(event);
+        if (digit !== null) {
             event.preventDefault();
             if (event.shiftKey) {
                 actions.moveFocusedToWorkspace(digit);
@@ -83,30 +92,26 @@ export function bindTileShortcuts(options) {
         }
 
         const lowerKey = String(event.key ?? "").toLowerCase();
-        const inEditable = isEditableElement(event);
 
-        if (
-            (primaryCtrl && event.key === "Tab") ||
-            ((primaryCtrl || altOnly) && lowerKey === "p")
-        ) {
+        if (!event.shiftKey && lowerKey === "p") {
             event.preventDefault();
-            actions.openFastSwitcher(event.key === "Tab");
+            actions.openFastSwitcher();
             return;
         }
 
-        if ((primaryCtrl || altOnly) && lowerKey === "m" && !event.shiftKey) {
+        if (!event.shiftKey && lowerKey === "m") {
             event.preventDefault();
             actions.toggleMaximizeMode();
             return;
         }
 
-        if (altOnly && !event.shiftKey && lowerKey === "h") {
+        if (!event.shiftKey && lowerKey === "h") {
             event.preventDefault();
             actions.toggleHeaderVisibility();
             return;
         }
 
-        if (altOnly && isArrowKey(event.key)) {
+        if (isArrowKey(event.key)) {
             const direction = mapArrowToDirection(event.key);
             event.preventDefault();
             if (event.shiftKey) {
@@ -117,54 +122,45 @@ export function bindTileShortcuts(options) {
             return;
         }
 
-        if ((primaryCtrl || altOnly) && (event.key === "\\" || event.code === "Backslash")) {
+        if (event.key === "\\" || event.code === "Backslash") {
             event.preventDefault();
             actions.splitFocused(event.shiftKey ? "bottom" : "right");
             return;
         }
 
-        if ((primaryCtrl || altOnly) && lowerKey === "r" && !event.shiftKey && !inEditable) {
+        if (!event.shiftKey && !inEditable && lowerKey === "r") {
             event.preventDefault();
             actions.toggleSplitAxis();
             return;
         }
 
-        if (
-            (primaryCtrl && event.shiftKey && lowerKey === "b" && !inEditable) ||
-            (altOnly && lowerKey === "b")
-        ) {
+        if (!event.shiftKey && lowerKey === "b") {
             event.preventDefault();
             actions.balanceSplits();
             return;
         }
 
-        if ((primaryCtrl && event.shiftKey && lowerKey === "w") || (altOnly && lowerKey === "q")) {
+        if (!event.shiftKey && lowerKey === "q") {
             event.preventDefault();
             actions.closeFocused();
             return;
         }
 
-        if ((primaryCtrl || altOnly) && event.key === "[") {
+        if (event.key === "[") {
             event.preventDefault();
             actions.toggleFocusedDrawer("left");
             return;
         }
 
-        if ((primaryCtrl || altOnly) && event.key === "]") {
+        if (event.key === "]") {
             event.preventDefault();
             actions.toggleFocusedDrawer("right");
             return;
         }
 
-        if (altOnly && lowerKey === "z") {
+        if (!event.shiftKey && lowerKey === "z") {
             event.preventDefault();
             actions.undoLayout();
-            return;
-        }
-
-        if (!inEditable && !event.ctrlKey && !event.metaKey && !event.altKey && event.key === "?") {
-            event.preventDefault();
-            actions.openShortcuts();
         }
     };
 

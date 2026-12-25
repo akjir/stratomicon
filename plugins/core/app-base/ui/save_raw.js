@@ -28,7 +28,6 @@ import {
     isPaneMounted,
     isRawDirty,
     recordEntityRevision,
-    refreshStatsBar,
     runSerializedSave,
     setNotice,
     settleDocumentSaveError,
@@ -201,7 +200,6 @@ function applyInvalidRawSave(
         pane.lastSavedRawSource = submittedSource;
         controllers.reactive.hideExternalChangeBanner(pane.paneId);
     }
-    state.stats = outcome.stats;
     if (paneOwnsTarget) {
         pane.draftTitle = null;
         pane.inlineTarget = null;
@@ -220,7 +218,6 @@ function applyInvalidRawSave(
         controllers,
         applyInvalidNomCatalogDelta(state, outcome.relativePath, invalidPayload.sizeBytes)
     );
-    refreshStatsBar(runtime);
     if (paneOwnsTarget && getActiveNomRelativePath(pane) === outcome.relativePath) {
         controllers.renderer.renderActiveWorkspace(pane.paneId, {
             scrollToError: !fromAutoSave,
@@ -278,7 +275,6 @@ function applyValidRawSave(
             textarea.value !== saved.rawNom);
 
     recordEntityRevision(state, saved);
-    state.stats = saved.stats;
     if (doc !== null && activeSaveSeq > 0 && doc.status !== DOCUMENT_STATES.CLOSED) {
         runtime.documentStore?.rekey(doc, {
             entityId: saved.file.entity.id,
@@ -341,7 +337,6 @@ function applyValidRawSave(
         clearRawError(runtime, pane.paneId);
     }
     commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, saved));
-    refreshStatsBar(runtime);
 
     if (paneOwnsTarget && getActiveNomRelativePath(pane) === saved.relativePath) {
         if (userTypedDuringSave) {

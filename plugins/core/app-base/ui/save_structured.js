@@ -31,7 +31,6 @@ import {
     isStructuredDirty,
     isTitleDirty,
     recordEntityRevision,
-    refreshStatsBar,
     resolveEntityExpectedRevision,
     runSerializedSave,
     setNotice,
@@ -480,7 +479,6 @@ async function persistInlineAutoSave(
             isPaneMounted(runtime, pane) &&
             pane.activeDetail?.file.entity.id === targetEntityId;
         recordEntityRevision(state, saved);
-        state.stats = saved.stats;
         const hasPendingEdits =
             Boolean(doc?.dirtyWhileSaving) ||
             (paneOwnsTarget && pane.draftFile !== null && !nomFilesEqual(pane.draftFile, payloadSnapshot));
@@ -523,7 +521,6 @@ async function persistInlineAutoSave(
             pane.inlineAutoSaved = true;
         }
         commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, saved));
-        refreshStatsBar(runtime);
         syncSiblingPaneAfterEntitySave(runtime, controllers, pane, saved);
         controllers.explorer.syncRightPanelViews();
         if (
@@ -616,7 +613,6 @@ async function persistStructuredSnapshot(
             isPaneMounted(runtime, pane) &&
             pane.activeDetail?.file.entity.id === targetEntityId;
         recordEntityRevision(state, saved);
-        state.stats = saved.stats;
         const stillDirtyAfterSave = Boolean(doc?.dirtyWhileSaving);
         if (doc !== null && activeSaveSeq > 0 && doc.status !== DOCUMENT_STATES.CLOSED) {
             doc.transition(
@@ -646,7 +642,6 @@ async function persistStructuredSnapshot(
             }
         }
         commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, saved));
-        refreshStatsBar(runtime);
         if (paneOwnsTarget && !stillDirtyAfterSave) {
             controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
         } else if (stillDirtyAfterSave && paneOwnsTarget) {
@@ -736,7 +731,6 @@ async function persistTitleRename(
             isPaneMounted(runtime, pane) &&
             pane.activeDetail?.file.entity.id === targetEntityId;
         recordEntityRevision(state, moved);
-        state.stats = moved.stats;
         if (doc !== null && activeSaveSeq > 0 && doc.status !== DOCUMENT_STATES.CLOSED) {
             runtime.documentStore?.rekey(doc, {
                 entityId: moved.file.entity.id,
@@ -778,7 +772,6 @@ async function persistTitleRename(
                 title: moved.title,
             })
         );
-        refreshStatsBar(runtime);
         if (paneOwnsTarget) {
             controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
         }

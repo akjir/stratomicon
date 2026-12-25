@@ -16,7 +16,11 @@ import { reconcileElementChildren } from "../../frontend/shell_dom.js";
 import { createShellOverlayController } from "../../frontend/shell_overlays.js";
 import { createShellToastController } from "../../frontend/shell_toasts.js";
 import { createTileDragController } from "../../frontend/tile_drag_controller.js";
-import { bindTileShortcuts, createShortcutsModal } from "../../frontend/tile_shortcuts.js";
+import {
+    SHORTCUT_CHEAT_SHEET,
+    bindTileShortcuts,
+    createShortcutsModal,
+} from "../../frontend/tile_shortcuts.js";
 import { MAX_SPLIT_DEPTH, createDefaultDrawerState } from "../../frontend/tile_types.js";
 import { createTilingStage } from "../../frontend/tiling_stage.js";
 import { createTopBar } from "../../frontend/top_bar.js";
@@ -618,14 +622,14 @@ test("tile shortcuts inspect Shadow DOM composedPath and shortcuts modal traps a
         type: "keydown",
     });
     documentObject.dispatchEvent({
+        altKey: true,
         composedPath: () => [shadowInput, shadowHost, documentObject.body],
-        ctrlKey: true,
         key: "r",
         target: shadowHost,
         type: "keydown",
     });
     assert.equal(openedShortcuts, 0, "Shadow DOM input via composedPath must suppress '?'");
-    assert.equal(toggledSplit, 0, "Shadow DOM input via composedPath must suppress Ctrl+R");
+    assert.equal(toggledSplit, 0, "Shadow DOM input via composedPath must suppress Alt+R");
     binding.dispose();
 
     const triggerButton = documentObject.createElement("button");
@@ -658,7 +662,151 @@ test("tile shortcuts inspect Shadow DOM composedPath and shortcuts modal traps a
     modal.dispose();
 });
 
-test("fast switcher reacts to async store close, manages focus, handles Ctrl+Tab vs Tab, ignores Enter on buttons, and avoids scrollIntoView on hover", async () => {
+test("tile shortcuts bind Alt+ exclusively without Ctrl+ alternatives and shell controls omit transport badge", () => {
+    for (const section of SHORTCUT_CHEAT_SHEET) {
+        for (const item of section.items) {
+            assert.equal(
+                item.keys.length,
+                1,
+                `shortcut cheat-sheet entry '${item.description}' must list one canonical shortcut without alternatives`
+            );
+            assert.equal(
+                item.keys[0].includes("Ctrl"),
+                false,
+                `shortcut cheat-sheet entry '${item.description}' must not list Ctrl+ binding`
+            );
+        }
+    }
+
+    const documentObject = createMockDocument();
+    const calls = [];
+    const binding = bindTileShortcuts({
+        actions: {
+            balanceSplits: () => calls.push("balance"),
+            closeFocused: () => calls.push("close"),
+            focusNeighbor: (dir) => calls.push(`focus:${dir}`),
+            handleEscape: () => false,
+            moveFocusedToWorkspace: (id) => calls.push(`move:${id}`),
+            openFastSwitcher: () => calls.push("switcher"),
+            openShortcuts: () => calls.push("shortcuts"),
+            splitFocused: (dir) => calls.push(`split:${dir}`),
+            swapNeighbor: (dir) => calls.push(`swap:${dir}`),
+            switchWorkspace: (id) => calls.push(`ws:${id}`),
+            toggleFocusedDrawer: (side) => calls.push(`drawer:${side}`),
+            toggleHeaderVisibility: () => calls.push("headers"),
+            toggleMaximizeMode: () => calls.push("max"),
+            toggleSplitAxis: () => calls.push("flip"),
+            undoLayout: () => calls.push("undo"),
+        },
+        documentObject,
+        isModalOpen: () => false,
+    });
+
+    // Removed Ctrl+ alternatives must not dispatch shell actions.
+    for (const ctrlEvent of [
+        { code: "Digit2", ctrlKey: true, key: "2", type: "keydown" },
+        { code: "Digit3", ctrlKey: true, key: "3", shiftKey: true, type: "keydown" },
+        { ctrlKey: true, key: "Tab", type: "keydown" },
+        { ctrlKey: true, key: "p", type: "keydown" },
+        { ctrlKey: true, key: "m", type: "keydown" },
+        { code: "Backslash", ctrlKey: true, key: "\\", type: "keydown" },
+        { ctrlKey: true, key: "r", type: "keydown" },
+        { ctrlKey: true, key: "b", shiftKey: true, type: "keydown" },
+        { ctrlKey: true, key: "[", type: "keydown" },
+        { ctrlKey: true, key: "]", type: "keydown" },
+        { ctrlKey: true, key: "w", shiftKey: true, type: "keydown" },
+    ]) {
+        const dispatched = documentObject.dispatchEvent(ctrlEvent);
+        assert.equal(dispatched.defaultPrevented, false, `removed Ctrl shortcut ${ctrlEvent.key} must be ignored`);
+    }
+    assert.deepEqual(calls, [], "no shell action may fire for removed Ctrl+ alternatives");
+
+    // Canonical Alt+ shortcuts (plus '?') dispatch every shell action.
+    documentObject.dispatchEvent({ altKey: true, code: "Digit2", key: "2", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, code: "Digit3", key: "3", shiftKey: true, type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "p", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "m", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "ArrowRight", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "ArrowLeft", shiftKey: true, type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, code: "Backslash", key: "\\", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, code: "Backslash", key: "|", shiftKey: true, type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "r", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "b", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "[", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "]", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "h", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "q", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "z", type: "keydown" });
+    documentObject.dispatchEvent({ key: "?", type: "keydown" });
+    assert.deepEqual(calls, [
+        "ws:2",
+        "move:3",
+        "switcher",
+        "max",
+        "focus:right",
+        "swap:left",
+        "split:right",
+        "split:bottom",
+        "flip",
+        "balance",
+        "drawer:left",
+        "drawer:right",
+        "headers",
+        "close",
+        "undo",
+        "shortcuts",
+    ]);
+    binding.dispose();
+
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const win = store.spawnWindow("mock-notes:doc");
+    const topBarContainer = documentObject.createElement("header");
+    const wsStrip = documentObject.createElement("div");
+    wsStrip.id = "tile-workspace-strip";
+    topBarContainer.appendChild(wsStrip);
+    const topBar = createTopBar({
+        container: topBarContainer,
+        documentObject,
+        onExpandWorkspaces: () => {},
+        onOpenFastSwitcher: () => {},
+        onOpenShortcuts: () => {},
+        onRenameWorkspace: () => {},
+        onSwitchWorkspace: () => {},
+        onToggleHeaderVisibility: () => {},
+        onToggleMaximizeMode: () => {},
+        onToggleTheme: () => {},
+        store,
+    });
+    assert.equal("setTransportBadge" in topBar, false, "topBar must not expose dead setTransportBadge");
+    topBar.render({ policy: { autoMaximizeReason: null, effectiveMode: "tiled" }, theme: "dark" });
+    const wsPill = wsStrip.querySelector('.tile-ws-pill[data-workspace-id="1"]');
+    assert.equal(wsPill.title, "Workspace 1 (Alt+1; double-click to rename)");
+    topBar.dispose();
+
+    const shell = createWindowShell({
+        documentObject,
+        headerMode: "pinned",
+        onAction: () => {},
+        onFocus: () => {},
+        onStartDrag: () => {},
+        onStartDrawerResize: () => {},
+        onUpdateDrawerState: () => {},
+        onUpdateMeta: () => {},
+        record: win,
+        windowId: win.windowId,
+    });
+    assert.equal(shell.root.querySelector(".tile-window-left-toggle").title, "Toggle left drawer (Alt+[)");
+    assert.equal(shell.root.querySelector(".tile-window-right-toggle").title, "Toggle right drawer (Alt+])");
+    assert.equal(shell.root.querySelector(".tile-window-max-btn").title, "Toggle maximum mode (Alt+M)");
+    assert.equal(shell.root.querySelector(".tile-window-close-btn").title, "Close window (Alt+Q)");
+    shell.applyGeometry({ height: 600, width: 900, x: 0, y: 0 }, { isMaximized: true });
+    assert.equal(shell.root.querySelector(".tile-window-max-btn").title, "Restore tiled layout (Alt+M)");
+    shell.applyGeometry({ height: 600, width: 900, x: 0, y: 0 }, { isMaximized: false });
+    assert.equal(shell.root.querySelector(".tile-window-max-btn").title, "Maximize window (Alt+M)");
+    shell.dispose();
+});
+
+test("fast switcher reacts to async store close, manages focus, handles Arrow keys vs Tab, ignores Enter on buttons, and avoids scrollIntoView on hover", async () => {
     const documentObject = createMockDocument();
     const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
     const win1 = store.spawnWindow("mock-notes:doc");
@@ -697,7 +845,7 @@ test("fast switcher reacts to async store close, manages focus, handles Ctrl+Tab
     );
     scopeButtons[0].click();
 
-    // Ctrl+Tab cycles selectedIndex without switching scope; mouseenter must not call scrollIntoView.
+    // ArrowUp/ArrowDown cycle selectedIndex without switching scope; mouseenter must not call scrollIntoView.
     const rows = dialog.querySelectorAll(".tile-switcher-row");
     assert.equal(rows.length, 2);
     let scrollCalls = 0;
@@ -711,8 +859,8 @@ test("fast switcher reacts to async store close, manages focus, handles Ctrl+Tab
     assert.equal(rows[0].dataset.selected, "false");
     assert.equal(scrollCalls, 0, "mouseenter must not call scrollIntoView");
 
-    dialog.dispatchEvent({ ctrlKey: true, key: "Tab", type: "keydown" });
-    assert.equal(rows[0].dataset.selected, "true", "Ctrl+Tab must cycle selectedIndex");
+    dialog.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(rows[0].dataset.selected, "true", "ArrowDown must wrap selectedIndex");
     assert.equal(scrollCalls, 1, "keyboard selection change must call scrollIntoView");
 
     // Plain Tab cycles scope (workspace -> all -> launch -> workspace).

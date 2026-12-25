@@ -69,9 +69,7 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
     const { shell } = runtime;
     disposers.push(
         shell.on("vault:opened", (snapshot) => controllers.reactive.applyVaultSnapshot(snapshot)),
-        shell.on("index:rebuilt", (payload) =>
-            handleIndexRebuiltEvent(runtime, controllers, payload)
-        ),
+        shell.on("index:rebuilt", () => handleIndexRebuiltEvent(runtime, controllers)),
         shell.on("plugins:changed", () => handlePluginsChangedEvent(runtime, controllers)),
         shell.on("window:focused", (payload) => {
             const focusedWindowId = payload?.windowId;
@@ -136,8 +134,8 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
         shell.on("core:index:health_changed", (envelope) => {
             handleCoreIndexHealthChanged(runtime, controllers, envelope);
         }),
-        shell.on("core:index:rebuilt", (envelope) => {
-            handleCoreIndexRebuilt(runtime, controllers, envelope);
+        shell.on("core:index:rebuilt", () => {
+            handleCoreIndexRebuilt(runtime, controllers);
         }),
         shell.on("core:sync:completed", () => {
             void controllers.conflict?.refreshSyncConflicts();
@@ -204,7 +202,6 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     state.allEntities = [];
     state.vaultFiles = [];
     state.vaultFolders = [];
-    state.stats = null;
     state.syncConflicts = [];
     state.filterDirective = "all";
     state.searchHasMore = false;
@@ -226,7 +223,6 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     }
     controllers.explorer.rebuildLookupAndSelectors();
     controllers.explorer.syncSearchFilters();
-    controllers.save.refreshStatsBar();
     controllers.save.applyEditorConfig(null);
     for (const pane of runtime.getVisiblePanes()) {
         controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
@@ -935,16 +931,11 @@ function handleCoreIndexHealthChanged(runtime, controllers, envelope) {
 }
 
 /**
- * Handles a `core:index:rebuilt` envelope by updating stats and scheduling a coalesced full catalog resync.
+ * Handles a `core:index:rebuilt` envelope by scheduling a coalesced full catalog resync.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
  */
-function handleCoreIndexRebuilt(runtime, controllers, envelope) {
-    if (envelope?.event?.stats) {
-        runtime.state.stats = envelope.event.stats;
-        controllers.save.refreshStatsBar();
-    }
+function handleCoreIndexRebuilt(runtime, controllers) {
     const hasOpenNom = runtime
         .getVisiblePanes()
         .some((pane) => pane.activeDetail !== null || pane.activeInvalidNom !== null);
@@ -982,16 +973,13 @@ function handleCoreResyncEvent(runtime, controllers, envelope) {
 }
 
 /**
- * Handles a shell `index:rebuilt` event by refreshing stats and catalog while preserving dirty panes.
+ * Handles a shell `index:rebuilt` event by refreshing the catalog while preserving dirty panes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {{ stats: IndexStats }} payload Index rebuild payload.
  * @returns {Promise<void>}
  */
-async function handleIndexRebuiltEvent(runtime, controllers, payload) {
+async function handleIndexRebuiltEvent(runtime, controllers) {
     const capturedGeneration = runtime.state.vaultGeneration;
-    runtime.state.stats = payload.stats;
-    controllers.save.refreshStatsBar();
     await controllers.save.refreshCatalogAndStats();
     if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
         return;

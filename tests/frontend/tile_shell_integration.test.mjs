@@ -479,6 +479,32 @@ test("header pin persistence, fast switcher, entity-blind openEntity routing, un
         // Desktop headers start pinned by default; Alt+H toggles pinned <-> hover-reveal and persists app.window_header_mode.
         const initialWindow = stage.querySelector(".tile-window");
         assert.equal(initialWindow?.dataset.headerMode, "pinned");
+        assert.equal(
+            documentObject.getElementById("transport-badge"),
+            null,
+            "Top Bar must not render a transport version badge"
+        );
+        assert.equal(
+            documentObject.getElementById("stats-summary"),
+            null,
+            "Top Bar must not render vault block/link stats summary"
+        );
+        const topBarStatusText = documentObject.getElementById("topbar-status-slot")?.textContent ?? "";
+        assert.equal(
+            topBarStatusText.includes("blocks") || topBarStatusText.includes("links"),
+            false,
+            `Top Bar status slot must not display block/link stats, got: ${topBarStatusText}`
+        );
+        const splitButton = documentObject.getElementById("split-viewport-button");
+        assert.equal(splitButton?.title, "Open in new tiled window to the right (Alt+\\)");
+        const windowCountBeforeCtrlSplit = stage.querySelectorAll(".tile-window").length;
+        documentObject.dispatchEvent({ code: "Backslash", ctrlKey: true, key: "\\", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(
+            stage.querySelectorAll(".tile-window").length,
+            windowCountBeforeCtrlSplit,
+            "removed Ctrl+\\ alternative must not split tiled windows"
+        );
         documentObject.dispatchEvent({ altKey: true, key: "h", type: "keydown" });
         await flushMicrotasks();
         assert.equal(

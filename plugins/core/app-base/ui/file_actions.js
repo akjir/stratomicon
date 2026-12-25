@@ -280,7 +280,6 @@ export async function moveVaultFileToPath(
                       }
                   );
         commitCatalogDeltaUi(runtime, controllers, moveDelta);
-        controllers.save.refreshStatsBar();
         rerenderVisiblePanesAfterMove(runtime, controllers, affectedPaneIds);
         const verb = options.actionVerb || "Moved";
         controllers.save.setNotice(`${verb} file to ${moved.newRelativePath}.`, "success");
@@ -373,7 +372,6 @@ export async function renameVaultFolder(
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return false;
         }
-        controllers.save.refreshStatsBar();
         rerenderVisiblePanesAfterMove(runtime, controllers, affectedPaneIds);
         controllers.save.setNotice(`Renamed folder to ${renamed.newRelativePath}.`, "success");
         return true;
@@ -606,7 +604,6 @@ async function refreshActiveEntitiesAfterFolderRename(
             }
             pane.activeDetail = refreshed;
             pane.draftFile = cloneNomFile(refreshed.file);
-            state.stats = refreshed.stats;
         } catch {
             // Preserve already-rewritten in-memory activeDetail when background detail reload fails.
         }
@@ -714,7 +711,6 @@ function syncWorkspaceAfterVaultFileMove(runtime, moved) {
                 pane.inlineTarget = null;
                 pane.inlineOriginFile = null;
                 pane.inlineAutoSaved = false;
-                state.stats = moved.entity.stats;
                 if (pane.viewport) {
                     pane.viewport.moveFileForm.hidden = true;
                 }

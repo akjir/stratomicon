@@ -131,7 +131,7 @@ export function createWindowShell(options) {
     const leftDrawerToggle = createHeaderIconButton(
         documentObject,
         "panel-left",
-        "Toggle left drawer (Ctrl+[ / Alt+[)",
+        "Toggle left drawer (Alt+[)",
         "tile-window-drawer-btn tile-window-left-toggle"
     );
     leftDrawerToggle.hidden = true;
@@ -164,7 +164,7 @@ export function createWindowShell(options) {
     const rightDrawerToggle = createHeaderIconButton(
         documentObject,
         "panel-right",
-        "Toggle right drawer (Ctrl+] / Alt+])",
+        "Toggle right drawer (Alt+])",
         "tile-window-drawer-btn tile-window-right-toggle"
     );
     rightDrawerToggle.hidden = true;
@@ -187,14 +187,14 @@ export function createWindowShell(options) {
     const maximizeButton = createHeaderIconButton(
         documentObject,
         "maximize",
-        "Toggle maximum mode (Ctrl+M)",
+        "Toggle maximum mode (Alt+M)",
         "tile-window-max-btn"
     );
 
     const closeButton = createHeaderIconButton(
         documentObject,
         "close",
-        "Close window (Ctrl+Shift+W)",
+        "Close window (Alt+Q)",
         "tile-window-close-btn"
     );
 
@@ -1092,8 +1092,8 @@ export function createWindowShell(options) {
                     )
                 );
                 maximizeButton.title = isMaximized
-                    ? "Restore tiled layout (Ctrl+M)"
-                    : "Maximize window (Ctrl+M)";
+                    ? "Restore tiled layout (Alt+M)"
+                    : "Maximize window (Alt+M)";
             }
             if (!hasAppliedGeometry || widthChanged) {
                 hasAppliedGeometry = true;

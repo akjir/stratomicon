@@ -283,7 +283,6 @@ export async function handleMoveEntitySubmit(runtime, controllers, event, paneId
                 isPaneMounted(runtime, pane) &&
                 pane.activeDetail?.file.entity.id === expectedEntityId;
             recordEntityRevision(state, moved);
-            state.stats = moved.stats;
             if (doc !== null && activeSaveSeq > 0 && doc.status !== DOCUMENT_STATES.CLOSED) {
                 runtime.documentStore?.rekey(doc, {
                     entityId: moved.file.entity.id,
@@ -334,7 +333,6 @@ export async function handleMoveEntitySubmit(runtime, controllers, event, paneId
                     title: moved.title,
                 })
             );
-            controllers.save.refreshStatsBar();
             if (paneOwnsTarget) {
                 controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
             }
@@ -574,7 +572,6 @@ async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created
         : null;
     targetPane.inlineOriginFile = cloneNomFile(created.file);
     targetPane.inlineAutoSaved = false;
-    state.stats = created.stats;
     targetPane.editMode = true;
     targetPane.rawMode = false;
     const firstBlock = created.file.entity.blocks[0] ?? null;
@@ -585,7 +582,6 @@ async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created
           : null;
     uncollapseAncestorFolders(state.collapsedFolders, created.relativePath);
     commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, created));
-    controllers.save.refreshStatsBar();
     controllers.renderer.renderActiveWorkspace(targetPane.paneId, {
         focusInlineTarget: true,
         syncRawText: true,

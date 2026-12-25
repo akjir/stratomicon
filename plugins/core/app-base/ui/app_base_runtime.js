@@ -69,7 +69,6 @@ export function createWorkspaceRuntime(context) {
             searchResults: [],
             searchTimerId: null,
             searchTotalCount: 0,
-            stats: null,
             syncConflicts: [],
             vaultFiles: [],
             vaultFolders: [],
@@ -106,7 +105,6 @@ export function createWorkspaceRuntime(context) {
 
     const elements = {
         quickSwitcher: buildQuickSwitcherDom(documentObject),
-        statsNode: null,
         syncConflictsStatusButton: null,
     };
 

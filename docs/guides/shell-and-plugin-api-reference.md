@@ -132,7 +132,7 @@ When the Tile Shell mounts a window instance, `registerWindowType({ mount(window
 ### CSS Stacking Containment and Breakpoint Invariants
 - **Containment (`frontend/styles/window_shell.css`, `tile_shell.css`):** `.tile-window` enforces `contain: layout paint; isolation: isolate; overflow: hidden; container-type: inline-size;`, preventing `position: fixed` descendants from escaping a tile. `.tile-stage` (`isolation: isolate; z-index: 0`), `.tile-window-body` (`isolation: isolate; z-index: 1`), and `.tile-window-surface` / docked `.tile-drawer` (`position: relative; isolation: isolate; z-index: 0`) keep `.tile-drawer-scrim` (`9`), overlay `.tile-drawer` (`10`), `.tile-window-hover-sensor` (`14`), and `.tile-window-header` (`15`) strictly above plugin content.
 - **Drawer thresholds:** `>= 760px` allows Left + Right docked inline (keeping center `>= 250px`); `520..759px` allows 1 side docked inline; `< 520px` switches side drawers to window-scoped overlay with `.tile-drawer-scrim` and `centerColumn.inert = true` (sibling tiles remain interactive).
-- **Header compaction:** `@container tile-window-frame (max-width: 459px)` hides grip, maximize, and bottom-drawer toggle; `(max-width: 319px)` hides L/R drawer toggles (all remain accessible via `...` menu and `Ctrl+[` / `Ctrl+]`).
+- **Header compaction:** `@container tile-window-frame (max-width: 459px)` hides grip, maximize, and bottom-drawer toggle; `(max-width: 319px)` hides L/R drawer toggles (all remain accessible via `...` menu and `Alt+[` / `Alt+]`).
 
 ## 5. Built-In UI Kit (`context.ui` / `stratomicon-ui` v`1.0.0`)
 

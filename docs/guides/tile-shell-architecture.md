@@ -11,7 +11,7 @@ For normative contracts, see [UI Framework `0.2.0-draft`](../specs/strat-ui-fram
 Instead of locking you into one main editor surrounded by global sidebars, Stratomicon works like a fast tiling window manager inside the app:
 
 - **Region A (Ribbon):** Launches plugin windows (shows open counts), hosts Core bottom utility icons (like Diagnostic logs), balances splits, and permanently anchors the **Vault switcher** and **Settings** buttons. On phones (`< 640px`), Region A moves to a **Bottom Navigation Bar**.
-- **Region B (Top Bar):** Holds Workspaces `1..5` (expandable via `+` up to `9`), the **Active Window Fast Switcher** pill (`Ctrl+P` / `Ctrl+Tab`), Tiled vs Maximized mode toggle, Pinned vs Auto window header toggle, right-side plugin status pills (sync conflicts, vault stats), `?` shortcuts, theme toggle, and desktop OS window buttons.
+- **Region B (Top Bar):** Holds Workspaces `1..5` (expandable via `+` up to `9`), the **Active Window Fast Switcher** pill (`Alt+P`), Tiled vs Maximized mode toggle, Pinned vs Auto window header toggle, right-side plugin status pills (such as sync conflicts), `?` shortcuts, theme toggle, and desktop OS window buttons.
 - **Region C (Tiling Stage):** Arranges any combination of plugin windows side by side (for example, a `.nom` document workspace next to a Kanban task board and a live diagnostic log viewer). There is no global bottom status bar: temporary feedback appears as bottom-right floating **Undo toasts**.
 
 ![Stratomicon Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
@@ -134,19 +134,19 @@ If you launch Stratomicon with `STRATOMICON_DISABLE_APP_PLUGINS=1`, `app-base` a
 
 ## 8. Keyboard Shortcuts Quick Reference
 
-| Action | Desktop (`Ctrl`) | Browser-Safe (`Alt`) |
-| :--- | :--- | :--- |
-| Switch workspace `1..9` | `Ctrl+1` .. `Ctrl+9` | `Alt+1` .. `Alt+9` |
-| Move focused window to workspace `1..9` | `Ctrl+Shift+1` .. `9` | `Alt+Shift+1` .. `9` |
-| Fast Switcher (MRU window picker) | `Ctrl+Tab` / `Ctrl+P` | `Alt+P` |
-| Toggle Maximum Mode | `Ctrl+M` | `Alt+M` |
-| Split window / flip split direction | `Ctrl+\` / `Ctrl+R` | `Alt+\` / `Alt+R` |
-| Balance all split ratios (`50/50`) | `Ctrl+Shift+B` | `Alt+B` |
-| Toggle Pinned vs Auto window headers | None | `Alt+H` |
-| Focus / swap neighboring tile | None | `Alt+Arrow` / `Alt+Shift+Arrow` |
-| Toggle focused window Left / Right drawer | `Ctrl+[` / `Ctrl+]` | `Alt+[` / `Alt+]` |
-| Resize or reset focused split gutter | `Arrow` / `Shift+Arrow` / `Enter` (`0`) | Same (on focused split gutter) |
-| Drag window from anywhere inside tile | None | `Alt+Drag` |
-| Close focused window | `Ctrl+Shift+W` | `Alt+Q` |
-| Undo last layout action | None | `Alt+Z` |
-| Open shortcuts cheat sheet | `?` | `?` |
+| Action | Shortcut |
+| :--- | :--- |
+| Switch workspace `1..9` | `Alt+1` .. `Alt+9` |
+| Move focused window to workspace `1..9` | `Alt+Shift+1` .. `9` |
+| Fast Switcher (MRU window picker) | `Alt+P` |
+| Toggle Maximum Mode | `Alt+M` |
+| Split window / flip split direction | `Alt+\` / `Alt+R` |
+| Balance all split ratios (`50/50`) | `Alt+B` |
+| Toggle Pinned vs Auto window headers | `Alt+H` |
+| Focus / swap neighboring tile | `Alt+Arrow` / `Alt+Shift+Arrow` |
+| Toggle focused window Left / Right drawer | `Alt+[` / `Alt+]` |
+| Resize or reset focused split gutter | `Arrow` / `Shift+Arrow` / `Enter` (`0`) |
+| Drag window from anywhere inside tile | `Alt+Drag` |
+| Close focused window | `Alt+Q` |
+| Undo last layout action | `Alt+Z` |
+| Open shortcuts cheat sheet | `?` |

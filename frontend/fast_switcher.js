@@ -415,15 +415,6 @@ export function createFastSwitcher(options) {
         }
         if (event.key === "Tab") {
             event.preventDefault();
-            if (event.ctrlKey || event.metaKey) {
-                if (renderedEntries.length > 0) {
-                    const step = event.shiftKey ? -1 : 1;
-                    const nextIndex =
-                        (selectedIndex + step + renderedEntries.length) % renderedEntries.length;
-                    selectRowIndex(nextIndex, true);
-                }
-                return;
-            }
             const order = ["workspace", "all", "launch"];
             const nextIdx = (order.indexOf(scope) + (event.shiftKey ? 2 : 1)) % order.length;
             setScope(order[nextIdx]);
@@ -490,9 +481,6 @@ export function createFastSwitcher(options) {
             searchInput.value = "";
             const desiredScope = openOptions.initialScope ?? "workspace";
             setScope(desiredScope);
-            if (openOptions.preselectSecond && renderedEntries.length > 1) {
-                selectRowIndex(1, true);
-            }
             searchInput.focus?.();
         },
     };

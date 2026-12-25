@@ -33,13 +33,6 @@ plugin 4bAsE1mN9p 2026-12-24T00:00:00Z {
         order 10
     }
 
-    ui_slot slot-vault-stats 2026-12-24T00:00:00Z {
-        id vault-stats
-        region top_bar
-        title "Vault stats"
-        order 20
-    }
-
     ui_slot slot-editor-settings 2026-12-06T00:00:00Z {
         id editor-settings
         region settings
