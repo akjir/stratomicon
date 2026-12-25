@@ -3,7 +3,7 @@
 
 /**
  * Ambient TypeScript contracts for plugin manifests, config, diagnostic logs, core events,
- * per-vault workspace state, the 3-Region Fractal Tile App Shell host, and UI plugin contexts.
+ * per-vault workspace state, the 3-Region Tile App Shell host, and UI plugin contexts.
  */
 
 /** Configuration scope selector DTO. */
@@ -208,7 +208,7 @@ interface PluginDescriptor {
     entityHandlers?: EntityHandlerSpec[];
     executionModel?: PluginExecutionModel | string;
     fileHandlers?: FileHandlerSpec[];
-    hostPermissionsDeclared?: boolean;
+    hostPermissionsDeclared?: ReadonlyArray<string>;
     id: string;
     isolationLevel?: PluginIsolationLevel | string;
     name: string;
@@ -361,13 +361,16 @@ interface PluginStateProvider {
 
 /** Frozen capability-scoped plugin session state API injected as `context.state`. */
 interface PluginStateApi {
-    clear: () => Promise<boolean>;
+    clear: (expectedVaultEpoch?: number | null) => Promise<boolean>;
     isEnabled: () => boolean;
     load: () => Promise<WorkspaceStateEntry | null>;
     markDirty: () => void;
     registerProvider: (provider: PluginStateProvider) => () => void;
     runRestore: () => Promise<boolean>;
-    save: (data: unknown, options?: { immediate?: boolean; version?: number }) => Promise<boolean>;
+    save: (
+        data: unknown,
+        options?: { expectedVaultEpoch?: number | null; immediate?: boolean; version?: number }
+    ) => Promise<boolean>;
 }
 
 /** Context menu action, submenu, or separator item descriptor. */
@@ -432,17 +435,23 @@ interface ShellOverlayController {
 /** Reusable safe-DOM context menu controller owned by the App Shell. */
 interface ContextMenuController {
     close: () => void;
+    closeForOwner?: (ownerPluginId: string) => void;
     containsNode: (node: Node | null | undefined) => boolean;
     dispose: () => void;
     isOpen: () => boolean;
-    open: (clientX: number, clientY: number, items: ContextMenuItem[]) => void;
+    open: (
+        clientX: number,
+        clientY: number,
+        items: ContextMenuItem[],
+        ownerPluginId?: string | null
+    ) => void;
 }
 
 /* =========================================================================
-   Fractal Tile App Shell Geometry, BSP Tree, Window Shell, & Workspace Store
+   Tile App Shell Geometry, BSP Tree, Window Shell, & Workspace Store
    ========================================================================= */
 
-/** Fractal binary space partition split orientation. */
+/** Binary space partition split orientation. */
 type BspAxis = "row" | "column";
 
 /** BSP leaf node representing a single tiled plugin window. */
@@ -513,7 +522,7 @@ type TileDropTarget =
           targetWindowId: string;
       };
 
-/** Resolved responsive presentation policy for the Fractal Tile App Shell. */
+/** Resolved responsive presentation policy for the Tile App Shell. */
 interface TilePresentationPolicy {
     autoMaximizeReason: "mobile" | "overflow" | null;
     breakpoint: "desktop" | "mobile" | "tablet" | "ultrawide";
@@ -608,6 +617,7 @@ interface MountedWindowShell {
     setExternalDrawerMirror: (
         mirrorConfig: {
             availability: { bottom: boolean; left: boolean; right: boolean };
+            drawerMode?: "docked" | "overlay";
             onCommand: (command: {
                 open?: boolean;
                 side: WindowDrawerSide;
@@ -848,6 +858,7 @@ interface NomHandlerViewContext {
         inputElement: HTMLInputElement | HTMLTextAreaElement,
         onValueChange: (nextValue: string) => void
     ) => void;
+    reportHeight?: (heightPx: number) => Promise<boolean>;
     theme?: string;
     vaultEpoch?: number | null;
     [key: string]: unknown;
@@ -951,11 +962,14 @@ interface MountSandboxedPluginIframeOptions {
     ) => Promise<string>;
     fileCallbacks?: { onOpenExternally?: () => void } | null;
     fileContext?: Record<string, unknown> | null;
+    getVaultEpoch?: () => number;
     globalObject?: StratomiconGlobalObject;
     handler?: Record<string, unknown> | null;
     handshakeTimeoutMs?: number;
     isAlive?: () => boolean;
+    isAuthorizedInteractive?: () => boolean;
     isCurrentEpoch?: () => boolean;
+    isModalOpen?: () => boolean;
     isPluginActive?: () => boolean;
     maxInflight?: number;
     maxPayloadBytes?: number;
@@ -990,12 +1004,15 @@ interface MountSandboxedPluginIframeOptions {
               uiSlots?: UiSlotSpec[];
               version?: string;
           };
+    restoreWorkspaceState?: boolean;
     rpcTimeoutMs?: number;
     scopedConfig?: Readonly<PluginConfigApi>;
     scopedFiles?: Readonly<PluginFilesApi> | null;
     scopedLog?: Readonly<PluginLogApi>;
+    scopedState?: Readonly<PluginStateApi> | null;
     scopedSystemFs?: Readonly<SystemFsHostApi> | null;
     scopedTransport?: Readonly<ScopedPluginTransport>;
+    sharedModalState?: { activeCount: number } | null;
     shellApi?: Readonly<ShellPluginApi> | null;
     slotId?: string | null;
     stylesPath?: string | null;
@@ -1042,6 +1059,17 @@ interface MountedNomPluginViewHandle {
     update: (nextNomContext: NomHandlerViewContext) => void;
 }
 
+/** Mount options forwarded by `shell.nomViews.mountBlockView` and `mountEntityView`. */
+interface ShellNomViewMountOptions {
+    fetchAssetText?: MountNomPluginElementOptions["fetchAssetText"];
+    globalObject?: StratomiconGlobalObject;
+    importModule?: (url: string) => Promise<unknown>;
+    isCurrentEpoch?: () => boolean;
+    onIframeMounted?: MountNomPluginElementOptions["onIframeMounted"];
+    onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void;
+    transport?: StratomiconTransport | Readonly<ScopedPluginTransport> | null;
+}
+
 /** `.nom` entity and block Web Component host API exposed to UI plugins via `shell.nomViews`. */
 interface ShellNomViewsApi {
     mountBlockView: (
@@ -1049,13 +1077,13 @@ interface ShellNomViewsApi {
         entityDirective: string,
         blockDirective: string,
         nomContext: NomHandlerViewContext,
-        mountOptions?: Partial<MountNomPluginElementOptions>
+        mountOptions?: ShellNomViewMountOptions
     ) => Promise<MountedNomPluginViewHandle | null>;
     mountEntityView: (
         container: HTMLElement,
         entityDirective: string,
         nomContext: NomHandlerViewContext,
-        mountOptions?: Partial<MountNomPluginElementOptions>
+        mountOptions?: ShellNomViewMountOptions
     ) => Promise<MountedNomPluginViewHandle | null>;
     resolveBlockHandler: (
         entityDirective: string,
@@ -1097,9 +1125,10 @@ interface PluginFileHostContext {
         relativePath: string;
         sizeBytes: number;
     };
-    handler: FileHandlerSpec;
+    handler: Readonly<FileHandlerSpec>;
     hasWasm: boolean;
     log: Readonly<PluginLogApi>;
+    openExternally?: () => Promise<boolean>;
     pluginId: string;
     readonly signal?: AbortSignal;
     syncRules: ResolvedSyncRules | null;
@@ -1115,25 +1144,10 @@ interface ShellFileViewsApi {
     mountPluginHostView: (
         container: HTMLElement,
         openedFile: OpenedPluginHandledFile,
-        options: {
-            entrySource?: string;
-            fetchAssetText?: (
-                rawAssetUrl: string,
-                options?: { baseHref?: string | null; signal?: AbortSignal | null }
-            ) => Promise<string>;
-            globalObject?: StratomiconGlobalObject;
-            handshakeTimeoutMs?: number;
+        options?: {
             importModule?: (url: string) => Promise<unknown>;
-            isCurrentEpoch?: () => boolean;
-            isPluginActive?: (pluginId: string) => boolean;
-            onIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"];
             onOpenExternally?: (path: string) => void;
-            onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void;
-            plugin?: PluginDescriptor | null;
-            stylesSource?: string | null;
-            transport: Readonly<ScopedPluginTransport> | StratomiconTransport;
-            unmountTimeoutMs?: number;
-            vaultEpoch?: number;
+            transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null;
         }
     ) => Promise<{ dispose: () => void; element?: HTMLElement | null; ready?: Promise<boolean> }>;
     renderBinaryUnsupportedView: (
@@ -1148,14 +1162,14 @@ interface ShellFileViewsApi {
             relativePath: string;
             sizeBytes: number;
         },
-        callbacks: {
-            onOpenExternally: (relativePath: string) => void;
+        callbacks?: {
+            onOpenExternally?: (relativePath: string) => void;
             onToggleAlwaysOpenExternally?: (
                 extension: string,
                 enabled: boolean,
                 checkboxElement: HTMLInputElement
             ) => void;
-        }
+        } | null
     ) => void;
     renderRawTextFileView: (
         container: HTMLElement,
@@ -1165,17 +1179,17 @@ interface ShellFileViewsApi {
             relativePath: string;
             sizeBytes: number;
         },
-        callbacks: {
+        callbacks?: {
             onBlur?: (content: string) => void;
             onInput?: (content: string) => void;
-            onOpenExternally: (relativePath: string) => void;
-        }
+            onOpenExternally?: (relativePath: string) => void;
+        } | null
     ) => {
         getContent: () => string;
         isDirty: () => boolean;
         markSaved: (savedContent: string, savedSizeBytes?: number) => void;
         textarea: HTMLTextAreaElement;
-    };
+    } | null;
     setAlwaysOpenExternally?: (
         extension: string,
         enabled: boolean
@@ -1333,6 +1347,8 @@ interface ShellPluginApi {
     spawnWindow: (
         typeId: string,
         spawnOptions?: {
+            axis?: BspAxis;
+            drawerState?: Partial<WindowDrawerState>;
             placement?: "auto" | "bottom" | "left" | "right" | "top";
             targetWindowId?: string;
             title?: string;
@@ -1345,13 +1361,19 @@ interface ShellPluginApi {
 /** Frozen context object passed into a UI plugin's `activate(context)` entrypoint. */
 interface ShellPluginContext {
     autoSaveDebounceMs?: number;
+    bridge?: Readonly<{
+        on: (topic: string, handler: (payload?: any) => void) => () => void;
+        protocol: string;
+        request: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+    }>;
     config: Readonly<PluginConfigApi>;
     documentObject: Document;
     files?: Readonly<PluginFilesApi>;
     globalObject: StratomiconGlobalObject;
     importPluginModule: (url: string) => Promise<unknown>;
     log: Readonly<PluginLogApi>;
-    plugin: PluginDescriptor;
+    plugin: Readonly<PluginDescriptor>;
+    pluginId?: string;
     shell: Readonly<ShellPluginApi>;
     readonly signal: AbortSignal;
     state?: Readonly<PluginStateApi>;
@@ -1388,7 +1410,7 @@ interface ShellLoadedPluginHandle {
     hostPermissionsKey?: string;
     origin: string;
     packageSha256?: string | null;
-    registrationDisposers?: Set<() => void>;
+    registrationDisposers?: Set<(() => void) & { isRevocation?: boolean }>;
     styleLink: HTMLLinkElement | null;
 }
 
@@ -1478,7 +1500,7 @@ interface ShellVaultController {
 interface ShellPluginManager {
     createShellApiForPlugin: (
         plugin: PluginDescriptor,
-        registrationDisposers?: Set<() => void>,
+        registrationDisposers?: Set<(() => void) & { isRevocation?: boolean }>,
         signal?: AbortSignal | null
     ) => Readonly<ShellPluginApi>;
     loadUiPlugins: (
@@ -1534,7 +1556,7 @@ interface ShellPluginManagerContext {
     sessionStateController?: {
         createPluginStateApi: (
             plugin: PluginDescriptor,
-            registrationDisposers: Set<() => void>,
+            registrationDisposers: Set<(() => void) & { isRevocation?: boolean }>,
             isAlive: () => boolean
         ) => Readonly<PluginStateApi>;
     };
@@ -1551,7 +1573,7 @@ interface ShellPluginManagerContext {
     workspaceStore: TileWorkspaceStore;
 }
 
-/** Root 3-Region Fractal Tile App Shell host instance returned by `createShellHost`. */
+/** Root 3-Region Tile App Shell host instance returned by `createShellHost`. */
 interface ShellHost {
     bootstrap: (transport: StratomiconTransport) => Promise<void>;
     dispose: () => void;

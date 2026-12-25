@@ -20,6 +20,14 @@ use crate::views::{
     parse_declarative_view, DeclarativeViewDiagnostic, DeclarativeViewSpec, MAX_VIEW_FILE_BYTES,
 };
 
+/// Reads all `STRAT-RULESET 0.5.0` `.nom` files declared by active [`PluginOrigin::Core`] plugins.
+pub(crate) fn read_active_core_plugin_rulesets(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+) -> Result<Vec<ActivePluginRuleset>, PluginError> {
+    read_active_plugin_rulesets_for_origin(plugins, policy, Some(PluginOrigin::Core))
+}
+
 /// Reads all starter vault seed `.nom` files declared by active [`PluginOrigin::Core`] plugins.
 pub(crate) fn read_active_core_vault_seeds(
     plugins: &BTreeMap<String, RegisteredPlugin>,
@@ -43,14 +51,7 @@ pub(crate) fn read_active_plugin_rulesets(
     plugins: &BTreeMap<String, RegisteredPlugin>,
     policy: &PluginTrustPolicy,
 ) -> Result<Vec<ActivePluginRuleset>, PluginError> {
-    let mut collected = Vec::new();
-    for entry in plugins.values() {
-        if !dispatch::is_entry_active(policy, entry) || entry.manifest.rulesets.is_empty() {
-            continue;
-        }
-        collect_entry_rulesets(entry, &mut collected)?;
-    }
-    Ok(collected)
+    read_active_plugin_rulesets_for_origin(plugins, policy, None)
 }
 
 /// Reads all declared ruleset files for one active [`RegisteredPlugin`] in sorted path order.
@@ -122,6 +123,7 @@ pub(crate) fn resolve_plugin_asset(
     let normalized = paths::validate_runtime_asset_path_str(raw_asset_path)?.to_owned();
     Ok(ResolvedPluginAsset {
         asset_path: normalized,
+        origin: entry.origin,
         package_sha256: entry.package_sha256.clone(),
         package_source: entry.package_source.clone(),
     })
@@ -295,6 +297,25 @@ pub(crate) fn verify_package_vault_seeds(
         let _ = read_package_vault_seed(package_source, &seed.source)?;
     }
     Ok(())
+}
+
+/// Reads active plugin rulesets filtered optionally by [`PluginOrigin`] in deterministic order.
+fn read_active_plugin_rulesets_for_origin(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    origin_filter: Option<PluginOrigin>,
+) -> Result<Vec<ActivePluginRuleset>, PluginError> {
+    let mut collected = Vec::new();
+    for entry in plugins.values() {
+        if origin_filter.is_some_and(|origin| entry.origin != origin)
+            || !dispatch::is_entry_active(policy, entry)
+            || entry.manifest.rulesets.is_empty()
+        {
+            continue;
+        }
+        collect_entry_rulesets(entry, &mut collected)?;
+    }
+    Ok(collected)
 }
 
 /// Reads one declared ruleset UTF-8 source from an inline cache or backing package.

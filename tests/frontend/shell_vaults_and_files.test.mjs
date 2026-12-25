@@ -1555,3 +1555,326 @@ test("settings controller supports dispose(), guards post-await continuations, n
         "dispose() must detach listeners so ribbon settings click no longer opens modal"
     );
 });
+
+test("createVault, moveVault, and renameVault route through openingVaultPath guard so async vault_closed from outgoing vault cannot abort activation", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    let coreEventHandler = null;
+    let activeVaultId = "vlt-a";
+    let activeVaultPath = "/vaults/Alpha";
+    let vaultEpoch = 1;
+    let eventSeq = 1;
+    const vaults = [
+        { id: "vlt-a", name: "Alpha", parentPath: "/vaults", path: "/vaults/Alpha" },
+    ];
+    let pendingRuntimeResolve = null;
+
+    const buildRegistry = () => ({
+        activeVaultId,
+        activeVaultPath,
+        vaults: structuredClone(vaults),
+    });
+    const buildSnapshot = (vaultPath) => ({
+        entities: [],
+        files: [],
+        folders: [],
+        stats: {
+            blockCount: 0,
+            brokenLinkCount: 0,
+            entityCount: 0,
+            entityCountsByDirective: {},
+            linkCount: 0,
+        },
+        vaultPath,
+    });
+
+    const transport = createSkeletonTransport({
+        async createVault(parentPath, vaultName) {
+            const previousPath = activeVaultPath;
+            const created = {
+                id: "vlt-b",
+                name: vaultName,
+                parentPath,
+                path: `${parentPath}/${vaultName}`,
+            };
+            vaults.push(created);
+            activeVaultId = created.id;
+            activeVaultPath = created.path;
+            vaultEpoch += 1;
+            eventSeq += 1;
+            // Emit outgoing Vault A vault_closed asynchronously while createVault is returning!
+            coreEventHandler?.({
+                event: { previousVaultPath: previousPath, type: "vault_closed" },
+                seq: eventSeq,
+                source: "core",
+                vaultEpoch,
+            });
+            return {
+                activeVaultChanged: true,
+                registry: buildRegistry(),
+                snapshot: buildSnapshot(created.path),
+                vault: structuredClone(created),
+            };
+        },
+        async getRuntimeStatus() {
+            if (pendingRuntimeResolve === "hold") {
+                return new Promise((resolve) => {
+                    pendingRuntimeResolve = () =>
+                        resolve({
+                            applicationName: "Stratomicon",
+                            coreVersion: "0.4.2",
+                            eventSeq,
+                            health: "ready",
+                            mode: "local_vault",
+                            vaultEpoch,
+                            vaultPath: activeVaultPath,
+                            vaultState: "open",
+                        });
+                });
+            }
+            return {
+                applicationName: "Stratomicon",
+                coreVersion: "0.4.2",
+                eventSeq,
+                health: "ready",
+                mode: "local_vault",
+                vaultEpoch,
+                vaultPath: activeVaultPath,
+                vaultState: "open",
+            };
+        },
+        async listVaults() {
+            return buildRegistry();
+        },
+        async moveVault(vaultId, newParentPath) {
+            const target = vaults.find((entry) => entry.id === vaultId);
+            const previousPath = target.path;
+            target.parentPath = newParentPath;
+            target.path = `${newParentPath}/${target.name}`;
+            activeVaultPath = target.path;
+            vaultEpoch += 1;
+            eventSeq += 1;
+            const closeSeq = eventSeq;
+            const closeEpoch = vaultEpoch;
+            queueMicrotask(() => {
+                coreEventHandler?.({
+                    event: { previousVaultPath: previousPath, type: "vault_closed" },
+                    seq: closeSeq,
+                    source: "core",
+                    vaultEpoch: closeEpoch,
+                });
+            });
+            return {
+                activeVaultChanged: true,
+                registry: buildRegistry(),
+                snapshot: buildSnapshot(target.path),
+                vault: structuredClone(target),
+            };
+        },
+        async openVault(rawPath) {
+            activeVaultPath = rawPath ?? activeVaultPath;
+            return buildSnapshot(activeVaultPath);
+        },
+        async renameVault(vaultId, newName) {
+            const target = vaults.find((entry) => entry.id === vaultId);
+            const previousPath = target.path;
+            target.name = newName;
+            target.path = `${target.parentPath}/${newName}`;
+            activeVaultPath = target.path;
+            vaultEpoch += 1;
+            eventSeq += 1;
+            const closeSeq = eventSeq;
+            const closeEpoch = vaultEpoch;
+            queueMicrotask(() => {
+                coreEventHandler?.({
+                    event: { previousVaultPath: previousPath, type: "vault_closed" },
+                    seq: closeSeq,
+                    source: "core",
+                    vaultEpoch: closeEpoch,
+                });
+            });
+            return {
+                activeVaultChanged: true,
+                registry: buildRegistry(),
+                snapshot: buildSnapshot(target.path),
+                vault: structuredClone(target),
+            };
+        },
+        subscribeEvents(handler) {
+            coreEventHandler = handler;
+            return () => {
+                coreEventHandler = null;
+            };
+        },
+    });
+
+    let coreShell = null;
+    const vaultOpenedPaths = [];
+    const transportWithProbe = {
+        ...transport,
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "vault-probe",
+                    name: "Vault probe",
+                    origin: "core",
+                    permissions: ["file:read"],
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/probe.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: true,
+                            id: "probe-main",
+                            placement: "top",
+                            region: "window",
+                            title: "Probe",
+                            windowMode: "multi",
+                        },
+                    ],
+                    wasmMode: "none",
+                },
+            ];
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        importPluginModule: async () => ({
+            activate(context) {
+                coreShell = context.shell;
+                context.shell.registerWindowType({
+                    default: true,
+                    id: "vault-probe:probe-main",
+                    mount() {},
+                    title: "Probe",
+                    windowMode: "multi",
+                });
+                context.shell.on("vault:opened", (snapshot) => {
+                    vaultOpenedPaths.push(snapshot?.vaultPath ?? null);
+                });
+                return { dispose() {} };
+            },
+        }),
+        transport: transportWithProbe,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        const ribbonVaultBtn = doc.getElementById("ribbon-vault-button");
+        const vaultModal = doc.getElementById("vault-modal");
+        assert.equal(ribbonVaultBtn.title, "Switch vault (Current: Alpha)");
+        assert.deepEqual(vaultOpenedPaths, ["/vaults/Alpha"]);
+
+        // 1. Create new vault while getRuntimeStatus holds mid-activation and Vault A vault_closed fires.
+        ribbonVaultBtn.click();
+        await flushMicrotasks();
+        doc.getElementById("vault-switcher-manage-button").click();
+        await flushMicrotasks();
+        doc.getElementById("vault-create-open-button").click();
+        doc.getElementById("vault-create-name-input").value = "Beta";
+        doc.getElementById("vault-create-location-input").value = "/vaults";
+        pendingRuntimeResolve = "hold";
+        doc.getElementById("vault-create-submit-button").parentNode.parentNode.dispatchEvent({
+            type: "submit",
+        });
+        await flushMicrotasks();
+        assert.equal(typeof pendingRuntimeResolve, "function");
+        // Emit another delayed vault_closed for Alpha while Beta's activateVaultSnapshot is awaiting Promise.all.
+        eventSeq += 1;
+        coreEventHandler({
+            event: { previousVaultPath: "/vaults/Alpha", type: "vault_closed" },
+            seq: eventSeq,
+            source: "core",
+            vaultEpoch,
+        });
+        pendingRuntimeResolve();
+        pendingRuntimeResolve = null;
+        await flushMicrotasks();
+        await flushMicrotasks();
+        assert.equal(vaultModal.hidden, true, "createVault must close modal after activation completes");
+        assert.equal(
+            ribbonVaultBtn.title,
+            "Switch vault (Current: Beta)",
+            "async vault_closed for Alpha must NOT abort or wipe Beta activation on createVault"
+        );
+        assert.equal(
+            coreShell.getVaultSnapshot()?.vaultPath,
+            "/vaults/Beta",
+            "state.vaultSnapshot must remain /vaults/Beta after createVault"
+        );
+        assert.ok(
+            vaultOpenedPaths.includes("/vaults/Beta"),
+            "activateVaultSnapshot must complete and emit vault:opened for /vaults/Beta"
+        );
+        assert.equal(
+            (doc.getElementById("toast-host")?.textContent ?? "").includes("Vault closed."),
+            false,
+            "createVault must not trigger spurious Vault closed notification"
+        );
+
+        // 2. Rename active vault Beta -> Gamma while async vault_closed for Beta arrives during activation.
+        ribbonVaultBtn.click();
+        await flushMicrotasks();
+        doc.getElementById("vault-switcher-manage-button").click();
+        await flushMicrotasks();
+        const betaMenuBtn = doc
+            .getElementById("vault-manager-list")
+            .querySelectorAll(".vault-list-item-menu-btn")[1];
+        betaMenuBtn.dispatchEvent({ clientX: 200, clientY: 140, type: "click" });
+        doc.querySelectorAll(".context-menu-item")[1].click();
+        doc.getElementById("vault-rename-input").value = "Gamma";
+        doc.getElementById("vault-rename-submit-button").parentNode.parentNode.dispatchEvent({
+            type: "submit",
+        });
+        await flushMicrotasks();
+        await flushMicrotasks();
+        assert.equal(
+            ribbonVaultBtn.title,
+            "Switch vault (Current: Gamma)",
+            "async vault_closed for old path must NOT wipe active vault on renameVault"
+        );
+        assert.equal(coreShell.getVaultSnapshot()?.vaultPath, "/vaults/Gamma");
+        assert.ok(vaultOpenedPaths.includes("/vaults/Gamma"));
+
+        // 3. Move active vault Gamma -> /archive/Gamma while async vault_closed arrives during activation.
+        const gammaMenuBtn = doc
+            .getElementById("vault-manager-list")
+            .querySelectorAll(".vault-list-item-menu-btn")[1];
+        gammaMenuBtn.dispatchEvent({ clientX: 200, clientY: 140, type: "click" });
+        doc.querySelectorAll(".context-menu-item")[2].click();
+        doc.getElementById("vault-move-location-input").value = "/archive";
+        doc.getElementById("vault-move-submit-button").parentNode.parentNode.dispatchEvent({
+            type: "submit",
+        });
+        await flushMicrotasks();
+        await flushMicrotasks();
+        assert.equal(
+            ribbonVaultBtn.title,
+            "Switch vault (Current: Gamma)",
+            "async vault_closed for pre-move path must NOT wipe active vault on moveVault"
+        );
+        assert.equal(coreShell.getVaultSnapshot()?.vaultPath, "/archive/Gamma");
+        assert.ok(vaultOpenedPaths.includes("/archive/Gamma"));
+        assert.equal(
+            vaultModal.classList.contains("vault-modal-required"),
+            false,
+            "vault modal must not enter required closed-vault mode after moveVault"
+        );
+    } finally {
+        app.dispose();
+    }
+});

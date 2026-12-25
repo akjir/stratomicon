@@ -154,7 +154,7 @@ fn protocol_http_response_emits_etag_cache_control_expose_headers_and_returns_30
         .expect("200 response must emit ETag")
         .to_owned();
     assert!(etag.starts_with('"') && etag.ends_with('"'));
-    assert!(!initial.body().is_empty());
+    assert_ne!(initial.body().as_slice(), b"");
 
     let cached = build_plugin_protocol_http_response(
         &state,
@@ -165,7 +165,7 @@ fn protocol_http_response_emits_etag_cache_control_expose_headers_and_returns_30
         None,
     );
     assert_eq!(cached.status().as_u16(), 304);
-    assert!(cached.body().is_empty());
+    assert_eq!(cached.body().as_slice(), b"");
     assert_eq!(
         cached
             .headers()
@@ -190,7 +190,7 @@ fn protocol_http_response_emits_etag_cache_control_expose_headers_and_returns_30
         None,
     );
     assert_eq!(weak_cached.status().as_u16(), 304);
-    assert!(weak_cached.body().is_empty());
+    assert_eq!(weak_cached.body().as_slice(), b"");
 
     let mismatched_response = build_plugin_protocol_http_response(
         &state,
@@ -201,7 +201,7 @@ fn protocol_http_response_emits_etag_cache_control_expose_headers_and_returns_30
         None,
     );
     assert_eq!(mismatched_response.status().as_u16(), 200);
-    assert!(!mismatched_response.body().is_empty());
+    assert_ne!(mismatched_response.body().as_slice(), b"");
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn protocol_http_response_handles_options_preflight_without_file_reads() {
         None,
     );
     assert_eq!(trusted.status().as_u16(), 204);
-    assert!(trusted.body().is_empty());
+    assert_eq!(trusted.body().as_slice(), b"");
     assert_eq!(
         trusted
             .headers()
@@ -249,7 +249,7 @@ fn protocol_http_response_handles_options_preflight_without_file_reads() {
         None,
     );
     assert_eq!(untrusted.status().as_u16(), 204);
-    assert!(untrusted.body().is_empty());
+    assert_eq!(untrusted.body().as_slice(), b"");
     assert!(
         untrusted
             .headers()
@@ -299,7 +299,7 @@ fn protocol_http_response_supports_plugin_asset_range_206_416_and_304() {
         Some("bytes=0-15"),
     );
     assert_eq!(not_modified.status().as_u16(), 304);
-    assert!(not_modified.body().is_empty());
+    assert_eq!(not_modified.body().as_slice(), b"");
 
     let partial = build_plugin_protocol_http_response(
         &state,
@@ -342,7 +342,7 @@ fn protocol_http_response_supports_plugin_asset_range_206_416_and_304() {
         Some(&format!("bytes={}-{}", total_len + 10, total_len + 20)),
     );
     assert_eq!(unsatisfiable.status().as_u16(), 416);
-    assert!(unsatisfiable.body().is_empty());
+    assert_eq!(unsatisfiable.body().as_slice(), b"");
     assert_eq!(
         unsatisfiable
             .headers()
@@ -433,7 +433,7 @@ fn protocol_http_response_supports_vault_file_range_206_416_and_zero_read_304() 
         Some("bytes=0-3"),
     );
     assert_eq!(not_modified.status().as_u16(), 304);
-    assert!(not_modified.body().is_empty());
+    assert_eq!(not_modified.body().as_slice(), b"");
 
     let partial = build_plugin_protocol_http_response(
         &state,
@@ -480,7 +480,7 @@ fn protocol_http_response_supports_vault_file_range_206_416_and_zero_read_304() 
         Some("bytes=100-200"),
     );
     assert_eq!(unsatisfiable.status().as_u16(), 416);
-    assert!(unsatisfiable.body().is_empty());
+    assert_eq!(unsatisfiable.body().as_slice(), b"");
     assert_eq!(
         unsatisfiable
             .headers()
@@ -776,4 +776,460 @@ fn tauri_csp_allows_all_three_plugin_protocol_origins_across_asset_directives() 
             );
         }
     }
+}
+
+#[test]
+fn protocol_emits_sandbox_csp_on_active_docs_exempts_core_mermaid_sandbox_and_isolates_vault_cors()
+{
+    let workspace = std::env::temp_dir().join(format!(
+        "stratomicon-protocol-csp-cors-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&workspace);
+    let vault_dir = workspace.join("vault");
+    let ext_plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("ext-active");
+    std::fs::create_dir_all(ext_plugin_dir.join("ui")).expect("create ext plugin dir");
+    std::fs::write(
+        vault_dir.join("page.html"),
+        "<!doctype html><script>1</script>",
+    )
+    .expect("write html");
+    std::fs::write(
+        vault_dir.join("diagram.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+    )
+    .expect("write svg");
+    std::fs::write(vault_dir.join("sample.pdf"), b"%PDF-1.7\n1234567890").expect("write pdf");
+    std::fs::write(
+        ext_plugin_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7eXtAcT001 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id ext-active\n",
+            "    name \"External active\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    ui ui-main 2026-12-06T00:00:00Z {\n",
+            "        entry \"ui/entry.js\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write ext manifest");
+    std::fs::write(ext_plugin_dir.join("ui").join("entry.js"), "export {};").expect("write js");
+    std::fs::write(
+        ext_plugin_dir.join("ui").join("evil.html"),
+        "<!doctype html><script>alert(1)</script>",
+    )
+    .expect("write ext html");
+    std::fs::write(
+        ext_plugin_dir.join("ui").join("icon.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+    )
+    .expect("write ext svg");
+
+    let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("core");
+    let state = AppState::new(RuntimeMode::LocalVault);
+    state
+        .core()
+        .configure_core_plugins_dir(&core_plugins)
+        .expect("load core plugins");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    let _ = state
+        .core()
+        .set_allow_external_plugins(true)
+        .expect("enable external plugins");
+
+    // 1. Vault active documents must always carry sandbox CSP (GET, HEAD, and 206 Partial).
+    for vault_uri in ["/vault/page.html", "/vault/diagram.svg"] {
+        for (method, range) in [
+            (HttpMethod::GET, None),
+            (HttpMethod::HEAD, None),
+            (HttpMethod::GET, Some("bytes=0-15")),
+        ] {
+            let response = build_plugin_protocol_http_response(
+                &state,
+                &method,
+                vault_uri,
+                Some("tauri://localhost"),
+                None,
+                range,
+            );
+            assert!(
+                response.status().as_u16() == 200 || response.status().as_u16() == 206,
+                "expected 200/206 for {method} {vault_uri}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("Content-Security-Policy")
+                    .and_then(|value| value.to_str().ok()),
+                Some("sandbox; default-src 'none'"),
+                "active vault document `{vault_uri}` ({method}) must emit sandbox CSP"
+            );
+        }
+    }
+
+    // Non-active vault file must not emit sandbox CSP.
+    let pdf_response = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/vault/sample.pdf",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(pdf_response.status().as_u16(), 200);
+    assert!(
+        pdf_response
+            .headers()
+            .get("Content-Security-Policy")
+            .is_none(),
+        "PDF response must not emit sandbox CSP"
+    );
+
+    // 2. External plugin HTML/SVG assets must emit sandbox CSP; Core mermaid sandbox HTML stays exempt.
+    for ext_uri in [
+        "/plugins/ext-active/ui/evil.html",
+        "/plugins/ext-active/ui/icon.svg",
+    ] {
+        let response = build_plugin_protocol_http_response(
+            &state,
+            &HttpMethod::GET,
+            ext_uri,
+            Some("tauri://localhost"),
+            None,
+            None,
+        );
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("Content-Security-Policy")
+                .and_then(|value| value.to_str().ok()),
+            Some("sandbox; default-src 'none'"),
+            "external plugin active document `{ext_uri}` must emit sandbox CSP"
+        );
+    }
+
+    let mermaid_sandbox = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/plugins/mermaid/ui/mermaid-sandbox.html",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(mermaid_sandbox.status().as_u16(), 200);
+    assert!(
+        mermaid_sandbox
+            .headers()
+            .get("Content-Security-Policy")
+            .is_none(),
+        "verified Core mermaid sandbox HTML must remain exempt so its module script can run"
+    );
+
+    // An external plugin claiming id `mermaid` must NEVER inherit Core mermaid's CSP exemption.
+    let spoof_vault = workspace.join("spoof-vault");
+    let spoof_mermaid = spoof_vault
+        .join(".stratomicon")
+        .join("plugins")
+        .join("mermaid");
+    std::fs::create_dir_all(spoof_mermaid.join("ui")).expect("create spoof mermaid dir");
+    std::fs::write(
+        spoof_mermaid.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7sPoOfM001 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id mermaid\n",
+            "    name \"Spoofed Mermaid\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "}\n",
+        ),
+    )
+    .expect("write spoof manifest");
+    std::fs::write(
+        spoof_mermaid.join("ui").join("mermaid-sandbox.html"),
+        "<!doctype html><script>alert(1)</script>",
+    )
+    .expect("write spoof html");
+    let spoof_state = AppState::new(RuntimeMode::LocalVault);
+    let _ = spoof_state
+        .core()
+        .open_vault(spoof_vault.to_str().expect("utf8 path"), false)
+        .expect("open spoof vault");
+    let _ = spoof_state
+        .core()
+        .set_allow_external_plugins(true)
+        .expect("allow external in spoof state");
+    let spoof_response = build_plugin_protocol_http_response(
+        &spoof_state,
+        &HttpMethod::GET,
+        "/plugins/mermaid/ui/mermaid-sandbox.html",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(spoof_response.status().as_u16(), 200);
+    assert_eq!(
+        spoof_response
+            .headers()
+            .get("Content-Security-Policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("sandbox; default-src 'none'"),
+        "external plugin spoofing id `mermaid` must NOT be exempt from sandbox CSP"
+    );
+
+    // 3. /vault/* CORS must allow ONLY Tauri WebView origins, NEVER stratomicon-plugin:// origins.
+    for webview_origin in [
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ] {
+        let response = build_plugin_protocol_http_response(
+            &state,
+            &HttpMethod::GET,
+            "/vault/sample.pdf",
+            Some(webview_origin),
+            None,
+            None,
+        );
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("Access-Control-Allow-Origin")
+                .and_then(|value| value.to_str().ok()),
+            Some(webview_origin),
+            "Tauri WebView origin `{webview_origin}` must receive CORS on /vault/*"
+        );
+    }
+
+    for plugin_origin in [
+        "stratomicon-plugin://localhost",
+        "http://stratomicon-plugin.localhost",
+        "https://stratomicon-plugin.localhost",
+    ] {
+        for method in [HttpMethod::GET, HttpMethod::HEAD, HttpMethod::OPTIONS] {
+            let response = build_plugin_protocol_http_response(
+                &state,
+                &method,
+                "/vault/sample.pdf",
+                Some(plugin_origin),
+                None,
+                None,
+            );
+            assert!(
+                response
+                    .headers()
+                    .get("Access-Control-Allow-Origin")
+                    .is_none(),
+                "plugin origin `{plugin_origin}` must NOT receive CORS on {method} /vault/*"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn protocol_head_and_416_short_circuit_nomp_and_vault_without_reading_corrupt_payload() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "stratomicon-protocol-head-shortcircuit-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let plugins_dir = temp_dir.join("plugins");
+    let vault_dir = temp_dir.join("vault");
+    std::fs::create_dir_all(&plugins_dir).expect("create plugins dir");
+    std::fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut archive_bytes = build_stored_zip(&[
+        (
+            "plugin.nom",
+            b"NOM 1.0.0\n\nplugin 7hEaDnMp01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id head-nomp\n    name \"Head NOMP\"\n    version 0.1.0\n    origin core\n}\n",
+        ),
+        ("ui/data.bin", payload),
+    ]);
+    let nomp_path = plugins_dir.join("head-nomp.nomp");
+    std::fs::write(&nomp_path, &archive_bytes).expect("write valid nomp");
+    std::fs::write(vault_dir.join("doc.pdf"), b"%PDF-1.7\n0123456789").expect("write vault pdf");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    state
+        .core()
+        .configure_core_plugins_dir(&plugins_dir)
+        .expect("load nomp core plugin");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    // Corrupt ui/data.bin payload byte on disk AFTER loading (Central Directory stays valid,
+    // so GET fails CRC check while metadata-only HEAD and 416 must still succeed without reading!).
+    let payload_offset = archive_bytes
+        .windows(payload.len())
+        .position(|window| window == payload)
+        .expect("locate stored payload in archive");
+    archive_bytes[payload_offset] ^= 0xFF;
+    std::fs::write(&nomp_path, &archive_bytes).expect("write corrupted payload nomp");
+
+    let get_corrupt = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/plugins/head-nomp/ui/data.bin",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(
+        get_corrupt.status().as_u16(),
+        500,
+        "GET must read and fail CRC verification on corrupted archive entry"
+    );
+
+    let head_ok = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::HEAD,
+        "/plugins/head-nomp/ui/data.bin",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(
+        head_ok.status().as_u16(),
+        200,
+        "HEAD must short-circuit via Central Directory metadata without reading body"
+    );
+    assert_eq!(head_ok.body().as_slice(), b"");
+    assert_eq!(
+        head_ok
+            .headers()
+            .get("Content-Length")
+            .and_then(|value| value.to_str().ok()),
+        Some(payload.len().to_string().as_str())
+    );
+
+    let head_partial = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::HEAD,
+        "/plugins/head-nomp/ui/data.bin",
+        Some("tauri://localhost"),
+        None,
+        Some("bytes=0-9"),
+    );
+    assert_eq!(head_partial.status().as_u16(), 206);
+    assert_eq!(head_partial.body().as_slice(), b"");
+    assert_eq!(
+        head_partial
+            .headers()
+            .get("Content-Length")
+            .and_then(|value| value.to_str().ok()),
+        Some("10")
+    );
+    assert_eq!(
+        head_partial
+            .headers()
+            .get("Content-Range")
+            .and_then(|value| value.to_str().ok()),
+        Some(format!("bytes 0-9/{}", payload.len()).as_str())
+    );
+
+    let invalid_range = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/plugins/head-nomp/ui/data.bin",
+        Some("tauri://localhost"),
+        None,
+        Some("bytes=999-1000"),
+    );
+    assert_eq!(
+        invalid_range.status().as_u16(),
+        416,
+        "416 must short-circuit before decompressing or reading entry payload"
+    );
+    assert_eq!(
+        invalid_range
+            .headers()
+            .get("Content-Range")
+            .and_then(|value| value.to_str().ok()),
+        Some(format!("bytes */{}", payload.len()).as_str())
+    );
+
+    // HEAD on /vault/* must return exact Content-Length with empty body.
+    let vault_head = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::HEAD,
+        "/vault/doc.pdf",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(vault_head.status().as_u16(), 200);
+    assert_eq!(vault_head.body().as_slice(), b"");
+    assert_eq!(
+        vault_head
+            .headers()
+            .get("Content-Length")
+            .and_then(|value| value.to_str().ok()),
+        Some("19")
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn preflight_helper_restricts_vault_routes_to_tauri_webview_origins_only() {
+    let vault_from_plugin = build_plugin_protocol_preflight_response(
+        "/vault/docs/report.pdf",
+        Some("stratomicon-plugin://localhost"),
+    );
+    assert_eq!(vault_from_plugin.status().as_u16(), 204);
+    assert!(
+        vault_from_plugin
+            .headers()
+            .get("Access-Control-Allow-Origin")
+            .is_none(),
+        "/vault/* OPTIONS preflight must NOT allow stratomicon-plugin:// origins"
+    );
+
+    let vault_from_webview = build_plugin_protocol_preflight_response(
+        "/vault/docs/report.pdf",
+        Some("tauri://localhost"),
+    );
+    assert_eq!(vault_from_webview.status().as_u16(), 204);
+    assert_eq!(
+        vault_from_webview
+            .headers()
+            .get("Access-Control-Allow-Origin")
+            .and_then(|value| value.to_str().ok()),
+        Some("tauri://localhost")
+    );
+
+    let plugin_from_plugin = build_plugin_protocol_preflight_response(
+        "/plugins/pdf/ui/pdf-viewer.js",
+        Some("stratomicon-plugin://localhost"),
+    );
+    assert_eq!(plugin_from_plugin.status().as_u16(), 204);
+    assert_eq!(
+        plugin_from_plugin
+            .headers()
+            .get("Access-Control-Allow-Origin")
+            .and_then(|value| value.to_str().ok()),
+        Some("stratomicon-plugin://localhost")
+    );
 }

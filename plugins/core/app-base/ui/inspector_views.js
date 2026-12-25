@@ -33,6 +33,15 @@ const AUTO_TEXTAREA_SELECTOR = ".block-auto-textarea";
 const CARET_BOTTOM_MARGIN_PX = 16;
 const DEFAULT_TEXTAREA_BORDER_PX = 2;
 const MIN_TEXTAREA_HEIGHT_PX = 72;
+/**
+ * @type {WeakMap<HTMLElement, {
+ *   callbackRef: { current: (blockId: string) => void },
+ *   highlightedBlockId: string | null,
+ *   itemByBlockId: Map<string, HTMLButtonElement>,
+ *   signature: string,
+ * }>}
+ */
+const OUTLINE_CACHE = new WeakMap();
 /** @type {Array<{ formatKind: "bold" | "code" | "italic" | "link", label: string, title: string }>} */
 const TOOLBAR_ACTIONS = [
     { formatKind: "bold", label: "Bold", title: "Bold (Ctrl+B)" },
@@ -199,6 +208,8 @@ export function renderBacklinks(container, backlinks, onNavigateLink) {
 
 /**
  * Renders the right-hand block outline list allowing quick jump-to-block navigation.
+ * Memoizes DOM nodes per container by block ID/type/heading signature so unchanged outlines update
+ * highlight state in `O(1)` without rebuilding button elements.
  * @param {HTMLElement} container Outline list container.
  * @param {Array<NomBlock>} blocks Active document blocks.
  * @param {string | null} highlightedBlockId Active or highlighted block ID.
@@ -214,6 +225,7 @@ export function renderBlockOutline(
 ) {
     const documentObject = container.ownerDocument;
     if (!Array.isArray(blocks) || blocks.length === 0) {
+        OUTLINE_CACHE.delete(container);
         const empty = documentObject.createElement("p");
         empty.className = "muted-note";
         empty.textContent = "No building blocks yet.";
@@ -223,18 +235,39 @@ export function renderBlockOutline(
 
     const resolvedHeadingNumbers =
         headingNumbers instanceof Map ? headingNumbers : computeHeadingNumbers(blocks);
+    const nextSignature = buildOutlineSignature(blocks, resolvedHeadingNumbers);
+    const cached = OUTLINE_CACHE.get(container);
+    if (
+        cached !== undefined &&
+        cached.signature === nextSignature &&
+        (container.childNodes?.length ?? 0) === blocks.length
+    ) {
+        cached.callbackRef.current = onSelectBlock;
+        syncBlockOutlineHighlight(container, highlightedBlockId);
+        return;
+    }
+
+    const callbackRef = { current: onSelectBlock };
+    /** @type {Map<string, HTMLButtonElement>} */
+    const itemByBlockId = new Map();
     const fragment = documentObject.createDocumentFragment();
     for (const block of blocks) {
-        fragment.appendChild(
-            buildOutlineItem(
-                documentObject,
-                block,
-                highlightedBlockId,
-                resolvedHeadingNumbers.get(block.id) ?? null,
-                onSelectBlock
-            )
+        const item = buildOutlineItem(
+            documentObject,
+            block,
+            highlightedBlockId,
+            resolvedHeadingNumbers.get(block.id) ?? null,
+            callbackRef
         );
+        itemByBlockId.set(block.id, item);
+        fragment.appendChild(item);
     }
+    OUTLINE_CACHE.set(container, {
+        callbackRef,
+        highlightedBlockId,
+        itemByBlockId,
+        signature: nextSignature,
+    });
     container.replaceChildren(fragment);
 }
 
@@ -373,6 +406,50 @@ export function syncAutoSizeTextareas(container) {
     const textareas = container.querySelectorAll(AUTO_TEXTAREA_SELECTOR);
     for (const candidate of textareas) {
         autoSizeTextarea(/** @type {HTMLTextAreaElement} */ (candidate));
+    }
+}
+
+/**
+ * Updates the active highlight state inside a memoized block outline container in `O(1)`.
+ * Falls back to scanning `.outline-item` nodes when `container` has no cached item map.
+ * @param {HTMLElement | null | undefined} container Outline list container.
+ * @param {string | null} nextHighlightedBlockId Next highlighted block ID or `null`.
+ */
+export function syncBlockOutlineHighlight(container, nextHighlightedBlockId) {
+    if (!container) {
+        return;
+    }
+    const cached = OUTLINE_CACHE.get(container);
+    if (cached !== undefined) {
+        if (cached.highlightedBlockId === nextHighlightedBlockId) {
+            return;
+        }
+        if (cached.highlightedBlockId !== null) {
+            const previousItem = cached.itemByBlockId.get(cached.highlightedBlockId);
+            if (previousItem) {
+                previousItem.classList?.remove("outline-item-active");
+                previousItem.setAttribute?.("aria-pressed", "false");
+            }
+        }
+        if (nextHighlightedBlockId !== null) {
+            const nextItem = cached.itemByBlockId.get(nextHighlightedBlockId);
+            if (nextItem) {
+                nextItem.classList?.add("outline-item-active");
+                nextItem.setAttribute?.("aria-pressed", "true");
+            }
+        }
+        cached.highlightedBlockId = nextHighlightedBlockId;
+        return;
+    }
+    if (typeof container.querySelectorAll !== "function") {
+        return;
+    }
+    const expectedSuffix = nextHighlightedBlockId !== null ? `:${nextHighlightedBlockId}` : null;
+    for (const item of container.querySelectorAll(".outline-item")) {
+        const idNode = item.querySelector?.(".outline-item-id") ?? null;
+        const isActive = expectedSuffix !== null && idNode?.textContent === expectedSuffix;
+        item.classList?.toggle("outline-item-active", isActive);
+        item.setAttribute?.("aria-pressed", String(isActive));
     }
 }
 
@@ -529,7 +606,7 @@ function buildHeadingOutlineContent(documentObject, block, headingNumber) {
  * @param {NomBlock} block Building block AST node.
  * @param {string | null} highlightedBlockId Active or highlighted block ID.
  * @param {string | null} headingNumber Computed hierarchical heading label or `null`.
- * @param {(blockId: string) => void} onSelectBlock Selection callback.
+ * @param {{ current: (blockId: string) => void }} callbackRef Mutable ref holding the latest selection handler.
  * @returns {HTMLButtonElement}
  */
 function buildOutlineItem(
@@ -537,7 +614,7 @@ function buildOutlineItem(
     block,
     highlightedBlockId,
     headingNumber,
-    onSelectBlock
+    callbackRef
 ) {
     const button = documentObject.createElement("button");
     button.type = "button";
@@ -566,8 +643,28 @@ function buildOutlineItem(
     idSpan.textContent = `:${block.id}`;
     button.appendChild(idSpan);
 
-    button.addEventListener("click", () => onSelectBlock(block.id));
+    const blockId = block.id;
+    button.addEventListener("click", () => callbackRef.current(blockId));
     return button;
+}
+
+/**
+ * Computes a compact structural signature for `renderBlockOutline` memoization.
+ * @param {Array<NomBlock>} blocks Ordered block slice to render.
+ * @param {Map<string, string | null>} headingNumbers Precomputed document-order heading labels.
+ * @returns {string}
+ */
+function buildOutlineSignature(blocks, headingNumbers) {
+    const parts = new Array(blocks.length);
+    for (let index = 0; index < blocks.length; index += 1) {
+        const block = blocks[index];
+        const label = formatBlockTypeLabel(block);
+        const headingNumber = headingNumbers.get(block.id) ?? "";
+        const headingText =
+            block.directive === "heading" ? getBlockFieldString(block, "text", "") : "";
+        parts[index] = `${block.id}\x1f${block.directive}\x1f${label}\x1f${headingNumber}\x1f${headingText}`;
+    }
+    return parts.join("\x1e");
 }
 
 /**

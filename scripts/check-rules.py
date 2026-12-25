@@ -19,6 +19,7 @@ import pathlib
 import re
 import sys
 import tomllib
+import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 
@@ -38,7 +39,10 @@ TEXT_EXTENSIONS = {
     ".json",
     ".ts",
     ".kt",
+    ".svg",
     ".code-workspace",
+    ".yml",
+    ".yaml",
 }
 SPDX_SLASH_HEADER = "// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright (C) 2026 Stefan Stark\n"
 SPDX_HASH_HEADER = "# SPDX-License-Identifier: GPL-3.0-or-later\n# Copyright (C) 2026 Stefan Stark\n"
@@ -115,6 +119,28 @@ SPEC_TITLE_DRAFT_RE = re.compile(r"(?i)\((?:working\s+)?draft\)")
 SPEC_STATUS_DRAFT_WORD_RE = re.compile(r"(?i)\bdraft\b")
 SPEC_STATUS_DRAFT_PREFIX_RE = re.compile(r"(?i)^(?:working\s+)?draft\b")
 SPEC_STATUS_FINAL_PREFIX_RE = re.compile(r"(?i)^final\b")
+SVG_VIEWBOX_RE = re.compile(
+    r"^\s*-?\d+(?:\.\d+)?(?:\s+|,\s*)-?\d+(?:\.\d+)?(?:\s+|,\s*)(\d+(?:\.\d+)?)(?:\s+|,\s*)(\d+(?:\.\d+)?)\s*$"
+)
+SVG_FORBIDDEN_TAGS = frozenset({"script", "foreignobject"})
+SVG_UNSAFE_VALUE_RE = re.compile(r"(?i)(?:https?://|javascript:)")
+SVG_ALLOWED_XMLNS = frozenset({"http://www.w3.org/2000/svg", "http://www.w3.org/1999/xlink"})
+DOC_SVG_REF_RE = re.compile(r"(!?)\[[^\]]*\]\(([^)#\s]+\.svg)(?:#[^)\s]*)?\)")
+DOC_SVG_PATH_RE = re.compile(r"\bdocs/assets/[a-z0-9-]+\.svg\b")
+SVG_MATRIX_ROW_RE = re.compile(
+    r"^\|\s*\[`(docs/assets/[a-z0-9-]+\.svg)`\]\([^)]+\)\s*\|(.*)$"
+)
+BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
+RUST_TOOLCHAIN_FILENAME = "rust-toolchain.toml"
+CI_WORKFLOW_REL_PATH = ".github/workflows/ci.yml"
+SEMVER_EXACT_RE = re.compile(r"^\d+\.\d+\.\d+$")
+CI_FLOATING_RUST_RE = re.compile(r"dtolnay/rust-toolchain@(?:stable|beta|nightly)\b")
+CI_UNPINNED_TYPESCRIPT_RE = re.compile(r"\bnpm\s+install\s+-g\s+typescript(?:\s|$)")
+CI_DEPRECATED_NODE20_ACTIONS_RE = re.compile(
+    r"actions/(?:checkout@v[1-4]|setup-node@v[1-4]|setup-python@v[1-5])\b"
+)
+REQUIRED_TOOLCHAIN_COMPONENTS = frozenset({"rustfmt", "clippy"})
+REQUIRED_TOOLCHAIN_TARGETS = frozenset({"wasm32-unknown-unknown"})
 
 
 def iter_workspace_files() -> list[pathlib.Path]:
@@ -1497,6 +1523,385 @@ def check_code_workspace(
     check_workspace_launch(parsed.get("launch"), workspace_crates, root, errors)
 
 
+def validate_doc_svg_file(path: pathlib.Path, rel: str, errors: list[str]) -> None:
+    """Validates one docs/assets/*.svg for XML syntax, accessibility metadata, and static safety."""
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        root_elem = ET.fromstring(raw_text)
+    except (OSError, ET.ParseError) as error:
+        errors.append(f"{rel}: invalid SVG XML ({error})")
+        return
+
+    root_tag = root_elem.tag.rsplit("}", 1)[-1]
+    if root_tag != "svg":
+        errors.append(f"{rel}: expected <svg> root element (found <{root_tag}>)")
+        return
+
+    view_box = root_elem.attrib.get("viewBox", "")
+    vb_match = SVG_VIEWBOX_RE.match(view_box)
+    if vb_match is None or float(vb_match.group(1)) <= 0 or float(vb_match.group(2)) <= 0:
+        errors.append(f"{rel}: missing or invalid positive viewBox attribute ({view_box!r})")
+
+    if root_elem.attrib.get("role") != "img":
+        errors.append(f"{rel}: <svg> root must declare role=\"img\"")
+
+    has_title = False
+    has_desc = False
+    for elem in root_elem.iter():
+        local_tag = elem.tag.rsplit("}", 1)[-1]
+        lower_tag = local_tag.lower()
+        if lower_tag in SVG_FORBIDDEN_TAGS:
+            errors.append(f"{rel}: forbidden active SVG element <{local_tag}>")
+        if local_tag == "title" and (elem.text or "").strip():
+            has_title = True
+        elif local_tag == "desc" and (elem.text or "").strip():
+            has_desc = True
+        for attr_name, attr_val in elem.attrib.items():
+            attr_local = attr_name.rsplit("}", 1)[-1]
+            if attr_local.lower().startswith("on"):
+                errors.append(f"{rel}: forbidden SVG inline event attribute '{attr_local}'")
+            if SVG_UNSAFE_VALUE_RE.search(attr_val) and attr_val not in SVG_ALLOWED_XMLNS:
+                errors.append(
+                    f"{rel}: forbidden remote URL or javascript: scheme in attribute '{attr_local}'"
+                )
+        if elem.text and "javascript:" in elem.text.lower():
+            errors.append(f"{rel}: forbidden javascript: scheme inside <{local_tag}>")
+
+    if not has_title:
+        errors.append(f"{rel}: missing non-empty <title> element for accessibility")
+    if not has_desc:
+        errors.append(f"{rel}: missing non-empty <desc> element for accessibility")
+
+
+def collect_doc_svg_embeds(
+    files: list[pathlib.Path],
+    root: pathlib.Path,
+    errors: list[str],
+) -> dict[str, set[str]]:
+    """Checks all Markdown SVG links under docs/ and returns map of embedded SVG -> doc paths."""
+    embedded_by_svg: dict[str, set[str]] = defaultdict(set)
+    docs_root = (root / "docs").resolve()
+    for path in files:
+        if path.suffix != ".md":
+            continue
+        rel = path.relative_to(root).as_posix()
+        if not rel.startswith("docs/"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        for bang, raw_target in DOC_SVG_REF_RE.findall(text):
+            if raw_target.startswith(("http://", "https://")):
+                continue
+            target_path = (path.parent / raw_target).resolve()
+            try:
+                target_rel = target_path.relative_to(root.resolve()).as_posix()
+            except ValueError:
+                errors.append(f"{rel}: SVG link escapes repository root ({raw_target!r})")
+                continue
+            if not target_path.is_file():
+                errors.append(f"{rel}: broken SVG reference '{raw_target}' (resolved '{target_rel}')")
+                continue
+            if bang == "!" and target_path.is_relative_to(docs_root):
+                embedded_by_svg[target_rel].add(rel)
+    return embedded_by_svg
+
+
+def check_svg_ownership_matrix(
+    svg_rel_paths: set[str],
+    embedded_by_svg: dict[str, set[str]],
+    root: pathlib.Path,
+    errors: list[str],
+) -> None:
+    """Enforces 1:1 parity between docs/assets/*.svg, codebase-map.md matrix, and spec-governance.md."""
+    codebase_map_path = root / "docs" / "codebase-map.md"
+    if not codebase_map_path.is_file():
+        errors.append("docs/codebase-map.md: missing codebase map for SVG ownership checks")
+    else:
+        matrix_svgs: set[str] = set()
+        for line_no, line in enumerate(codebase_map_path.read_text(encoding="utf-8").splitlines(), 1):
+            row_match = SVG_MATRIX_ROW_RE.match(line)
+            if row_match is None:
+                continue
+            svg_rel = row_match.group(1)
+            if svg_rel in matrix_svgs:
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: duplicate SVG Ownership Matrix row for '{svg_rel}'"
+                )
+            matrix_svgs.add(svg_rel)
+            cells = [cell.strip() for cell in row_match.group(2).strip().rstrip("|").split("|")]
+            if len(cells) < 3:
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: malformed SVG Ownership Matrix row for '{svg_rel}'"
+                )
+                continue
+            embedded_docs = BACKTICK_TOKEN_RE.findall(cells[1])
+            triggers = BACKTICK_TOKEN_RE.findall(cells[2])
+            if not embedded_docs:
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: SVG '{svg_rel}' lists zero embedding docs"
+                )
+            for doc_rel in embedded_docs:
+                if not (root / doc_rel).is_file():
+                    errors.append(
+                        f"docs/codebase-map.md:{line_no}: SVG '{svg_rel}' references missing doc '{doc_rel}'"
+                    )
+                elif doc_rel not in embedded_by_svg.get(svg_rel, set()):
+                    errors.append(
+                        f"docs/codebase-map.md:{line_no}: doc '{doc_rel}' does not embed '{svg_rel}'"
+                    )
+            if not triggers:
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: SVG '{svg_rel}' lists zero update trigger paths"
+                )
+            for trigger_rel in triggers:
+                normalized = trigger_rel.rstrip("/")
+                if not normalized or not (root / normalized).exists():
+                    errors.append(
+                        f"docs/codebase-map.md:{line_no}: SVG '{svg_rel}' has stale update trigger "
+                        f"'{trigger_rel}' (update trigger path and verify diagram accuracy)"
+                    )
+
+        for missing_svg in sorted(svg_rel_paths - matrix_svgs):
+            errors.append(
+                f"docs/codebase-map.md: SVG Ownership Matrix missing '{missing_svg}'"
+            )
+        for stale_svg in sorted(matrix_svgs - svg_rel_paths):
+            errors.append(
+                f"docs/codebase-map.md: SVG Ownership Matrix references missing file '{stale_svg}'"
+            )
+
+    governance_path = root / "docs" / "spec-governance.md"
+    if not governance_path.is_file():
+        errors.append("docs/spec-governance.md: missing governance matrix for SVG classification")
+    else:
+        gov_svgs = set(DOC_SVG_PATH_RE.findall(governance_path.read_text(encoding="utf-8")))
+        for missing_svg in sorted(svg_rel_paths - gov_svgs):
+            errors.append(
+                f"docs/spec-governance.md: Classification Matrix missing '{missing_svg}'"
+            )
+        for stale_svg in sorted(gov_svgs - svg_rel_paths):
+            errors.append(
+                f"docs/spec-governance.md: Classification Matrix references missing file '{stale_svg}'"
+            )
+
+
+def check_doc_svg_assets(
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+) -> None:
+    """Enforces SVG validity, safety, non-orphan embedding, and ownership-matrix parity."""
+    svg_paths = [
+        path
+        for path in files
+        if path.suffix == ".svg" and path.relative_to(root).as_posix().startswith("docs/assets/")
+    ]
+    svg_rel_paths: set[str] = set()
+    for path in svg_paths:
+        rel = path.relative_to(root).as_posix()
+        svg_rel_paths.add(rel)
+        validate_doc_svg_file(path, rel, errors)
+
+    embedded_by_svg = collect_doc_svg_embeds(files, root, errors)
+    for svg_rel in sorted(svg_rel_paths):
+        if not embedded_by_svg.get(svg_rel):
+            errors.append(
+                f"{svg_rel}: orphaned diagram is not embedded via ![...](...) in any docs/**/*.md"
+            )
+
+    check_svg_ownership_matrix(svg_rel_paths, embedded_by_svg, root, errors)
+
+
+def parse_pinned_rust_toolchain(
+    root: pathlib.Path,
+    errors: list[str],
+) -> str | None:
+    """Validates rust-toolchain.toml and returns its exact pinned X.Y.Z channel."""
+    toolchain_path = root / RUST_TOOLCHAIN_FILENAME
+    if not toolchain_path.is_file():
+        errors.append(f"{RUST_TOOLCHAIN_FILENAME}: missing pinned Rust toolchain manifest")
+        return None
+    table = load_toml_table(toolchain_path, errors, root)
+    toolchain = table.get("toolchain") if isinstance(table, dict) else None
+    if not isinstance(toolchain, dict):
+        errors.append(f"{RUST_TOOLCHAIN_FILENAME}: missing [toolchain] table")
+        return None
+
+    channel = toolchain.get("channel")
+    if not isinstance(channel, str) or not SEMVER_EXACT_RE.match(channel):
+        errors.append(
+            f"{RUST_TOOLCHAIN_FILENAME}: toolchain.channel must be an exact X.Y.Z release "
+            f"(found {channel!r})"
+        )
+        channel = None
+
+    components = toolchain.get("components")
+    actual_components = (
+        {item for item in components if isinstance(item, str)}
+        if isinstance(components, list)
+        else set()
+    )
+    for missing_component in sorted(REQUIRED_TOOLCHAIN_COMPONENTS - actual_components):
+        errors.append(
+            f"{RUST_TOOLCHAIN_FILENAME}: toolchain.components missing '{missing_component}'"
+        )
+
+    targets = toolchain.get("targets")
+    actual_targets = (
+        {item for item in targets if isinstance(item, str)}
+        if isinstance(targets, list)
+        else set()
+    )
+    for missing_target in sorted(REQUIRED_TOOLCHAIN_TARGETS - actual_targets):
+        errors.append(
+            f"{RUST_TOOLCHAIN_FILENAME}: toolchain.targets missing '{missing_target}'"
+        )
+    return channel
+
+
+def check_excluded_crate_manifest_hardening(
+    manifest_rel: str,
+    manifest_table: dict[str, object],
+    expected_channel: str | None,
+    errors: list[str],
+) -> None:
+    """Verifies an excluded standalone Rust crate pins rust-version and enforces strict lints."""
+    package = manifest_table.get("package")
+    rust_version = package.get("rust-version") if isinstance(package, dict) else None
+    if expected_channel is not None and rust_version != expected_channel:
+        errors.append(
+            f"{manifest_rel}: package.rust-version must match pinned toolchain "
+            f"'{expected_channel}' (found {rust_version!r})"
+        )
+
+    lints = manifest_table.get("lints")
+    clippy_lints = lints.get("clippy") if isinstance(lints, dict) else None
+    if not isinstance(clippy_lints, dict):
+        errors.append(f"{manifest_rel}: missing [lints.clippy] table")
+        return
+    for required_deny in ("expect_used", "panic", "unwrap_used"):
+        if clippy_lints.get(required_deny) != "deny":
+            errors.append(
+                f"{manifest_rel}: [lints.clippy] must set {required_deny} = \"deny\""
+            )
+    for required_group in ("all", "pedantic"):
+        if required_group not in clippy_lints:
+            errors.append(f"{manifest_rel}: [lints.clippy] missing '{required_group}' lint group")
+
+
+def check_cargo_toolchain_and_lint_parity(
+    root: pathlib.Path,
+    expected_channel: str | None,
+    errors: list[str],
+) -> None:
+    """Verifies Cargo.toml, workspace members, and excluded crates enforce rust-version and lints."""
+    root_table = load_toml_table(root / "Cargo.toml", errors, root)
+    workspace = root_table.get("workspace") if isinstance(root_table, dict) else None
+    if not isinstance(workspace, dict):
+        return
+
+    workspace_package = workspace.get("package")
+    workspace_rust_version = (
+        workspace_package.get("rust-version") if isinstance(workspace_package, dict) else None
+    )
+    if expected_channel is not None and workspace_rust_version != expected_channel:
+        errors.append(
+            f"Cargo.toml: [workspace.package].rust-version must match pinned toolchain "
+            f"'{expected_channel}' (found {workspace_rust_version!r})"
+        )
+
+    members = workspace.get("members")
+    if isinstance(members, list):
+        for member in members:
+            if not isinstance(member, str):
+                continue
+            member_rel = f"{member.strip('/')}/Cargo.toml"
+            member_table = load_toml_table(root / member_rel, errors, root)
+            if member_table is None:
+                continue
+            package = member_table.get("package")
+            rust_version = package.get("rust-version") if isinstance(package, dict) else None
+            if not isinstance(rust_version, dict) or rust_version.get("workspace") is not True:
+                errors.append(f"{member_rel}: package must set rust-version.workspace = true")
+            lints = member_table.get("lints")
+            if not isinstance(lints, dict) or lints.get("workspace") is not True:
+                errors.append(f"{member_rel}: manifest must set [lints] workspace = true")
+
+    excludes = workspace.get("exclude")
+    if isinstance(excludes, list):
+        for exclude in excludes:
+            if not isinstance(exclude, str):
+                continue
+            manifest_rel = f"{exclude.strip('/')}/Cargo.toml"
+            manifest_path = root / manifest_rel
+            if not manifest_path.is_file():
+                continue
+            manifest_table = load_toml_table(manifest_path, errors, root)
+            if manifest_table is not None:
+                check_excluded_crate_manifest_hardening(
+                    manifest_rel, manifest_table, expected_channel, errors
+                )
+
+
+def check_ci_workflow_pinning(
+    root: pathlib.Path,
+    expected_channel: str | None,
+    errors: list[str],
+) -> None:
+    """Verifies .github/workflows/ci.yml pins Rust and TypeScript toolchains and runs strict gates."""
+    ci_path = root / CI_WORKFLOW_REL_PATH
+    if not ci_path.is_file():
+        return
+    text = ci_path.read_text(encoding="utf-8")
+    if CI_FLOATING_RUST_RE.search(text):
+        errors.append(
+            f"{CI_WORKFLOW_REL_PATH}: floating dtolnay/rust-toolchain channel is forbidden; "
+            f"read {RUST_TOOLCHAIN_FILENAME} or pin an exact release"
+        )
+    reads_toolchain_file = RUST_TOOLCHAIN_FILENAME in text
+    pins_exact_channel = (
+        expected_channel is not None and f"dtolnay/rust-toolchain@{expected_channel}" in text
+    )
+    if not reads_toolchain_file and not pins_exact_channel:
+        errors.append(
+            f"{CI_WORKFLOW_REL_PATH}: must source pinned Rust toolchain from "
+            f"{RUST_TOOLCHAIN_FILENAME} or pin matching channel"
+        )
+    if CI_UNPINNED_TYPESCRIPT_RE.search(text):
+        errors.append(
+            f"{CI_WORKFLOW_REL_PATH}: unpinned 'npm install -g typescript' is forbidden; "
+            "pin an exact version (typescript@X.Y.Z)"
+        )
+    if CI_DEPRECATED_NODE20_ACTIONS_RE.search(text):
+        errors.append(
+            f"{CI_WORKFLOW_REL_PATH}: deprecated Node 20 GitHub Action major version detected; "
+            "use Node 24 releases (v7+)"
+        )
+    if "timeout-minutes:" not in text:
+        errors.append(f"{CI_WORKFLOW_REL_PATH}: CI jobs must set explicit timeout-minutes")
+    for required_component in sorted(REQUIRED_TOOLCHAIN_COMPONENTS):
+        if required_component not in text:
+            errors.append(
+                f"{CI_WORKFLOW_REL_PATH}: Rust toolchain step must install '{required_component}'"
+            )
+    for required_target in sorted(REQUIRED_TOOLCHAIN_TARGETS):
+        if required_target not in text:
+            errors.append(
+                f"{CI_WORKFLOW_REL_PATH}: Rust toolchain step must install target '{required_target}'"
+            )
+    if "./scripts/verify.sh --full" not in text:
+        errors.append(f"{CI_WORKFLOW_REL_PATH}: must execute './scripts/verify.sh --full'")
+
+
+def check_toolchain_and_ci_parity(
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+) -> None:
+    """Enforces pinned Rust toolchain, MSRV/lint parity across crates, and deterministic CI config."""
+    expected_channel = parse_pinned_rust_toolchain(root, errors)
+    check_cargo_toolchain_and_lint_parity(root, expected_channel, errors)
+    check_ci_workflow_pinning(root, expected_channel, errors)
+
+
 def main() -> int:
     """Runs all automated Stratomicon rule checks and reports findings."""
     parser = argparse.ArgumentParser(description="Check Stratomicon engineering rules.")
@@ -1513,6 +1918,7 @@ def main() -> int:
 
     check_agents_budget(errors)
     check_spec_versioning(files, errors)
+    check_doc_svg_assets(files, errors)
     check_file_hygiene(files, errors)
     check_license_headers(files, errors)
     check_vendored_assets(files, errors)
@@ -1520,6 +1926,7 @@ def main() -> int:
     check_js_rules(files, errors, advisories)
     check_api_contract_parity(files, errors)
     check_code_workspace(files, errors)
+    check_toolchain_and_ci_parity(errors)
 
     if args.show_advisories and advisories:
         print(f"Advisories ({len(advisories)}):")

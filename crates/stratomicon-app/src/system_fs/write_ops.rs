@@ -12,16 +12,21 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::process;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::error::IpcError;
 
 use super::dto::SystemFsEntryDto;
 use super::shared::{
-    build_system_fs_entry, check_not_cancelled, is_filesystem_root, path_exists_no_follow,
-    validate_existing_target_dir, validate_single_segment, validate_system_path, MapSystemFsIo,
-    MAX_BATCH_PATHS, MAX_TREE_OPERATIONS,
+    build_system_fs_entry, check_not_cancelled, is_filesystem_root, map_io_error,
+    path_exists_no_follow, paths_refer_to_same_entry, validate_existing_target_dir,
+    validate_single_segment, validate_system_path, MapSystemFsIo, MAX_BATCH_PATHS,
+    MAX_TREE_OPERATIONS,
 };
+
+/// Monotonic sequence counter guaranteeing unique temporary sibling names during two-step case renames.
+static TEMP_RENAME_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Creates a single new child directory under `parent_path` without overwriting existing entries.
 ///
@@ -139,9 +144,13 @@ pub(super) fn rename_entry(raw_path: &str, new_name: &str) -> Result<SystemFsEnt
         return build_system_fs_entry(&source, true);
     }
     if path_exists_no_follow(&target) {
-        return Err(IpcError::SystemFsConflict);
+        if !paths_refer_to_same_entry(&source, &target) {
+            return Err(IpcError::SystemFsConflict);
+        }
+        rename_via_temp_sibling(parent, &source, &target)?;
+    } else {
+        fs::rename(&source, &target).map_sysfs_io()?;
     }
-    fs::rename(&source, &target).map_sysfs_io()?;
     build_system_fs_entry(&target, true)
 }
 
@@ -237,4 +246,30 @@ fn remove_leaf_or_symlink(path: &Path, file_type: FileType) -> Result<(), IpcErr
     } else {
         fs::remove_file(path).map_sysfs_io()
     }
+}
+
+/// Performs a two-step sibling rename (`source -> temp -> target`) with rollback so case-only
+/// renames succeed on case-insensitive filesystems such as Windows NTFS without colliding.
+pub(super) fn rename_via_temp_sibling(
+    parent: &Path,
+    source: &Path,
+    target: &Path,
+) -> Result<(), IpcError> {
+    let pid = process::id();
+    let mut temp_path = None;
+    for _ in 0..64_u32 {
+        let sequence = TEMP_RENAME_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".stratomicon-rename-{pid}-{sequence}.tmp"));
+        if !path_exists_no_follow(&candidate) {
+            temp_path = Some(candidate);
+            break;
+        }
+    }
+    let temp_path = temp_path.ok_or(IpcError::SystemFsConflict)?;
+    fs::rename(source, &temp_path).map_sysfs_io()?;
+    if let Err(error) = fs::rename(&temp_path, target) {
+        let _ = fs::rename(&temp_path, source);
+        return Err(map_io_error(&error));
+    }
+    Ok(())
 }

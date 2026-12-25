@@ -172,8 +172,7 @@ mod tests {
             let live_required: BTreeSet<&str> = input_schema
                 .get("required")
                 .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
+                .map_or_default(|items| items.iter().filter_map(Value::as_str).collect());
             let contract_required: BTreeSet<&str> = command
                 .transports
                 .mcp
@@ -356,6 +355,7 @@ mod tests {
             ServerError::Io(IoError::other("io")),
             ServerError::NotAcceptable,
             ServerError::PayloadTooLarge,
+            ServerError::RequestTimeout,
             ServerError::SseConnectionLimitExceeded,
             ServerError::StateUnavailable,
             ServerError::StaticAssetNotFound,

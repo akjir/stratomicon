@@ -36,7 +36,8 @@ pub use self::credentials::{
 };
 pub use self::device::{DeviceConfig, SimulatedDevice, SimulatorError};
 pub use self::engine::{
-    SyncCycleSummary, SyncEngine, SyncEngineConfig, MAX_PUBLISH_RETRIES, SYNC_ENGINE_HANDLER_ID,
+    SyncCoreAccess, SyncCycleSummary, SyncEngine, SyncEngineConfig, MAX_PUBLISH_RETRIES,
+    SYNC_ENGINE_HANDLER_ID,
 };
 pub use self::error::SyncError;
 pub use self::handler::{
@@ -51,6 +52,7 @@ pub use self::nom_reconcile::{
     reconcile_nom_files, Layer2BlockMergeOutcome, Layer2BlockMerger, NomReconcileError,
     NomReconcileOutcome, NomSyncHandler, NOM_SYNC_HANDLER_ID,
 };
+pub use self::orchestrator::PreparedSyncRun;
 pub use self::remote::{
     validate_remote_path, PutCondition, RemoteError, RemoteEtag, RemoteObject, RemoteObjectMeta,
     SyncRemote, MAX_REMOTE_OBJECTS, MAX_REMOTE_OBJECT_BYTES, MAX_REMOTE_PATH_BYTES,

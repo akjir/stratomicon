@@ -402,7 +402,10 @@ mod tests {
         let (after_status, after_list) =
             send_json(&app, Method::GET, "/api/sync/conflicts", None).await;
         assert_eq!(after_status, StatusCode::OK);
-        assert!(after_list.as_array().expect("array").is_empty());
+        assert_eq!(
+            after_list.as_array().expect("array"),
+            &Vec::<serde_json::Value>::new()
+        );
 
         let (entity_status, entity_body) = send_json(
             &app,
@@ -581,6 +584,122 @@ mod tests {
         assert_eq!(clear_status, StatusCode::OK);
         assert_eq!(clear_body["hasCredentials"], json!(false));
         assert_eq!(clear_body["enabled"], json!(false));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn webdav_sync_endpoints_reject_malformed_wrapped_payloads_without_wiping_config() {
+        let root = unique_temp_root("webdav-malformed-wrapper");
+        let vault_dir = root.join("vault");
+        let config_path = root.join("config.nom");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_config_path(&config_path)
+            .expect("configure config path");
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("load core plugins");
+        let _ = state
+            .open_vault(Some(vault_dir.to_str().expect("utf8 path")), false)
+            .expect("open vault");
+        let app = build_router(state);
+
+        // 1. Seed a valid saved WebDAV configuration.
+        let (seed_status, seed_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/webdav/config/set",
+            Some(json!({
+                "request": {
+                    "allowInsecureLocalHttp": false,
+                    "basePath": "keep/this",
+                    "enabled": true,
+                    "password": "DoNotWipePassword!1",
+                    "syncIntervalSeconds": 300,
+                    "syncMode": "interval",
+                    "url": "https://dav.example.com/vault",
+                    "username": "alice"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(seed_status, StatusCode::OK);
+        assert_eq!(seed_body["configured"], json!(true));
+        assert_eq!(seed_body["enabled"], json!(true));
+        assert_eq!(seed_body["hasCredentials"], json!(true));
+
+        // 2. Any malformed `{ "request": ... }` payload must fail closed with HTTP 400 and never wipe saved config.
+        let malformed_config_payloads = [
+            json!({ "request": { "syncMode": "bogus_mode" } }),
+            json!({ "request": { "syncIntervalSeconds": "not-a-number" } }),
+            json!({ "request": null }),
+            json!({ "request": "not-an-object" }),
+            json!({ "request": {}, "url": "https://override.example.com/dav" }),
+        ];
+        for payload in malformed_config_payloads {
+            let (status, body) = send_json(
+                &app,
+                Method::POST,
+                "/api/sync/webdav/config/set",
+                Some(payload.clone()),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "malformed config payload must return 400: {payload}"
+            );
+            assert_eq!(body["code"], json!("invalid_json_payload"));
+        }
+
+        // Verify saved WebDAV config is completely untouched.
+        let (after_status, after_cfg) =
+            send_json(&app, Method::GET, "/api/sync/webdav/config", None).await;
+        assert_eq!(after_status, StatusCode::OK);
+        assert_eq!(after_cfg, seed_body);
+
+        // 3. Malformed `{ "request": ... }` payloads on /api/sync/webdav/test must also fail closed with 400.
+        let malformed_test_payloads = [
+            json!({ "request": { "allowInsecureLocalHttp": "not-a-bool" } }),
+            json!({ "request": null }),
+            json!({ "request": "bad" }),
+            json!({ "request": {}, "url": "http://127.0.0.1:9/dav" }),
+        ];
+        for payload in malformed_test_payloads {
+            let (status, body) = send_json(
+                &app,
+                Method::POST,
+                "/api/sync/webdav/test",
+                Some(payload.clone()),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "malformed test payload must return 400: {payload}"
+            );
+            assert_eq!(body["code"], json!("invalid_json_payload"));
+        }
+
+        // 4. Valid flattened DTO payload on /api/sync/webdav/test still decodes cleanly.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temp port");
+        let closed_port = closed_listener.local_addr().expect("local addr").port();
+        drop(closed_listener);
+        let (flat_status, flat_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/webdav/test",
+            Some(json!({
+                "allowInsecureLocalHttp": true,
+                "url": format!("http://127.0.0.1:{closed_port}/dav")
+            })),
+        )
+        .await;
+        assert_eq!(flat_status, StatusCode::OK);
+        assert_eq!(flat_body["ok"], json!(false));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -492,7 +492,7 @@ impl SlotPlacement {
     }
 }
 
-/// Canonical Fractal Tile App Shell region targeted by a plugin UI contribution (`STRAT-PLUGIN 0.4.0-draft`).
+/// Canonical Tile App Shell region targeted by a plugin UI contribution (`STRAT-PLUGIN 0.4.0-draft`).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiRegion {
@@ -531,7 +531,7 @@ impl UiRegion {
     }
 }
 
-/// Declarative Fractal Tile App Shell UI slot contribution declared inside `plugin.nom`.
+/// Declarative Tile App Shell UI slot contribution declared inside `plugin.nom`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSlotSpec {
@@ -552,7 +552,7 @@ pub struct UiSlotSpec {
     pub order: u32,
     /// Ribbon launcher placement (present only for `Window` and `RibbonAction`).
     pub placement: Option<SlotPlacement>,
-    /// Target Fractal Tile App Shell region.
+    /// Target Tile App Shell region.
     pub region: UiRegion,
     /// Optional custom HTML element tag name backing this slot.
     pub tag_name: Option<String>,

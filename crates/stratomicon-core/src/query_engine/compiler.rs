@@ -319,7 +319,7 @@ fn append_contains_condition(
         sql.push_str(" AND INSTR(f.value_plain, ?) > 0");
         params.push(SqlValue::Text(needle.clone()));
     } else {
-        sql.push_str(" AND LOWER(f.value_plain) LIKE ? ESCAPE '\\'");
+        sql.push_str(" AND unicode_lower(f.value_plain) LIKE ? ESCAPE '\\'");
         params.push(SqlValue::Text(format!(
             "%{}%",
             escape_like_pattern(&needle.to_lowercase())

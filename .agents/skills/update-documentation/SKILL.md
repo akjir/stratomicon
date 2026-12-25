@@ -1,35 +1,21 @@
 ---
 name: update-documentation
-description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions), spec draft/final lifecycle, and root README.md/CHANGELOG.md (if present). Activate when authoring, editing, or finalizing specs/docs, or changing crates, .nom, plugins, config, logs, events, UI, or transport.
+description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions, visual SVGs under docs/assets/), spec draft/final lifecycle, and root README.md/CHANGELOG.md (if present). Activate when authoring, editing, or finalizing specs/docs, or changing crates, .nom, sync, plugins, config, logs, events, UI, or transport.
 ---
 
 # Updating Documentation
 
 ## 1. SSOT Map
-| Doc | Authoritative Scope |
+Consult `docs/spec-governance.md` for the authoritative classification of every file under `docs/`, and `docs/codebase-map.md` for the module index and Section 1.1 SVG Ownership & Change-Trigger Matrix.
+
+| Location | Authoritative Scope |
 | :--- | :--- |
-| `AGENTS.md` | Engineering/TDD/layout/security/logging/testing (`P-*`, `M-*`) rules + high-level crate/plugin boundaries. Keep well below `24,000` bytes; no file inventories or duplicated spec prose. |
-| `docs/architecture.md` | Vision, core principles, platform scope, workspace crate boundaries, storage/transport overview, implementation baselines, open design boundaries. |
-| `docs/codebase-map.md` | Docs/crate/module index and vertical-slice checklists; sync when modules, crates, scripts, or harnesses move. |
-| `docs/spec-governance.md` | Authoritative three-tier documentation stability classification (Category 1: Public Standards, Category 2: Extension Contracts, Category 3: Internal Architecture) and governance rules; sync when adding, removing, or reclassifying docs under `docs/`. |
-| `docs/specs/nom-base-spec-1.0.0.md` | Universal Layer 1 `NOM Base 1.0.0` grammar, four-level AST, Base62 IDs, UTC revisions, `deleted` tombstones, canonical addressing, resource bounds, serialization. |
-| `docs/specs/nom-sync-spec-1.0.0.md` | `NOM Sync 1.0.0` revision advancement, tombstone retention/expiry, active tombstone protection, and six-step deterministic reconciliation. |
-| `docs/specs/strat-ruleset-spec-0.5.0.md` | Declarative `STRAT-RULESET 0.5.0` Layer 2 meta-schema, 13 primitives, namespace isolation, deterministic compilation, `check_ruleset`, pure validation, Schema Introspection. |
-| `docs/specs/strat-plugin-spec-0.3.0.md` (+ `0.4.0-draft`) | `STRAT-PLUGIN` `NOM 1.0.0` `plugin.nom`, `ruleset_file`, `entity_handler`, `block_handler`, Core-only `vault_seed`, `config_section`, SemVer precedence, dir/`.nomp`, `stratomicon-plugin-sha256-v1`, `CorePluginWhitelist`, risk/trust, desktop host perms, `STRAT-PLUGIN-019` precedence, file routing, sync contracts, `wasmi` ABI v2 + LRU cache, `vendor/` governance. |
-| `docs/specs/strat-document-spec-0.1.0.md` (+ `0.2.0-draft`) | `STRAT-DOC` `document`/`template` entities, six core default blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`), `STRAT-DOC-008` template instantiation, canonical `NOM-ADDR-001` inline links, and `app-base` seeds/components. |
-| `docs/specs/strat-config-spec-0.8.0.md` (+ `0.9.0-draft`) | `STRAT-CONFIG` three-tier `config.nom` schema (`app.restore_workspace_state` per-vault `local_only`), plugin `config:read`/`config:write` mediation, file-handling overrides, embedded server options. |
-| `docs/specs/strat-core-state-events-spec-0.1.0.md` (+ `0.2.0-draft`) | Single-vault state (`CoreVaultPhase`, `vault_epoch`, `close_vault`), `EventBus`, `CoreEventEnvelope`, IPC/SSE replay, `reconcile_external_file_change`, `SQLite` v5 `FTS5`, `trim_memory`, `workspace_state.json`. |
-| `docs/specs/strat-logging-spec-0.1.0.md` (+ `0.2.0-draft`) | Structured log format, tags, secret redaction, per-plugin rate limiting, `7`-day/`5`-file per-stream retention, Clear/Disable deletion, `app-log` contract. |
-| `docs/specs/strat-ui-framework-spec-0.1.0.md` (+ `0.2.0-draft`) | 7-region vanilla App Shell, active-plugin side/bottom-panel scoping, `ribbon_bottom`, `app-base`, `stratomicon-plugin://`, `transport.js`, `context.ui`, `context.state`. |
-| `docs/specs/strat-ui-design-spec-0.1.0-draft.md` | Independent visual design language (`STRAT-UI-*`): three-tier CSS tokens (`frontend/styles/tokens.css`), Dark/Light neutral surface planes and semantic signals, WCAG contrast matrix, typography, concentric geometry, depth/z-index tiers, states, motion, monochrome icons, shared primitives, and entity-blind `.nom` block card archetypes (Framed Block Card standard). |
-| `docs/specs/strat-ui-kit-spec-0.1.0-draft.md` | Built-in `stratomicon-ui` (`STRAT-UIKIT-*`, `context.ui` v`1.0.0`): deeply frozen eight-namespace plugin UI library, safe-DOM hardening, `.skit-*` stylesheet conformance, and plugin extension model. |
-| `docs/specs/strat-server-mcp-spec-0.2.0.md` (+ `0.3.0-draft`) | `stratomicon-server` HTTP/SSE API (`/api/*`, `/api/workspace-state*`, `Range`/`304`), stateless MCP `2026-07-28` JSON-RPC 2.0 (Streamable HTTP and `stdio`), security controls, CLI flags, env vars. |
-| `docs/guides/plugins.md` | Reference plugin layouts, WASM build/test commands, `.nomp` packaging, and manual verification guides (`pdf`, `mock-external`). |
-| `docs/guides/ui-kit.md` | Practical plugin UI kit developer guide and custom-element extension recipes for `context.ui`. |
-| `docs/decisions/` (on demand) | Architecture Decision Records (ADRs) created when open design boundaries lock. |
-| `README.md` (root, if present) | Entry point (`< 130`L): features, platforms (`Windows`, `Linux`, `Android`), build/run commands, `docs/` links (no internal symbol lists). |
-| `CHANGELOG.md` (root, if present) | Keep a Changelog user-facing release history maintained via `changelog-updater`. |
-| `stratomicon.code-workspace` | VS Code workspace settings, `rust-analyzer` linked projects and non-glob exclusions, tasks, and debug launches; sync when crates, Core plugins, excluded WASM crates, `vendor/` dirs, scripts, binaries, or CLI/env flags change (enforced by `scripts/check-rules.py`). |
+| `AGENTS.md` | Engineering/TDD/layout/security/logging/testing (`P-*`, `M-*`) rules and high-level crate/plugin boundaries (`< 24,000` bytes; no file inventories or duplicated spec prose). |
+| `docs/spec-governance.md` | Central three-tier stability policy and complete document classification matrix; sync when adding, removing, or reclassifying any file under `docs/`. |
+| `docs/architecture.md` & `docs/codebase-map.md` | Vision, crate/storage/transport architecture, open boundaries (`architecture.md`), module index, vertical-slice checklists, and SVG trigger matrix (`codebase-map.md`). |
+| `docs/specs/*.md` & `docs/contracts/` | Category 1/2 normative specs (`nom-base`, `nom-sync`, `strat-ruleset`, `strat-plugin`, `strat-document`, `strat-config`, `strat-ui-kit`, `strat-server-mcp`), Category 3 living specs (`strat-core-state-events`, `strat-logging`, `strat-ui-framework`, `strat-ui-design`), and machine-readable `api-contract.json` -> `api-overview.md` (`scripts/sync-api-overview.py`). |
+| `docs/guides/*.md`, `docs/decisions/*.md`, `docs/assets/*.svg` | Non-expert visual guides, plugin/UI-kit/API references (`shell-and-plugin-api-reference.md`), ADRs, and living visual architecture SVG diagrams. |
+| Root `README.md`, `CHANGELOG.md`, `stratomicon.code-workspace` | Root entry point (`< 130`L), user-facing release history (`changelog-updater`), and VS Code settings/tasks/exclusions (enforced by `scripts/check-rules.py`). |
 
 ## 2. Three-Tier Governance & Spec Lifecycle (`P-SPEC-DRAFT`)
 See `docs/spec-governance.md` for the authoritative category table of all `docs/` files:
@@ -51,3 +37,8 @@ Strict lifecycle for **Category 1** and **Category 2** specs under `docs/specs/`
 2. Check `wc -c AGENTS.md` (< `24,000` bytes); preserve `AGENTS.md` Sec 7 open boundaries unless user confirms.
 3. Run `/verify-spec <draft-filepath>` (`spec-verification-loop`) on normative Category 1/2 `docs/specs/*-draft.md` edits and before finalizing a Category 1/2 draft.
 4. **Formatting (`P-LANG-RULES`):** Follow `AGENTS.md` hygiene (`##`/`###`/`####` headings, no `---` outside frontmatter, avoid `—`, `:---` tables with `\|`, GitHub alerts `> [!NOTE]`/`> [!IMPORTANT]`, backticks for paths/symbols/commands/flags/directives, copy-paste shell blocks, generic placeholders `https://cloud.example.com`/`example-user`/`vault`).
+
+## 4. Visual Architecture Diagrams (`docs/assets/*.svg`) Maintenance
+1. **Trigger Check on Every Structural Change:** Before finishing any task that edits crates, `.nom` format/rulesets, `MutationCoordinator`, `SQLite` index, `config.nom`, WebDAV sync, plugin runtime/sandbox, Tile App Shell, `WindowShell`, or `frontend/stratomicon-ui/`, consult the **Ownership & Change-Trigger Matrix** in `docs/codebase-map.md` (Section 1.1) and update every affected `docs/assets/*.svg` in the same change set.
+2. **Cohesive Style & Accessibility:** Keep `viewBox="0 0 1200 <H>"`, matching dark `STRAT-UI` canvas (`#0d1117` outer canvas, `#161b22`/`#12171f` cards, `#5e9ff8` blue, `#46be8a` green, `#e3aa4f` amber, `#b589ff` purple, `#e46868` danger, `#e8edf4`/`#93a1b5` inks), native font stacks, `role="img"`, `aria-labelledby="title desc"`, and non-empty `<title id="title">` + `<desc id="desc">`.
+3. **Security & Automated Enforcement:** Never include `<script>`, `<foreignObject>`, inline `on*` event attributes, `javascript:`, or remote `http://`/`https://` URLs (outside the standard SVG XML namespace). Register every added or removed diagram in `docs/codebase-map.md`, `docs/spec-governance.md`, and at least one active doc under `docs/`; run `python3 scripts/check-rules.py` (or `scripts/verify.sh`) to verify XML syntax, non-orphan embedding, trigger-path existence, and matrix parity.

@@ -28,7 +28,7 @@ const ROOT_DROP_LABELS = Object.freeze({
 
 /**
  * Creates the stage drag and resize controller.
- * @param {{ documentObject: Document, getActiveLayout: () => TileStageLayout, getSplitNodeById: (splitId: string) => BspSplitNode | null, getStageElement: () => HTMLElement, getWindowShell: (windowId: string) => MountedWindowShell | null, globalObject: StratomiconGlobalObject, onCommitDrawerWidth: (windowId: string, side: "left" | "right", widthPx: number) => void, onCommitSplitRatio: (splitId: string, ratio: number) => void, onDropWindow: (sourceWindowId: string, target: TileDropTarget) => void, onLiveSplitRatio: (splitId: string, ratio: number) => void, onUpdateDropPreview: (target: TileDropTarget | null) => void, store: TileWorkspaceStore }} options Controller dependencies.
+ * @param {{ documentObject: Document, getActiveLayout: () => TileStageLayout, getSplitNodeById: (splitId: string, workspaceId?: number) => BspSplitNode | null, getStageElement: () => HTMLElement, getWindowShell: (windowId: string) => MountedWindowShell | null, globalObject: StratomiconGlobalObject, onCommitDrawerWidth: (windowId: string, side: "left" | "right", widthPx: number) => void, onCommitSplitRatio: (splitId: string, ratio: number, workspaceId?: number) => void, onDropWindow: (sourceWindowId: string, target: TileDropTarget) => void, onLiveSplitRatio: (splitId: string, ratio: number, workspaceId?: number) => void, onUpdateDropPreview: (target: TileDropTarget | null) => void, store: TileWorkspaceStore }} options Controller dependencies.
  */
 export function createTileDragController(options) {
     const {
@@ -167,7 +167,7 @@ export function createTileDragController(options) {
             suppressClickTimer = setTimeout(() => {
                 suppressClickTimer = null;
                 clearSuppressedClick();
-            }, 0);
+            }, CLICK_SUPPRESSION_MS);
             const timerHandle = /** @type {{ unref?: () => void }} */ (
                 /** @type {unknown} */ (suppressClickTimer)
             );
@@ -218,12 +218,12 @@ export function createTileDragController(options) {
         if (session.kind === "gutter") {
             const ratio = computeDraggedSplitRatio(
                 session,
-                getSplitNodeById(session.splitId),
+                getSplitNodeById(session.splitId, session.workspaceId),
                 session.minSizeMap
             );
             session.latestRatio = ratio;
-            if (updateVisuals) {
-                onLiveSplitRatio(session.splitId, ratio);
+            if (updateVisuals && store.getActiveWorkspaceId() === session.workspaceId) {
+                onLiveSplitRatio(session.splitId, ratio, session.workspaceId);
             }
             return;
         }
@@ -262,23 +262,24 @@ export function createTileDragController(options) {
                 return;
             }
             activeSession.activated = true;
-            documentObject.body?.classList.add("tile-is-dragging");
-            if (activeSession.kind === "gutter") {
+            if (activeSession.kind === "window") {
+                const stageElement = getStageElement();
+                activeSession.stageRect = stageElement ? stageElement.getBoundingClientRect() : null;
+                activeSession.workspacePillTargets = collectWorkspacePillTargets(documentObject);
+                documentObject.body?.classList.add("tile-is-dragging");
+                prepareGhostForRecord(activeSession.record);
+                if (activeSession.sourceElement) {
+                    activeSession.sourceElement.classList.add("is-dragging-source");
+                }
+            } else if (activeSession.kind === "gutter") {
                 documentObject.body?.classList.add(
+                    "tile-is-dragging",
                     activeSession.axis === "row"
                         ? "tile-is-resizing-row"
                         : "tile-is-resizing-column"
                 );
             } else if (activeSession.kind === "drawer") {
-                documentObject.body?.classList.add("tile-is-resizing-row");
-            } else {
-                const stageElement = getStageElement();
-                activeSession.stageRect = stageElement ? stageElement.getBoundingClientRect() : null;
-                activeSession.workspacePillTargets = collectWorkspacePillTargets(documentObject);
-                prepareGhostForRecord(activeSession.record);
-                if (activeSession.sourceElement) {
-                    activeSession.sourceElement.classList.add("is-dragging-source");
-                }
+                documentObject.body?.classList.add("tile-is-dragging", "tile-is-resizing-row");
             }
         }
 
@@ -318,7 +319,7 @@ export function createTileDragController(options) {
         if (session.kind === "window" && session.currentTarget) {
             onDropWindow(session.windowId, session.currentTarget);
         } else if (session.kind === "gutter" && Number.isFinite(session.latestRatio)) {
-            onCommitSplitRatio(session.splitId, session.latestRatio);
+            onCommitSplitRatio(session.splitId, session.latestRatio, session.workspaceId);
         } else if (session.kind === "drawer" && Number.isFinite(session.latestWidth)) {
             onCommitDrawerWidth(session.windowId, session.side, session.latestWidth);
         }
@@ -330,8 +331,12 @@ export function createTileDragController(options) {
         }
         const session = activeSession;
         cleanupSession(false);
-        if (session.kind === "gutter" && Number.isFinite(session.initialRatio)) {
-            onLiveSplitRatio(session.splitId, session.initialRatio);
+        if (
+            session.kind === "gutter" &&
+            Number.isFinite(session.initialRatio) &&
+            store.getActiveWorkspaceId() === session.workspaceId
+        ) {
+            onLiveSplitRatio(session.splitId, session.initialRatio, session.workspaceId);
         } else if (session.kind === "drawer" && Number.isFinite(session.initialWidth)) {
             getWindowShell(session.windowId)?.setDrawerWidthLive(
                 session.side,
@@ -359,6 +364,8 @@ export function createTileDragController(options) {
     const handleKeyDown = (event) => {
         if (event.key === "Escape") {
             event.preventDefault();
+            event.stopPropagation?.();
+            event.stopImmediatePropagation?.();
             cancelActiveSession();
         }
     };
@@ -445,6 +452,7 @@ export function createTileDragController(options) {
                 stageTop: stageRect.top,
                 startX: event.clientX,
                 startY: event.clientY,
+                workspaceId: store.getActiveWorkspaceId(),
             };
             documentObject.body?.classList.add(
                 "tile-is-dragging",

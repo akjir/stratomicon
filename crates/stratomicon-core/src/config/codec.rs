@@ -546,12 +546,10 @@ fn project_plugins_blocks(
     }
     let mut disabled_set: BTreeSet<String> = document
         .get_string_list(scope, "disabled")
-        .map(|items| items.iter().cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|items| items.iter().cloned().collect());
     let mut approved_set: BTreeSet<String> = document
         .get_string_list(scope, "approved_external_wasm")
-        .map(|items| items.iter().cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|items| items.iter().cloned().collect());
 
     for (plugin_id, policy) in &policies {
         match policy.enabled {

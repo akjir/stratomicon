@@ -58,7 +58,7 @@ Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOUL
 
 This specification depends normatively on:
 
-- **[UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md):** Three-region Fractal Tile App Shell skeleton, CSS ownership boundaries, `shell.createIcon`, `shell.nomViews`, `nom.onRegisterCardChrome`, `theme:changed` propagation, and Shadow DOM isolation.
+- **[UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md):** Three-region Tile App Shell skeleton, CSS ownership boundaries, `shell.createIcon`, `shell.nomViews`, `nom.onRegisterCardChrome`, `theme:changed` propagation, and Shadow DOM isolation.
 - **[UI Kit 0.1.0-draft](strat-ui-kit-spec-0.1.0-draft.md):** Built-in `stratomicon-ui` (`context.ui`) safe-DOM components, `.skit-*` shared stylesheet ownership, Tier 2 token readers, and plugin style scoping.
 - **[STRAT-DOC 0.2.0-draft](strat-document-spec-0.2.0-draft.md):** Core default blocks (`text`, `heading` H1 to H6 with H1 to H3 decimal numbering, `properties`, `checklist`, `callout` tones, verbatim `code`) and minimal inline markup.
 - **[STRAT-PLUGIN 0.4.0-draft](strat-plugin-spec-0.4.0-draft.md):** Plugin stylesheet scoping, `block_handler`/`entity_handler` lifecycle, and inactive-plugin fallback states.
@@ -214,7 +214,7 @@ Corner radii follow a restrained, functional six-step scale suited to dense work
 | Stacking Tier | Z-Index Band | Owner | Canonical Surfaces |
 | :--- | :---: | :--- | :--- |
 | **Tier 0 (Local)** | `0` to `4` | Local component internals | Source highlight backdrop (`0`), active input/textarea (`1`), active internal tab (`1`), inline bar overlay (`2`), internal tab drop marker (`4`). |
-| **Tier 1 (Tile & Window)** | `10` to `40` | Fractal Tile Stage & per-window mini-shell | Window-scoped drawer slide-over scrim (`9`) and drawer overlay (`10`), hover-reveal window header overlay (`12`), split resize gutters (`18`), tile drop-zone preview overlay (`25`), active tile drag ghost (`35`). |
+| **Tier 1 (Tile & Window)** | `10` to `40` | Tile Stage & per-window mini-shell | Window-scoped drawer slide-over scrim (`9`) and drawer overlay (`10`), hover-reveal window header overlay (`12`), split resize gutters (`18`), tile drop-zone preview overlay (`25`), active tile drag ghost (`35`). |
 | **Tier 2 (Extension Overlay)** | `1000` to `1200` | Active workspace plugins & `stratomicon-ui` | Inline autocomplete popups (`1000`), quick-open modals, `.skit-*` local overlays, and pointer drag ghosts (`1200`). |
 | **Tier 3 (Host Modal & Switcher)** | `1220` to `1270` | Built-in App Shell modals and switcher | Settings and Vault management modals (`1220`), Fast Switcher modal/sheet (`1230`), internal host confirmation dialogs (`1240`), window action menu popover (`1250`), Vault switcher popover (`1260`), bottom-right floating Undo toasts (`1270`). |
 | **Tier 4 (Priority Top)** | `1300` to `1350` | Top-priority App Shell overlays | Context menus & drag ghosts (`1300`), cascading context submenus (`1310`), `shell.showPopover` (`1320`), `shell.showConfirm` / `showPrompt` / `showDialog` backdrop (`1350`). |
@@ -333,8 +333,8 @@ Archetype 5 is the **mandatory visual standard** for all framed building blocks 
 
 | Condition / Breakpoint | Normative Layout Adaptation |
 | :--- | :--- |
-| **Wide Desktop (`>= 1600px`)** | Multi-column fractal BSP tiling (`8px` tile gap), left `44px` Ribbon, `38px` Top Bar, custom or native desktop OS chrome, hover-reveal or pinned `31px` window headers. |
-| **Desktop (`1024px..1599px`)** | Standard fractal BSP tiling (`6px` tile gap), left `44px` Ribbon, `38px` Top Bar. |
+| **Wide Desktop (`>= 1600px`)** | Multi-column BSP tiling (`8px` tile gap), left `44px` Ribbon, `38px` Top Bar, custom or native desktop OS chrome, hover-reveal or pinned `31px` window headers. |
+| **Desktop (`1024px..1599px`)** | Standard BSP tiling (`6px` tile gap), left `44px` Ribbon, `38px` Top Bar. |
 | **Tablet (`720px..1023px`)** | Up to 2-column tiling (`auto-max` engages if active tile width falls below threshold), left `44px` Ribbon, `38px` Top Bar. |
 | **Narrow / Mobile (`< 720px` and `< 640px` / Android)** | Below `720px`, stage enters automatic **Maximum Mode** (`data-layout-mode="auto-max"`) showing the focused window full-stage while keeping Fast Switcher (`4A`) one tap away. Below `640px`, Left Ribbon moves to a `54px` **Bottom Navigation Bar** (`data-ribbon-placement="bottom"`) with compact labels and a Fast Switcher trigger, Top Bar grows to `44px`, and Fast Switcher opens as a bottom sheet. Soft-keyboard height shrinkage uses hysteresis (`< 720px` width or sustained resize) to avoid layout flicker while typing. |
 | **Per-Window Container Queries (`tile-window-frame` / `tile-window-body`)** | `>= 760px`: Left + Right drawers may dock simultaneously (`>= 250px` center). `520px..759px`: one side drawer docks at a time. `< 520px`: Left and Right drawers render as window-scoped slide-over overlays over a local `.tile-drawer-scrim`. Window header compacts progressively at `<= 459px` (hides drag grip, maximize button, and bottom drawer toggle) and `<= 319px` (hides Left and Right drawer toggles); all hidden actions remain accessible via the overflow `⋮` menu. |

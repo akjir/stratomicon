@@ -199,10 +199,12 @@ pub(crate) fn ensure_safe_move_target_with_root(
         if target_metadata.file_type().is_symlink() {
             return Err(CoreError::InvalidRelativeVaultPath);
         }
-        let is_case_only_same_file = source_relative != target_relative
-            && source_relative.eq_ignore_ascii_case(target_relative)
-            && fs::canonicalize(&target_absolute).ok() == Some(source_absolute.to_path_buf());
-        if !is_case_only_same_file {
+        if !is_case_only_same_file(
+            source_absolute,
+            source_relative,
+            &target_absolute,
+            target_relative,
+        ) {
             return Err(CoreError::TargetPathExists);
         }
     }
@@ -529,10 +531,12 @@ pub(crate) fn verify_move_target_without_mkdir(
         if target_metadata.file_type().is_symlink() {
             return Err(CoreError::InvalidRelativeVaultPath);
         }
-        let is_case_only_same_file = source_relative != target_relative
-            && source_relative.eq_ignore_ascii_case(target_relative)
-            && fs::canonicalize(&target_absolute).ok() == Some(source_absolute.to_path_buf());
-        if !is_case_only_same_file {
+        if !is_case_only_same_file(
+            source_absolute,
+            source_relative,
+            &target_absolute,
+            target_relative,
+        ) {
             return Err(CoreError::TargetPathExists);
         }
     }
@@ -540,8 +544,23 @@ pub(crate) fn verify_move_target_without_mkdir(
     Ok(())
 }
 
+/// Returns true when `source_relative` and `target_relative` differ only in Unicode case and
+/// resolve to the exact same canonical file on a case-insensitive filesystem.
+fn is_case_only_same_file(
+    source_absolute: &Path,
+    source_relative: &str,
+    target_absolute: &Path,
+    target_relative: &str,
+) -> bool {
+    source_relative != target_relative
+        && source_relative.to_lowercase() == target_relative.to_lowercase()
+        && fs::canonicalize(target_absolute).ok().as_deref() == Some(source_absolute)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use super::*;
 
     #[test]
@@ -553,5 +572,44 @@ mod tests {
             extract_folder_path("notes/daily/friday/file.pdf"),
             "notes/daily/friday"
         );
+    }
+
+    #[test]
+    fn is_case_only_same_file_handles_unicode_case_folding_and_rejects_distinct_files() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "stratomicon-case-rename-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let file_a = dir.join("äpfel.nom");
+        let file_b = dir.join("birnen.nom");
+        fs::write(&file_a, "a").expect("write file_a");
+        fs::write(&file_b, "b").expect("write file_b");
+        let canonical_a = fs::canonicalize(&file_a).expect("canonicalize file_a");
+
+        assert!(is_case_only_same_file(
+            &canonical_a,
+            "notes/äpfel.nom",
+            &file_a,
+            "notes/Äpfel.nom"
+        ));
+        assert!(!is_case_only_same_file(
+            &canonical_a,
+            "notes/äpfel.nom",
+            &file_a,
+            "notes/äpfel.nom"
+        ));
+        assert!(!is_case_only_same_file(
+            &canonical_a,
+            "notes/äpfel.nom",
+            &file_b,
+            "notes/Äpfel.nom"
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

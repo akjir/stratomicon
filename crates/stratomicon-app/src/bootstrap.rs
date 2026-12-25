@@ -1010,7 +1010,7 @@ mod tests {
             report.loaded_ids.len(),
             crate::core_plugins::CORE_PLUGIN_IDS.len()
         );
-        assert!(report.rejected.is_empty());
+        assert_eq!(report.rejected, Vec::new());
 
         let _ = std::fs::remove_dir_all(&storage_root);
     }

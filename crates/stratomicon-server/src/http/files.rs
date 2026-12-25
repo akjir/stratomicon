@@ -5,7 +5,7 @@
 
 use axum::extract::State;
 use axum::http::header::{IF_NONE_MATCH, RANGE};
-use axum::http::{HeaderMap, Uri};
+use axum::http::{HeaderMap, Method, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -392,9 +392,11 @@ async fn handle_plugin_save_raw_text(
     Ok(Json(saved).into_response())
 }
 
-/// Handles `GET /api/files/raw/{*relative_path}` with zero-read `304` and bounded `Range` `206`/`416`.
+/// Handles `GET` and `HEAD /api/files/raw/{*relative_path}` with zero-read `304`/`HEAD` and
+/// bounded `Range` `206`/`416`.
 async fn handle_raw_vault_file(
     State(state): State<ServerState>,
+    method: Method,
     headers: HeaderMap,
     uri: Uri,
 ) -> Result<Response, ServerError> {
@@ -411,12 +413,21 @@ async fn handle_raw_vault_file(
         .get(RANGE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let is_head = method == Method::HEAD;
     let outcome = run_blocking(move || {
-        Ok(state.core().read_vault_file_conditional(
-            &relative_path,
-            if_none_match.as_deref(),
-            range_header.as_deref(),
-        )?)
+        if is_head {
+            Ok(state.core().head_vault_file_conditional(
+                &relative_path,
+                if_none_match.as_deref(),
+                range_header.as_deref(),
+            )?)
+        } else {
+            Ok(state.core().read_vault_file_conditional(
+                &relative_path,
+                if_none_match.as_deref(),
+                range_header.as_deref(),
+            )?)
+        }
     })
     .await?;
     middleware::log_debug("transport", "Handled GET /api/files/raw.");

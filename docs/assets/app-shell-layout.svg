@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 880" width="1200" height="880" role="img" aria-labelledby="title desc">
-  <title id="title">Stratomicon Fractal Tile App Shell and Per-Window Mini-Shell</title>
-  <desc id="desc">Visual map of Stratomicon's three-region Fractal Tile App Shell (Region A Ribbon, Region B Top Bar with Workspaces 1..5 to 9 and Fast Switcher, Region C Flat BSP Tiling Stage with multi-window and single-window plugins), per-window container-responsive mini-shell drawers, and mobile bottom-bar adaptation below 640px.</desc>
+  <title id="title">Stratomicon Tile App Shell and Per-Window Mini-Shell</title>
+  <desc id="desc">Visual map of Stratomicon's three-region Tile App Shell (Region A Ribbon, Region B Top Bar with Workspaces 1..5 to 9 and Fast Switcher, Region C Flat BSP Tiling Stage with multi-window and single-window plugins), per-window container-responsive mini-shell drawers, and mobile bottom-bar adaptation below 640px.</desc>
   <defs>
     <style>
       .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
@@ -41,7 +41,7 @@
   <rect x="8" y="8" width="1184" height="864" rx="12" class="bg-canvas" />
 
   <!-- Title and Legend -->
-  <text x="28" y="38" class="title-lg">Stratomicon Fractal Tile App Shell (3 Outer Regions + Per-Window Mini-Shell)</text>
+  <text x="28" y="38" class="title-lg">Stratomicon Tile App Shell (3 Outer Regions + Per-Window Mini-Shell)</text>
   <g transform="translate(28, 50)">
     <rect x="0" y="0" width="14" height="14" rx="3" class="slot-win" />
     <text x="20" y="11" class="label-muted">Plugin Tile Window (region: window)</text>
@@ -162,7 +162,7 @@
     <text x="62" y="587" text-anchor="middle" class="label-muted">Gear</text>
   </g>
 
-  <!-- ================= REGION C: FRACTAL BSP TILING STAGE ================= -->
+  <!-- ================= REGION C: BSP TILING STAGE ================= -->
   <g id="region-c-tiling-stage">
     <rect x="96" y="124" width="1076" height="498" class="stage-bg" />
 

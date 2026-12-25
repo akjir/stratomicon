@@ -95,27 +95,38 @@ export async function handleDisplayAddBlock(
  * @param {number} blockIndex Zero-based block index.
  * @param {NomBlock} updatedBlock Updated block AST node.
  * @param {string} [paneId] Target window ID (defaults to focused window).
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>}
  */
 export async function handleMutateBlock(runtime, controllers, blockIndex, updatedBlock, paneId) {
     const pane = runtime.getPane(paneId);
     if (pane === null || pane.activeDetail === null) {
-        return;
+        return false;
     }
     const capturedGeneration = runtime.state.vaultGeneration;
     const expectedEntityId = pane.activeDetail.file.entity.id;
     if (pane.editMode && !(await ensureInlineCommitted(runtime, controllers, pane))) {
-        return;
+        return false;
     }
     if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
-        return;
+        return false;
     }
-    const nextFile = cloneNomFile(pane.activeDetail.file);
-    if (blockIndex < 0 || blockIndex >= nextFile.entity.blocks.length) {
-        return;
+    const baseFile =
+        pane.document?.isDirty() && pane.document.state.draftFile !== null
+            ? pane.document.state.draftFile
+            : pane.activeDetail.file;
+    const nextFile = cloneNomFile(baseFile);
+    let targetIndex = -1;
+    if (typeof updatedBlock?.id === "string" && updatedBlock.id.length > 0) {
+        targetIndex = nextFile.entity.blocks.findIndex((candidate) => candidate.id === updatedBlock.id);
     }
-    nextFile.entity.blocks[blockIndex] = updatedBlock;
-    await controllers.save.saveStructuredEntity(
+    if (targetIndex < 0) {
+        targetIndex = blockIndex;
+    }
+    if (targetIndex < 0 || targetIndex >= nextFile.entity.blocks.length) {
+        return false;
+    }
+    nextFile.entity.blocks[targetIndex] = updatedBlock;
+    return await controllers.save.saveStructuredEntity(
         nextFile,
         "Saved changes to .nom file.",
         null,

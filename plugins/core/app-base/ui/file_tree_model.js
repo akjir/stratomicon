@@ -21,6 +21,9 @@ import {
 
 export { collectAncestorFolders, parentFolderPath };
 
+const TREE_KEY_COLLATOR = new Intl.Collator();
+const TREE_LABEL_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
+
 /**
  * Allocates the next unused `Untitled.nom` (or `Untitled <n>.nom`) path inside `rawFolderPath`.
  * @param {Array<{ relativePath?: string }>} entities Existing indexed vault entities or files.
@@ -237,9 +240,7 @@ function sortTreeNode(rootNode) {
     const pending = [rootNode];
     while (pending.length > 0) {
         const node = pending.pop();
-        node.folders.sort((left, right) =>
-            left.name.localeCompare(right.name, undefined, { sensitivity: "base" })
-        );
+        node.folders.sort((left, right) => TREE_LABEL_COLLATOR.compare(left.name, right.name));
         node.files.sort((left, right) => {
             const leftLabel =
                 ("titlePlain" in left && left.titlePlain) ||
@@ -253,15 +254,13 @@ function sortTreeNode(rootNode) {
                 ("fileName" in right && right.fileName) ||
                 ("id" in right && right.id) ||
                 right.relativePath;
-            const labelOrder = leftLabel.localeCompare(rightLabel, undefined, {
-                sensitivity: "base",
-            });
+            const labelOrder = TREE_LABEL_COLLATOR.compare(leftLabel, rightLabel);
             if (labelOrder !== 0) {
                 return labelOrder;
             }
             const leftKey = "id" in left && left.id ? left.id : left.relativePath;
             const rightKey = "id" in right && right.id ? right.id : right.relativePath;
-            return String(leftKey).localeCompare(String(rightKey));
+            return TREE_KEY_COLLATOR.compare(String(leftKey), String(rightKey));
         });
         enqueueSortFolders(pending, node.folders);
     }

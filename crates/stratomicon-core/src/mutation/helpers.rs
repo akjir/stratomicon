@@ -79,8 +79,28 @@ pub(crate) fn assemble_entity_detail_degraded(
     validation: ValidationReport,
     index_status: IndexHealthStatus,
 ) -> EntityDetail {
-    let ruleset_errors = collect_ruleset_authoring_errors(&file);
     let revision = Revision::from_bytes(raw_nom.as_bytes()).into_string();
+    assemble_entity_detail_degraded_with_revision(
+        relative_path,
+        raw_nom,
+        revision,
+        file,
+        validation,
+        index_status,
+    )
+}
+
+/// Builds a degraded [`EntityDetail`] reusing an already-computed canonical content `revision`.
+#[must_use]
+pub(crate) fn assemble_entity_detail_degraded_with_revision(
+    relative_path: &RelativeNomPath,
+    raw_nom: String,
+    revision: String,
+    file: FileNode,
+    validation: ValidationReport,
+    index_status: IndexHealthStatus,
+) -> EntityDetail {
+    let ruleset_errors = collect_ruleset_authoring_errors(&file);
     EntityDetail {
         backlinks: Vec::new(),
         file,

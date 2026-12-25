@@ -1775,3 +1775,149 @@ test("app-base.css enforces STRAT-UI-005 tokens, STRAT-UI-007 LTR raw editor iso
     assert.ok(rawHighlightsMatch[1].includes("direction: ltr;"));
     assert.ok(rawHighlightsMatch[1].includes("unicode-bidi: isolate;"));
 });
+
+test("renderDisplayWorkspace hoists entities array once and pre-groups per-block diagnostics via Map", async () => {
+    const { renderDisplayWorkspace } = await import(
+        "../../plugins/core/app-base/ui/display_view.js"
+    );
+    const documentObject = createMockDocument();
+    const blocksContainer = documentObject.createElement("div");
+    const titleContainer = documentObject.createElement("div");
+    const validationContainer = documentObject.createElement("div");
+    const headerMetaContainer = documentObject.createElement("div");
+    documentObject.body.append(titleContainer, headerMetaContainer, validationContainer, blocksContainer);
+
+    const blocks = [
+        makeBlock("text", "b1", [{ arguments: [{ kind: "quoted", value: "One" }], name: "body" }]),
+        makeBlock("text", "b10", [{ arguments: [{ kind: "quoted", value: "Ten" }], name: "body" }]),
+        makeBlock("text", "b2", [{ arguments: [{ kind: "quoted", value: "Two" }], name: "body" }]),
+    ];
+    const file = {
+        deleted: [],
+        entity: {
+            blocks,
+            directive: "document",
+            fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+            id: WELCOME_ENTITY_ID,
+            modified: "2026-12-06T00:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    };
+    const detail = {
+        backlinks: [],
+        file,
+        outgoingLinks: [],
+        rawNom: "",
+        relativePath: "Welcome.nom",
+        revision: "sha256:rev1",
+        rulesetErrors: [],
+        stats: { blockCount: 3, brokenLinkCount: 0, entityCount: 2, linkCount: 0 },
+        title: "Welcome",
+        validation: {
+            diagnostics: [
+                { address: `${WELCOME_ENTITY_ID}:b1`, code: "D1", message: "exact b1", severity: "error" },
+                { address: `${WELCOME_ENTITY_ID}:b1:sub1`, code: "D2", message: "nested b1", severity: "warning" },
+                { address: `${WELCOME_ENTITY_ID}:b10`, code: "D3", message: "exact b10", severity: "error" },
+            ],
+            valid: false,
+        },
+    };
+
+    const entityLookup = new Map([
+        [WELCOME_ENTITY_ID, { directive: "document", fields: [], id: WELCOME_ENTITY_ID, relativePath: "Welcome.nom", titlePlain: "Welcome" }],
+        ["sEc0nD0001", { directive: "document", fields: [], id: "sEc0nD0001", relativePath: "Second.nom", titlePlain: "Second" }],
+    ]);
+    let valuesCallCount = 0;
+    const originalValues = entityLookup.values.bind(entityLookup);
+    entityLookup.values = () => {
+        valuesCallCount += 1;
+        return originalValues();
+    };
+
+    /** @type {Array<{ blockId: string, diagnostics: Array<any>, entitiesRef: Array<any> }>} */
+    const mountedBlocks = [];
+    let entityEntitiesRef = null;
+    const handle = renderDisplayWorkspace(
+        { blocksContainer, headerMetaContainer, titleContainer, validationContainer },
+        detail,
+        file,
+        {
+            activeSchema: createDefaultActiveSchema(),
+            editingTarget: null,
+            highlightedBlockId: null,
+            nomViews: {
+                mountBlockView: async (slot, _entityDir, _blockDir, nomContext) => {
+                    mountedBlocks.push({
+                        blockId: nomContext.block.id,
+                        diagnostics: nomContext.diagnostics,
+                        entitiesRef: nomContext.entities,
+                    });
+                    slot.textContent = nomContext.block.id;
+                    return { dispose() {} };
+                },
+                mountEntityView: async (slot, _entityDir, nomContext) => {
+                    entityEntitiesRef = nomContext.entities;
+                    for (let idx = 0; idx < nomContext.file.entity.blocks.length; idx += 1) {
+                        const childSlot = documentObject.createElement("div");
+                        slot.appendChild(childSlot);
+                        await nomContext.mountBlock(childSlot, nomContext.file.entity.blocks[idx], idx);
+                    }
+                    return { dispose() {} };
+                },
+                resolveBlockHandler: () => ({ id: "core-text" }),
+                resolveEntityHandler: () => ({ id: "core-doc" }),
+            },
+            readOnly: true,
+        },
+        entityLookup,
+        {
+            onApplyFormat() {},
+            onCancelInline() {},
+            onCommitInline() {},
+            onCommitInlineTags() {},
+            onCopyDeepLink() {},
+            onCopyText: async () => true,
+            onCreateFromTemplate() {},
+            onDirtyChange() {},
+            onDraftTitleChange() {},
+            onInlineFocusOut() {},
+            onInputFile() {},
+            onMutateBlock: async () => true,
+            onMutateFile() {},
+            onNavigateLink() {},
+            onQuickDuplicateBlock() {},
+            onQuickMoveBlock() {},
+            onQuickRemoveBlock() {},
+            onQuickRemoveTag() {},
+            onRerender() {},
+            onStartBlockDrag() {},
+            onStartInlineBlock() {},
+            onStartInlineTags() {},
+            onStartInlineTitle() {},
+            registerInlineField() {},
+        }
+    );
+
+    await handle.ready;
+    assert.equal(
+        valuesCallCount,
+        1,
+        "entityLookup.values() must be materialized ONCE per Display render, not once per block"
+    );
+    assert.equal(mountedBlocks.length, 3);
+    assert.equal(mountedBlocks[0].entitiesRef, entityEntitiesRef);
+    assert.equal(mountedBlocks[1].entitiesRef, entityEntitiesRef);
+    assert.equal(mountedBlocks[2].entitiesRef, entityEntitiesRef);
+    assert.deepEqual(
+        mountedBlocks[0].diagnostics.map((d) => d.code),
+        ["D1", "D2"],
+        "b1 must receive exact and nested diagnostics without leaking b10"
+    );
+    assert.deepEqual(
+        mountedBlocks[1].diagnostics.map((d) => d.code),
+        ["D3"],
+        "b10 must receive only its own diagnostics"
+    );
+    assert.deepEqual(mountedBlocks[2].diagnostics, []);
+    handle.dispose();
+});

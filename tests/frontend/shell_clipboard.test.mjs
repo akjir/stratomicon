@@ -248,8 +248,11 @@ test("App Shell shell.copyText routes through transport.writeClipboardText and e
         assert.equal(await externalShell.copyText("from-bg-ext"), false);
         assert.deepEqual(nativeWrites, ["from-core"]);
 
-        // Once external plugin spawns & focuses its window, shell.copyText succeeds over plugin-bridge/1.
-        const extWindowId = await externalShell.spawnWindow("acme-ext:acme-vp");
+        // Unfocused background external plugin cannot self-elevate focus via spawnWindow.
+        assert.equal(await externalShell.spawnWindow("acme-ext:acme-vp"), null);
+
+        // Once the user/host opens & focuses the external plugin's window, shell.copyText succeeds over plugin-bridge/1.
+        const extWindowId = coreShell.spawnWindow("acme-ext:acme-vp");
         await settleSandboxMessages(25);
         assert.ok(extWindowId);
         assert.equal(await externalShell.copyText("from-active-ext"), true);
@@ -596,7 +599,8 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
         // External plugin cannot access nomViews or fileViews directly; Core checks container integrity.
         const initialCoreWindowId = coreShell.getFocusedWindowId();
         assert.ok(initialCoreWindowId);
-        const extWinId = await externalShell.spawnWindow("acme-ext:acme-vp");
+        assert.equal(await externalShell.spawnWindow("acme-ext:acme-vp"), null);
+        const extWinId = coreShell.spawnWindow("acme-ext:acme-vp");
         await settleSandboxMessages(25);
         assert.ok(extWinId);
         const trappedDiv = documentObject.createElement("div");

@@ -4,7 +4,6 @@
 //! Cancelable batch file/directory copy and move operations with conflict policies and atomic
 //! staged overwrites (`system_fs:write`).
 
-use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Error as IoError, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,8 +14,9 @@ use crate::error::IpcError;
 use super::dto::SystemFsBatchOutcomeDto;
 use super::shared::{
     build_unique_collision_path, check_not_cancelled, is_filesystem_root, map_io_error,
-    path_exists_no_follow, validate_existing_target_dir, validate_system_path, ConflictPolicy,
-    MapSystemFsIo, MAX_BATCH_PATHS, MAX_TREE_OPERATIONS, STREAM_BUFFER_BYTES,
+    path_exists_no_follow, paths_refer_to_same_entry, validate_existing_target_dir,
+    validate_system_path, ConflictPolicy, MapSystemFsIo, MAX_BATCH_PATHS, MAX_TREE_OPERATIONS,
+    STREAM_BUFFER_BYTES,
 };
 use super::write_ops::remove_entry_no_follow;
 
@@ -299,18 +299,6 @@ fn error_outcome(source_path: &str, error: &IpcError) -> SystemFsBatchOutcomeDto
     }
 }
 
-/// Compares two directory entry filenames using platform case sensitivity (case-folded on Windows).
-#[cfg(windows)]
-fn file_names_equal(left: &OsStr, right: &OsStr) -> bool {
-    left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
-}
-
-/// Compares two directory entry filenames strictly byte-for-byte on case-sensitive platforms.
-#[cfg(not(windows))]
-fn file_names_equal(left: &OsStr, right: &OsStr) -> bool {
-    left == right
-}
-
 /// Returns true only when an OS `rename` error indicates a cross-device / cross-volume boundary.
 fn is_cross_device_error(error: &IoError) -> bool {
     if error.kind() == ErrorKind::CrossesDevices {
@@ -493,27 +481,6 @@ fn ok_outcome(source_path: &str, destination: &Path) -> SystemFsBatchOutcomeDto 
         source_path: source_path.to_owned(),
         status: "ok".to_owned(),
     }
-}
-
-/// Returns true when `left` and `right` identify the same directory entry, resolving symlinks
-/// in parent directories without dereferencing the leaf entry itself.
-fn paths_refer_to_same_entry(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-    let (Some(left_parent), Some(left_name)) = (left.parent(), left.file_name()) else {
-        return false;
-    };
-    let (Some(right_parent), Some(right_name)) = (right.parent(), right.file_name()) else {
-        return false;
-    };
-    let Ok(canonical_left_parent) = fs::canonicalize(left_parent) else {
-        return false;
-    };
-    let Ok(canonical_right_parent) = fs::canonicalize(right_parent) else {
-        return false;
-    };
-    canonical_left_parent == canonical_right_parent && file_names_equal(left_name, right_name)
 }
 
 /// Removes a temporary staging or backup path on a best-effort basis without following symlinks.

@@ -72,11 +72,11 @@ export function createShellSessionStateController(options) {
         enabled: state.restoreWorkspaceState !== false,
         flushGeneration: 0,
         inFlightFlush: null,
+        inFlightManualPayloads: new Map(),
         pendingManualPayloads: new Map(),
         preparingVaultToken: 0,
         providers: new Map(),
         queuedFlush: null,
-        queuedFlushKeepalive: false,
         restoreDepth: 0,
         writeQueueTail: null,
     };
@@ -137,6 +137,7 @@ export function createShellSessionStateController(options) {
 
     const restoreDeps = {
         clearDebounceTimer,
+        emit,
         enqueueSerializedWrite,
         ensureDefaultWindowOpen,
         logPluginWarning,
@@ -159,7 +160,13 @@ export function createShellSessionStateController(options) {
     };
 
     const markShellDirty = () => {
-        if (runtime.disposed || !runtime.enabled || isRestoring() || state.vaultSnapshot === null) {
+        if (
+            runtime.disposed ||
+            !runtime.enabled ||
+            isRestoring() ||
+            isActivatingVault(runtime) ||
+            state.vaultSnapshot === null
+        ) {
             return;
         }
         runtime.dirtyShell = true;
@@ -167,7 +174,13 @@ export function createShellSessionStateController(options) {
     };
 
     const markPluginDirty = (pluginId) => {
-        if (runtime.disposed || !runtime.enabled || isRestoring() || state.vaultSnapshot === null) {
+        if (
+            runtime.disposed ||
+            !runtime.enabled ||
+            isRestoring() ||
+            isActivatingVault(runtime) ||
+            state.vaultSnapshot === null
+        ) {
             return;
         }
         runtime.dirtyPlugins.add(pluginId);
@@ -182,37 +195,59 @@ export function createShellSessionStateController(options) {
             runtime.pendingManualPayloads.clear();
             return false;
         }
-        const batch = collectPendingBatch(runtime, restoreDeps);
-        if (batch === null) {
+        const collected = collectPendingBatch(runtime, restoreDeps);
+        if (collected === null) {
             return false;
+        }
+        const { batch, manualPayloads } = collected;
+        for (const [pluginId, payload] of manualPayloads.entries()) {
+            runtime.inFlightManualPayloads.set(pluginId, payload);
         }
         const activeTransport = state.transport;
         const targetEpoch = batch.expectedVaultEpoch;
         const flushGen = runtime.flushGeneration;
-        const outcome = await persistBatchToTransport(activeTransport, batch, {
-            keepalive,
-            logPluginWarning,
-            logUiWarning,
-        });
-        if (
-            outcome.savedAny &&
-            !runtime.disposed &&
-            runtime.flushGeneration === flushGen &&
-            state.activeVaultEpoch === targetEpoch
-        ) {
-            runtime.cachedSnapshot = mergePersistedBatchIntoSnapshot(
-                runtime.cachedSnapshot,
-                runtime.cachedVaultEpoch,
-                { plugins: outcome.savedPlugins, shell: outcome.savedShell },
-                targetEpoch
-            );
+        try {
+            const outcome = await persistBatchToTransport(activeTransport, batch, {
+                keepalive,
+                logPluginWarning,
+                logUiWarning,
+            });
+            if (
+                outcome.savedAny &&
+                !runtime.disposed &&
+                runtime.flushGeneration === flushGen &&
+                state.activeVaultEpoch === targetEpoch
+            ) {
+                runtime.cachedSnapshot = mergePersistedBatchIntoSnapshot(
+                    runtime.cachedSnapshot,
+                    runtime.cachedVaultEpoch,
+                    { plugins: outcome.savedPlugins, shell: outcome.savedShell },
+                    targetEpoch
+                );
+            }
+            return outcome.savedAny;
+        } finally {
+            for (const [pluginId, payload] of manualPayloads.entries()) {
+                if (runtime.inFlightManualPayloads.get(pluginId) === payload) {
+                    runtime.inFlightManualPayloads.delete(pluginId);
+                }
+            }
         }
-        return outcome.savedAny;
     };
 
     const flush = (flushOptions = {}) => {
         clearDebounceTimer();
         const keepalive = Boolean(flushOptions?.keepalive);
+        const immediate = Boolean(flushOptions?.immediate);
+        const captureAll = Boolean(flushOptions?.captureAll);
+        if (
+            (immediate || keepalive || captureAll) &&
+            runtime.enabled &&
+            !runtime.disposed &&
+            state.vaultSnapshot !== null
+        ) {
+            emit("session-state:flush", { captureAll });
+        }
         if (keepalive) {
             return executeFlush(true);
         }
@@ -250,7 +285,7 @@ export function createShellSessionStateController(options) {
                 runtime.dirtyPlugins.add(pluginId);
             }
         }
-        return flush({ immediate: true });
+        return flush({ captureAll: true, immediate: true });
     };
 
     const setEnabled = (nextEnabled) => {
@@ -263,6 +298,7 @@ export function createShellSessionStateController(options) {
             runtime.dirtyShell = false;
             runtime.dirtyPlugins.clear();
             runtime.pendingManualPayloads.clear();
+            runtime.inFlightManualPayloads.clear();
             runtime.cachedSnapshot = null;
             runtime.cachedVaultEpoch = -1;
             runtime.flushGeneration += 1;
@@ -284,6 +320,7 @@ export function createShellSessionStateController(options) {
         runtime.dirtyShell = false;
         runtime.dirtyPlugins.clear();
         runtime.pendingManualPayloads.clear();
+        runtime.inFlightManualPayloads.clear();
         runtime.cachedSnapshot = null;
         runtime.cachedVaultEpoch = -1;
         runtime.flushGeneration += 1;
@@ -312,13 +349,14 @@ export function createShellSessionStateController(options) {
             if (runtime.disposed) {
                 return;
             }
-            const finalBatch =
+            const finalCollected =
                 runtime.enabled &&
                 state.vaultSnapshot !== null &&
                 state.transport !== null &&
                 (runtime.dirtyShell || runtime.dirtyPlugins.size > 0)
                     ? collectPendingBatch(runtime, restoreDeps)
                     : null;
+            const finalBatch = finalCollected?.batch ?? null;
             const finalTransport = state.transport;
             const priorFlush = runtime.writeQueueTail ?? runtime.queuedFlush ?? runtime.inFlightFlush;
             runtime.disposed = true;
@@ -331,6 +369,7 @@ export function createShellSessionStateController(options) {
             runtime.dirtyShell = false;
             runtime.dirtyPlugins.clear();
             runtime.pendingManualPayloads.clear();
+            runtime.inFlightManualPayloads.clear();
             runtime.providers.clear();
             runtime.cachedSnapshot = null;
             runtime.cachedVaultEpoch = -1;
@@ -366,16 +405,24 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
     const isCore = plugin.origin === "core";
 
     return Object.freeze({
-        clear() {
+        clear(expectedVaultEpoch = null) {
             if (!isAlive() || runtime.disposed || state.vaultSnapshot === null) {
+                return Promise.resolve(false);
+            }
+            const requestedEpoch =
+                expectedVaultEpoch !== undefined && expectedVaultEpoch !== null
+                    ? expectedVaultEpoch
+                    : null;
+            const targetEpoch = requestedEpoch ?? state.activeVaultEpoch;
+            if (state.activeVaultEpoch !== targetEpoch) {
                 return Promise.resolve(false);
             }
             runtime.dirtyPlugins.delete(pluginId);
             runtime.pendingManualPayloads.delete(pluginId);
+            runtime.inFlightManualPayloads.delete(pluginId);
             if (typeof state.transport?.pluginClearWorkspaceState !== "function") {
                 return Promise.resolve(false);
             }
-            const targetEpoch = state.activeVaultEpoch;
             return enqueueSerializedWrite(async () => {
                 if (
                     !isAlive() ||
@@ -415,17 +462,18 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
             ) {
                 return null;
             }
-            if (runtime.pendingManualPayloads.has(pluginId)) {
-                const pendingEntry = runtime.pendingManualPayloads.get(pluginId);
-                if (pendingEntry) {
-                    const clonedPending = cloneJsonValue(pendingEntry.data);
-                    if (clonedPending.ok) {
-                        return {
-                            data: clonedPending.value,
-                            updatedUtc: null,
-                            version: pendingEntry.version,
-                        };
-                    }
+            const manualEntry =
+                runtime.pendingManualPayloads.get(pluginId) ??
+                runtime.inFlightManualPayloads.get(pluginId) ??
+                null;
+            if (manualEntry) {
+                const clonedPending = cloneJsonValue(manualEntry.data);
+                if (clonedPending.ok) {
+                    return {
+                        data: clonedPending.value,
+                        updatedUtc: null,
+                        version: manualEntry.version,
+                    };
                 }
             }
             if (
@@ -508,6 +556,7 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
                 }
                 runtime.dirtyPlugins.delete(pluginId);
                 runtime.pendingManualPayloads.delete(pluginId);
+                runtime.inFlightManualPayloads.delete(pluginId);
                 registrationDisposers.delete(unregister);
             };
             registrationDisposers.add(unregister);
@@ -565,7 +614,7 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
             }
             const version = normalizeEntryVersion(saveOptions?.version);
             if (saveOptions?.immediate === false) {
-                if (isRestoring()) {
+                if (isRestoring() || isActivatingVault(runtime)) {
                     return Promise.resolve(false);
                 }
                 runtime.pendingManualPayloads.set(pluginId, { data: cloned.value, version });
@@ -575,40 +624,62 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
             if (typeof state.transport?.pluginSaveWorkspaceState !== "function") {
                 return Promise.resolve(false);
             }
+            const requestedEpoch =
+                saveOptions?.expectedVaultEpoch !== undefined &&
+                saveOptions?.expectedVaultEpoch !== null
+                    ? saveOptions.expectedVaultEpoch
+                    : null;
+            const targetEpoch = requestedEpoch ?? state.activeVaultEpoch;
+            if (state.activeVaultEpoch !== targetEpoch) {
+                return Promise.resolve(false);
+            }
             runtime.dirtyPlugins.delete(pluginId);
             runtime.pendingManualPayloads.delete(pluginId);
-            const targetEpoch = state.activeVaultEpoch;
+            const inFlightPayload = { data: cloned.value, version };
+            runtime.inFlightManualPayloads.set(pluginId, inFlightPayload);
             return enqueueSerializedWrite(async () => {
-                if (
-                    !isAlive() ||
-                    runtime.disposed ||
-                    !runtime.enabled ||
-                    state.vaultSnapshot === null ||
-                    state.activeVaultEpoch !== targetEpoch ||
-                    typeof state.transport?.pluginSaveWorkspaceState !== "function"
-                ) {
-                    return false;
-                }
-                const result = await state.transport.pluginSaveWorkspaceState(
-                    pluginId,
-                    version,
-                    cloned.value,
-                    targetEpoch
-                );
-                if (
-                    !runtime.disposed &&
-                    result?.saved &&
-                    state.activeVaultEpoch === targetEpoch &&
-                    runtime.cachedSnapshot !== null &&
-                    runtime.cachedVaultEpoch === targetEpoch
-                ) {
-                    const nextPlugins = cloneNullPrototypePluginMap(runtime.cachedSnapshot.plugins);
-                    if (!isUnsafeObjectKey(pluginId)) {
-                        nextPlugins[pluginId] = { data: cloned.value, updatedUtc: null, version };
+                try {
+                    if (
+                        !isAlive() ||
+                        runtime.disposed ||
+                        !runtime.enabled ||
+                        state.vaultSnapshot === null ||
+                        state.activeVaultEpoch !== targetEpoch ||
+                        typeof state.transport?.pluginSaveWorkspaceState !== "function"
+                    ) {
+                        return false;
                     }
-                    runtime.cachedSnapshot = { ...runtime.cachedSnapshot, plugins: nextPlugins };
+                    const result = await state.transport.pluginSaveWorkspaceState(
+                        pluginId,
+                        version,
+                        cloned.value,
+                        targetEpoch
+                    );
+                    if (
+                        !runtime.disposed &&
+                        result?.saved &&
+                        state.activeVaultEpoch === targetEpoch &&
+                        runtime.cachedSnapshot !== null &&
+                        runtime.cachedVaultEpoch === targetEpoch
+                    ) {
+                        const nextPlugins = cloneNullPrototypePluginMap(
+                            runtime.cachedSnapshot.plugins
+                        );
+                        if (!isUnsafeObjectKey(pluginId)) {
+                            nextPlugins[pluginId] = {
+                                data: cloned.value,
+                                updatedUtc: null,
+                                version,
+                            };
+                        }
+                        runtime.cachedSnapshot = { ...runtime.cachedSnapshot, plugins: nextPlugins };
+                    }
+                    return Boolean(result?.saved);
+                } finally {
+                    if (runtime.inFlightManualPayloads.get(pluginId) === inFlightPayload) {
+                        runtime.inFlightManualPayloads.delete(pluginId);
+                    }
                 }
-                return Boolean(result?.saved);
             });
         },
     });
@@ -626,14 +697,18 @@ function collectPendingBatch(runtime, deps) {
         ? { data: workspaceStore.serializeState(), version: SHELL_WORKSPACE_STATE_VERSION }
         : null;
     /** @type {Record<string, WorkspaceStatePayload>} */
-    const pluginPayloads = {};
+    const pluginPayloads = Object.create(null);
+    /** @type {Map<string, WorkspaceStatePayload>} */
+    const manualPayloads = new Map();
     let pluginCount = 0;
 
     for (const pluginId of pluginIds) {
-        if (
-            !runtime.pendingManualPayloads.has(pluginId) &&
-            !isPluginLoadedAndActive(state, pluginId)
-        ) {
+        const hadManualPayload = runtime.pendingManualPayloads.has(pluginId);
+        if (isUnsafeObjectKey(pluginId)) {
+            runtime.pendingManualPayloads.delete(pluginId);
+            continue;
+        }
+        if (!hadManualPayload && !isPluginLoadedAndActive(state, pluginId)) {
             continue;
         }
         const captured = captureSinglePluginPayload(
@@ -644,6 +719,9 @@ function collectPendingBatch(runtime, deps) {
         );
         if (captured !== null) {
             pluginPayloads[pluginId] = captured;
+            if (hadManualPayload) {
+                manualPayloads.set(pluginId, captured);
+            }
             pluginCount += 1;
         }
     }
@@ -651,8 +729,11 @@ function collectPendingBatch(runtime, deps) {
         return null;
     }
     return {
-        expectedVaultEpoch: state.activeVaultEpoch,
-        plugins: pluginCount > 0 ? pluginPayloads : undefined,
-        shell: shellPayload,
+        batch: {
+            expectedVaultEpoch: state.activeVaultEpoch,
+            plugins: pluginCount > 0 ? pluginPayloads : undefined,
+            shell: shellPayload,
+        },
+        manualPayloads,
     };
 }

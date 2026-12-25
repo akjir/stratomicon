@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Minimal App Shell bootstrapper mounting the 3-Region Fractal Tile GUI framework and loading
+ * Minimal App Shell bootstrapper mounting the 3-Region Tile GUI framework and loading
  * active UI plugins.
  */
 

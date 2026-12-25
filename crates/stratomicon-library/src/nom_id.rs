@@ -454,8 +454,8 @@ mod tests {
             );
         }
 
-        assert!(!NodeAddressError::InvalidIdentifier.to_string().is_empty());
-        assert!(!NodeAddressError::LimitExceeded.to_string().is_empty());
+        assert_ne!(NodeAddressError::InvalidIdentifier.to_string(), "");
+        assert_ne!(NodeAddressError::LimitExceeded.to_string(), "");
         let error_ref: &dyn Error = &NodeAddressError::LimitExceeded;
         assert!(error_ref.source().is_none());
     }

@@ -7,9 +7,11 @@
  */
 
 import { createShellIcon } from "./shell_icons.js";
+import { sanitizeLabel } from "./tile_types.js";
 
 const DEFAULT_TOAST_DURATION_MS = 4_200;
 const ERROR_TOAST_DURATION_MS = 6_500;
+const MAX_TOAST_MESSAGE_LENGTH = 280;
 
 /**
  * Creates the floating toast notice controller.
@@ -111,7 +113,7 @@ export function createShellToastController(options) {
         if (disposed) {
             return;
         }
-        const text = String(message ?? "").trim();
+        const text = sanitizeLabel(String(message ?? ""), MAX_TOAST_MESSAGE_LENGTH, "");
         const normalizedTone =
             tone === "error" || tone === "warn" || tone === "success" ? tone : "info";
         lastNotice = { message: text, tone: normalizedTone };
@@ -149,7 +151,11 @@ export function createShellToastController(options) {
                 "click",
                 () => {
                     clear();
-                    undoHandler();
+                    try {
+                        undoHandler();
+                    } catch {
+                        // Isolate toast undo callback failures.
+                    }
                 },
                 { signal: toastAbortController.signal }
             );

@@ -8,20 +8,78 @@
 
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile, extractTitleFromRelativePath, nomFilesEqual } from "./editor_model.js";
+import { formatErrorMessage } from "./workspace_helpers.js";
 
 /**
+ * @typedef {import("./document_store.js").DocumentInstance} DocumentInstance
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
  * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  */
 
 /**
- * Clears any pending debounced autosave timer on `paneId` (or `"all"` panes).
+ * Prepares `doc` for a serialized persistence call, moving `Clean`/`Conflict` to `Dirty` when
+ * permitted and validating that `SAVE_STARTED` is accepted before invoking backend transport.
+ * @param {DocumentInstance | null} doc Target shared document instance (or null when unmanaged).
+ * @param {{
+ *   allowConflictResolve?: boolean,
+ *   draftFields?: { draftFile?: NomFile | null, draftRawNom?: string | null, draftRawText?: string | null },
+ *   expectedRevision: string | null,
+ *   sourceViewId?: string | null,
+ *   vaultGeneration: number,
+ * }} options Save start options.
+ * @returns {{ accepted: boolean, saveSeq: number }}
+ */
+export function beginDocumentSave(doc, options) {
+    if (doc === null) {
+        return { accepted: true, saveSeq: 0 };
+    }
+    if (doc.status === DOCUMENT_STATES.CLOSED) {
+        return { accepted: false, saveSeq: 0 };
+    }
+    const draftFields = options.draftFields ?? {};
+    if (doc.status === DOCUMENT_STATES.CONFLICT) {
+        if (!options.allowConflictResolve) {
+            return { accepted: false, saveSeq: 0 };
+        }
+        doc.transition({
+            ...draftFields,
+            sourceViewId: options.sourceViewId ?? null,
+            type: DOCUMENT_EVENTS.CONFLICT_RESOLVED,
+            vaultGeneration: options.vaultGeneration,
+        });
+    } else if (doc.status === DOCUMENT_STATES.CLEAN) {
+        doc.transition({
+            ...draftFields,
+            sourceViewId: options.sourceViewId ?? null,
+            type: DOCUMENT_EVENTS.LOCAL_EDIT,
+            vaultGeneration: options.vaultGeneration,
+        });
+    }
+    const started = doc.transition({
+        expectedRevision: options.expectedRevision,
+        sourceViewId: options.sourceViewId ?? null,
+        type: DOCUMENT_EVENTS.SAVE_STARTED,
+        vaultGeneration: options.vaultGeneration,
+    });
+    if (!started.accepted) {
+        return { accepted: false, saveSeq: 0 };
+    }
+    return { accepted: true, saveSeq: started.saveSeq };
+}
+
+/**
+ * Clears pending debounced autosave timers (`"all"` clears all shared `DocumentInstance` and
+ * fallback pane timers; a single pane ID clears only that pane's unmanaged fallback timer so
+ * sibling pane close or tab switch never kills a shared document's autosave timer).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {string | "all"} [paneId] Target window ID or `"all"`.
  */
 export function clearAutoSaveTimer(runtime, paneId) {
     if (paneId === "all") {
+        for (const doc of runtime.documentStore?.listActive() ?? []) {
+            doc.clearAutoSaveTimer();
+        }
         for (const pane of runtime.getVisiblePanes()) {
             pane.document?.clearAutoSaveTimer();
             if (pane.autoSaveTimerId !== null) {
@@ -34,12 +92,6 @@ export function clearAutoSaveTimer(runtime, paneId) {
     const pane = runtime.getPane(paneId);
     if (pane === null) {
         return;
-    }
-    if (
-        pane.document !== null &&
-        (pane.document.refCount <= 1 || pane.editMode || pane.activeVaultFile?.kind === "raw_text")
-    ) {
-        pane.document.clearAutoSaveTimer();
     }
     if (pane.autoSaveTimerId !== null) {
         clearTimeout(pane.autoSaveTimerId);
@@ -98,6 +150,20 @@ export function getActiveEntityTitle(runtime, paneId) {
  */
 export function getActiveNomRelativePath(pane) {
     return pane.activeDetail?.relativePath ?? pane.activeInvalidNom?.relativePath ?? null;
+}
+
+/**
+ * Returns true when `pane` is still mounted in `runtime.windows` (or when `runtime.windows` is
+ * omitted by lightweight unit-test mocks).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime | null | undefined} pane Candidate viewport pane runtime.
+ * @returns {boolean}
+ */
+export function isPaneMounted(runtime, pane) {
+    if (!pane) {
+        return false;
+    }
+    return !runtime.windows || runtime.windows.get(pane.paneId) === pane;
 }
 
 /**
@@ -247,9 +313,15 @@ export function refreshStatsBar(runtime) {
  * without overwriting or discarding unsaved local edits.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {AppBasePaneRuntime | null} pane Target viewport pane runtime (may be null if origin closed).
  * @param {unknown} error Caught transport rejection.
- * @param {{ entityId?: string | null, relativePath?: string | null }} targetInfo Conflicted file identity.
+ * @param {{
+ *   doc?: DocumentInstance | null,
+ *   entityId?: string | null,
+ *   expectedRevision?: string | null,
+ *   relativePath?: string | null,
+ *   saveSeq?: number,
+ * }} targetInfo Conflicted file identity and optional shared document handle.
  * @returns {string}
  */
 export function reportRevisionConflict(runtime, controllers, pane, error, targetInfo) {
@@ -257,17 +329,21 @@ export function reportRevisionConflict(runtime, controllers, pane, error, target
         typeof error === "object" && error !== null && Object.hasOwn(error, "currentRevision")
             ? /** @type {{ currentRevision?: string | null }} */ (error).currentRevision
             : undefined;
+    const doc = targetInfo.doc ?? pane?.document ?? null;
     const expectedRevision =
         typeof error === "object" && error !== null && Object.hasOwn(error, "expectedRevision")
             ? /** @type {{ expectedRevision?: string | null }} */ (error).expectedRevision
-            : (pane.document?.revision ?? pane.activeDetail?.revision ?? null);
+            : (targetInfo.expectedRevision ?? doc?.revision ?? pane?.activeDetail?.revision ?? null);
     const deleted = currentRevision === null;
     const message = deleted
         ? "This file was deleted outside the editor. Unsaved local edits are preserved."
         : "This file changed outside the editor. Unsaved local edits are preserved.";
-    const doc = pane.document ?? null;
     if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
         if (doc.status === DOCUMENT_STATES.SAVING) {
+            const effectiveSaveSeq =
+                typeof targetInfo.saveSeq === "number" && targetInfo.saveSeq > 0
+                    ? targetInfo.saveSeq
+                    : doc.saveSeq;
             doc.transition({
                 currentRevision,
                 deleted,
@@ -275,14 +351,14 @@ export function reportRevisionConflict(runtime, controllers, pane, error, target
                 expectedRevision,
                 message,
                 relativePath: targetInfo.relativePath ?? null,
-                saveSeq: doc.saveSeq,
+                saveSeq: effectiveSaveSeq,
                 type: DOCUMENT_EVENTS.SAVE_CONFLICT,
                 vaultGeneration: runtime.state.vaultGeneration,
             });
         } else {
             if (doc.status === DOCUMENT_STATES.CLEAN || doc.status === DOCUMENT_STATES.ERROR) {
                 doc.transition({
-                    sourceViewId: pane.viewId,
+                    sourceViewId: pane?.viewId ?? null,
                     type: DOCUMENT_EVENTS.LOCAL_EDIT,
                     vaultGeneration: runtime.state.vaultGeneration,
                 });
@@ -298,7 +374,7 @@ export function reportRevisionConflict(runtime, controllers, pane, error, target
                 vaultGeneration: runtime.state.vaultGeneration,
             });
         }
-    } else {
+    } else if (pane !== null) {
         controllers.reactive.showExternalChangeBanner(pane.paneId, message, {
             deleted,
             entityId: targetInfo.entityId ?? null,
@@ -424,6 +500,75 @@ export function setNotice(runtime, controllers, message, tone = "info", undoFile
 }
 
 /**
+ * Transitions a shared `DocumentInstance` out of `Saving` on rejection (`SAVE_CONFLICT` or
+ * `SAVE_FAILED`) regardless of whether the originating pane switched tabs or closed mid-save.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {{
+ *   activeSaveSeq: number,
+ *   capturedGeneration: number,
+ *   doc: DocumentInstance | null,
+ *   entityId?: string | null,
+ *   error: unknown,
+ *   expectedRevision?: string | null,
+ *   messageOverride?: string | null,
+ *   pane?: AppBasePaneRuntime | null,
+ *   relativePath?: string | null,
+ * }} options Rejection context.
+ * @returns {{ isConflict: boolean, message: string }}
+ */
+export function settleDocumentSaveError(runtime, controllers, options) {
+    const {
+        activeSaveSeq,
+        capturedGeneration,
+        doc,
+        entityId = null,
+        error,
+        expectedRevision = null,
+        messageOverride = null,
+        pane = null,
+        relativePath = null,
+    } = options;
+    if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+        return { isConflict: false, message: "" };
+    }
+    if (isRevisionConflictError(error)) {
+        const conflictPane = resolveConflictTargetPane(
+            runtime,
+            pane,
+            doc,
+            entityId,
+            relativePath
+        );
+        const message = reportRevisionConflict(runtime, controllers, conflictPane, error, {
+            doc,
+            entityId,
+            expectedRevision,
+            relativePath:
+                relativePath ??
+                conflictPane?.activeDetail?.relativePath ??
+                conflictPane?.activeInvalidNom?.relativePath ??
+                conflictPane?.activeVaultFile?.relativePath ??
+                null,
+            saveSeq: activeSaveSeq,
+        });
+        return { isConflict: true, message };
+    }
+    const message = messageOverride ?? formatErrorMessage(error);
+    if (doc !== null && activeSaveSeq > 0 && doc.status !== DOCUMENT_STATES.CLOSED) {
+        doc.transition({
+            code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+            message,
+            saveSeq: activeSaveSeq,
+            sourceViewId: pane?.viewId ?? null,
+            type: DOCUMENT_EVENTS.SAVE_FAILED,
+            vaultGeneration: capturedGeneration,
+        });
+    }
+    return { isConflict: false, message };
+}
+
+/**
  * Waits until all queued serialized save tasks settle.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @returns {Promise<void>}
@@ -440,4 +585,31 @@ export async function waitForInFlightSave(runtime) {
             break;
         }
     }
+}
+
+/**
+ * Resolves a live mounted pane still displaying the conflicted document (preferring `preferredPane`).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime | null} preferredPane Originating viewport pane runtime.
+ * @param {DocumentInstance | null} doc Shared document instance.
+ * @param {string | null} entityId Target entity identifier.
+ * @param {string | null} relativePath Target vault-relative file path.
+ * @returns {AppBasePaneRuntime | null}
+ */
+function resolveConflictTargetPane(runtime, preferredPane, doc, entityId, relativePath) {
+    const matchesTarget = (candidate) =>
+        (doc !== null && candidate.document === doc) ||
+        (entityId !== null && candidate.activeDetail?.file.entity.id === entityId) ||
+        (relativePath !== null &&
+            (getActiveNomRelativePath(candidate) === relativePath ||
+                candidate.activeVaultFile?.relativePath === relativePath));
+    if (preferredPane !== null && isPaneMounted(runtime, preferredPane) && matchesTarget(preferredPane)) {
+        return preferredPane;
+    }
+    for (const candidate of runtime.getVisiblePanes()) {
+        if (matchesTarget(candidate)) {
+            return candidate;
+        }
+    }
+    return null;
 }

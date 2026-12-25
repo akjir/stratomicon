@@ -6953,6 +6953,12 @@
       "source": "core"
     },
     {
+      "code": "request_timeout",
+      "description": "Reading the incoming HTTP request body exceeded the server timeout.",
+      "httpStatus": 408,
+      "source": "server"
+    },
+    {
       "code": "required_plugin_cannot_be_disabled",
       "description": "Mandatory Core plugin cannot be disabled.",
       "httpStatus": 403,

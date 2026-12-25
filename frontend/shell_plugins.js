@@ -10,6 +10,7 @@ import {
     disposeExternalLazyPluginRuntimes,
     disposeLazyPluginRuntime,
     disposeStaleLazyPluginRuntimes,
+    serializePluginHostPermissionsKey,
     trimLazyPluginRuntimes,
 } from "./lazy_plugin_runtime.js";
 import { activateSandboxedExternalPlugin } from "./plugin_iframe_host.js";
@@ -35,6 +36,7 @@ import { createShellApiForPlugin as buildShellApiForPlugin } from "./shell_plugi
 import { STRATOMICON_UI } from "./stratomicon-ui/index.js";
 
 const MAX_MID_LOAD_RECONCILE_RETRIES = 4;
+const MAX_SNAPSHOT_CLONE_DEPTH = 8;
 
 /**
  * @typedef {ShellHostState & {
@@ -51,6 +53,7 @@ const MAX_MID_LOAD_RECONCILE_RETRIES = 4;
  */
 export function createShellPluginManager(context) {
     const {
+        contextMenu,
         documentObject,
         ensureDefaultWindowOpen,
         overlayController,
@@ -62,8 +65,10 @@ export function createShellPluginManager(context) {
     const declarativeViews = createShellDeclarativeViewsManager(context);
     /** @type {Promise<void> | null} */
     let activeReconcilePromise = null;
-    /** @type {{ plugins: Array<PluginDescriptor>, skipDefaultWindow: boolean } | null} */
+    /** @type {{ mode: "load" | "reconcile", plugins: Array<PluginDescriptor>, skipDefaultWindow: boolean } | null} */
     let queuedReconcile = null;
+    /** @type {Map<string, symbol>} */
+    const loadingTokensByPluginId = new Map();
 
     const createShellApiForPlugin = (plugin, registrationDisposers = new Set(), signal = null) =>
         buildShellApiForPlugin(context, plugin, registrationDisposers, signal);
@@ -81,20 +86,23 @@ export function createShellPluginManager(context) {
         const disposedDeclarative = declarativeViews.unloadPluginById(pluginId);
         purgePluginStylesheets(documentObject, pluginId);
         if (!handle) {
+            closeOwnedTransientSurfaces(overlayController, contextMenu, pluginId);
             const removedWindows = workspaceStore.unloadPluginWindows(pluginId) > 0;
             return disposedLazy || disposedDeclarative || removedWindows;
         }
         state.loadedPlugins.delete(pluginId);
-        overlayController?.closeForOwner(pluginId);
         try {
-            handle.abortController?.abort();
-        } catch {
-            // Continue plugin disposal even if an abort listener throws.
-        }
-        try {
-            runCleanup(handle.dispose);
-        } catch {
-            // Always run host-tracked teardown even when plugin dispose() throws.
+            closeOwnedTransientSurfaces(overlayController, contextMenu, pluginId);
+            try {
+                handle.abortController?.abort();
+            } catch {
+                // Continue plugin disposal even if an abort listener throws.
+            }
+            try {
+                runCleanup(handle.dispose);
+            } catch {
+                // Always run host-tracked teardown even when plugin dispose() throws.
+            }
         } finally {
             runAllTrackedDisposers(handle.registrationDisposers);
             workspaceStore.unloadPluginWindows(pluginId);
@@ -142,6 +150,7 @@ export function createShellPluginManager(context) {
         removeOrphanPluginStylesheets(documentObject, new Set());
         state.loadedPlugins.clear();
         state.loadingPlugins.clear();
+        loadingTokensByPluginId.clear();
         state.pluginDescriptors.clear();
         refreshSurfacesAfterUnload();
     };
@@ -168,6 +177,7 @@ export function createShellPluginManager(context) {
                 context,
                 plugin,
                 createShellApiForPlugin,
+                loadingTokensByPluginId,
                 0,
                 skipDefaultWindow
             );
@@ -183,9 +193,6 @@ export function createShellPluginManager(context) {
             reconcileShellView();
         }
     };
-
-    const loadUiPlugins = (plugins, loadOptions = {}) =>
-        loadUiPluginsInternal(plugins, loadOptions, true);
 
     const executeReconcilePass = async (pluginList, reconcileOptions) => {
         if (runtimeState.disposed) {
@@ -212,7 +219,10 @@ export function createShellPluginManager(context) {
                 unloadPluginById(pluginId);
             }
         }
-        const disposedLazyIds = disposeStaleLazyPluginRuntimes(activePackageShaById);
+        const disposedLazyIds = disposeStaleLazyPluginRuntimes(
+            activePackageShaById,
+            hostPermKeysById
+        );
         for (const pluginId of disposedLazyIds) {
             purgePluginStylesheets(documentObject, pluginId);
         }
@@ -220,27 +230,39 @@ export function createShellPluginManager(context) {
         await loadUiPluginsInternal(pluginList, reconcileOptions, false);
     };
 
-    const reconcileUiPlugins = (plugins, reconcileOptions = {}) => {
+    const enqueuePluginPass = (mode, plugins, passOptions = {}) => {
         if (runtimeState.disposed) {
             return Promise.resolve();
         }
         const pluginList = Array.isArray(plugins) ? [...plugins] : [];
-        const skipDefaultWindow = Boolean(reconcileOptions?.skipDefaultWindow);
+        const skipDefaultWindow = Boolean(passOptions?.skipDefaultWindow);
         syncPluginDescriptors(state, pluginList);
 
         if (activeReconcilePromise !== null) {
-            queuedReconcile = { plugins: pluginList, skipDefaultWindow };
+            const nextMode =
+                queuedReconcile?.mode === "reconcile" || mode === "reconcile"
+                    ? "reconcile"
+                    : "load";
+            queuedReconcile = { mode: nextMode, plugins: pluginList, skipDefaultWindow };
             return activeReconcilePromise;
         }
 
         const runLoop = async () => {
-            /** @type {{ plugins: Array<PluginDescriptor>, skipDefaultWindow: boolean } | null} */
-            let current = { plugins: pluginList, skipDefaultWindow };
+            /** @type {{ mode: "load" | "reconcile", plugins: Array<PluginDescriptor>, skipDefaultWindow: boolean } | null} */
+            let current = { mode, plugins: pluginList, skipDefaultWindow };
             while (current !== null && !runtimeState.disposed) {
                 queuedReconcile = null;
-                await executeReconcilePass(current.plugins, {
-                    skipDefaultWindow: current.skipDefaultWindow,
-                });
+                if (current.mode === "reconcile") {
+                    await executeReconcilePass(current.plugins, {
+                        skipDefaultWindow: current.skipDefaultWindow,
+                    });
+                } else {
+                    await loadUiPluginsInternal(
+                        current.plugins,
+                        { skipDefaultWindow: current.skipDefaultWindow },
+                        false
+                    );
+                }
                 current = queuedReconcile;
             }
         };
@@ -251,6 +273,12 @@ export function createShellPluginManager(context) {
         });
         return activeReconcilePromise;
     };
+
+    const loadUiPlugins = (plugins, loadOptions = {}) =>
+        enqueuePluginPass("load", plugins, loadOptions);
+
+    const reconcileUiPlugins = (plugins, reconcileOptions = {}) =>
+        enqueuePluginPass("reconcile", plugins, reconcileOptions);
 
     return {
         createShellApiForPlugin,
@@ -271,7 +299,11 @@ export function createShellPluginManager(context) {
  * @returns {HTMLLinkElement | null}
  */
 function attachPluginStylesheet(documentObject, transport, plugin) {
-    if (typeof plugin.ui?.styles !== "string" || !documentObject.head) {
+    if (
+        typeof plugin.ui?.styles !== "string" ||
+        plugin.ui.styles.length === 0 ||
+        !documentObject.head
+    ) {
         return null;
     }
     const rawStyleUrl = transport?.resolvePluginAssetUrl?.(plugin.id, plugin.ui.styles) ?? null;
@@ -285,6 +317,35 @@ function attachPluginStylesheet(documentObject, transport, plugin) {
     link.setAttribute("data-plugin-style", plugin.id);
     documentObject.head.appendChild(link);
     return link;
+}
+
+/**
+ * Returns a deep-cloned, frozen snapshot of `plugin` preserving all descriptor fields while
+ * preventing plugins from mutating host `state.pluginDescriptors`.
+ * @param {PluginDescriptor} plugin Verified plugin descriptor DTO.
+ * @returns {Readonly<PluginDescriptor>}
+ */
+function cloneFrozenPluginSnapshot(plugin) {
+    return /** @type {Readonly<PluginDescriptor>} */ (deepCloneAndFreeze(plugin, 0));
+}
+
+/**
+ * Closes plugin-owned overlays and context menus while isolating any teardown error.
+ * @param {ShellOverlayController | undefined} overlayController Shell overlay controller.
+ * @param {ContextMenuController | undefined} contextMenu Shell context menu controller.
+ * @param {string} pluginId Owning plugin identifier.
+ */
+function closeOwnedTransientSurfaces(overlayController, contextMenu, pluginId) {
+    try {
+        overlayController?.closeForOwner?.(pluginId);
+    } catch {
+        // Isolate overlay cleanup errors so plugin unload completes cleanly.
+    }
+    try {
+        contextMenu?.closeForOwner?.(pluginId);
+    } catch {
+        // Isolate context menu cleanup errors so plugin unload completes cleanly.
+    }
 }
 
 /**
@@ -302,12 +363,12 @@ function collectActivePluginMetadata(documentObject, pluginList) {
     for (const plugin of pluginList) {
         if (shouldActivateUiPlugin(plugin)) {
             activeUiIds.add(plugin.id);
-            hostPermKeysById.set(plugin.id, serializeHostPermissionsKey(plugin));
             packageShaById.set(plugin.id, plugin.packageSha256 ?? null);
         }
         if (isPluginActive(plugin)) {
             activeAnyIds.add(plugin.id);
             activePackageShaById.set(plugin.id, plugin.packageSha256 ?? null);
+            hostPermKeysById.set(plugin.id, serializePluginHostPermissionsKey(plugin));
         } else if (typeof plugin?.id === "string" && plugin.id.length > 0) {
             purgePluginStylesheets(documentObject, plugin.id);
         }
@@ -319,6 +380,27 @@ function collectActivePluginMetadata(documentObject, pluginList) {
         hostPermKeysById,
         packageShaById,
     };
+}
+
+/**
+ * Recursively clones and freezes bounded plain descriptor objects and arrays.
+ * @param {unknown} value Candidate descriptor value.
+ * @param {number} depth Current recursion depth.
+ * @returns {unknown}
+ */
+function deepCloneAndFreeze(value, depth) {
+    if (value === null || typeof value !== "object" || depth > MAX_SNAPSHOT_CLONE_DEPTH) {
+        return value;
+    }
+    if (Array.isArray(value)) {
+        return Object.freeze(value.map((item) => deepCloneAndFreeze(item, depth + 1)));
+    }
+    /** @type {Record<string, unknown>} */
+    const copy = {};
+    for (const [key, entryValue] of Object.entries(value)) {
+        copy[key] = deepCloneAndFreeze(entryValue, depth + 1);
+    }
+    return Object.freeze(copy);
 }
 
 /**
@@ -349,7 +431,7 @@ function isPluginLoadStillEligible(runtimeState, plugin, captured) {
     if ((latest.packageSha256 ?? null) !== (plugin.packageSha256 ?? null)) {
         return false;
     }
-    return serializeHostPermissionsKey(latest) === captured.initialHostPermissionsKey;
+    return serializePluginHostPermissionsKey(latest) === captured.initialHostPermissionsKey;
 }
 
 /**
@@ -359,6 +441,7 @@ function isPluginLoadStillEligible(runtimeState, plugin, captured) {
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @param {(pluginDescriptor: PluginDescriptor, disposers: Set<(() => void) & { isRevocation?: boolean }>, signal?: AbortSignal | null) => Readonly<ShellPluginApi>} createShellApiForPlugin Shell API factory.
+ * @param {Map<string, symbol>} loadingTokensByPluginId Per-plugin active load token registry.
  * @param {number} retryDepth Bounded mid-load re-reconcile recursion depth.
  * @param {boolean} [skipDefaultWindow] Whether to skip auto-opening a default window after retries.
  * @returns {Promise<void>}
@@ -367,11 +450,13 @@ async function loadSingleUiPlugin(
     context,
     plugin,
     createShellApiForPlugin,
+    loadingTokensByPluginId,
     retryDepth,
     skipDefaultWindow = false
 ) {
     const {
         autoSaveDebounceMs,
+        contextMenu,
         documentObject,
         ensureDefaultWindowOpen,
         globalObject,
@@ -403,7 +488,7 @@ async function loadSingleUiPlugin(
 
     const captured = {
         initialExternalGen: runtimeState.externalPluginSessionGeneration ?? 0,
-        initialHostPermissionsKey: serializeHostPermissionsKey(plugin),
+        initialHostPermissionsKey: serializePluginHostPermissionsKey(plugin),
         initialSessionGen: runtimeState.pluginSessionGeneration ?? 0,
     };
     const isStillEligible = () => isPluginLoadStillEligible(runtimeState, plugin, captured);
@@ -411,7 +496,9 @@ async function loadSingleUiPlugin(
         return;
     }
 
+    const loadToken = Symbol(`load:${plugin.id}`);
     state.loadingPlugins.add(plugin.id);
+    loadingTokensByPluginId.set(plugin.id, loadToken);
     const isCore = plugin.origin === "core";
     /** @type {HTMLLinkElement | null} */
     let styleLink = null;
@@ -422,7 +509,16 @@ async function loadSingleUiPlugin(
 
     try {
         if (!isCore) {
-            const isContextAlive = () => !abortController.signal.aborted && isStillEligible();
+            let stateRevoked = false;
+            const revokeStateCapability = () => {
+                stateRevoked = true;
+            };
+            /** @type {(() => void) & { isRevocation?: boolean }} */ (
+                revokeStateCapability
+            ).isRevocation = true;
+            registrationDisposers.add(revokeStateCapability);
+            const isContextAlive = () =>
+                !stateRevoked && !abortController.signal.aborted && isStillEligible();
             const activated = activateSandboxedExternalPlugin(
                 context,
                 plugin,
@@ -435,6 +531,7 @@ async function loadSingleUiPlugin(
                 staleTeardown = true;
                 teardownStalePluginActivation(
                     overlayController,
+                    contextMenu,
                     plugin.id,
                     abortController,
                     activated.dispose,
@@ -461,6 +558,7 @@ async function loadSingleUiPlugin(
                 staleTeardown = true;
                 teardownStalePluginActivation(
                     overlayController,
+                    contextMenu,
                     plugin.id,
                     abortController,
                     null,
@@ -468,8 +566,12 @@ async function loadSingleUiPlugin(
                     styleLink
                 );
             } else if (!loadedModule || typeof loadedModule.activate !== "function") {
-                abortController.abort();
-                overlayController?.closeForOwner(plugin.id);
+                try {
+                    abortController.abort();
+                } catch {
+                    // Continue invalid module cleanup even if an abort listener throws.
+                }
+                closeOwnedTransientSurfaces(overlayController, contextMenu, plugin.id);
                 removeStylesheetLink(styleLink);
             } else {
                 const scopedTransport = createScopedPluginTransport(state.transport, plugin);
@@ -490,7 +592,7 @@ async function loadSingleUiPlugin(
                     globalObject,
                     importPluginModule,
                     log: createPluginLogApi(scopedTransport, plugin.id),
-                    plugin,
+                    plugin: cloneFrozenPluginSnapshot(plugin),
                     shell: createShellApiForPlugin(
                         plugin,
                         registrationDisposers,
@@ -513,6 +615,7 @@ async function loadSingleUiPlugin(
                     staleTeardown = true;
                     teardownStalePluginActivation(
                         overlayController,
+                        contextMenu,
                         plugin.id,
                         abortController,
                         activated?.dispose ?? null,
@@ -535,6 +638,7 @@ async function loadSingleUiPlugin(
     } catch (error) {
         teardownStalePluginActivation(
             overlayController,
+            contextMenu,
             plugin.id,
             abortController,
             null,
@@ -545,7 +649,10 @@ async function loadSingleUiPlugin(
             notify(`Failed to load UI plugin ${plugin.id}: ${formatShellError(error)}`, "error");
         }
     } finally {
-        state.loadingPlugins.delete(plugin.id);
+        if (loadingTokensByPluginId.get(plugin.id) === loadToken) {
+            loadingTokensByPluginId.delete(plugin.id);
+            state.loadingPlugins.delete(plugin.id);
+        }
     }
 
     if (!staleTeardown || runtimeState.disposed) {
@@ -563,6 +670,7 @@ async function loadSingleUiPlugin(
             context,
             latest,
             createShellApiForPlugin,
+            loadingTokensByPluginId,
             retryDepth + 1,
             skipDefaultWindow
         );
@@ -621,18 +729,6 @@ function runAllTrackedDisposers(registrationDisposers) {
 }
 
 /**
- * Computes a deterministic key representing a plugin's currently approved host permissions.
- * @param {PluginDescriptor | null | undefined} plugin Plugin descriptor DTO.
- * @returns {string}
- */
-function serializeHostPermissionsKey(plugin) {
-    const list = Array.isArray(plugin?.approvedHostPermissions)
-        ? [...plugin.approvedHostPermissions].sort()
-        : [];
-    return list.join(",");
-}
-
-/**
  * Refreshes the verified descriptor map stored on shell host state from the latest plugin list.
  * @param {ShellHostState} state Shared shell host state.
  * @param {Array<PluginDescriptor> | null | undefined} plugins Latest plugin descriptor list.
@@ -651,8 +747,10 @@ function syncPluginDescriptors(state, plugins) {
 
 /**
  * Tears down an aborted, failed, or superseded mid-load plugin activation cleanly, closing any
- * overlays opened by the plugin during activation before disposing registrations and stylesheets.
+ * overlays or context menus opened by the plugin during activation before disposing registrations
+ * and stylesheets.
  * @param {ShellOverlayController | undefined} overlayController Shell overlay controller.
+ * @param {ContextMenuController | undefined} contextMenu Shell context menu controller.
  * @param {string} pluginId Plugin identifier being torn down.
  * @param {AbortController} abortController Per-activation abort controller.
  * @param {unknown} disposeHandle Optional dispose handle returned by `activate()`.
@@ -661,22 +759,25 @@ function syncPluginDescriptors(state, plugins) {
  */
 function teardownStalePluginActivation(
     overlayController,
+    contextMenu,
     pluginId,
     abortController,
     disposeHandle,
     registrationDisposers,
     styleLink
 ) {
-    overlayController?.closeForOwner(pluginId);
     try {
-        abortController.abort();
-    } catch {
-        // Continue mid-load teardown even if an abort listener throws.
-    }
-    try {
-        runCleanup(disposeHandle);
-    } catch {
-        // Ensure host-tracked disposers still run on stale mid-load deactivation.
+        closeOwnedTransientSurfaces(overlayController, contextMenu, pluginId);
+        try {
+            abortController.abort();
+        } catch {
+            // Continue mid-load teardown even if an abort listener throws.
+        }
+        try {
+            runCleanup(disposeHandle);
+        } catch {
+            // Ensure host-tracked disposers still run on stale mid-load deactivation.
+        }
     } finally {
         runAllTrackedDisposers(registrationDisposers);
         removeStylesheetLink(styleLink);

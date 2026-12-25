@@ -32,6 +32,7 @@ import {
     setActiveTabRawMode,
     setFocusedPane,
 } from "../../plugins/core/app-base/ui/workspace_model.js";
+import { renderVaultFileTree } from "../../plugins/core/app-base/ui/file_tree_view.js";
 import {
     normalizeVaultRelativePath,
     uncollapseAncestorFolders,
@@ -43,6 +44,7 @@ import {
     TASK_TEMPLATE_ENTITY_ID,
     WELCOME_ENTITY_ID,
 } from "./helpers/app_base_harness.mjs";
+import { createMockDocumentFromIndexHtml } from "./helpers/mock_dom.mjs";
 
 test("tab workspace opens, switches, closes tabs, preserves per-tab edit and raw modes, and enforces MAX_OPEN_TABS", () => {
     const workspace = createTabWorkspace();
@@ -370,4 +372,174 @@ test("removeVaultFileFromWorkspace closes matching vault file tabs across window
         validateVaultFolderName("a/b").message,
         "Folder name contains invalid folder characters."
     );
+});
+
+test("renderVaultFileTree keeps O(1) active-row fast path for collapsed folders while revealing targets hidden in truncated expanded folders", () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const container = documentObject.createElement("div");
+
+    const entities = [
+        {
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: "1rOoT00001",
+            relativePath: "Root.nom",
+            titlePlain: "Root",
+        },
+        {
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: "2cOlL00001",
+            relativePath: "collapsed/HiddenInCollapsed.nom",
+            titlePlain: "HiddenInCollapsed",
+        },
+        ...Array.from({ length: 12 }, (_, index) => {
+            const suffix = String(index + 1).padStart(2, "0");
+            return {
+                blockCount: 1,
+                directive: "document",
+                fields: [],
+                id: `3bIgEnT0${suffix}`,
+                relativePath: `big/Note ${suffix}.nom`,
+                titlePlain: `Note ${suffix}`,
+            };
+        }),
+    ];
+    const vaultFiles = [
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "Zebra.txt",
+            isNom: false,
+            relativePath: "big/Zebra.txt",
+            sizeBytes: 12,
+        },
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "CollapsedNote.txt",
+            isNom: false,
+            relativePath: "collapsed/CollapsedNote.txt",
+            sizeBytes: 10,
+        },
+    ];
+
+    const originalLocaleCompare = String.prototype.localeCompare;
+    let localeCompareCalls = 0;
+    String.prototype.localeCompare = function (...args) {
+        localeCompareCalls += 1;
+        return originalLocaleCompare.apply(this, args);
+    };
+    let tree;
+    try {
+        tree = buildVaultFileTree(entities, ["big", "collapsed"], vaultFiles);
+    } finally {
+        String.prototype.localeCompare = originalLocaleCompare;
+    }
+    assert.equal(
+        localeCompareCalls,
+        0,
+        "buildVaultFileTree must sort using hoisted Intl.Collator instead of per-comparison localeCompare"
+    );
+
+    const collapsedFolders = new Set(["collapsed"]);
+    const callbacks = {
+        onSelectEntity() {},
+        onSelectVaultFile() {},
+        onToggleFolder() {},
+    };
+
+    renderVaultFileTree(
+        container,
+        tree,
+        {
+            activeEntityId: "1rOoT00001",
+            collapsedFolders,
+            maxVisibleFilesPerFolder: 5,
+        },
+        callbacks
+    );
+
+    const initialRootButton = container.querySelector('[data-entity-id="1rOoT00001"]');
+    const initialFirstBigButton = container.querySelector('[data-entity-id="3bIgEnT001"]');
+    assert.ok(initialRootButton);
+    assert.ok(initialFirstBigButton);
+    assert.equal(
+        container.querySelector('[data-entity-id="3bIgEnT009"]'),
+        null,
+        "item beyond page size inside expanded truncated folder must start hidden"
+    );
+
+    // Selecting an entity inside a COLLAPSED folder must NOT trigger a full tree rebuild.
+    renderVaultFileTree(
+        container,
+        tree,
+        {
+            activeEntityId: "2cOlL00001",
+            collapsedFolders,
+            maxVisibleFilesPerFolder: 5,
+        },
+        callbacks
+    );
+    assert.equal(
+        container.querySelector('[data-entity-id="1rOoT00001"]'),
+        initialRootButton,
+        "active entity inside a collapsed folder must preserve O(1) fast path without rebuilding tree DOM"
+    );
+    assert.equal(
+        container.querySelector('[data-entity-id="3bIgEnT001"]'),
+        initialFirstBigButton,
+        "truncated sibling folder rows must remain untouched on collapsed-folder selection"
+    );
+
+    // Selecting a non-.nom file inside a COLLAPSED folder must also preserve O(1) fast path.
+    renderVaultFileTree(
+        container,
+        tree,
+        {
+            activeEntityId: null,
+            activeVaultFilePath: "collapsed/CollapsedNote.txt",
+            collapsedFolders,
+            maxVisibleFilesPerFolder: 5,
+        },
+        callbacks
+    );
+    assert.equal(
+        container.querySelector('[data-entity-id="1rOoT00001"]'),
+        initialRootButton,
+        "active vault file inside a collapsed folder must preserve O(1) fast path"
+    );
+
+    // Selecting an entity hidden past the visible slice INSIDE expanded truncated folder `big` MUST reveal it.
+    renderVaultFileTree(
+        container,
+        tree,
+        {
+            activeEntityId: "3bIgEnT009",
+            collapsedFolders,
+            maxVisibleFilesPerFolder: 5,
+        },
+        callbacks
+    );
+    const revealedEntityButton = container.querySelector('[data-entity-id="3bIgEnT009"]');
+    assert.ok(revealedEntityButton, "hidden target inside expanded truncated folder must be revealed");
+    assert.equal(revealedEntityButton.classList.contains("tree-file-item-active"), true);
+
+    // Selecting a hidden non-.nom file past the expanded slice inside `big` MUST also reveal it.
+    renderVaultFileTree(
+        container,
+        tree,
+        {
+            activeEntityId: null,
+            activeVaultFilePath: "big/Zebra.txt",
+            collapsedFolders,
+            maxVisibleFilesPerFolder: 5,
+        },
+        callbacks
+    );
+    const revealedFileButton = container.querySelector('[data-vault-file-path="big/Zebra.txt"]');
+    assert.ok(revealedFileButton, "hidden vault file inside expanded truncated folder must be revealed");
+    assert.equal(revealedFileButton.classList.contains("tree-file-item-active"), true);
 });

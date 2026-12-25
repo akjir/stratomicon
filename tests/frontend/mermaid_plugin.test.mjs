@@ -1706,3 +1706,78 @@ test("mermaid plugin first-party UI files forbid innerHTML, console logs, and di
     const labelMatch = mermaidCss.match(/\.mermaid-block-label\s*\{([^}]*)\}/);
     assert.ok(labelMatch && labelMatch[1].includes("background: var(--surface-alt);"));
 });
+
+test("mermaid inline editor live preview keeps updating after an in-place theme toggle", async () => {
+    disposeMermaidRuntime();
+    const doc = createMockDocument();
+    const globalObject = {
+        ...createMockDomParserGlobal(),
+        customElements: doc.customElements,
+    };
+    mermaidBlockModule.registerNomComponents(globalObject);
+    /** @type {Array<{ source: string, theme: string }>} */
+    const renderedCalls = [];
+    setMermaidRendererForTests(async ({ source, theme }) => {
+        renderedCalls.push({ source, theme });
+        return {
+            error: null,
+            ok: true,
+            svg: `<svg xmlns="http://www.w3.org/2000/svg"><text>${theme}:${source}</text></svg>`,
+        };
+    });
+
+    try {
+        const element = doc.createElement("stratomicon-mermaid-block");
+        doc.body.appendChild(element);
+        const block = makeMermaidBlock("tHm1", "flowchart TD\nA --> B");
+        const baseNom = {
+            block,
+            globalObject,
+            isEditing: true,
+            onDirtyChange() {},
+            readOnly: false,
+            theme: "dark",
+        };
+        element.setPluginContext({
+            handler: {
+                appliesTo: ["*"],
+                directive: "mermaid_diagram",
+                priority: 100,
+                tagName: "stratomicon-mermaid-block",
+            },
+            nom: baseNom,
+            pluginId: "mermaid",
+            resolveAssetUrl: (assetPath) => `mock-plugin://mermaid/${assetPath}`,
+            signal: new AbortController().signal,
+        });
+        await flushMicrotasks();
+
+        const previewCanvas = element.querySelector(".mermaid-block-preview-canvas");
+        const sourceArea = element.querySelector(".mermaid-source-area");
+        assert.ok(previewCanvas && sourceArea);
+        assert.ok(previewCanvas.textContent.includes("dark:flowchart TD"));
+
+        // Toggle theme in place while inline editor remains mounted.
+        element.updateNomContext({ ...baseNom, theme: "light" });
+        await flushMicrotasks();
+        assert.ok(
+            previewCanvas.textContent.includes("light:flowchart TD"),
+            "in-place theme toggle must re-render live preview in the new theme"
+        );
+
+        // Type new diagram source after theme toggle -> debounced live preview MUST still update!
+        sourceArea.value = "flowchart LR\nPostTheme --> Alive";
+        sourceArea.dispatchEvent({ type: "input" });
+        await new Promise((resolve) => setTimeout(resolve, 340));
+        await flushMicrotasks();
+
+        assert.ok(
+            previewCanvas.textContent.includes("light:flowchart LR\nPostTheme --> Alive"),
+            "live preview must keep updating on edits after a theme toggle"
+        );
+        element.disconnectedCallback();
+    } finally {
+        setMermaidRendererForTests(null);
+        disposeMermaidRuntime();
+    }
+});

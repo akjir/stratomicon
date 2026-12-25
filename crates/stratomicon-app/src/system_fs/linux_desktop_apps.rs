@@ -13,7 +13,7 @@ use stratomicon_library::is_forbidden_control_or_bidi;
 use crate::error::IpcError;
 
 use super::dto::SystemAppInfoDto;
-use super::shared::read_regular_file_bounded;
+use super::shared::read_bounded_follow_symlinks;
 
 /// Maximum bytes read from a `.desktop` or MIME cache file (2 MiB).
 const MAX_DESKTOP_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -311,7 +311,7 @@ fn load_desktop_entry(
     }
     for directory in application_directories {
         let candidate = directory.join(desktop_id);
-        let Some(bytes) = read_regular_file_bounded(&candidate, MAX_DESKTOP_FILE_BYTES) else {
+        let Some(bytes) = read_bounded_follow_symlinks(&candidate, MAX_DESKTOP_FILE_BYTES) else {
             continue;
         };
         let Ok(content) = String::from_utf8(bytes) else {
@@ -371,7 +371,7 @@ fn parse_mimeapps_file(
     candidates: &mut Vec<String>,
     removed: &mut BTreeSet<String>,
 ) {
-    let Some(bytes) = read_regular_file_bounded(file_path, MAX_DESKTOP_FILE_BYTES) else {
+    let Some(bytes) = read_bounded_follow_symlinks(file_path, MAX_DESKTOP_FILE_BYTES) else {
         return;
     };
     let Ok(content) = String::from_utf8(bytes) else {
@@ -396,7 +396,7 @@ fn parse_mimeapps_file(
 
 /// Reads associated `.desktop` IDs for `mime_type` from a freedesktop `mimeinfo.cache` file.
 fn parse_mimeinfo_cache(file_path: &Path, mime_type: &str, candidates: &mut Vec<String>) {
-    let Some(bytes) = read_regular_file_bounded(file_path, MAX_DESKTOP_FILE_BYTES) else {
+    let Some(bytes) = read_bounded_follow_symlinks(file_path, MAX_DESKTOP_FILE_BYTES) else {
         return;
     };
     let Ok(content) = String::from_utf8(bytes) else {

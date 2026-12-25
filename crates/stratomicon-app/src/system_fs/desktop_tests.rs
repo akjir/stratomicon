@@ -244,7 +244,7 @@ fn unix_symlink_non_traversal_and_chmod_executable_toggle_work_safely() {
         &cancel,
     )
     .expect("search with symlink");
-    assert!(search_hits.is_empty());
+    assert_eq!(search_hits, Vec::new());
 
     delete_permanently(&[inside_dir.to_string_lossy().into_owned()], &cancel).expect("delete Work");
     assert!(outside_secret.is_file());
@@ -330,7 +330,7 @@ fn streaming_zip_verifies_crc32_and_multibyte_utf8_ustar_path_splits_cleanly() {
     let read_empty = archive
         .read_entry("Payload/empty.txt", 16)
         .expect("NompArchive must read empty streamed entry");
-    assert!(read_empty.is_empty());
+    assert_eq!(read_empty, b"");
 
     // Construct a >155-byte path whose byte index 155 lands inside a multi-byte UTF-8 char (`ü`).
     let utf8_prefix = format!("folder/{}", "ü".repeat(60));
@@ -517,4 +517,89 @@ fn linux_desktop_mime_essence_strips_parameters_and_maps_common_types() {
             expected
         );
     }
+}
+
+#[test]
+fn list_directory_omits_subfolder_child_count_while_stat_path_computes_it() {
+    let root = unique_temp_dir("child-count-perf").expect("temp dir");
+    let sub = root.join("Subfolder");
+    fs::create_dir_all(&sub).expect("create subfolder");
+    fs::write(sub.join("one.txt"), "1").expect("write one");
+    fs::write(sub.join("two.txt"), "2").expect("write two");
+
+    let listing = list_directory(root.to_str().expect("utf8 root"), false).expect("list dir");
+    let listed_sub = listing
+        .entries
+        .iter()
+        .find(|entry| entry.name == "Subfolder")
+        .expect("Subfolder in listing");
+    assert!(listed_sub.is_dir);
+    assert_eq!(
+        listed_sub.child_count, None,
+        "list_directory must not pay O(subdirs) child scans"
+    );
+
+    let stat = stat_path(sub.to_str().expect("utf8 sub")).expect("stat subfolder");
+    assert_eq!(stat.child_count, Some(2));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn two_step_sibling_rename_succeeds_and_rolls_back_when_second_step_fails() {
+    let root = unique_temp_dir("two-step-rename").expect("temp dir");
+    let source = root.join("notes.txt");
+    let target = root.join("Notes.txt");
+    fs::write(&source, "precious payload").expect("write source");
+
+    write_ops::rename_via_temp_sibling(&root, &source, &target).expect("two-step rename");
+    assert!(target.exists());
+    assert_eq!(
+        fs::read_to_string(&target).expect("read target"),
+        "precious payload"
+    );
+
+    // If destination is a non-empty directory so step 2 fails, rollback must restore source.
+    let blocking_dir = root.join("blocking");
+    fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+    fs::write(blocking_dir.join("keep.txt"), "keep").expect("populate blocking dir");
+    assert!(write_ops::rename_via_temp_sibling(&root, &target, &blocking_dir).is_err());
+    assert!(target.exists(), "source must be rolled back after failure");
+    assert_eq!(
+        fs::read_to_string(&target).expect("read restored source"),
+        "precious payload"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_bounded_follow_symlinks_reads_symlinked_xdg_files_and_rejects_oversized_or_dirs() {
+    use std::os::unix::fs::symlink;
+
+    let root = unique_temp_dir("xdg-symlink-read").expect("temp dir");
+    let target_file = root.join("store-entry.desktop");
+    let link_file = root.join("linked.desktop");
+    fs::write(&target_file, b"[Desktop Entry]\nName=Demo\nExec=demo %f\n").expect("write target");
+    symlink(&target_file, &link_file).expect("symlink file");
+
+    let bytes = shared::read_bounded_follow_symlinks(&link_file, 1024)
+        .expect("symlinked regular XDG metadata file must be readable");
+    assert!(String::from_utf8_lossy(&bytes).contains("Name=Demo"));
+    assert!(
+        shared::read_bounded_follow_symlinks(&link_file, 8).is_none(),
+        "symlinked file exceeding byte bound must be rejected"
+    );
+
+    let target_dir = root.join("store-dir");
+    let link_dir = root.join("linked-dir");
+    fs::create_dir_all(&target_dir).expect("create dir");
+    symlink(&target_dir, &link_dir).expect("symlink dir");
+    assert!(
+        shared::read_bounded_follow_symlinks(&link_dir, 1024).is_none(),
+        "symlink to directory must be rejected"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

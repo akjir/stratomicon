@@ -7,6 +7,7 @@
 //! - `/plugins/<plugin_id>/<asset_path>` -> read-only plugin UI JS/CSS assets contained in plugin root
 //! - `/vault/<relative_vault_path>` -> read-only vault files (for example `.pdf`) contained in vault root
 
+use stratomicon_core::PluginOrigin;
 use stratomicon_library::{
     has_unsafe_relative_path_pattern, is_valid_plugin_id, percent_decode_utf8, PercentDecodeError,
 };
@@ -19,6 +20,10 @@ use crate::ipc::AppState;
 /// Custom protocol scheme registered by the Tauri v2 shell for plugin assets and vault previews.
 pub const PLUGIN_PROTOCOL_SCHEME: &str = "stratomicon-plugin";
 
+/// Strict sandbox CSP applied to untrusted active document MIME types (`text/html`, `image/svg+xml`,
+/// `application/xhtml+xml`) to block script execution and network exfiltration.
+const ACTIVE_DOCUMENT_SANDBOX_CSP: &str = "sandbox; default-src 'none'";
+
 /// Allowed request headers exposed for `stratomicon-plugin://` CORS preflight checks.
 const CORS_ALLOW_HEADERS: &str = "Range, If-None-Match";
 
@@ -27,6 +32,21 @@ const CORS_ALLOW_METHODS: &str = "GET, HEAD, OPTIONS";
 
 /// Response headers exposed across `stratomicon-plugin://` CORS boundaries.
 const CORS_EXPOSE_HEADERS: &str = "ETag, Accept-Ranges, Content-Range, Content-Length";
+
+/// Canonical plugin ID of the bundled Core Mermaid plugin whose isolated sandbox HTML is exempt.
+const MERMAID_CORE_PLUGIN_ID: &str = "mermaid";
+
+/// Canonical relative path of the Core Mermaid sandbox HTML entry document.
+const MERMAID_SANDBOX_ASSET_PATH: &str = "ui/mermaid-sandbox.html";
+
+/// Controls whether active document MIME types receive [`ACTIVE_DOCUMENT_SANDBOX_CSP`].
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ActiveDocumentCspPolicy {
+    /// Omit the strict sandbox header (reserved strictly for verified Core `mermaid` sandbox HTML).
+    Exempt,
+    /// Emit `Content-Security-Policy: sandbox; default-src 'none'` on active document MIME types.
+    Sandbox,
+}
 
 /// Decoded protocol route targeting either a plugin asset or a vault file.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -101,44 +121,78 @@ pub(crate) fn build_plugin_protocol_http_response(
     raw_if_none_match: Option<&str>,
     raw_range: Option<&str>,
 ) -> HttpResponse<Vec<u8>> {
+    let parsed_route = parse_protocol_route(uri_path);
+    let allowed_origin = resolve_allowed_origin_for_route(&parsed_route, raw_origin);
+
     if *method == HttpMethod::OPTIONS {
-        return build_plugin_protocol_preflight_response(raw_origin);
+        return build_preflight_response_for_origin(allowed_origin);
     }
 
-    let allowed_origin = allowed_plugin_protocol_origin(raw_origin);
     if *method != HttpMethod::GET && *method != HttpMethod::HEAD {
         return build_method_not_allowed_response(allowed_origin);
     }
 
-    let route = match parse_protocol_route(uri_path) {
+    let route = match parsed_route {
         Ok(parsed) => parsed,
         Err(message) => {
             return build_error_http_response(400, message.as_bytes().to_vec(), allowed_origin);
         }
     };
 
+    let is_head = *method == HttpMethod::HEAD;
     let outcome = match route {
         PluginProtocolRoute::PluginAsset {
             asset_path,
             plugin_id,
-        } => state
-            .core()
-            .read_plugin_asset_conditional_with_range(
-                &plugin_id,
-                &asset_path,
-                raw_if_none_match,
-                raw_range,
-            )
-            .map_err(IpcError::from),
-        PluginProtocolRoute::VaultFile { relative_path } => state
-            .core()
-            .read_vault_file_conditional(&relative_path, raw_if_none_match, raw_range)
-            .map_err(IpcError::from),
+        } => {
+            let result = if is_head {
+                state.core().head_plugin_asset_conditional_with_origin(
+                    &plugin_id,
+                    &asset_path,
+                    raw_if_none_match,
+                    raw_range,
+                )
+            } else {
+                state.core().read_plugin_asset_conditional_with_origin(
+                    &plugin_id,
+                    &asset_path,
+                    raw_if_none_match,
+                    raw_range,
+                )
+            };
+            result
+                .map(|(conditional, origin)| {
+                    (
+                        conditional,
+                        plugin_asset_csp_policy(origin, &plugin_id, &asset_path),
+                    )
+                })
+                .map_err(IpcError::from)
+        }
+        PluginProtocolRoute::VaultFile { relative_path } => {
+            let result = if is_head {
+                state.core().head_vault_file_conditional(
+                    &relative_path,
+                    raw_if_none_match,
+                    raw_range,
+                )
+            } else {
+                state.core().read_vault_file_conditional(
+                    &relative_path,
+                    raw_if_none_match,
+                    raw_range,
+                )
+            };
+            result
+                .map(|conditional| (conditional, ActiveDocumentCspPolicy::Sandbox))
+                .map_err(IpcError::from)
+        }
     };
 
-    let is_head = *method == HttpMethod::HEAD;
     match outcome {
-        Ok(conditional) => build_conditional_http_response(conditional, allowed_origin, is_head),
+        Ok((conditional, csp_policy)) => {
+            build_conditional_http_response(conditional, allowed_origin, csp_policy, is_head)
+        }
         Err(error) => build_error_http_response(
             status_code_for_ipc_error(&error),
             if is_head {
@@ -151,32 +205,38 @@ pub(crate) fn build_plugin_protocol_http_response(
     }
 }
 
-/// Builds a `204 No Content` CORS preflight response for `OPTIONS` requests without reading files.
+/// Builds a `204 No Content` CORS preflight response for `OPTIONS` requests without reading files,
+/// enforcing route-specific origin rules so `/vault/*` admits only Tauri `WebView` origins.
 #[must_use]
 pub(crate) fn build_plugin_protocol_preflight_response(
+    uri_path: &str,
     raw_origin: Option<&str>,
 ) -> HttpResponse<Vec<u8>> {
-    let mut builder = HttpResponse::builder()
-        .status(204)
-        .header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS)
-        .header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS)
-        .header("X-Content-Type-Options", "nosniff")
-        .header("Vary", "Origin");
-    if let Some(origin) = allowed_plugin_protocol_origin(raw_origin) {
-        builder = builder.header("Access-Control-Allow-Origin", origin);
+    let parsed_route = parse_protocol_route(uri_path);
+    let allowed_origin = resolve_allowed_origin_for_route(&parsed_route, raw_origin);
+    build_preflight_response_for_origin(allowed_origin)
+}
+
+/// Resolves the validated CORS origin permitted for a parsed `stratomicon-plugin://` route.
+fn resolve_allowed_origin_for_route(
+    parsed_route: &Result<PluginProtocolRoute, &'static str>,
+    raw_origin: Option<&str>,
+) -> Option<&'static str> {
+    match parsed_route {
+        Ok(PluginProtocolRoute::PluginAsset { .. }) => allowed_plugin_protocol_origin(raw_origin),
+        Ok(PluginProtocolRoute::VaultFile { .. }) | Err(_) => {
+            allowed_vault_protocol_origin(raw_origin)
+        }
     }
-    builder
-        .body(Vec::new())
-        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
 /// Returns the validated Tauri `WebView` or plugin-protocol self-origin permitted to receive CORS
-/// headers for `stratomicon-plugin://` assets, rejecting external web origins and opaque `"null"`.
+/// headers for `/plugins/*` assets, rejecting external web origins and opaque `"null"`.
 fn allowed_plugin_protocol_origin(raw_origin: Option<&str>) -> Option<&'static str> {
+    if let Some(webview_origin) = allowed_vault_protocol_origin(raw_origin) {
+        return Some(webview_origin);
+    }
     match raw_origin.map(str::trim) {
-        Some("tauri://localhost") => Some("tauri://localhost"),
-        Some("http://tauri.localhost") => Some("http://tauri.localhost"),
-        Some("https://tauri.localhost") => Some("https://tauri.localhost"),
         Some("stratomicon-plugin://localhost") => Some("stratomicon-plugin://localhost"),
         Some("http://stratomicon-plugin.localhost") => Some("http://stratomicon-plugin.localhost"),
         Some("https://stratomicon-plugin.localhost") => {
@@ -186,10 +246,22 @@ fn allowed_plugin_protocol_origin(raw_origin: Option<&str>) -> Option<&'static s
     }
 }
 
+/// Returns the validated Tauri `WebView` origin permitted to receive CORS headers on `/vault/*`,
+/// strictly excluding `stratomicon-plugin://` origins, external web origins, and opaque `"null"`.
+fn allowed_vault_protocol_origin(raw_origin: Option<&str>) -> Option<&'static str> {
+    match raw_origin.map(str::trim) {
+        Some("tauri://localhost") => Some("tauri://localhost"),
+        Some("http://tauri.localhost") => Some("http://tauri.localhost"),
+        Some("https://tauri.localhost") => Some("https://tauri.localhost"),
+        _ => None,
+    }
+}
+
 /// Projects a [`ConditionalBinaryResponse`] into a sanitized `stratomicon-plugin://` HTTP response.
 fn build_conditional_http_response(
     conditional: ConditionalBinaryResponse,
     allowed_origin: Option<&'static str>,
+    csp_policy: ActiveDocumentCspPolicy,
     is_head: bool,
 ) -> HttpResponse<Vec<u8>> {
     match conditional {
@@ -242,11 +314,72 @@ fn build_conditional_http_response(
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
+            if should_emit_active_document_csp(csp_policy, content_type) {
+                builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
+            }
             if let Some(origin) = allowed_origin {
                 builder = builder.header("Access-Control-Allow-Origin", origin);
             }
             builder
                 .body(if is_head { Vec::new() } else { body })
+                .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+        }
+        ConditionalBinaryResponse::PartialHead {
+            content_type,
+            end,
+            etag,
+            start,
+            total_size,
+        } => {
+            let content_length = end.saturating_sub(start).saturating_add(1).to_string();
+            let mut builder = HttpResponse::builder()
+                .status(206)
+                .header("Content-Type", content_type)
+                .header("Accept-Ranges", "bytes")
+                .header("Content-Range", format!("bytes {start}-{end}/{total_size}"))
+                .header("Content-Length", content_length)
+                .header("Cache-Control", "no-cache")
+                .header("ETag", etag)
+                .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Vary", "Origin");
+            if should_emit_active_document_csp(csp_policy, content_type) {
+                builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
+            }
+            if let Some(origin) = allowed_origin {
+                builder = builder.header("Access-Control-Allow-Origin", origin);
+            }
+            builder
+                .body(Vec::new())
+                .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+        }
+        ConditionalBinaryResponse::Head {
+            content_type,
+            etag,
+            supports_ranges,
+            total_size,
+        } => {
+            let content_length = total_size.to_string();
+            let mut builder = HttpResponse::builder()
+                .status(200)
+                .header("Content-Type", content_type)
+                .header("Content-Length", content_length)
+                .header("Cache-Control", "no-cache")
+                .header("ETag", etag)
+                .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Vary", "Origin");
+            if supports_ranges {
+                builder = builder.header("Accept-Ranges", "bytes");
+            }
+            if should_emit_active_document_csp(csp_policy, content_type) {
+                builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
+            }
+            if let Some(origin) = allowed_origin {
+                builder = builder.header("Access-Control-Allow-Origin", origin);
+            }
+            builder
+                .body(Vec::new())
                 .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
         }
         ConditionalBinaryResponse::Full {
@@ -268,6 +401,9 @@ fn build_conditional_http_response(
             if supports_ranges {
                 builder = builder.header("Accept-Ranges", "bytes");
             }
+            if should_emit_active_document_csp(csp_policy, content_type) {
+                builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
+            }
             if let Some(origin) = allowed_origin {
                 builder = builder.header("Access-Control-Allow-Origin", origin);
             }
@@ -276,6 +412,24 @@ fn build_conditional_http_response(
                 .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
         }
     }
+}
+
+/// Builds a `204 No Content` CORS preflight response for a pre-validated `allowed_origin`.
+fn build_preflight_response_for_origin(
+    allowed_origin: Option<&'static str>,
+) -> HttpResponse<Vec<u8>> {
+    let mut builder = HttpResponse::builder()
+        .status(204)
+        .header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS)
+        .header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Vary", "Origin");
+    if let Some(origin) = allowed_origin {
+        builder = builder.header("Access-Control-Allow-Origin", origin);
+    }
+    builder
+        .body(Vec::new())
+        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
 /// Builds a sanitized plain-text error response for invalid or rejected protocol requests.
@@ -315,6 +469,14 @@ fn build_method_not_allowed_response(
         .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
+/// Returns true when `content_type` carries an active document MIME type prefix before `;`.
+fn is_active_document_mime(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().map_or("", str::trim);
+    essence.eq_ignore_ascii_case("text/html")
+        || essence.eq_ignore_ascii_case("image/svg+xml")
+        || essence.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
 /// Percent-decodes a URI path segment string while rejecting malformed escapes and null bytes.
 fn percent_decode_path(raw: &str) -> Result<String, &'static str> {
     percent_decode_utf8(raw).map_err(|error| match error {
@@ -322,6 +484,31 @@ fn percent_decode_path(raw: &str) -> Result<String, &'static str> {
         PercentDecodeError::NullByte => "Null byte rejected in URI.",
         PercentDecodeError::InvalidUtf8 => "URI path must be valid UTF-8.",
     })
+}
+
+/// Selects the active-document CSP policy for a plugin asset, exempting strictly the verified Core
+/// `mermaid` sandbox HTML entry point while sandboxing every other active document asset.
+fn plugin_asset_csp_policy(
+    origin: PluginOrigin,
+    plugin_id: &str,
+    asset_path: &str,
+) -> ActiveDocumentCspPolicy {
+    if origin == PluginOrigin::Core
+        && plugin_id == MERMAID_CORE_PLUGIN_ID
+        && asset_path == MERMAID_SANDBOX_ASSET_PATH
+    {
+        ActiveDocumentCspPolicy::Exempt
+    } else {
+        ActiveDocumentCspPolicy::Sandbox
+    }
+}
+
+/// Returns true when `csp_policy` requires emitting [`ACTIVE_DOCUMENT_SANDBOX_CSP`] for `content_type`.
+fn should_emit_active_document_csp(
+    csp_policy: ActiveDocumentCspPolicy,
+    content_type: &str,
+) -> bool {
+    csp_policy == ActiveDocumentCspPolicy::Sandbox && is_active_document_mime(content_type)
 }
 
 /// Maps a sanitized [`IpcError`] code to an appropriate HTTP status code.

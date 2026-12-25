@@ -68,6 +68,8 @@ pub enum ServerError {
     NotAcceptable,
     /// Request payload exceeded configured server byte limit (`413`).
     PayloadTooLarge,
+    /// Reading the incoming HTTP request body exceeded the server timeout (`408`).
+    RequestTimeout,
     /// Concurrent Server-Sent Events subscriber limit has been reached (`503`).
     SseConnectionLimitExceeded,
     /// Shared core state lock was poisoned or unavailable (`500`).
@@ -96,6 +98,7 @@ impl ServerError {
             Self::Io(_) => "server_io_error",
             Self::NotAcceptable => "not_acceptable",
             Self::PayloadTooLarge => "payload_too_large",
+            Self::RequestTimeout => "request_timeout",
             Self::SseConnectionLimitExceeded => "sse_connection_limit_exceeded",
             Self::StateUnavailable => "state_unavailable",
             Self::StaticAssetNotFound => "not_found",
@@ -121,6 +124,7 @@ impl ServerError {
             Self::Io(_) => "Server I/O operation failed.",
             Self::NotAcceptable => "Request Accept header must permit application/json.",
             Self::PayloadTooLarge => "Request payload exceeds the maximum permitted byte limit.",
+            Self::RequestTimeout => "Timed out while reading HTTP request body.",
             Self::SseConnectionLimitExceeded => {
                 "Maximum concurrent event stream connections reached."
             }
@@ -150,6 +154,7 @@ impl ServerError {
             | Self::Io(_)
             | Self::NotAcceptable
             | Self::PayloadTooLarge
+            | Self::RequestTimeout
             | Self::SseConnectionLimitExceeded
             | Self::StateUnavailable
             | Self::StaticAssetNotFound
@@ -173,6 +178,7 @@ impl ServerError {
             Self::Io(_) | Self::StateUnavailable => StatusCode::INTERNAL_SERVER_ERROR,
             Self::NotAcceptable => StatusCode::NOT_ACCEPTABLE,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::SseConnectionLimitExceeded => StatusCode::SERVICE_UNAVAILABLE,
             Self::StaticAssetNotFound => StatusCode::NOT_FOUND,
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -201,6 +207,7 @@ impl Error for ServerError {
             | Self::InvalidPathSegment
             | Self::NotAcceptable
             | Self::PayloadTooLarge
+            | Self::RequestTimeout
             | Self::SseConnectionLimitExceeded
             | Self::StateUnavailable
             | Self::StaticAssetNotFound
@@ -724,6 +731,11 @@ mod tests {
                 ServerError::PayloadTooLarge,
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "payload_too_large",
+            ),
+            (
+                ServerError::RequestTimeout,
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
             ),
             (
                 ServerError::SseConnectionLimitExceeded,

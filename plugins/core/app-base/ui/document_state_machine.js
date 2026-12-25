@@ -71,6 +71,7 @@ export const ALLOWED_STATE_TRANSITIONS = Object.freeze({
         DOCUMENT_STATES.SAVING,
         DOCUMENT_STATES.LOADING,
         DOCUMENT_STATES.DIRTY,
+        DOCUMENT_STATES.CONFLICT,
         DOCUMENT_STATES.CLOSED,
     ]),
     [DOCUMENT_STATES.LOADING]: Object.freeze([
@@ -182,6 +183,7 @@ export const ALLOWED_STATE_TRANSITIONS = Object.freeze({
  * @typedef {{
  *   accepted: boolean,
  *   changed: boolean,
+ *   deferredExternalRevision: string | null,
  *   eventType: string,
  *   fromState: DocumentLifecycleState,
  *   ignoredReason: string | null,
@@ -250,9 +252,16 @@ export function createDocumentStateMachine(options) {
         vaultGeneration: options.vaultGeneration,
     };
 
-    const makeResult = (accepted, fromState, eventType, ignoredReason) => ({
+    const makeResult = (
+        accepted,
+        fromState,
+        eventType,
+        ignoredReason,
+        deferredExternalRevision = null
+    ) => ({
         accepted,
         changed: accepted && state.status !== fromState,
+        deferredExternalRevision,
         eventType,
         fromState,
         ignoredReason,
@@ -567,6 +576,29 @@ function handleExternalChangeEvent(context, event, fromState) {
         };
         return makeResult(true, fromState, event.type, null);
     }
+    if (fromState === DOCUMENT_STATES.ERROR) {
+        if (state.error?.kind === "save") {
+            const deleted = Boolean(event.deleted);
+            state.error = null;
+            state.conflict = {
+                currentRevision: deleted ? null : incomingRevision,
+                deleted,
+                entityId: event.entityId ?? state.entityId,
+                expectedRevision: state.revision,
+                message: event.message ?? defaultConflictMessage(deleted),
+                relativePath: event.relativePath ?? state.relativePath,
+                revisionConflict: Boolean(event.revisionConflict),
+            };
+            commitStatus(DOCUMENT_STATES.CONFLICT);
+            return makeResult(true, fromState, event.type, null);
+        }
+        state.loadSeq += 1;
+        state.conflict = null;
+        state.error = null;
+        state.dirtyWhileSaving = false;
+        commitStatus(DOCUMENT_STATES.LOADING);
+        return makeResult(true, fromState, event.type, null);
+    }
     return rejectInvalidTransition(fromState, event);
 }
 
@@ -595,6 +627,7 @@ function handleLoadSucceeded(context, event, fromState) {
     if (typeof event.loadSeq === "number" && event.loadSeq !== state.loadSeq) {
         return makeResult(false, fromState, event.type, "stale_load_seq");
     }
+    const observedExternal = state.observedExternalRevisionDuringSave;
     applySnapshotFields(state, event, false);
     state.conflict = null;
     state.error = null;
@@ -602,7 +635,11 @@ function handleLoadSucceeded(context, event, fromState) {
     state.inFlightExpectedRevision = null;
     state.observedExternalRevisionDuringSave = null;
     commitStatus(DOCUMENT_STATES.CLEAN);
-    return makeResult(true, fromState, event.type, null);
+    const deferredExternalRevision =
+        observedExternal !== null && !isSameKnownRevision(state, observedExternal)
+            ? observedExternal
+            : null;
+    return makeResult(true, fromState, event.type, null, deferredExternalRevision);
 }
 
 function handleLocalEdit(context, event, fromState) {
@@ -630,7 +667,8 @@ function handleReloadOrDiscard(context, event, fromState) {
     if (
         event.type === DOCUMENT_EVENTS.DISCARD_REQUESTED &&
         fromState !== DOCUMENT_STATES.DIRTY &&
-        fromState !== DOCUMENT_STATES.CONFLICT
+        fromState !== DOCUMENT_STATES.CONFLICT &&
+        fromState !== DOCUMENT_STATES.ERROR
     ) {
         return rejectInvalidTransition(fromState, event);
     }
@@ -721,6 +759,7 @@ function handleSaveSucceeded(context, event, fromState) {
         return makeResult(false, fromState, event.type, "stale_save_seq");
     }
     const stillDirty = state.dirtyWhileSaving || Boolean(event.hasPendingLocalEdits);
+    const observedExternal = state.observedExternalRevisionDuringSave;
     applySnapshotFields(state, event, stillDirty);
     if (typeof state.revision === "string" && state.revision.length > 0) {
         state.lastSavedRevision = state.revision;
@@ -730,8 +769,29 @@ function handleSaveSucceeded(context, event, fromState) {
     state.conflict = null;
     state.inFlightExpectedRevision = null;
     state.observedExternalRevisionDuringSave = null;
+    const hasDivergentExternal =
+        observedExternal !== null && !isSameKnownRevision(state, observedExternal);
+    if (hasDivergentExternal && stillDirty) {
+        state.conflict = {
+            currentRevision: observedExternal,
+            deleted: false,
+            entityId: state.entityId,
+            expectedRevision: state.revision,
+            message: defaultConflictMessage(false),
+            relativePath: state.relativePath,
+            revisionConflict: false,
+        };
+        commitStatus(DOCUMENT_STATES.CONFLICT);
+        return makeResult(true, fromState, event.type, null);
+    }
     commitStatus(stillDirty ? DOCUMENT_STATES.DIRTY : DOCUMENT_STATES.CLEAN);
-    return makeResult(true, fromState, event.type, null);
+    return makeResult(
+        true,
+        fromState,
+        event.type,
+        null,
+        hasDivergentExternal ? observedExternal : null
+    );
 }
 
 function isSameKnownRevision(state, incomingRevision) {

@@ -299,12 +299,14 @@ mod tests {
         assert_eq!(outcome.strategy, SyncConflictResolutionStrategy::KeepLocal);
         assert_eq!(outcome.index_status, IndexHealthStatus::Current);
         assert!(outcome.revision.is_some());
-        assert!(simulator
-            .device("device-b")
-            .expect("device-b")
-            .list_sync_conflicts()
-            .expect("empty list")
-            .is_empty());
+        assert_eq!(
+            simulator
+                .device("device-b")
+                .expect("device-b")
+                .list_sync_conflicts()
+                .expect("empty list"),
+            Vec::new()
+        );
 
         let _ = simulator
             .device_mut("device-b")

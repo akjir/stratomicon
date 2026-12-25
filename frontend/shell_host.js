@@ -2,14 +2,14 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Stratomicon 3-Region Fractal Tile App Shell and Plugin GUI Framework Host.
+ * Stratomicon 3-Region Tile App Shell and Plugin GUI Framework Host.
  *
  * Regions:
  * A. Ribbon       - Compact 44px left icon launcher rail (bottom navigation bar below 640px).
  * B. Top Bar      - Fixed-expandable Hyprland workspace strip (1..5 -> 9), Fast Switcher pill,
  *                   layout mode & window header mode toggles, plugin status pills, theme/shortcuts,
  *                   frameless OS drag surface, and pinned desktop OS window controls.
- * C. Tiling Stage - Flat zero-reparent fractal BSP stage projecting per-window mini-shells
+ * C. Tiling Stage - Flat zero-reparent BSP stage projecting per-window mini-shells
  *                   ("Window as a Shell") with opt-in Left/Right/Bottom drawers.
  */
 
@@ -33,6 +33,7 @@ import {
     defaultDynamicImport,
     deriveExternalPluginsPath,
     formatShellError,
+    isStaleVaultTransition,
     queryShellElements,
 } from "./shell_dom.js";
 import { createShellEventController } from "./shell_events.js";
@@ -56,7 +57,7 @@ const RIBBON_DESKTOP_WIDTH_PX = 44;
 const TOPBAR_HEIGHT_PX = 36;
 
 /**
- * Creates the 3-Region Fractal Tile App Shell skeleton and Plugin GUI Framework runtime.
+ * Creates the 3-Region Tile App Shell skeleton and Plugin GUI Framework runtime.
  * @param {{ autoSaveDebounceMs?: number, documentObject: Document, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number }} options Shell host options.
  * @returns {ShellHost}
  */
@@ -76,13 +77,53 @@ export function createShellHost(options) {
         disposers.push(() => target.removeEventListener(eventName, handler, useCapture));
     };
 
+    /** @type {any} */
+    let fastSwitcher = null;
+    /** @type {any} */
+    let overlayController = null;
+    /** @type {any} */
+    let shortcutsModal = null;
+
+    const isModalOpen = () =>
+        Boolean(
+            fastSwitcher?.isOpen() ||
+                shortcutsModal?.isOpen() ||
+                overlayController?.isModalOpen() ||
+                (elements.settingsModal && !elements.settingsModal.hidden) ||
+                (elements.vaultModal && !elements.vaultModal.hidden) ||
+                (elements.externalPluginsWarningModal &&
+                    !elements.externalPluginsWarningModal.hidden)
+        );
+
+    const syncAppShellInert = () => {
+        if (!elements.appShell) {
+            return;
+        }
+        const nextInert = isModalOpen();
+        if (elements.appShell.inert !== nextInert) {
+            elements.appShell.inert = nextInert;
+        }
+    };
+
     const contextMenu = createContextMenu({ documentObject, globalObject });
-    const overlayController = createShellOverlayController({ documentObject, globalObject });
+    overlayController = createShellOverlayController({
+        documentObject,
+        globalObject,
+        onModalStateChange: syncAppShellInert,
+    });
     const toastController = createShellToastController({
         container: elements.toastHost,
         documentObject,
     });
-    const shortcutsModal = createShortcutsModal(documentObject);
+    shortcutsModal = createShortcutsModal(documentObject, {
+        onModalStateChange: syncAppShellInert,
+    });
+    const openShortcutsModal = () => {
+        shortcutsModal.open();
+    };
+    const closeShortcutsModal = () => {
+        shortcutsModal.close();
+    };
     const workspaceStore = createWorkspaceStore();
     const state = createInitialShellState(documentObject);
     const { emit, emitAsync, on } = createShellEventBus(state);
@@ -111,6 +152,9 @@ export function createShellHost(options) {
     const pendingHeaderModeWrites = new Set();
     /** @type {Set<Promise<unknown>>} */
     const pendingThemeWrites = new Set();
+    /** @type {TileRect | null} */
+    let cachedStageRect = null;
+    let cachedIsCoarsePointer = false;
     let previousEffectiveMode = /** @type {string | null} */ (null);
     let baselineStageWidth = FALLBACK_STAGE_WIDTH_PX;
     let baselineStageHeight = FALLBACK_STAGE_HEIGHT_PX;
@@ -139,20 +183,19 @@ export function createShellHost(options) {
     /** @type {any} */
     let dragController = null;
     /** @type {any} */
-    let fastSwitcher = null;
+    let externalFileDrop = null;
 
-    const getStageRect = () => readStageRect(elements.stage, globalObject);
-
-    const isModalOpen = () =>
-        Boolean(
-            fastSwitcher?.isOpen() ||
-                shortcutsModal.isOpen() ||
-                overlayController.isModalOpen() ||
-                (elements.settingsModal && !elements.settingsModal.hidden) ||
-                (elements.vaultModal && !elements.vaultModal.hidden) ||
-                (elements.externalPluginsWarningModal &&
-                    !elements.externalPluginsWarningModal.hidden)
-        );
+    const getStageRect = () => {
+        if (cachedStageRect !== null) {
+            return cachedStageRect;
+        }
+        const measured = measureStageElementRect(elements.stage);
+        if (measured !== null) {
+            cachedStageRect = measured;
+            return measured;
+        }
+        return fallbackStageRect(globalObject);
+    };
 
     const persistShellConfigOption = (
         scope,
@@ -249,9 +292,7 @@ export function createShellHost(options) {
             Number.isFinite(globalObject.innerWidth) && globalObject.innerWidth > 0
                 ? globalObject.innerWidth
                 : stageRect.width + RIBBON_DESKTOP_WIDTH_PX;
-        const isCoarsePointer =
-            typeof globalObject.matchMedia === "function" &&
-            globalObject.matchMedia("(pointer: coarse)")?.matches === true;
+        const isCoarsePointer = cachedIsCoarsePointer;
         const isAndroid = state.windowState?.platform === "android";
         const isEditableFocused = isEditableTarget(documentObject.activeElement);
 
@@ -337,6 +378,7 @@ export function createShellHost(options) {
             ribbonActions: state.ribbonActions,
             ribbonBottomActions: state.ribbonBottomActions,
         });
+        syncAppShellInert();
     };
 
     const reconcileShellView = (liveSplitOverride = null) => {
@@ -395,6 +437,7 @@ export function createShellHost(options) {
             ribbonActions: state.ribbonActions,
             ribbonBottomActions: state.ribbonBottomActions,
         });
+        syncAppShellInert();
     };
 
     const spawnWindowByType = (typeId, spawnOptions = {}) => {
@@ -474,7 +517,13 @@ export function createShellHost(options) {
         }
     };
 
-    const focusWindowById = (windowId) => workspaceStore.focusWindow(windowId, { switchWorkspace: true });
+    const focusWindowById = (windowId) => {
+        const focused = workspaceStore.focusWindow(windowId, { switchWorkspace: true });
+        if (focused && !isModalOpen()) {
+            tilingStage?.getWindowShell(windowId)?.focusTile?.();
+        }
+        return focused;
+    };
 
     const openEntity = (entityId, blockId = null, openOptions = {}) => {
         const hostType = workspaceStore.findEntityHostWindowType();
@@ -516,7 +565,11 @@ export function createShellHost(options) {
             windowId: targetRecord.windowId,
         };
         if (typeof hostType.onOpenEntity === "function") {
-            hostType.onOpenEntity(payload);
+            try {
+                hostType.onOpenEntity(payload);
+            } catch (error) {
+                logShellListenerError(state, "shell:open-entity", error);
+            }
         }
         emit("shell:open-entity", payload);
         return true;
@@ -603,7 +656,7 @@ export function createShellHost(options) {
         documentObject,
         onExpandWorkspaces: () => workspaceStore.expandWorkspaces(),
         onOpenFastSwitcher: () => fastSwitcher?.open({ initialScope: "workspace" }),
-        onOpenShortcuts: () => shortcutsModal.open(),
+        onOpenShortcuts: openShortcutsModal,
         onRenameWorkspace: handleRenameWorkspace,
         onSwitchWorkspace: (workspaceId) => workspaceStore.switchWorkspace(workspaceId),
         onToggleHeaderVisibility: () => {
@@ -658,8 +711,8 @@ export function createShellHost(options) {
     dragController = createTileDragController({
         documentObject,
         getActiveLayout: () => tilingStage.getLatestLayout(),
-        getSplitNodeById: (splitId) =>
-            findSplitNode(workspaceStore.getActiveWorkspace()?.root ?? null, splitId),
+        getSplitNodeById: (splitId, workspaceId = workspaceStore.getActiveWorkspaceId()) =>
+            findSplitNode(workspaceStore.getWorkspace(workspaceId)?.root ?? null, splitId),
         getStageElement: () => elements.stage,
         getWindowShell: (windowId) => tilingStage.getWindowShell(windowId),
         globalObject,
@@ -669,8 +722,8 @@ export function createShellHost(options) {
                 side === "left" ? { leftWidthPx: widthPx } : { rightWidthPx: widthPx }
             );
         },
-        onCommitSplitRatio: (splitId, ratio) => {
-            workspaceStore.setSplitRatio(workspaceStore.getActiveWorkspaceId(), splitId, ratio);
+        onCommitSplitRatio: (splitId, ratio, workspaceId = workspaceStore.getActiveWorkspaceId()) => {
+            workspaceStore.setSplitRatio(workspaceId, splitId, ratio);
         },
         onDropWindow: (sourceWindowId, target) => {
             const changed = workspaceStore.moveOrSwapWindow(sourceWindowId, target, {
@@ -681,8 +734,11 @@ export function createShellHost(options) {
                 notify(`Moved window to workspace ${target.workspaceId}.`, "info");
             }
         },
-        onLiveSplitRatio: (splitId, ratio) => {
-            const root = workspaceStore.getActiveWorkspace()?.root ?? null;
+        onLiveSplitRatio: (splitId, ratio, workspaceId = workspaceStore.getActiveWorkspaceId()) => {
+            if (workspaceId !== workspaceStore.getActiveWorkspaceId()) {
+                return;
+            }
+            const root = workspaceStore.getWorkspace(workspaceId)?.root ?? null;
             if (root) {
                 reconcileShellView(setSplitRatio(root, splitId, ratio));
             }
@@ -708,6 +764,7 @@ export function createShellHost(options) {
                 stageRect: getStageRect(),
             });
         },
+        onOpenStateChange: syncAppShellInert,
         onSpawnType: launchWindowFromRibbon,
         store: workspaceStore,
     });
@@ -733,7 +790,7 @@ export function createShellHost(options) {
                     return true;
                 }
                 if (shortcutsModal.isOpen()) {
-                    shortcutsModal.close();
+                    closeShortcutsModal();
                     return true;
                 }
                 if (tilingStage?.isActionMenuOpen?.()) {
@@ -764,7 +821,7 @@ export function createShellHost(options) {
             },
             openFastSwitcher: (preselectSecond) =>
                 fastSwitcher.open({ initialScope: "workspace", preselectSecond }),
-            openShortcuts: () => shortcutsModal.open(),
+            openShortcuts: openShortcutsModal,
             splitFocused: splitFocusedWindow,
             swapNeighbor: (direction) =>
                 workspaceStore.swapSpatialNeighbor(direction, getStageRect()),
@@ -804,6 +861,7 @@ export function createShellHost(options) {
         getVaultController: () => vaultController,
         notify,
         onWindowStateSynced: () => {
+            cachedStageRect = null;
             topBar?.syncWindowControls(state.windowState);
             reconcileShellView();
         },
@@ -829,13 +887,28 @@ export function createShellHost(options) {
         isOverlayModalOpen: () => overlayController.isModalOpen(),
         onConfirmAction: (spec) => overlayController.showConfirm(spec),
         onFileHandlersChanged: (handlers) => emit("file-handlers:changed", { handlers }),
+        onModalStateChange: syncAppShellInert,
         onNotify: notify,
         onPluginsChanged: async (updatedPlugins) => {
+            const capturedTransitionGeneration = state.vaultTransitionGeneration ?? 0;
+            const capturedVaultEpoch = state.activeVaultEpoch;
+            const isStale = () =>
+                isStaleVaultTransition(state, capturedTransitionGeneration) ||
+                state.activeVaultEpoch !== capturedVaultEpoch;
             const plugins = Array.isArray(updatedPlugins)
                 ? updatedPlugins
                 : await settingsController.refreshPluginsList();
+            if (isStale()) {
+                return;
+            }
             await pluginManager.reconcileUiPlugins(plugins);
+            if (isStale()) {
+                return;
+            }
             await settingsController.refreshFileHandlers();
+            if (isStale()) {
+                return;
+            }
             emit("plugins:changed", { plugins });
         },
         onResetWorkspaceState: vaultLifecycle.handleResetWorkspaceState,
@@ -855,7 +928,39 @@ export function createShellHost(options) {
         workspaceStore,
     });
 
+    let lastEmittedFocusedWorkspaceId = workspaceStore.getActiveWorkspaceId();
+    let lastEmittedFocusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+
     const unsubscribeStore = workspaceStore.subscribe(({ reason }) => {
+        if (
+            reason === "workspace" ||
+            reason === "mode" ||
+            reason === "window-opened" ||
+            reason === "window-closed" ||
+            reason === "plugin-unloaded" ||
+            reason === "undo" ||
+            reason === "hydrate" ||
+            reason === "reset" ||
+            reason === "layout"
+        ) {
+            dragController?.cancel();
+            externalFileDrop?.clearHighlight();
+        }
+        if (reason === "workspace" || reason === "reset" || reason === "hydrate") {
+            overlayController.closePopover();
+        }
+        if (
+            reason === "window-closed" ||
+            reason === "plugin-unloaded" ||
+            reason === "reset" ||
+            reason === "hydrate"
+        ) {
+            for (const pendingId of [...closingWindowIds]) {
+                if (!workspaceStore.getWindow(pendingId)) {
+                    closingWindowIds.delete(pendingId);
+                }
+            }
+        }
         reconcileShellView();
         if (
             reason === "layout" ||
@@ -868,11 +973,20 @@ export function createShellHost(options) {
         ) {
             sessionStateController?.markShellDirty();
         }
-        if (reason === "focus" || reason === "workspace" || reason === "window-opened") {
-            const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        const nextWorkspaceId = workspaceStore.getActiveWorkspaceId();
+        const nextFocusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        if (
+            nextWorkspaceId !== lastEmittedFocusedWorkspaceId ||
+            nextFocusedWindowId !== lastEmittedFocusedWindowId
+        ) {
+            lastEmittedFocusedWorkspaceId = nextWorkspaceId;
+            lastEmittedFocusedWindowId = nextFocusedWindowId;
+            if (nextFocusedWindowId !== null && !isModalOpen()) {
+                tilingStage?.getWindowShell(nextFocusedWindowId)?.focusTile?.();
+            }
             emit("window:focused", {
-                windowId: focusedId,
-                workspaceId: workspaceStore.getActiveWorkspaceId(),
+                windowId: nextFocusedWindowId,
+                workspaceId: nextWorkspaceId,
             });
         }
     });
@@ -900,17 +1014,20 @@ export function createShellHost(options) {
             );
             notify("Language selection saved (placeholder).", "info");
         },
+        onModalStateChange: syncAppShellInert,
         onNotify: notify,
         onOpenVault: vaultLifecycle.openVaultPath,
+        onRunVaultTransition: vaultLifecycle.runVaultTransition,
         onVaultActivated: vaultLifecycle.activateVaultSnapshot,
     });
 
-    const externalFileDrop = createExternalFileDropHandler({
+    externalFileDrop = createExternalFileDropHandler({
         emit,
+        getStageClientRect: () => elements.stage?.getBoundingClientRect?.() ?? null,
         getWindowShell: (windowId) => tilingStage.getWindowShell(windowId),
         isModalOpen,
-        resolveWindowAtPoint: (clientX, clientY) =>
-            tilingStage.resolveWindowAtPoint(clientX, clientY),
+        resolveWindowAtPoint: (clientX, clientY, getCachedStageClientRect) =>
+            tilingStage.resolveWindowAtPoint(clientX, clientY, getCachedStageClientRect),
     });
 
     pluginManager = createShellPluginManager({
@@ -981,7 +1098,13 @@ export function createShellHost(options) {
         disposers,
         globalObject,
         isDisposed: () => state.disposed,
+        onCoarsePointerChange: (isCoarse) => {
+            cachedIsCoarsePointer = Boolean(isCoarse);
+        },
         onReconcile: () => reconcileShellView(),
+        onStageRectChange: (nextRect) => {
+            cachedStageRect = nextRect;
+        },
         stageElement: elements.stage,
     });
 
@@ -1103,7 +1226,16 @@ function bindLifecycleUnloadListeners(context) {
 }
 
 function bindViewportObservers(context) {
-    const { addListener, disposers, globalObject, isDisposed, onReconcile, stageElement } = context;
+    const {
+        addListener,
+        disposers,
+        globalObject,
+        isDisposed,
+        onCoarsePointerChange,
+        onReconcile,
+        onStageRectChange,
+        stageElement,
+    } = context;
     /** @type {number | null} */
     let pendingFrameId = null;
     let observerDisposed = false;
@@ -1138,12 +1270,38 @@ function bindViewportObservers(context) {
         });
     };
 
-    addListener(globalObject, "resize", scheduleReconcile);
+    addListener(globalObject, "resize", () => {
+        onStageRectChange?.(null);
+        scheduleReconcile();
+    });
 
     const ResizeObserverCtor = globalObject?.ResizeObserver;
     if (typeof ResizeObserverCtor === "function" && stageElement) {
         try {
-            const observer = new ResizeObserverCtor(() => scheduleReconcile());
+            const observer = new ResizeObserverCtor((entries) => {
+                const lastEntry =
+                    Array.isArray(entries) && entries.length > 0
+                        ? entries[entries.length - 1]
+                        : null;
+                const contentRect = lastEntry?.contentRect ?? null;
+                if (
+                    contentRect &&
+                    Number.isFinite(contentRect.width) &&
+                    Number.isFinite(contentRect.height) &&
+                    contentRect.width > 0 &&
+                    contentRect.height > 0
+                ) {
+                    onStageRectChange?.({
+                        height: contentRect.height,
+                        width: contentRect.width,
+                        x: 0,
+                        y: 0,
+                    });
+                } else {
+                    onStageRectChange?.(null);
+                }
+                scheduleReconcile();
+            });
             observer.observe(stageElement);
             disposers.push(() => observer.disconnect());
         } catch {
@@ -1153,9 +1311,18 @@ function bindViewportObservers(context) {
 
     if (typeof globalObject?.matchMedia === "function") {
         const mediaQuery = globalObject.matchMedia("(pointer: coarse)");
+        onCoarsePointerChange?.(mediaQuery?.matches === true);
         if (mediaQuery && typeof mediaQuery.addEventListener === "function") {
-            mediaQuery.addEventListener("change", scheduleReconcile);
-            disposers.push(() => mediaQuery.removeEventListener("change", scheduleReconcile));
+            const handleMediaChange = (event) => {
+                onCoarsePointerChange?.(
+                    typeof event?.matches === "boolean"
+                        ? event.matches
+                        : mediaQuery.matches === true
+                );
+                scheduleReconcile();
+            };
+            mediaQuery.addEventListener("change", handleMediaChange);
+            disposers.push(() => mediaQuery.removeEventListener("change", handleMediaChange));
         }
     }
 }
@@ -1312,7 +1479,7 @@ function createShellEventBus(state) {
     };
 
     const on = (eventName, handler) => {
-        if (typeof handler !== "function") {
+        if (typeof eventName !== "string" || eventName.length === 0 || typeof handler !== "function") {
             return () => {};
         }
         if (!state.eventListeners.has(eventName)) {
@@ -1320,7 +1487,12 @@ function createShellEventBus(state) {
         }
         const bucket = state.eventListeners.get(eventName);
         bucket.add(handler);
-        return () => bucket.delete(handler);
+        return () => {
+            bucket.delete(handler);
+            if (bucket.size === 0 && state.eventListeners.get(eventName) === bucket) {
+                state.eventListeners.delete(eventName);
+            }
+        };
     };
 
     return { emit, emitAsync, on };
@@ -1385,12 +1557,27 @@ function disposeShellHost(hostDeps) {
     ribbonBar.dispose();
     overlayController.dispose();
     contextMenu.dispose();
+    if (hostDeps.elements.appShell) {
+        hostDeps.elements.appShell.inert = false;
+    }
     state.transport = null;
     state.eventListeners.clear();
     for (const disposeListener of disposers) {
         disposeListener();
     }
     disposers.length = 0;
+}
+
+function fallbackStageRect(globalObject) {
+    const width =
+        Number.isFinite(globalObject?.innerWidth) && globalObject.innerWidth > RIBBON_DESKTOP_WIDTH_PX
+            ? globalObject.innerWidth - RIBBON_DESKTOP_WIDTH_PX
+            : FALLBACK_STAGE_WIDTH_PX;
+    const height =
+        Number.isFinite(globalObject?.innerHeight) && globalObject.innerHeight > TOPBAR_HEIGHT_PX
+            ? globalObject.innerHeight - TOPBAR_HEIGHT_PX
+            : FALLBACK_STAGE_HEIGHT_PX;
+    return { height, width, x: 0, y: 0 };
 }
 
 async function fetchOptionalBootstrapConfig(transport) {
@@ -1417,7 +1604,7 @@ function isEditableTarget(target) {
     return Boolean(element.isContentEditable);
 }
 
-function readStageRect(stageElement, globalObject) {
+function measureStageElementRect(stageElement) {
     if (stageElement && typeof stageElement.getBoundingClientRect === "function") {
         const rect = stageElement.getBoundingClientRect();
         if (
@@ -1429,15 +1616,7 @@ function readStageRect(stageElement, globalObject) {
             return { height: rect.height, width: rect.width, x: 0, y: 0 };
         }
     }
-    const width =
-        Number.isFinite(globalObject?.innerWidth) && globalObject.innerWidth > RIBBON_DESKTOP_WIDTH_PX
-            ? globalObject.innerWidth - RIBBON_DESKTOP_WIDTH_PX
-            : FALLBACK_STAGE_WIDTH_PX;
-    const height =
-        Number.isFinite(globalObject?.innerHeight) && globalObject.innerHeight > TOPBAR_HEIGHT_PX
-            ? globalObject.innerHeight - TOPBAR_HEIGHT_PX
-            : FALLBACK_STAGE_HEIGHT_PX;
-    return { height, width, x: 0, y: 0 };
+    return null;
 }
 
 function subscribeTransportStreams(hostDeps, transport) {

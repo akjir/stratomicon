@@ -7,17 +7,25 @@ import path from "node:path";
 import test from "node:test";
 
 import { getTreeDepth } from "../../frontend/bsp_tree.js";
+import { createContextMenu } from "../../frontend/context_menu.js";
 import { createFastSwitcher } from "../../frontend/fast_switcher.js";
 import { createRibbonBar } from "../../frontend/ribbon_bar.js";
+import { createShellSettingsController } from "../../frontend/settings_view.js";
+import { createExternalFileDropHandler } from "../../frontend/shell_chrome_bindings.js";
+import { reconcileElementChildren } from "../../frontend/shell_dom.js";
+import { createShellOverlayController } from "../../frontend/shell_overlays.js";
 import { createShellToastController } from "../../frontend/shell_toasts.js";
 import { createTileDragController } from "../../frontend/tile_drag_controller.js";
 import { bindTileShortcuts, createShortcutsModal } from "../../frontend/tile_shortcuts.js";
-import { MAX_SPLIT_DEPTH } from "../../frontend/tile_types.js";
+import { MAX_SPLIT_DEPTH, createDefaultDrawerState } from "../../frontend/tile_types.js";
+import { createTilingStage } from "../../frontend/tiling_stage.js";
 import { createTopBar } from "../../frontend/top_bar.js";
+import { createWindowShell } from "../../frontend/window_shell.js";
 import { createWorkspaceStore } from "../../frontend/workspace_store.js";
 import {
     REPOSITORY_ROOT,
     createMockDocument,
+    createMockDocumentFromIndexHtml,
     createMockGlobalObject,
     flushMicrotasks,
 } from "./helpers/mock_dom.mjs";
@@ -486,9 +494,20 @@ test("tile drag controller flushes final pointerup synchronously, captures point
     assert.equal(droppedTargets[0].target.targetWindowId, win2.windowId);
     assert.equal(droppedTargets[0].target.placement, "center");
 
-    // Post-drag click suppression listener must auto-clear after macrotask 0.
+    // Post-drag click suppression listener must remain active after a 0ms macrotask (for CLICK_SUPPRESSION_MS)
+    // and suppress a delayed post-drag click before clearing.
     assert.ok(documentObject.listenerCount() > 0);
     await flushMicrotasks();
+    assert.ok(
+        documentObject.listenerCount() > 0,
+        "post-drag click suppression must NOT clear at 0ms before CLICK_SUPPRESSION_MS elapses"
+    );
+    const suppressedClick = documentObject.dispatchEvent({ type: "click" });
+    assert.equal(
+        suppressedClick.defaultPrevented,
+        true,
+        "delayed post-drag click inside CLICK_SUPPRESSION_MS must be suppressed"
+    );
     assert.equal(documentObject.listenerCount(), 0);
 
     // Gutter resize caches minSizeMap once on activation and flushes final pointerup synchronously.
@@ -908,4 +927,1299 @@ test("shell toast controller pauses dismiss timer on hover or focusin and resume
     assert.ok(secondToast);
     controller.dispose();
     assert.equal(secondToast.listenerCount(), 0, "dispose must detach toast hover/focus listeners");
+});
+
+test("window shell isolates mount/drawer throws, guards prototype sides, sanitizes title/badge/actions, honors default drawer view, and aborts canClose on dispose", async () => {
+    const documentObject = createMockDocument();
+    const metaUpdates = [];
+    const drawerUpdates = [];
+    const record = {
+        badge: null,
+        dirty: false,
+        drawerState: createDefaultDrawerState({ leftOpen: true }),
+        icon: "workspace",
+        pluginId: "faulty-plugin",
+        title: "Initial title",
+        typeId: "faulty-plugin:view",
+        windowId: "win-1",
+        workspaceId: 1,
+    };
+    const shell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: (_id, patch) => drawerUpdates.push(patch),
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: (_id, patch) => metaUpdates.push(patch),
+        },
+        documentObject,
+        record,
+    });
+    documentObject.body.appendChild(shell.root);
+
+    // Throwing typeSpec.mount renders inline error fallback without throwing.
+    assert.doesNotThrow(() => {
+        shell.mountPlugin(
+            {
+                mount() {
+                    throw new Error("Mount kaboom");
+                },
+            },
+            1
+        );
+    });
+    const surfaceError = shell.root.querySelector(".tile-window-surface .plugin-sandbox-error-card");
+    assert.ok(surfaceError, "throwing window mount must render inline error fallback");
+    assert.ok(surfaceError.textContent.includes("Mount kaboom"));
+
+    // Prototype side lookups must be rejected safely.
+    assert.equal(shell.toggleDrawer("toString"), false);
+    assert.equal(shell.toggleDrawer("__proto__"), false);
+    assert.doesNotThrow(() => shell.windowShellApi.setDrawerOpen("constructor", true));
+    assert.doesNotThrow(() => shell.windowShellApi.activateDrawerView("toString", "x"));
+
+    // Empty / unsafe drawer view IDs are rejected; valid default: true view activates first during mountPlugin and mount/onActivate throws isolate.
+    const drawerShell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: (_id, patch) => drawerUpdates.push(patch),
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record: { ...record, drawerState: createDefaultDrawerState({ leftOpen: true }), windowId: "win-2" },
+    });
+    documentObject.body.appendChild(drawerShell.root);
+    drawerShell.mountPlugin(
+        {
+            mount({ windowShell }) {
+                windowShell.registerDrawerView("left", { id: "", mount: () => {}, title: "Empty" });
+                windowShell.registerDrawerView("left", {
+                    id: "__proto__",
+                    mount: () => {},
+                    title: "Proto",
+                });
+                windowShell.registerDrawerView("left", {
+                    id: "first-non-default",
+                    mount(container) {
+                        container.textContent = "First";
+                    },
+                    order: 10,
+                    title: "First\nLine",
+                });
+                windowShell.registerDrawerView("left", {
+                    default: true,
+                    id: "broken-default",
+                    mount() {
+                        throw new Error("Drawer boom");
+                    },
+                    order: 20,
+                    title: "Default\tDrawer",
+                });
+                windowShell.registerDrawerView("left", {
+                    id: "throwing-activate",
+                    mount(container) {
+                        container.textContent = "Mounted ok";
+                    },
+                    onActivate() {
+                        throw new Error("Activate boom");
+                    },
+                    order: 30,
+                    title: "Activate",
+                });
+            },
+        },
+        1
+    );
+    assert.equal(
+        drawerShell.getDrawerState().activeLeftViewId,
+        "broken-default",
+        "syncMountedDrawerView must honor default: true over first view"
+    );
+    const drawerError = drawerShell.root.querySelector(".tile-drawer-left .plugin-sandbox-error-card");
+    assert.ok(drawerError && drawerError.textContent.includes("Drawer boom"));
+    assert.doesNotThrow(() =>
+        drawerShell.windowShellApi.activateDrawerView("left", "throwing-activate")
+    );
+    assert.equal(
+        drawerShell.root.querySelector(".tile-drawer-left .tile-drawer-body").textContent,
+        "Mounted ok"
+    );
+    drawerShell.dispose();
+
+    // setTitle sanitizes before mutating DOM; empty titles keep previous title without DOM/store desync.
+    shell.windowShellApi.setTitle("   ");
+    assert.equal(shell.root.querySelector(".tile-window-title").textContent, "Initial title");
+    shell.windowShellApi.setTitle("Line1\nLine2\t" + "x".repeat(200));
+    const renderedTitle = shell.root.querySelector(".tile-window-title").textContent;
+    assert.equal(renderedTitle.includes("\n"), false);
+    assert.equal(renderedTitle.length, 128);
+    assert.equal(metaUpdates.at(-1).title, renderedTitle);
+
+    // setHeaderBadge collapses newlines/tabs and caps to 32 chars.
+    shell.windowShellApi.setHeaderBadge("Err\nRow\t" + "b".repeat(50), "error");
+    const badgeEl = shell.root.querySelector(".tile-window-header-badge");
+    assert.equal(badgeEl.textContent.includes("\n"), false);
+    assert.equal(badgeEl.textContent.length, 32);
+
+    // setHeaderActions filters out ancestors, shell chrome, fake objects, and caps to 6 elements.
+    const validBtns = Array.from({ length: 8 }, (_, index) => {
+        const btn = documentObject.createElement("button");
+        btn.textContent = `A${index}`;
+        return btn;
+    });
+    const fakeNode = { nodeType: 1, tagName: "BUTTON" };
+    const closeChromeBtn = shell.root.querySelector(".tile-window-close-btn");
+    shell.windowShellApi.setHeaderActions([
+        shell.root,
+        closeChromeBtn,
+        fakeNode,
+        documentObject.createTextNode("bad"),
+        ...validBtns,
+    ]);
+    const actionsHost = shell.root.querySelector(".tile-window-plugin-actions");
+    assert.equal(actionsHost.children.length, 6, "header actions must cap at 6 genuine elements");
+    assert.ok(
+        shell.root.querySelector(".tile-window-controls").contains(closeChromeBtn),
+        "shell chrome buttons must not be stolen into plugin actions"
+    );
+
+    // canClose checks isDisposed and resolves false immediately when shell disposes mid-guard.
+    let resolveGuard = null;
+    shell.windowShellApi.onBeforeClose(
+        () =>
+            new Promise((resolve) => {
+                resolveGuard = resolve;
+            })
+    );
+    const closePromise = shell.canClose();
+    shell.dispose();
+    assert.equal(await closePromise, false, "canClose must resolve false when disposed mid-await");
+    assert.equal(await shell.canClose(), false, "canClose on disposed shell must return false");
+    resolveGuard?.(true);
+});
+
+test("overlays, settings, context menu, toasts, and ribbon isolate plugin throws and clean up owners/listeners", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = createMockGlobalObject({ document: documentObject });
+
+    // 1. Overlays throw isolation & guaranteed DOM/listener cleanup.
+    const overlays = createShellOverlayController({ documentObject, globalObject });
+    const badDialog = overlays.showDialog(
+        {
+            body() {
+                throw new Error("Dialog body boom");
+            },
+            title: "Broken dialog",
+        },
+        "plugin-a"
+    );
+    assert.equal(overlays.isModalOpen(), true);
+    assert.doesNotThrow(() => badDialog.close());
+    assert.equal(overlays.isModalOpen(), false);
+    assert.equal(documentObject.querySelector(".shell-overlay-backdrop"), null);
+
+    const throwingCleanupDialog = overlays.showDialog(
+        {
+            body() {
+                return () => {
+                    throw new Error("Body cleanup boom");
+                };
+            },
+            title: "Throwing cleanup",
+        },
+        "plugin-a"
+    );
+    assert.doesNotThrow(() => overlays.closeForOwner("plugin-a"));
+    assert.equal(overlays.isModalOpen(), false);
+    assert.equal(documentObject.querySelector(".shell-overlay-backdrop"), null);
+    assert.doesNotThrow(() => throwingCleanupDialog.close());
+
+    const anchor = documentObject.createElement("button");
+    documentObject.body.appendChild(anchor);
+    assert.doesNotThrow(() => {
+        overlays.showPopover(
+            {
+                anchor,
+                mount() {
+                    throw new Error("Popover mount boom");
+                },
+            },
+            "plugin-a"
+        );
+    });
+    assert.equal(overlays.isPopoverOpen(), false);
+    assert.equal(documentObject.querySelector(".shell-popover"), null);
+
+    overlays.showPopover(
+        {
+            anchor,
+            mount() {
+                return () => {
+                    throw new Error("Popover cleanup boom");
+                };
+            },
+        },
+        "plugin-a"
+    );
+    assert.equal(overlays.isPopoverOpen(), true);
+    assert.doesNotThrow(() => overlays.closeForOwner("plugin-a"));
+    assert.equal(overlays.isPopoverOpen(), false);
+    assert.equal(documentObject.querySelector(".shell-popover"), null);
+
+    const promptPromise = overlays.showPrompt(
+        {
+            title: "Prompt",
+            validate() {
+                throw new Error("Validator boom");
+            },
+        },
+        "plugin-a"
+    );
+    const confirmBtn = documentObject.querySelector('[data-shell-dialog-confirm="true"]');
+    assert.doesNotThrow(() => confirmBtn.click());
+    assert.equal(overlays.isModalOpen(), true, "throwing validator must keep prompt open with error");
+    overlays.closeForOwner("plugin-a");
+    assert.equal(await promptPromise, null);
+    overlays.dispose();
+
+    // 2. Settings view isolates throwing onActivate and cleanup while removing section tab in finally.
+    const elements = {
+        externalPluginsWarningCancel: documentObject.getElementById("external-plugins-warning-cancel"),
+        externalPluginsWarningConfirm: documentObject.getElementById("external-plugins-warning-confirm"),
+        externalPluginsWarningModal: documentObject.getElementById("external-plugins-warning-modal"),
+        externalPluginsWarningPath: documentObject.getElementById("external-plugins-warning-path"),
+        fileHandlingListContainer: documentObject.getElementById("file-handling-list-container"),
+        pluginsListContainer: documentObject.getElementById("plugins-list-container"),
+        ribbonSettingsButton: documentObject.getElementById("ribbon-settings-button"),
+        settingsActiveTitle: documentObject.getElementById("settings-active-title"),
+        settingsCloseButton: documentObject.getElementById("settings-close-button"),
+        settingsCoreNavList: documentObject.getElementById("settings-core-nav-list"),
+        settingsModal: documentObject.getElementById("settings-modal"),
+        settingsPaneAppearance: documentObject.getElementById("settings-pane-appearance"),
+        settingsPaneFileHandling: documentObject.getElementById("settings-pane-file-handling"),
+        settingsPanePlugins: documentObject.getElementById("settings-pane-plugins"),
+        settingsPaneServer: documentObject.getElementById("settings-pane-server"),
+        settingsPluginNavList: documentObject.getElementById("settings-plugin-nav-list"),
+        settingsPluginNavSection: documentObject.getElementById("settings-plugin-nav-section"),
+        settingsPluginPanes: documentObject.getElementById("settings-plugin-panes"),
+        settingsResetWorkspaceStateButton: documentObject.getElementById("settings-reset-workspace-state-button"),
+        settingsRestoreWorkspaceStateCheckbox: documentObject.getElementById("settings-restore-workspace-state-checkbox"),
+        settingsTabAppearance: documentObject.getElementById("settings-tab-appearance"),
+        settingsTabFileHandling: documentObject.getElementById("settings-tab-file-handling"),
+        settingsTabPlugins: documentObject.getElementById("settings-tab-plugins"),
+        settingsTabServer: documentObject.getElementById("settings-tab-server"),
+        settingsThemeSelect: documentObject.getElementById("settings-theme-select"),
+        settingsWindowFrameRow: documentObject.getElementById("settings-window-frame-row"),
+        settingsWindowFrameSelect: documentObject.getElementById("settings-window-frame-select"),
+        settingsWindowHeaderModeSelect: documentObject.getElementById("settings-window-header-mode-select"),
+    };
+    const settings = createShellSettingsController({
+        addListener: (target, type, handler, capture) => target?.addEventListener?.(type, handler, capture),
+        documentObject,
+        elements,
+        onNotify: () => {},
+        onPluginsChanged: async () => {},
+        onThemeChange: () => {},
+        onWindowFrameChange: async () => {},
+    });
+    const disposeSection = settings.registerPluginSection("faulty-settings", {
+        id: "faulty-tab",
+        mount() {
+            return () => {
+                throw new Error("Settings cleanup boom");
+            };
+        },
+        onActivate() {
+            throw new Error("Settings activate boom");
+        },
+        title: "Faulty settings",
+    });
+    assert.doesNotThrow(() => settings.openSettings("faulty-tab"));
+    assert.ok(elements.settingsPluginNavList.querySelector('[data-settings-tab="faulty-tab"]'));
+    assert.doesNotThrow(() => disposeSection());
+    assert.equal(
+        elements.settingsPluginNavList.querySelector('[data-settings-tab="faulty-tab"]'),
+        null,
+        "throwing section cleanup must still remove the plugin tab without leaving a zombie"
+    );
+    settings.dispose();
+
+    // 3. Context menu isolates item.onSelect throw and supports ownerPluginId + closeForOwner.
+    const menu = createContextMenu({ documentObject, globalObject });
+    menu.open(
+        10,
+        10,
+        [
+            {
+                label: "Explode",
+                onSelect() {
+                    throw new Error("Context menu boom");
+                },
+            },
+        ],
+        "plugin-a"
+    );
+    assert.equal(menu.isOpen(), true);
+    menu.closeForOwner("plugin-other");
+    assert.equal(menu.isOpen(), true, "closeForOwner must ignore unrelated plugin IDs");
+    menu.closeForOwner("plugin-a");
+    assert.equal(menu.isOpen(), false, "closeForOwner must close menu owned by unloaded plugin");
+
+    menu.open(
+        10,
+        10,
+        [
+            {
+                label: "Explode",
+                onSelect() {
+                    throw new Error("Context menu boom");
+                },
+            },
+        ],
+        "plugin-a"
+    );
+    const menuBtn = documentObject.querySelector(".context-menu-item");
+    assert.doesNotThrow(() => menuBtn.click());
+    assert.equal(menu.isOpen(), false);
+    menu.dispose();
+
+    // 4. Toasts cap message to 280 single-line chars and isolate throwing undoHandler.
+    const toastHost = documentObject.getElementById("tile-toast-host");
+    const toasts = createShellToastController({ container: toastHost, documentObject });
+    toasts.show(`Line1\nLine2\t${"z".repeat(400)}`, "info", () => {
+        throw new Error("Undo boom");
+    });
+    const renderedMsg = toastHost.querySelector(".tile-toast-message").textContent;
+    assert.equal(renderedMsg.includes("\n"), false);
+    assert.equal(renderedMsg.length, 280);
+    assert.doesNotThrow(() => toastHost.querySelector(".tile-toast-undo").click());
+    toasts.dispose();
+
+    // 5. Ribbon keys actions by placement:pluginId:id and cleans up listeners when pruned.
+    const store = createWorkspaceStore({ windowTypes: [] });
+    const ribbon = createRibbonBar({
+        container: documentObject.getElementById("tile-ribbon"),
+        documentObject,
+        onBalanceSplits: () => {},
+        onLaunchPlugin: () => {},
+        onOpenFastSwitcher: () => {},
+        store,
+    });
+    const calls = [];
+    const actionA = {
+        icon: "plug",
+        id: "shared-id",
+        onClick: () => calls.push("A"),
+        order: 10,
+        placement: "top",
+        pluginId: "plugin-a",
+        title: "Action A",
+    };
+    const actionB = {
+        icon: "plug",
+        id: "shared-id",
+        onClick: () => calls.push("B"),
+        order: 20,
+        placement: "top",
+        pluginId: "plugin-b",
+        title: "Action B",
+    };
+    ribbon.render({ ribbonActions: [actionA, actionB], ribbonBottomActions: [] });
+    const renderedActions = documentObject
+        .getElementById("tile-ribbon-actions")
+        .querySelectorAll('[data-ribbon-action-id="shared-id"]');
+    assert.equal(renderedActions.length, 2, "same action id across different plugins must not collide");
+    renderedActions[0].click();
+    renderedActions[1].click();
+    assert.deepEqual(calls, ["A", "B"]);
+
+    const prunedBtn = renderedActions[1];
+    assert.ok(prunedBtn.listenerCount() > 0);
+    ribbon.render({ ribbonActions: [actionA], ribbonBottomActions: [] });
+    assert.equal(prunedBtn.listenerCount(), 0, "pruned ribbon action button must clean up click listeners");
+    ribbon.dispose();
+});
+
+test("workspace store validates windowId before singleton lock, reinserts orphans on shallowest leaf <= MAX_SPLIT_DEPTH, caps sequence safely, and preserves live metadata on undo", () => {
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const stageRect = { height: 800, width: 1400 };
+
+    // 1. Corrupt singleton entries (unsafe key, >64 chars, duplicate, invalid workspaceId) before valid singleton must NOT drop the valid singleton.
+    const validSingletonId = "win-10";
+    const snapshot = {
+        activeWorkspaceId: 1,
+        headerVisibility: "auto",
+        nextWindowSequence: Number.MAX_SAFE_INTEGER - 5,
+        version: 2,
+        visibleWorkspaceCount: 5,
+        windows: [
+            {
+                dirty: false,
+                drawerState: createDefaultDrawerState(),
+                icon: "logs",
+                pluginId: "mock-logs",
+                title: "Unsafe",
+                typeId: "mock-logs:viewer",
+                windowId: "__proto__",
+                workspaceId: 1,
+            },
+            {
+                dirty: false,
+                drawerState: createDefaultDrawerState(),
+                icon: "logs",
+                pluginId: "mock-logs",
+                title: "Overlong",
+                typeId: "mock-logs:viewer",
+                windowId: "w".repeat(65),
+                workspaceId: 1,
+            },
+            {
+                dirty: false,
+                drawerState: createDefaultDrawerState(),
+                icon: "logs",
+                pluginId: "mock-logs",
+                title: "Bad workspace",
+                typeId: "mock-logs:viewer",
+                windowId: "win-bad-ws",
+                workspaceId: 99,
+            },
+            {
+                dirty: false,
+                drawerState: createDefaultDrawerState(),
+                icon: "logs",
+                pluginId: "mock-logs",
+                title: "Valid logs",
+                typeId: "mock-logs:viewer",
+                windowId: validSingletonId,
+                workspaceId: 1,
+            },
+            // Orphan windows (not present in workspace 1's flat tree) to test shallowest-leaf reinsertion:
+            ...Array.from({ length: 12 }, (_, idx) => ({
+                dirty: false,
+                drawerState: createDefaultDrawerState(),
+                icon: "documents",
+                pluginId: "mock-notes",
+                title: `Orphan ${idx + 1}`,
+                typeId: "mock-notes:doc",
+                windowId: `win-${idx + 20}`,
+                workspaceId: 1,
+            })),
+        ],
+        workspaces: [
+            {
+                focusedWindowId: validSingletonId,
+                id: 1,
+                label: null,
+                layoutMode: "tiled",
+                mruWindowIds: [validSingletonId],
+                nodes: [{ id: "lf-1", type: "leaf", windowId: validSingletonId }],
+                rootNodeId: "lf-1",
+            },
+        ],
+    };
+
+    assert.equal(store.hydrateState(snapshot), true);
+    assert.ok(
+        store.getWindow(validSingletonId),
+        "invalid singleton entries must not consume usedSingletonTypes before valid singleton"
+    );
+    assert.equal(store.getWindow("__proto__"), null);
+    assert.equal(store.getWindow("w".repeat(65)), null);
+    assert.equal(
+        store.getWorkspaceWindows(1).length,
+        13,
+        "all 12 orphans plus root should fit when reinserted onto shallowest leaves"
+    );
+    assert.ok(
+        getTreeDepth(store.getWorkspace(1).root) <= MAX_SPLIT_DEPTH,
+        `reinsertion onto shallowest leaves must stay <= MAX_SPLIT_DEPTH (${MAX_SPLIT_DEPTH}), got ${getTreeDepth(store.getWorkspace(1).root)}`
+    );
+
+    // Restored nextWindowSequence must be capped <= Number.MAX_SAFE_INTEGER - 1_000_000 and avoid collisions.
+    const maxSafeCap = Number.MAX_SAFE_INTEGER - 1_000_000;
+    assert.ok(
+        store.serializeState().nextWindowSequence <= maxSafeCap,
+        "restored nextWindowSequence must be capped below MAX_SAFE_INTEGER - 1_000_000"
+    );
+
+    // Collision avoidance loop in spawnWindow when a window already occupies win-<nextWindowSequence>.
+    const collisionStore = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    collisionStore.hydrateState({
+        activeWorkspaceId: 1,
+        headerVisibility: "auto",
+        nextWindowSequence: 1,
+        version: 2,
+        visibleWorkspaceCount: 5,
+        windows: [
+            {
+                dirty: false,
+                drawerState: createDefaultDrawerState(),
+                icon: "documents",
+                pluginId: "mock-notes",
+                title: "Preexisting",
+                typeId: "mock-notes:doc",
+                windowId: `win-${maxSafeCap}`,
+                workspaceId: 1,
+            },
+            {
+                dirty: false,
+                drawerState: createDefaultDrawerState(),
+                icon: "documents",
+                pluginId: "mock-notes",
+                title: "Win 1",
+                typeId: "mock-notes:doc",
+                windowId: "win-1",
+                workspaceId: 1,
+            },
+        ],
+        workspaces: [
+            {
+                focusedWindowId: "win-1",
+                id: 1,
+                label: null,
+                layoutMode: "tiled",
+                mruWindowIds: ["win-1", `win-${maxSafeCap}`],
+                nodes: [
+                    { axis: "row", firstId: "lf-1", id: "sp-1", ratio: 0.5, secondId: "lf-2", type: "split" },
+                    { id: "lf-1", type: "leaf", windowId: "win-1" },
+                    { id: "lf-2", type: "leaf", windowId: `win-${maxSafeCap}` },
+                ],
+                rootNodeId: "sp-1",
+            },
+        ],
+    });
+    const spawned = collisionStore.spawnWindow("mock-notes:doc", { stageRect });
+    assert.ok(spawned && spawned.windowId !== "win-1" && spawned.windowId !== `win-${maxSafeCap}`);
+
+    // 2. undoLastLayoutAction preserves current live title, dirty, badge, icon, and drawerState of surviving windows.
+    const undoStore = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const winA = undoStore.spawnWindow("mock-notes:doc", { stageRect });
+    const winB = undoStore.spawnWindow("mock-board:kanban", { stageRect });
+    undoStore.closeWindow(winB.windowId);
+
+    undoStore.updateWindowMeta(winA.windowId, {
+        badge: { text: "Live badge", tone: "warn" },
+        dirty: true,
+        icon: "file-text",
+        title: "Edited Live Title",
+    });
+    undoStore.updateWindowDrawerState(winA.windowId, { leftOpen: true, leftWidthPx: 300 });
+
+    assert.equal(undoStore.undoLastLayoutAction(), true);
+    const survivingA = undoStore.getWindow(winA.windowId);
+    assert.equal(survivingA.title, "Edited Live Title");
+    assert.equal(survivingA.dirty, true);
+    assert.deepEqual(survivingA.badge, { text: "Live badge", tone: "warn" });
+    assert.equal(survivingA.icon, "file-text");
+    assert.equal(survivingA.drawerState.leftOpen, true);
+    assert.equal(survivingA.drawerState.leftWidthPx, 300);
+    assert.ok(undoStore.getWindow(winB.windowId), "closed window must be restored by undo");
+});
+
+test("external file drop freezes payload and paths, and gutter resize captures workspaceId at drag start", () => {
+    const received = [];
+    const emitted = [];
+    const dropHandler = createExternalFileDropHandler({
+        emit: (topic, payload) => emitted.push({ payload, topic }),
+        getWindowShell: () => ({
+            deliverExternalFileDrop(payload) {
+                received.push(payload);
+                return true;
+            },
+            root: { classList: { add() {}, remove() {} } },
+        }),
+        isModalOpen: () => false,
+        resolveWindowAtPoint: () => "win-1",
+    });
+    dropHandler.handleEvent({
+        clientX: 10,
+        clientY: 20,
+        paths: ["/tmp/demo.nom"],
+        type: "drop",
+    });
+    assert.equal(received.length, 1);
+    assert.equal(Object.isFrozen(received[0]), true, "drop payload must be frozen");
+    assert.equal(Object.isFrozen(received[0].paths), true, "drop payload.paths must be frozen");
+    assert.equal(emitted.length, 1);
+    assert.equal(Object.isFrozen(emitted[0].payload), true);
+
+    // Gutter resize captures workspaceId at start and passes it to commit/live callbacks.
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ document: documentObject });
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    store.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    store.spawnWindow("mock-board:kanban", { workspaceId: 1 });
+    const ws1SplitId = store.getWorkspace(1).root.id;
+    const stageEl = documentObject.createElement("div");
+    stageEl.getBoundingClientRect = () => ({ bottom: 600, height: 600, left: 0, right: 1000, top: 0, width: 1000 });
+    const commits = [];
+    const liveCalls = [];
+    const drag = createTileDragController({
+        documentObject,
+        getActiveLayout: () => ({
+            exceedsStageBounds: false,
+            gutters: [],
+            leafRects: new Map(),
+            requiredSize: { height: 0, width: 0 },
+            splitRects: new Map(),
+        }),
+        getSplitNodeById: (_id, wsId) => store.getWorkspace(wsId ?? store.getActiveWorkspaceId()).root,
+        getStageElement: () => stageEl,
+        getWindowShell: () => null,
+        globalObject,
+        onCommitDrawerWidth: () => {},
+        onCommitSplitRatio: (splitId, ratio, workspaceId) =>
+            commits.push({ ratio, splitId, workspaceId }),
+        onDropWindow: () => {},
+        onLiveSplitRatio: (splitId, ratio, workspaceId) =>
+            liveCalls.push({ ratio, splitId, workspaceId }),
+        onUpdateDropPreview: () => {},
+        store,
+    });
+    drag.startGutterResize(
+        { clientX: 500, clientY: 300, pointerId: 1 },
+        {
+            axis: "row",
+            bounds: { height: 600, width: 1000, x: 0, y: 0 },
+            height: 600,
+            ratio: 0.5,
+            splitId: ws1SplitId,
+            width: 6,
+            x: 497,
+            y: 0,
+        }
+    );
+    store.switchWorkspace(2);
+    // Cancelling after workspace switch must NOT emit live ratio onto workspace 2!
+    drag.cancel();
+    assert.equal(liveCalls.length, 0, "cancelling gutter drag after workspace switch must not touch new workspace");
+    drag.dispose();
+});
+
+test("window shell blurs unfocused/hidden activeElement, sets centerColumn inert on overlay drawer with focus restore, and tiling stage action menu supports ArrowUp/ArrowDown navigation", () => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ document: documentObject });
+    const record = {
+        badge: null,
+        dirty: false,
+        drawerState: createDefaultDrawerState({ leftOpen: false }),
+        icon: "workspace",
+        pluginId: "focus-plugin",
+        title: "Focus Tile",
+        typeId: "focus-plugin:tile",
+        windowId: "win-1",
+        workspaceId: 1,
+    };
+
+    const shell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: () => {},
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record,
+    });
+    documentObject.body.appendChild(shell.root);
+    assert.equal(shell.root.tabIndex, -1, ".tile-window must have tabIndex = -1");
+
+    const surfaceInput = documentObject.createElement("input");
+    const iframe = documentObject.createElement("iframe");
+    let drawerButton = null;
+    shell.mountPlugin(
+        {
+            mount({ container, windowShell }) {
+                container.append(surfaceInput, iframe);
+                windowShell.registerDrawerView("left", {
+                    id: "nav",
+                    mount(drawerContainer) {
+                        drawerButton = documentObject.createElement("button");
+                        drawerButton.textContent = "Drawer Item";
+                        drawerContainer.appendChild(drawerButton);
+                    },
+                    title: "Nav",
+                });
+            },
+        },
+        1
+    );
+
+    // Narrow tile -> overlay drawer mode; open drawer sets centerColumn inert & aria-hidden and moves focus into drawer.
+    shell.applyGeometry({ height: 600, width: 420, x: 0, y: 0 }, { headerMode: "pinned" });
+    surfaceInput.focus();
+    assert.equal(documentObject.activeElement, surfaceInput);
+
+    shell.toggleDrawer("left", true);
+    const centerColumn = shell.root.querySelector(".tile-window-center-column");
+    assert.equal(centerColumn.inert, true, "overlay drawer must mark centerColumn inert");
+    assert.equal(centerColumn.getAttribute("aria-hidden"), "true");
+    assert.equal(
+        documentObject.activeElement,
+        drawerButton,
+        "opening overlay drawer must move focus inside drawer"
+    );
+
+    // closeOverlayDrawers restores focus back to pre-overlay element and clears inert.
+    assert.equal(shell.closeOverlayDrawers(), true);
+    assert.equal(centerColumn.inert, false);
+    assert.equal(centerColumn.getAttribute("aria-hidden"), "false");
+    assert.equal(
+        documentObject.activeElement,
+        surfaceInput,
+        "closeOverlayDrawers must restore focus when closing a focused overlay drawer"
+    );
+
+    // setFocused(false) and setHidden(true) blur activeElement inside root (including external iframes!).
+    shell.setFocused(true);
+    iframe.focus();
+    assert.equal(documentObject.activeElement, iframe);
+    shell.setFocused(false);
+    assert.equal(
+        documentObject.activeElement,
+        null,
+        "setFocused(false) must blur activeElement inside unfocused tile"
+    );
+
+    surfaceInput.focus();
+    shell.setHidden(true);
+    assert.equal(
+        documentObject.activeElement,
+        null,
+        "setHidden(true) must blur activeElement inside hidden tile"
+    );
+    shell.dispose();
+
+    // Tiling stage action menu focuses first menuitem and supports ArrowDown/ArrowUp wrapping.
+    const stageContainer = documentObject.createElement("main");
+    documentObject.body.appendChild(stageContainer);
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const win1 = store.spawnWindow("mock-notes:doc");
+    const stage = createTilingStage({
+        container: stageContainer,
+        documentObject,
+        globalObject,
+        onFocusWindow: () => {},
+        onKeyboardResizeSplit: () => {},
+        onResetSplitRatio: () => {},
+        onSpawnType: () => {},
+        onStartDrawerResize: () => {},
+        onStartGutterResize: () => {},
+        onStartWindowDrag: () => {},
+        onWindowAction: () => {},
+        store,
+    });
+    stage.reconcile(
+        { height: 600, width: 1000, x: 0, y: 0 },
+        { effectiveMode: "tiled", gapPx: 6, gutterHitPx: 10, headerMode: "pinned", outerGapPx: 6 }
+    );
+    const menuBtn = stage.getWindowShell(win1.windowId).root.querySelector(".tile-window-menu-btn");
+    menuBtn.click();
+    const menuItems = documentObject.querySelectorAll('.tile-action-menu [role="menuitem"]');
+    assert.ok(menuItems.length >= 3);
+    assert.equal(
+        documentObject.activeElement,
+        menuItems[0],
+        "opening window action menu must focus first menuitem"
+    );
+    documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(documentObject.activeElement, menuItems[1], "ArrowDown moves to next menuitem");
+    documentObject.dispatchEvent({ key: "ArrowUp", type: "keydown" });
+    assert.equal(documentObject.activeElement, menuItems[0], "ArrowUp moves back to previous menuitem");
+    documentObject.dispatchEvent({ key: "ArrowUp", type: "keydown" });
+    assert.equal(
+        documentObject.activeElement,
+        menuItems[menuItems.length - 1],
+        "ArrowUp at index 0 wraps to last menuitem"
+    );
+    stage.dispose();
+});
+
+test("overlays and fast switcher trap Tab, move initial focus into showDialog, skip inert/hidden restore targets, dismiss popovers on resize/blur, and layer Escape cleanly", async () => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ document: documentObject });
+    const overlays = createShellOverlayController({ documentObject, globalObject });
+
+    const backgroundBtn = documentObject.createElement("button");
+    documentObject.body.appendChild(backgroundBtn);
+    backgroundBtn.focus();
+
+    // showDialog moves initial focus into modal and traps Tab / Shift+Tab.
+    let btn1 = null;
+    let btn2 = null;
+    const dialogHandle = overlays.showDialog({
+        body(container) {
+            btn1 = documentObject.createElement("button");
+            btn1.textContent = "First";
+            btn2 = documentObject.createElement("button");
+            btn2.textContent = "Second";
+            container.append(btn1, btn2);
+        },
+        title: "Custom",
+    });
+    assert.equal(documentObject.activeElement, btn1, "showDialog must move initial focus inside dialog");
+
+    btn2.focus();
+    const tabForward = documentObject.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(tabForward.defaultPrevented, true);
+    assert.equal(documentObject.activeElement, btn1, "Tab on last control wraps to first");
+
+    const tabBackward = documentObject.dispatchEvent({ key: "Tab", shiftKey: true, type: "keydown" });
+    assert.equal(tabBackward.defaultPrevented, true);
+    assert.equal(documentObject.activeElement, btn2, "Shift+Tab on first control wraps to last");
+
+    // If pre-open trigger becomes hidden/inert before close, saved-focus restore must skip it!
+    backgroundBtn.hidden = true;
+    dialogHandle.close();
+    assert.notEqual(
+        documentObject.activeElement,
+        backgroundBtn,
+        "overlay close must skip hidden/inert saved focus targets"
+    );
+
+    // Popover dismisses on global resize and blur.
+    const anchor = documentObject.createElement("button");
+    documentObject.body.appendChild(anchor);
+    overlays.showPopover({ anchor, mount() {} });
+    assert.equal(overlays.isPopoverOpen(), true);
+    globalObject.dispatchEvent({ type: "resize" });
+    assert.equal(overlays.isPopoverOpen(), false, "popover must dismiss on resize");
+
+    overlays.showPopover({ anchor, mount() {} });
+    assert.equal(overlays.isPopoverOpen(), true);
+    globalObject.dispatchEvent({ type: "blur" });
+    assert.equal(overlays.isPopoverOpen(), false, "popover must dismiss on blur");
+
+    // Escape layering: context menu over dialog closes ONLY context menu on first Escape.
+    const menu = createContextMenu({ documentObject, globalObject });
+    const confirmPromise = overlays.showConfirm({ body: "Proceed?", title: "Confirm" });
+    menu.open(20, 20, [{ label: "Item" }]);
+    assert.equal(menu.isOpen(), true);
+    assert.equal(overlays.isModalOpen(), true);
+
+    documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(menu.isOpen(), false, "first Escape closes topmost context menu");
+    assert.equal(overlays.isModalOpen(), true, "dialog underneath must stay open after first Escape");
+
+    documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(overlays.isModalOpen(), false, "second Escape closes dialog");
+    assert.equal(await confirmPromise, false);
+
+    // Fast Switcher traps external Tab and skips inert restore targets.
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    store.spawnWindow("mock-notes:doc");
+    const inertWrapper = documentObject.createElement("div");
+    const triggerInWrapper = documentObject.createElement("button");
+    inertWrapper.appendChild(triggerInWrapper);
+    documentObject.body.appendChild(inertWrapper);
+    triggerInWrapper.focus();
+
+    const switcher = createFastSwitcher({
+        documentObject,
+        onCloseWindow: () => {},
+        onFocusWindow: () => {},
+        onMoveWindowToNextWorkspace: () => {},
+        onSpawnType: () => {},
+        store,
+    });
+    switcher.open({ initialScope: "workspace" });
+    const searchInput = documentObject.querySelector(".tile-switcher-input");
+    // Simulate focus slipping outside dialog onto body and pressing Tab -> trapped back into dialog!
+    documentObject.activeElement = documentObject.body;
+    const trapEvent = documentObject.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(trapEvent.defaultPrevented, true);
+    assert.equal(documentObject.activeElement, searchInput, "Fast Switcher must trap external Tab");
+
+    inertWrapper.inert = true;
+    switcher.close();
+    assert.notEqual(
+        documentObject.activeElement,
+        triggerInWrapper,
+        "Fast Switcher close must skip inert saved focus targets"
+    );
+
+    switcher.dispose();
+    menu.dispose();
+    overlays.dispose();
+});
+
+test("hot-path layout and render optimizations avoid reflows, redundant CSSOM reads/writes, and hidden-window drop previews", () => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ document: documentObject });
+
+    // 1. tile_drag_controller reads stage & pill rects BEFORE adding tile-is-dragging / is-dragging-source classes!
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const win1 = store.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    const win2 = store.spawnWindow("mock-board:kanban", { workspaceId: 1 });
+    const bgWin = store.spawnWindow("mock-notes:doc", { workspaceId: 2 });
+    store.switchWorkspace(1);
+
+    const readOrderFlags = [];
+    const stageEl = documentObject.createElement("div");
+    stageEl.getBoundingClientRect = () => {
+        readOrderFlags.push({
+            bodyDragging: documentObject.body.classList.contains("tile-is-dragging"),
+            kind: "stage",
+            sourceDragging: sourceRoot.classList.contains("is-dragging-source"),
+        });
+        return { bottom: 600, height: 600, left: 0, right: 1000, top: 0, width: 1000 };
+    };
+    const pill = documentObject.createElement("button");
+    pill.dataset.workspaceDropTarget = "2";
+    pill.getBoundingClientRect = () => {
+        readOrderFlags.push({
+            bodyDragging: documentObject.body.classList.contains("tile-is-dragging"),
+            kind: "pill",
+            sourceDragging: sourceRoot.classList.contains("is-dragging-source"),
+        });
+        return { bottom: 30, height: 30, left: 100, right: 150, top: 0, width: 50 };
+    };
+    const sourceRoot = documentObject.createElement("div");
+    documentObject.body.append(stageEl, pill, sourceRoot);
+
+    const drag = createTileDragController({
+        documentObject,
+        getActiveLayout: () => ({
+            exceedsStageBounds: false,
+            gutters: [],
+            leafRects: new Map([[win1.windowId, { height: 600, width: 1000, x: 0, y: 0 }]]),
+            requiredSize: { height: 180, width: 280 },
+            splitRects: new Map(),
+        }),
+        getSplitNodeById: () => null,
+        getStageElement: () => stageEl,
+        getWindowShell: () => ({ getDrawerState: () => ({}), root: sourceRoot }),
+        globalObject,
+        onCommitDrawerWidth: () => {},
+        onCommitSplitRatio: () => {},
+        onDropWindow: () => {},
+        onLiveSplitRatio: () => {},
+        onUpdateDropPreview: () => {},
+        store,
+    });
+    drag.startWindowDrag({ clientX: 50, clientY: 50, pointerId: 1 }, win1.windowId);
+    globalObject.dispatchEvent({ clientX: 80, clientY: 50, pointerId: 1, type: "pointermove" });
+    assert.equal(readOrderFlags.length, 2);
+    assert.equal(
+        readOrderFlags.every((entry) => !entry.bodyDragging && !entry.sourceDragging),
+        true,
+        "drag activation must read stage and pill rects BEFORE adding dragging classes"
+    );
+    drag.dispose();
+
+    // 2. tiling_stage: Maximum Mode skips hidden leaves in latestLayout and skips getBoundingClientRect in resolveWindowAtPoint;
+    //    liveSplitOverride fast-paths without scanning store.getAllWindows();
+    //    setDropPreview and renderGutters diff via cached JS primitives without CSSOM readbacks.
+    const stageContainer = documentObject.createElement("main");
+    let stageClientRectReads = 0;
+    stageContainer.getBoundingClientRect = () => {
+        stageClientRectReads += 1;
+        return { bottom: 600, height: 600, left: 0, right: 1000, top: 0, width: 1000 };
+    };
+    documentObject.body.appendChild(stageContainer);
+    const stage = createTilingStage({
+        container: stageContainer,
+        documentObject,
+        globalObject,
+        onFocusWindow: () => {},
+        onKeyboardResizeSplit: () => {},
+        onResetSplitRatio: () => {},
+        onSpawnType: () => {},
+        onStartDrawerResize: () => {},
+        onStartGutterResize: () => {},
+        onStartWindowDrag: () => {},
+        onWindowAction: () => {},
+        store,
+    });
+
+    const tiledPolicy = {
+        effectiveMode: "tiled",
+        gapPx: 6,
+        gutterHitPx: 10,
+        headerMode: "pinned",
+        outerGapPx: 6,
+    };
+    stage.reconcile({ height: 600, width: 1000, x: 0, y: 0 }, tiledPolicy);
+
+    // Count CSSOM getAttribute calls on the gutter across an identical reconcile.
+    const gutterEl = stageContainer.querySelector(".tile-split-gutter");
+    let gutterGetAttrCalls = 0;
+    const origGutterGetAttr = gutterEl.getAttribute.bind(gutterEl);
+    gutterEl.getAttribute = (name) => {
+        gutterGetAttrCalls += 1;
+        return origGutterGetAttr(name);
+    };
+    let getAllWindowsCalls = 0;
+    const origGetAllWindows = store.getAllWindows.bind(store);
+    store.getAllWindows = () => {
+        getAllWindowsCalls += 1;
+        return origGetAllWindows();
+    };
+    stage.reconcile(
+        { height: 600, width: 1000, x: 0, y: 0 },
+        tiledPolicy,
+        store.getWorkspace(1).root
+    );
+    assert.equal(
+        getAllWindowsCalls,
+        0,
+        "liveSplitOverride fast-path must not enumerate all workspaces via getAllWindows()"
+    );
+    assert.equal(
+        gutterGetAttrCalls,
+        0,
+        "renderGutters must diff using cached JS primitives instead of reading CSSOM attributes back"
+    );
+    store.getAllWindows = origGetAllWindows;
+
+    // Maximum Mode: latestLayout has ONLY focused single leaf, and resolveWindowAtPoint skips getBoundingClientRect.
+    const maxPolicy = { ...tiledPolicy, effectiveMode: "maximized-user" };
+    const maxLayout = stage.reconcile({ height: 600, width: 1000, x: 0, y: 0 }, maxPolicy);
+    assert.equal(
+        maxLayout.leafRects.size,
+        1,
+        "Maximum Mode must expose only the single focused leaf rect to prevent phantom hidden-tile drop previews"
+    );
+    assert.equal(maxLayout.leafRects.has(win2.windowId), true);
+    assert.equal(maxLayout.leafRects.has(win1.windowId), false);
+    stageClientRectReads = 0;
+    assert.equal(stage.resolveWindowAtPoint(500, 300), win2.windowId);
+    assert.equal(
+        stageClientRectReads,
+        0,
+        "resolveWindowAtPoint in Maximum Mode must return early before getBoundingClientRect()"
+    );
+
+    // 3. createExternalFileDropHandler caches stageClientRect across repeated 'over' events.
+    stage.reconcile({ height: 600, width: 1000, x: 0, y: 0 }, tiledPolicy);
+    let cachedRectReads = 0;
+    const dropHandler = createExternalFileDropHandler({
+        emit: () => {},
+        getStageClientRect: () => {
+            cachedRectReads += 1;
+            return { bottom: 600, height: 600, left: 0, right: 1000, top: 0, width: 1000 };
+        },
+        getWindowShell: (id) => stage.getWindowShell(id),
+        isModalOpen: () => false,
+        resolveWindowAtPoint: (x, y, getRect) => stage.resolveWindowAtPoint(x, y, getRect),
+    });
+    dropHandler.handleEvent({ clientX: 100, clientY: 100, type: "enter" });
+    dropHandler.handleEvent({ clientX: 120, clientY: 100, type: "over" });
+    dropHandler.handleEvent({ clientX: 600, clientY: 100, type: "over" });
+    dropHandler.handleEvent({ clientX: 700, clientY: 200, type: "over" });
+    assert.equal(
+        cachedRectReads,
+        1,
+        "external file drag must cache stageClientRect once across enter + repeated over events"
+    );
+    dropHandler.handleEvent({ type: "leave" });
+    dropHandler.handleEvent({ clientX: 100, clientY: 100, type: "enter" });
+    assert.equal(cachedRectReads, 2, "stageClientRect cache must reset after leave/clearHighlight");
+
+    // 4. window_shell diffs custom properties & attributes in syncDrawerLayoutMode without redundant writes.
+    const shell = stage.getWindowShell(win1.windowId);
+    shell.windowShellApi.registerDrawerView("left", {
+        id: "files",
+        mount(c) {
+            c.textContent = "Files";
+        },
+        title: "Files",
+    });
+    shell.applyGeometry({ height: 600, width: 900, x: 0, y: 0 }, { headerMode: "pinned" });
+    let setPropertyCalls = 0;
+    const origSetProp = shell.root.style.setProperty.bind(shell.root.style);
+    shell.root.style.setProperty = (name, value) => {
+        setPropertyCalls += 1;
+        return origSetProp(name, value);
+    };
+    shell.applyGeometry({ height: 600, width: 880, x: 0, y: 0 }, { headerMode: "pinned" });
+    assert.equal(
+        setPropertyCalls,
+        0,
+        "unchanged drawer dimensions must not rewrite CSS custom properties on every width change"
+    );
+
+    // 5. Shared reconcileElementChildren hoisted into shell_dom.js.
+    const parent = documentObject.createElement("div");
+    const a = documentObject.createElement("span");
+    const b = documentObject.createElement("span");
+    reconcileElementChildren(parent, [a, b]);
+    assert.deepEqual(parent.children, [a, b]);
+    assert.ok(bgWin);
+    stage.dispose();
+});
+
+test("settings_view mounts plugin panes once without detaching iframes and reconciles nav buttons in place", () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const elements = {
+        externalPluginsWarningCancel: doc.getElementById("external-plugins-warning-cancel"),
+        externalPluginsWarningConfirm: doc.getElementById("external-plugins-warning-confirm"),
+        externalPluginsWarningModal: doc.getElementById("external-plugins-warning-modal"),
+        ribbonSettingsButton: doc.getElementById("ribbon-settings-button"),
+        settingsActiveTitle: doc.getElementById("settings-active-title"),
+        settingsCloseButton: doc.getElementById("settings-close-button"),
+        settingsCoreNavList: doc.getElementById("settings-core-nav-list"),
+        settingsModal: doc.getElementById("settings-modal"),
+        settingsPaneAppearance: doc.getElementById("settings-pane-appearance"),
+        settingsPaneFileHandling: doc.getElementById("settings-pane-file-handling"),
+        settingsPanePlugins: doc.getElementById("settings-pane-plugins"),
+        settingsPaneServer: doc.getElementById("settings-pane-server"),
+        settingsPluginNavList: doc.getElementById("settings-plugin-nav-list"),
+        settingsPluginNavSection: doc.getElementById("settings-plugin-nav-section"),
+        settingsPluginPanes: doc.getElementById("settings-plugin-panes"),
+        settingsTabAppearance: doc.getElementById("settings-tab-appearance"),
+        settingsTabFileHandling: doc.getElementById("settings-tab-file-handling"),
+        settingsTabPlugins: doc.getElementById("settings-tab-plugins"),
+        settingsTabServer: doc.getElementById("settings-tab-server"),
+    };
+    const settings = createShellSettingsController({
+        addListener: (target, eventName, handler, capture) => {
+            target?.addEventListener?.(eventName, handler, capture);
+        },
+        documentObject: doc,
+        elements,
+        onNotify() {},
+        async onPluginsChanged() {},
+        onThemeChange() {},
+        async onWindowFrameChange() {},
+    });
+
+    let iframeNode = null;
+    let paneRef = null;
+    const disposeExtA = settings.registerPluginSection(
+        "ext-alpha",
+        {
+            id: "ext-alpha:prefs",
+            mount(container) {
+                paneRef = container;
+                iframeNode = doc.createElement("iframe");
+                iframeNode.setAttribute("sandbox", "allow-scripts");
+                container.appendChild(iframeNode);
+            },
+            title: "Zebra plugin",
+        },
+        { isCore: false }
+    );
+
+    assert.equal(paneRef.parentNode, elements.settingsPluginPanes);
+    const originalRemoveChild = elements.settingsPluginPanes.removeChild.bind(
+        elements.settingsPluginPanes
+    );
+    const originalReplaceChildren = elements.settingsPluginPanes.replaceChildren.bind(
+        elements.settingsPluginPanes
+    );
+    let paneDetachCount = 0;
+    elements.settingsPluginPanes.removeChild = (child) => {
+        if (child === paneRef) {
+            paneDetachCount += 1;
+        }
+        return originalRemoveChild(child);
+    };
+    elements.settingsPluginPanes.replaceChildren = (...nodes) => {
+        paneDetachCount += 1;
+        return originalReplaceChildren(...nodes);
+    };
+
+    const navButtonBefore = elements.settingsPluginNavList.querySelector(
+        '[data-settings-tab="ext-alpha:prefs"]'
+    );
+    assert.ok(navButtonBefore);
+    navButtonBefore.focus();
+    assert.equal(doc.activeElement, navButtonBefore);
+
+    // Switching tabs must never detach/reparent paneRef or recreate navButtonBefore.
+    settings.openSettings("ext-alpha:prefs");
+    assert.equal(paneRef.hidden, false);
+    assert.equal(paneDetachCount, 0, "tab switch to plugin section must not detach its pane");
+    assert.equal(
+        elements.settingsPluginNavList.querySelector('[data-settings-tab="ext-alpha:prefs"]'),
+        navButtonBefore,
+        "external settings nav button must be reconciled in place"
+    );
+    assert.equal(doc.activeElement, navButtonBefore, "keyboard focus must remain on clicked nav button");
+
+    settings.openSettings("appearance");
+    assert.equal(paneRef.hidden, true);
+    assert.equal(paneDetachCount, 0, "tab switch away from plugin section must not detach its pane");
+
+    // Registering another section alphabetically earlier must not detach paneRef either.
+    const disposeExtB = settings.registerPluginSection(
+        "ext-beta",
+        {
+            id: "ext-beta:prefs",
+            mount(container) {
+                container.appendChild(doc.createElement("div"));
+            },
+            title: "Alpha plugin",
+        },
+        { isCore: false }
+    );
+    assert.equal(paneDetachCount, 0, "registering sibling plugin pane must not detach surviving pane");
+    assert.equal(paneRef.querySelector("iframe"), iframeNode);
+
+    // Built-in core tab button must also keep identity and focus across tab clicks.
+    elements.settingsTabAppearance.focus();
+    settings.openSettings("appearance");
+    assert.equal(doc.activeElement, elements.settingsTabAppearance);
+
+    // Unregistering ext-alpha removes ONLY its pane.
+    disposeExtA();
+    assert.equal(paneRef.parentNode, null, "unregistering section must remove its container pane");
+    assert.equal(paneDetachCount, 1);
+
+    disposeExtB();
+    settings.dispose();
+});
+
+test("createShortcutsModal invokes onModalStateChange after hiding backdrop and before restoring focus", () => {
+    const documentObject = createMockDocument();
+    const triggerButton = documentObject.createElement("button");
+    documentObject.body.appendChild(triggerButton);
+
+    const sequence = [];
+    let appShellInert = false;
+    const origFocus = triggerButton.focus.bind(triggerButton);
+    triggerButton.focus = () => {
+        sequence.push(`focus:inert=${appShellInert}`);
+        if (!appShellInert) {
+            origFocus();
+        }
+    };
+    triggerButton.focus();
+    sequence.length = 0;
+
+    const modal = createShortcutsModal(documentObject, {
+        onModalStateChange() {
+            appShellInert = modal.isOpen();
+            sequence.push(`sync:inert=${appShellInert}`);
+        },
+    });
+
+    modal.open();
+    assert.equal(appShellInert, true);
+    modal.close();
+    assert.equal(appShellInert, false);
+    assert.deepEqual(
+        sequence,
+        ["sync:inert=true", "sync:inert=false", "focus:inert=false"],
+        "onModalStateChange must clear inert BEFORE restoreTarget.focus() runs"
+    );
+    assert.equal(
+        documentObject.activeElement,
+        triggerButton,
+        "focus must be restored onto triggerButton once shell is no longer inert"
+    );
+    modal.dispose();
 });

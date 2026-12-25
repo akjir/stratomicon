@@ -147,7 +147,7 @@ export function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
                 loadSeq: doc.loadSeq,
                 nomDiagnostic: opened.diagnostic,
                 relativePath: opened.relativePath,
-                renderViews: false,
+                renderViews: doc.refCount > 1,
                 revision: opened.revision,
                 sourceViewId: pane.viewId,
                 type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
@@ -185,7 +185,7 @@ export function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
     if (hasSharedRawDraft && pane.viewport?.rawNomEditor) {
         pane.viewport.rawNomEditor.value = pane.document.state.draftRawNom;
         controllers.save.refreshRawMetrics(pane.paneId);
-        controllers.save.syncRawEditorVisuals({}, pane.paneId);
+        controllers.save.syncRawEditorVisuals({ skipLineNumbers: true }, pane.paneId);
     }
     controllers.save.setNotice(
         `Opened invalid .nom file in Raw mode: ${opened.diagnostic.message}`,
@@ -235,7 +235,7 @@ export function displayOpenedVaultFile(runtime, controllers, paneId, opened) {
                 loadSeq: doc.loadSeq,
                 nomDiagnostic: null,
                 relativePath: opened.relativePath,
-                renderViews: false,
+                renderViews: doc.refCount > 1,
                 revision:
                     "revision" in opened && typeof opened.revision === "string"
                         ? opened.revision
@@ -447,32 +447,79 @@ export async function loadActiveTabFromBackend(
         if (fallbackPath !== null && typeof transport.openVaultFile === "function") {
             try {
                 const opened = await transport.openVaultFile(fallbackPath);
-                if (!isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
+                if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
                     return;
                 }
+                const loadCurrent = isPaneLoadCurrent(
+                    runtime,
+                    pane,
+                    capturedGeneration,
+                    requestSequence
+                );
                 if (opened.kind === "invalid_nom") {
-                    activeTab.entityId = null;
-                    activeTab.vaultFilePath = opened.relativePath;
-                    activeTab.rawMode = true;
                     documentStore.rekey(doc, {
                         entityId: null,
                         kind: "invalid_nom",
                         relativePath: opened.relativePath,
                     });
-                    displayOpenedInvalidNom(runtime, controllers, pane.paneId, opened);
+                    if (loadCurrent) {
+                        activeTab.entityId = null;
+                        activeTab.vaultFilePath = opened.relativePath;
+                        activeTab.rawMode = true;
+                        displayOpenedInvalidNom(runtime, controllers, pane.paneId, opened);
+                        return;
+                    }
+                    if (doc.status === DOCUMENT_STATES.LOADING && doc.loadSeq === docLoadSeq) {
+                        doc.transition({
+                            detail: null,
+                            draftFile: null,
+                            entityId: null,
+                            invalidNom: opened,
+                            kind: "invalid_nom",
+                            lastSavedRawSource: opened.rawNom,
+                            loadSeq: docLoadSeq,
+                            nomDiagnostic: opened.diagnostic,
+                            relativePath: opened.relativePath,
+                            renderViews: true,
+                            revision: opened.revision,
+                            sourceViewId: null,
+                            type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                            vaultFile: null,
+                            vaultGeneration: capturedGeneration,
+                        });
+                    }
+                    return;
+                }
+                if (!loadCurrent) {
+                    if (doc.status === DOCUMENT_STATES.LOADING && doc.loadSeq === docLoadSeq) {
+                        doc.transition({
+                            code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+                            loadSeq: docLoadSeq,
+                            message: formatErrorMessage(error),
+                            type: DOCUMENT_EVENTS.LOAD_FAILED,
+                            vaultGeneration: capturedGeneration,
+                        });
+                    }
                     return;
                 }
             } catch {
                 // Fall through to report the original load failure.
             }
         }
-        doc.transition({
-            code: /** @type {{ code?: string }} */ (error)?.code ?? null,
-            loadSeq: docLoadSeq,
-            message: formatErrorMessage(error),
-            type: DOCUMENT_EVENTS.LOAD_FAILED,
-            vaultGeneration: capturedGeneration,
-        });
+        if (
+            !runtime.disposed &&
+            state.vaultGeneration === capturedGeneration &&
+            doc.status === DOCUMENT_STATES.LOADING &&
+            doc.loadSeq === docLoadSeq
+        ) {
+            doc.transition({
+                code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+                loadSeq: docLoadSeq,
+                message: formatErrorMessage(error),
+                type: DOCUMENT_EVENTS.LOAD_FAILED,
+                vaultGeneration: capturedGeneration,
+            });
+        }
         if (isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
@@ -518,16 +565,125 @@ export async function loadVaultFileIntoActiveTab(
     pane.loadSequence += 1;
     const requestSequence = pane.loadSequence;
     const capturedGeneration = runtime.state.vaultGeneration;
+    const existingLoadingDoc =
+        existingDoc !== null &&
+        existingDoc.status === DOCUMENT_STATES.LOADING &&
+        existingDoc.vaultGeneration === capturedGeneration
+            ? existingDoc
+            : null;
+    const existingLoadSeq = existingLoadingDoc?.loadSeq ?? 0;
 
     try {
         const opened = await runtime.transport.openVaultFile(relativePath);
-        if (!isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
+        if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
             return;
         }
+        const loadCurrent = isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence);
         if (opened.kind === "nom_entity") {
-            await openEntityById(runtime, controllers, opened.detail.file.entity.id, null, {
-                paneId: pane.paneId,
-            });
+            if (
+                existingLoadingDoc !== null &&
+                existingLoadingDoc.status === DOCUMENT_STATES.LOADING &&
+                existingLoadingDoc.loadSeq === existingLoadSeq
+            ) {
+                recordEntityRevision(runtime.state, opened.detail);
+                const targetEntityId = opened.detail.file.entity.id;
+                const collidingDoc = runtime.documentStore?.findByEntityId(targetEntityId) ?? null;
+                if (collidingDoc === null || collidingDoc === existingLoadingDoc) {
+                    runtime.documentStore?.rekey(existingLoadingDoc, {
+                        entityId: targetEntityId,
+                        kind: "nom_entity",
+                        relativePath: opened.detail.relativePath,
+                    });
+                }
+                existingLoadingDoc.transition({
+                    detail: opened.detail,
+                    draftFile: cloneNomFile(opened.detail.file),
+                    entityId: targetEntityId,
+                    indexStatus:
+                        opened.detail.indexStatus ?? opened.detail.stats?.indexStatus ?? "current",
+                    invalidNom: null,
+                    kind: "nom_entity",
+                    lastSavedRawSource: opened.detail.rawNom,
+                    layer2Validation: opened.detail.validation ?? null,
+                    loadSeq: existingLoadSeq,
+                    nomDiagnostic: null,
+                    relativePath: opened.detail.relativePath,
+                    renderViews: true,
+                    revision: opened.detail.revision,
+                    rulesetErrors: opened.detail.rulesetErrors ?? [],
+                    sourceViewId: loadCurrent ? pane.viewId : null,
+                    type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                    vaultFile: null,
+                    vaultGeneration: capturedGeneration,
+                });
+            }
+            if (loadCurrent) {
+                const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
+                if (activeTab !== null && activeTab.vaultFilePath === relativePath) {
+                    activeTab.entityId = opened.detail.file.entity.id;
+                    activeTab.vaultFilePath = null;
+                }
+                await openEntityById(runtime, controllers, opened.detail.file.entity.id, null, {
+                    paneId: pane.paneId,
+                });
+            }
+            return;
+        }
+        if (!loadCurrent) {
+            if (
+                existingLoadingDoc !== null &&
+                existingLoadingDoc.status === DOCUMENT_STATES.LOADING &&
+                existingLoadingDoc.loadSeq === existingLoadSeq
+            ) {
+                if (opened.kind === "invalid_nom") {
+                    existingLoadingDoc.transition({
+                        detail: null,
+                        draftFile: null,
+                        entityId: null,
+                        invalidNom: opened,
+                        kind: "invalid_nom",
+                        lastSavedRawSource: opened.rawNom,
+                        loadSeq: existingLoadSeq,
+                        nomDiagnostic: opened.diagnostic,
+                        relativePath: opened.relativePath,
+                        renderViews: true,
+                        revision: opened.revision,
+                        sourceViewId: null,
+                        type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                        vaultFile: null,
+                        vaultGeneration: capturedGeneration,
+                    });
+                } else if (opened.kind !== "external_open") {
+                    existingLoadingDoc.transition({
+                        detail: null,
+                        draftFile: null,
+                        entityId: null,
+                        invalidNom: null,
+                        kind: opened.kind === "raw_text" ? "raw_text" : "vault_file",
+                        lastSavedRawSource: "",
+                        loadSeq: existingLoadSeq,
+                        nomDiagnostic: null,
+                        relativePath: opened.relativePath,
+                        renderViews: true,
+                        revision:
+                            "revision" in opened && typeof opened.revision === "string"
+                                ? opened.revision
+                                : null,
+                        sourceViewId: null,
+                        type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+                        vaultFile: opened,
+                        vaultGeneration: capturedGeneration,
+                    });
+                } else {
+                    existingLoadingDoc.transition({
+                        code: null,
+                        loadSeq: existingLoadSeq,
+                        message: "Load superseded before completion.",
+                        type: DOCUMENT_EVENTS.LOAD_FAILED,
+                        vaultGeneration: capturedGeneration,
+                    });
+                }
+            }
             return;
         }
         if (opened.kind === "invalid_nom") {
@@ -546,6 +702,21 @@ export async function loadVaultFileIntoActiveTab(
             }
             const outcome = await launchExternalVaultFile(runtime, opened);
             if (!isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
+                if (
+                    !runtime.disposed &&
+                    runtime.state.vaultGeneration === capturedGeneration &&
+                    existingLoadingDoc !== null &&
+                    existingLoadingDoc.status === DOCUMENT_STATES.LOADING &&
+                    existingLoadingDoc.loadSeq === existingLoadSeq
+                ) {
+                    existingLoadingDoc.transition({
+                        code: null,
+                        loadSeq: existingLoadSeq,
+                        message: "Load superseded before completion.",
+                        type: DOCUMENT_EVENTS.LOAD_FAILED,
+                        vaultGeneration: capturedGeneration,
+                    });
+                }
                 return;
             }
             displayOpenedVaultFile(
@@ -566,18 +737,21 @@ export async function loadVaultFileIntoActiveTab(
         }
         displayOpenedVaultFile(runtime, controllers, pane.paneId, opened);
     } catch (error) {
-        if (isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
-            const failedDoc = runtime.documentStore?.findByPath(relativePath) ?? null;
+        if (!runtime.disposed && runtime.state.vaultGeneration === capturedGeneration) {
+            const failedDoc =
+                existingLoadingDoc ?? runtime.documentStore?.findByPath(relativePath) ?? null;
             if (failedDoc !== null && failedDoc.status === DOCUMENT_STATES.LOADING) {
                 failedDoc.transition({
                     code: /** @type {{ code?: string }} */ (error)?.code ?? null,
-                    loadSeq: failedDoc.loadSeq,
+                    loadSeq: failedDoc === existingLoadingDoc ? existingLoadSeq : failedDoc.loadSeq,
                     message: formatErrorMessage(error),
                     type: DOCUMENT_EVENTS.LOAD_FAILED,
                     vaultGeneration: capturedGeneration,
                 });
             }
-            controllers.save.setNotice(formatErrorMessage(error), "error");
+            if (isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
+                controllers.save.setNotice(formatErrorMessage(error), "error");
+            }
         }
     }
 }
@@ -837,7 +1011,7 @@ async function finalizeLoadedEntityPane(
     if (hasSharedRawDraft && pane.viewport?.rawNomEditor) {
         pane.viewport.rawNomEditor.value = sharedRawDraft;
         controllers.save.refreshRawMetrics(pane.paneId);
-        controllers.save.syncRawEditorVisuals({}, pane.paneId);
+        controllers.save.syncRawEditorVisuals({ skipLineNumbers: true }, pane.paneId);
     }
     syncSearchActiveSelection(runtime, pane.paneId);
     const pendingRender = pane.displayRenderPromise;

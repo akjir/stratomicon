@@ -538,7 +538,7 @@ mod tests {
             30,
         )
         .expect("post-expiry reconcile must prune expired tombstone and succeed");
-        assert!(after_expiry.deleted.is_empty());
+        assert_eq!(after_expiry.deleted, Vec::new());
         assert_eq!(
             after_expiry.entity.blocks[1].modified,
             Some(parse_timestamp("2027-01-06T12:00:00Z"))

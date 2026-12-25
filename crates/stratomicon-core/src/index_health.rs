@@ -178,8 +178,8 @@ mod tests {
         assert_eq!(clean.status, IndexHealthStatus::Current);
         assert!(!clean.recovery_required);
         assert!(!clean.full_rebuild_required);
-        assert!(clean.dirty_paths.is_empty());
-        assert!(clean.dirty_prefixes.is_empty());
+        assert_eq!(clean.dirty_paths, Vec::<String>::new());
+        assert_eq!(clean.dirty_prefixes, Vec::<String>::new());
         assert!(clean.last_error.is_none());
         assert_eq!(clean.revision, 0);
         assert!(DirtyLedgerScope::None.is_empty());

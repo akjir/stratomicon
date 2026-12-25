@@ -49,13 +49,7 @@ export function buildEditorView(documentObject, block, state, renderGeneration) 
         block,
         nom,
         (nextSource) => {
-            scheduleLivePreviewRender(
-                documentObject,
-                previewElements,
-                nextSource,
-                state,
-                renderGeneration
-            );
+            scheduleLivePreviewRender(documentObject, previewElements, nextSource, state);
         }
     );
 
@@ -452,19 +446,17 @@ function removeBlockDirectField(block, fieldName) {
  * @param {{ canvas: HTMLDivElement, container: HTMLDivElement, errorBanner: HTMLDivElement }} previewElements Live preview DOM nodes.
  * @param {string} nextSource Updated Mermaid diagram source.
  * @param {MermaidHostState} state Per-host lifecycle state.
- * @param {number} renderGeneration Monotonic render generation token.
  */
-function scheduleLivePreviewRender(
-    documentObject,
-    previewElements,
-    nextSource,
-    state,
-    renderGeneration
-) {
+function scheduleLivePreviewRender(documentObject, previewElements, nextSource, state) {
     clearPreviewTimer(state);
+    if (state.disposed) {
+        return;
+    }
+    const nextGeneration = state.generation + 1;
+    state.generation = nextGeneration;
     state.previewTimerId = setTimeout(() => {
         state.previewTimerId = null;
-        void renderIntoPreview(documentObject, previewElements, nextSource, state, renderGeneration);
+        void renderIntoPreview(documentObject, previewElements, nextSource, state, nextGeneration);
     }, LIVE_PREVIEW_DEBOUNCE_MS);
 }
 

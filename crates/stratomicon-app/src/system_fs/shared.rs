@@ -74,7 +74,7 @@ pub(super) const STREAM_BUFFER_BYTES: usize = 32 * 1024;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 
-/// Maximum immediate children counted per directory during `listDirectory` metadata enrichment.
+/// Maximum immediate children counted per directory during `statPath` metadata enrichment.
 #[cfg(not(target_os = "android"))]
 const MAX_CHILD_COUNT_SCAN: u64 = 1_000;
 
@@ -347,15 +347,40 @@ pub(super) fn path_exists_no_follow(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-/// Reads a regular, non-symlink file into memory strictly bounded by `max_bytes`.
+/// Returns true when `left` and `right` identify the same directory entry, resolving symlinks
+/// in parent directories without dereferencing the leaf entry itself.
 #[cfg(not(target_os = "android"))]
-pub(super) fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    let link_metadata = fs::symlink_metadata(path).ok()?;
-    if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
+#[must_use]
+pub(super) fn paths_refer_to_same_entry(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    let (Some(left_parent), Some(left_name)) = (left.parent(), left.file_name()) else {
+        return false;
+    };
+    let (Some(right_parent), Some(right_name)) = (right.parent(), right.file_name()) else {
+        return false;
+    };
+    let Ok(canonical_left_parent) = fs::canonicalize(left_parent) else {
+        return false;
+    };
+    let Ok(canonical_right_parent) = fs::canonicalize(right_parent) else {
+        return false;
+    };
+    canonical_left_parent == canonical_right_parent && file_names_equal(left_name, right_name)
+}
+
+/// Reads a regular file into memory strictly bounded by `max_bytes`, following symlinks so
+/// symlinked Linux XDG metadata files (`.desktop`, `mimeapps.list`, `user-dirs.dirs`,
+/// `recently-used.xbel`) work on NixOS, Flatpak, and dotfile setups.
+#[cfg(not(target_os = "android"))]
+pub(super) fn read_bounded_follow_symlinks(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
         return None;
     }
     let max_bytes_u64 = u64::try_from(max_bytes).ok()?;
-    if link_metadata.len() > max_bytes_u64 {
+    if metadata.len() > max_bytes_u64 {
         return None;
     }
     let file = File::open(path).ok()?;
@@ -470,6 +495,18 @@ fn extract_lowercase_extension(file_name: &str) -> String {
     extension_with_dot
         .trim_start_matches('.')
         .to_ascii_lowercase()
+}
+
+/// Compares two directory entry filenames using platform case sensitivity (case-folded on Windows).
+#[cfg(windows)]
+fn file_names_equal(left: &OsStr, right: &OsStr) -> bool {
+    left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+}
+
+/// Compares two directory entry filenames strictly byte-for-byte on case-sensitive platforms.
+#[cfg(all(not(windows), not(target_os = "android")))]
+fn file_names_equal(left: &OsStr, right: &OsStr) -> bool {
+    left == right
 }
 
 /// Formats Unix rwx permission triplets (`rwxr-xr-x`).

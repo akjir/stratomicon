@@ -7,8 +7,10 @@
 //! SHA-256-verify the first-party Core plugins (`app-base`, `app-log`, `mermaid`, `pdf`) inside platform
 //! app-local storage without depending on workspace paths or Android virtual `AssetManager` URIs.
 
-use std::fs::{self, File};
+use std::fs::{self, File, FileType};
 use std::io::{Error as IoError, ErrorKind, Read};
+#[cfg(windows)]
+use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -219,7 +221,7 @@ fn prune_stale_bundle_directories(bundle_root: &Path, active_directory_name: &st
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if file_type.is_symlink() {
+        if file_type.is_symlink() || is_windows_symlink_dir(file_type) {
             continue;
         }
         let name = entry.file_name();
@@ -235,14 +237,30 @@ fn prune_stale_bundle_directories(bundle_root: &Path, active_directory_name: &st
     }
 }
 
-/// Removes an existing file, symlink, or directory without following symlinks into external paths.
+/// Returns true on Windows when `file_type` is a directory symlink or NTFS junction.
+#[cfg(windows)]
+fn is_windows_symlink_dir(file_type: FileType) -> bool {
+    file_type.is_symlink_dir()
+}
+
+/// Always false on non-Windows targets where symlinks are removed via `fs::remove_file`.
+#[cfg(not(windows))]
+const fn is_windows_symlink_dir(_file_type: FileType) -> bool {
+    false
+}
+
+/// Removes an existing file, symlink (including Windows directory symlinks/junctions), or
+/// directory without following symlinks into external paths.
 fn remove_path_if_exists(path: &Path) -> Result<(), IoError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(entry_metadata) => entry_metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if metadata.file_type().is_symlink() || metadata.is_file() {
+    let file_type = metadata.file_type();
+    if is_windows_symlink_dir(file_type) {
+        fs::remove_dir(path)
+    } else if file_type.is_symlink() || metadata.is_file() {
         fs::remove_file(path)
     } else {
         fs::remove_dir_all(path)
@@ -402,7 +420,7 @@ mod tests {
             .configure_core_plugins_dir_verified(&refreshed, &whitelist, &[])
             .expect("verified load must succeed after force refresh");
         assert_eq!(recovered_report.loaded_ids.len(), CORE_PLUGIN_IDS.len());
-        assert!(recovered_report.rejected.is_empty());
+        assert_eq!(recovered_report.rejected, Vec::new());
 
         let _ = fs::remove_dir_all(&storage_root);
     }

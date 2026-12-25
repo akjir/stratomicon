@@ -58,7 +58,6 @@ enum SyncWriteContent {
     /// Layer-1-valid `.nom` entity written verbatim and indexed (Layer 2 non-blocking per `NOM-SYNC-017`).
     NomValid {
         file: Box<FileNode>,
-        previous_id_at_path: Option<String>,
         raw_source: String,
         relative_nom: RelativeNomPath,
     },
@@ -213,7 +212,6 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     };
                     SyncWriteContent::NomValid {
                         file: Box::new(file),
-                        previous_id_at_path: None,
                         raw_source: formatted,
                         relative_nom,
                     }
@@ -433,10 +431,7 @@ fn apply_sync_stage4_index_update(
     } = persisted;
     match content {
         SyncWriteContent::NomValid {
-            file,
-            previous_id_at_path,
-            relative_nom,
-            ..
+            file, relative_nom, ..
         } => {
             let entity_id = file.entity.id.clone();
             let meta = SyncEntityEventMeta {
@@ -446,14 +441,8 @@ fn apply_sync_stage4_index_update(
                 modified: file.entity.modified.to_string(),
                 title: relative_nom.title().to_owned(),
             };
-            let write_result = (|| -> Result<(), CoreError> {
-                if let Some(previous_id) = previous_id_at_path {
-                    if previous_id != entity_id {
-                        index.delete_entity(&previous_id)?;
-                    }
-                }
-                index.upsert_entity(&relative_nom, &file, rulesets, stat, revision.as_str())
-            })();
+            let write_result =
+                index.upsert_entity(&relative_nom, &file, rulesets, stat, revision.as_str());
             let event_output = SyncWriteEventOutput {
                 entity_event: Some(meta),
                 outcome: SyncWriteOutcome {
@@ -668,15 +657,8 @@ fn prepare_sync_content(
         Err(error) => return Err(error),
     }
 
-    let previous_id_at_path = match index.find_entity_id_by_path(relative_nom.as_str()) {
-        Ok(id) => id,
-        Err(CoreError::IndexDegraded) => None,
-        Err(error) => return Err(error),
-    };
-
     Ok(SyncWriteContent::NomValid {
         file: Box::new(file),
-        previous_id_at_path,
         raw_source,
         relative_nom,
     })

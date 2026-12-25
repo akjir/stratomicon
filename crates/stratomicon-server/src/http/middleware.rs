@@ -5,6 +5,7 @@
 
 use std::env;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use axum::body::{to_bytes, Bytes};
 use axum::extract::{FromRequest, Request, State};
@@ -25,6 +26,9 @@ use crate::error::ServerError;
 use crate::security;
 use crate::state::ServerState;
 
+/// Maximum time allowed to read an incoming HTTP `/api/*` or `/mcp` request body before aborting.
+pub(super) const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Maximum permitted HTTP JSON request body size (4 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -34,15 +38,14 @@ static DEBUG_LOG_ENABLED: OnceLock<bool> = OnceLock::new();
 /// Axum extractor reading a bounded required JSON request body up to [`MAX_HTTP_BODY_BYTES`].
 pub(super) struct BoundedJson<T>(pub(super) T);
 
-impl<S, T> FromRequest<S> for BoundedJson<T>
+impl<T> FromRequest<ServerState> for BoundedJson<T>
 where
-    S: Send + Sync,
     T: DeserializeOwned,
 {
     type Rejection = ServerError;
 
-    async fn from_request(request: Request, _state: &S) -> Result<Self, Self::Rejection> {
-        let bytes = read_bounded_body(request).await?;
+    async fn from_request(request: Request, state: &ServerState) -> Result<Self, Self::Rejection> {
+        let bytes = read_bounded_body(request, state).await?;
         let parsed = serde_json::from_slice(&bytes).map_err(|_| ServerError::InvalidJsonPayload)?;
         Ok(Self(parsed))
     }
@@ -52,15 +55,14 @@ where
 /// defaulting to `T::default()` when the body is empty or ASCII whitespace.
 pub(super) struct BoundedOptionalJson<T>(pub(super) T);
 
-impl<S, T> FromRequest<S> for BoundedOptionalJson<T>
+impl<T> FromRequest<ServerState> for BoundedOptionalJson<T>
 where
-    S: Send + Sync,
     T: Default + DeserializeOwned,
 {
     type Rejection = ServerError;
 
-    async fn from_request(request: Request, _state: &S) -> Result<Self, Self::Rejection> {
-        let bytes = read_bounded_body(request).await?;
+    async fn from_request(request: Request, state: &ServerState) -> Result<Self, Self::Rejection> {
+        let bytes = read_bounded_body(request, state).await?;
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(Self(T::default()));
         }
@@ -77,31 +79,6 @@ pub(super) struct RelativePathBody {
     pub relative_path: String,
 }
 
-/// Rejects requests whose declared `Content-Length` already exceeds [`MAX_HTTP_BODY_BYTES`].
-pub(super) fn check_declared_content_length(headers: &HeaderMap) -> Result<(), ServerError> {
-    let Some(raw_length) = headers.get(CONTENT_LENGTH) else {
-        return Ok(());
-    };
-    let max_bytes = u64::try_from(MAX_HTTP_BODY_BYTES).unwrap_or(u64::MAX);
-    if let Ok(text) = raw_length.to_str() {
-        if let Ok(declared_bytes) = text.trim().parse::<u64>() {
-            if declared_bytes > max_bytes {
-                return Err(ServerError::PayloadTooLarge);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Classifies `axum::body::to_bytes` failures into `413 Payload Too Large` vs `400 Bad Request`.
-pub(super) fn classify_body_read_error(error: &axum::Error) -> ServerError {
-    if error.to_string().contains("length limit") {
-        ServerError::PayloadTooLarge
-    } else {
-        ServerError::InvalidJsonPayload
-    }
-}
-
 /// Emits a structured stderr debug log line when `STRATOMICON_LOG=debug` is set.
 pub(super) fn log_debug(subsystem: &str, message: &str) {
     let is_debug = *DEBUG_LOG_ENABLED.get_or_init(|| {
@@ -112,6 +89,16 @@ pub(super) fn log_debug(subsystem: &str, message: &str) {
     if is_debug {
         eprintln!("[debug][{subsystem}] {message}");
     }
+}
+
+/// Reads at most [`MAX_HTTP_BODY_BYTES`] bytes from `request`, enforcing [`HTTP_BODY_READ_TIMEOUT`]
+/// and cancelling promptly on server shutdown.
+pub(super) async fn read_bounded_body(
+    request: Request,
+    state: &ServerState,
+) -> Result<Bytes, ServerError> {
+    let mut shutdown_receiver = state.subscribe_shutdown();
+    read_bounded_body_with_timeout(request, &mut shutdown_receiver, HTTP_BODY_READ_TIMEOUT).await
 }
 
 /// Enforces loopback `Host`/`Origin` DNS-rebinding protection, CORS preflight, and optional bearer auth.
@@ -161,15 +148,6 @@ pub(super) async fn security_middleware(
     response
 }
 
-/// Resolves as soon as the server shutdown watch flips to `true` or its sender drops.
-pub(super) async fn wait_for_shutdown(shutdown_receiver: &mut watch::Receiver<bool>) {
-    while !*shutdown_receiver.borrow_and_update() {
-        if shutdown_receiver.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
 /// Attaches safe loopback CORS headers onto `headers` when a validated origin is supplied.
 fn apply_loopback_cors_headers(headers: &mut HeaderMap, origin: Option<&str>) {
     headers.insert(VARY, HeaderValue::from_static("Origin"));
@@ -194,6 +172,31 @@ fn build_unauthorized_response(error: ServerError, origin: Option<&str>) -> Resp
     unauthorized
 }
 
+/// Rejects requests whose declared `Content-Length` already exceeds [`MAX_HTTP_BODY_BYTES`].
+fn check_declared_content_length(headers: &HeaderMap) -> Result<(), ServerError> {
+    let Some(raw_length) = headers.get(CONTENT_LENGTH) else {
+        return Ok(());
+    };
+    let max_bytes = u64::try_from(MAX_HTTP_BODY_BYTES).unwrap_or(u64::MAX);
+    if let Ok(text) = raw_length.to_str() {
+        if let Ok(declared_bytes) = text.trim().parse::<u64>() {
+            if declared_bytes > max_bytes {
+                return Err(ServerError::PayloadTooLarge);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Classifies `axum::body::to_bytes` failures into `413 Payload Too Large` vs `400 Bad Request`.
+fn classify_body_read_error(error: &axum::Error) -> ServerError {
+    if error.to_string().contains("length limit") {
+        ServerError::PayloadTooLarge
+    } else {
+        ServerError::InvalidJsonPayload
+    }
+}
+
 /// Extracts at most one bearer token from `headers`, rejecting duplicate `Authorization` headers.
 fn extract_single_bearer_token(headers: &HeaderMap) -> Result<Option<&str>, ServerError> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
@@ -211,12 +214,26 @@ fn is_auth_protected_path(path: &str) -> bool {
     path == "/mcp" || path == "/api" || path.starts_with("/api/")
 }
 
-/// Reads at most `MAX_HTTP_BODY_BYTES + 1` bytes from `request`, returning `413` on overflow.
-async fn read_bounded_body(request: Request) -> Result<Bytes, ServerError> {
+/// Reads at most [`MAX_HTTP_BODY_BYTES`] bytes from `request` under `timeout` and shutdown watch.
+async fn read_bounded_body_with_timeout(
+    request: Request,
+    shutdown_receiver: &mut watch::Receiver<bool>,
+    timeout: Duration,
+) -> Result<Bytes, ServerError> {
     check_declared_content_length(request.headers())?;
-    let bytes = to_bytes(request.into_body(), MAX_HTTP_BODY_BYTES.saturating_add(1))
-        .await
-        .map_err(|error| classify_body_read_error(&error))?;
+    let bytes = tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_receiver) => {
+            return Err(ServerError::StateUnavailable);
+        }
+        read_result = tokio::time::timeout(
+            timeout,
+            to_bytes(request.into_body(), MAX_HTTP_BODY_BYTES.saturating_add(1)),
+        ) => {
+            let inner = read_result.map_err(|_| ServerError::RequestTimeout)?;
+            inner.map_err(|error| classify_body_read_error(&error))?
+        }
+    };
     if bytes.len() > MAX_HTTP_BODY_BYTES {
         return Err(ServerError::PayloadTooLarge);
     }
@@ -260,4 +277,75 @@ fn validate_request_origin(headers: &HeaderMap) -> Result<Option<String>, Server
         return Err(ServerError::ForbiddenOrigin);
     }
     Ok(Some(origin_text.to_owned()))
+}
+
+/// Resolves as soon as the server shutdown watch flips to `true` or its sender drops.
+async fn wait_for_shutdown(shutdown_receiver: &mut watch::Receiver<bool>) {
+    while !*shutdown_receiver.borrow_and_update() {
+        if shutdown_receiver.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use axum::body::Body;
+    use futures_core::Stream;
+
+    use super::*;
+
+    struct PendingBodyStream;
+
+    impl Stream for PendingBodyStream {
+        type Item = Result<Bytes, std::io::Error>;
+
+        fn poll_next(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_with_timeout_maps_stalled_streams_to_408_request_timeout() {
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let stalled_request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/entities/list")
+            .body(Body::from_stream(PendingBodyStream))
+            .expect("build stalled request");
+
+        let error = read_bounded_body_with_timeout(
+            stalled_request,
+            &mut shutdown_rx,
+            Duration::from_millis(25),
+        )
+        .await
+        .expect_err("stalled body read must time out");
+        assert!(matches!(error, ServerError::RequestTimeout));
+        assert_eq!(error.status_code(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(error.code(), "request_timeout");
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_with_timeout_cancels_immediately_on_shutdown() {
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let stalled_request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/entities/list")
+            .body(Body::from_stream(PendingBodyStream))
+            .expect("build stalled request");
+
+        let _ = shutdown_tx.send(true);
+        let error = read_bounded_body_with_timeout(
+            stalled_request,
+            &mut shutdown_rx,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect_err("shutdown must cancel stalled body read");
+        assert!(matches!(error, ServerError::StateUnavailable));
+    }
 }

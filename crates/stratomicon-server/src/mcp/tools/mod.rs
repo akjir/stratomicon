@@ -79,7 +79,7 @@ pub(crate) fn call_tool(
     };
 
     Ok(match outcome {
-        Ok(structured) => executors::tool_success(structured),
+        Ok(structured) => executors::tool_success(tool_name, structured),
         Err(error) => executors::tool_error(&error),
     })
 }

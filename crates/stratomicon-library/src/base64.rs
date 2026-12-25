@@ -74,7 +74,7 @@ pub fn decode_base64_strict(
     let body = bytes.get(..last_chunk_start).unwrap_or_default();
     let final_chunk = bytes.get(last_chunk_start..).unwrap_or_default();
 
-    for chunk in body.chunks_exact(4) {
+    for &chunk in body.as_chunks::<4>().0 {
         decode_full_quantum(chunk, &mut output)?;
     }
     decode_final_quantum(final_chunk, padding_count, &mut output)?;
@@ -90,13 +90,10 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 
     let capacity = bytes.len().div_ceil(3).saturating_mul(4);
     let mut encoded = String::with_capacity(capacity);
-    let chunks = bytes.chunks_exact(3);
-    let remainder = chunks.remainder();
+    let (chunks, remainder) = bytes.as_chunks::<3>();
 
-    for chunk in chunks {
-        if let Ok(&[first, second, third]) = <&[u8; 3]>::try_from(chunk) {
-            append_full_base64_chunk(&mut encoded, first, second, third);
-        }
+    for &[first, second, third] in chunks {
+        append_full_base64_chunk(&mut encoded, first, second, third);
     }
     append_remainder_base64_chunk(&mut encoded, remainder);
     encoded
@@ -207,10 +204,10 @@ fn decode_final_quantum(
 }
 
 /// Decodes one non-final 4-byte Base64 quantum (rejecting any embedded `=` padding).
-fn decode_full_quantum(chunk: &[u8], output: &mut Vec<u8>) -> Result<(), Base64DecodeError> {
-    let Ok(&[raw_first, raw_second, raw_third, raw_fourth]) = <&[u8; 4]>::try_from(chunk) else {
-        return Err(Base64DecodeError::InvalidLength);
-    };
+fn decode_full_quantum(
+    [raw_first, raw_second, raw_third, raw_fourth]: [u8; 4],
+    output: &mut Vec<u8>,
+) -> Result<(), Base64DecodeError> {
     let first = decode_base64_sextet(raw_first)?;
     let second = decode_base64_sextet(raw_second)?;
     let third = decode_base64_sextet(raw_third)?;
@@ -319,8 +316,6 @@ mod tests {
             b"foo"
         );
         assert_eq!(decode_base64_strict("", 0).expect("empty at 0"), b"");
-        assert!(!Base64DecodeError::NonCanonicalPadding
-            .to_string()
-            .is_empty());
+        assert_ne!(Base64DecodeError::NonCanonicalPadding.to_string(), "");
     }
 }

@@ -288,7 +288,7 @@ fn verify_file_handling_reload_and_plugin_disable(
         .into_iter()
         .find(|entry| entry.extension == ".pdf")
         .ok_or_else(|| std::io::Error::other("missing .pdf entry"))?;
-    assert!(pdf_after_disable.available_plugins.is_empty());
+    assert_eq!(pdf_after_disable.available_plugins, Vec::new());
     assert_eq!(pdf_after_disable.default_plugin_id, None);
     assert_eq!(pdf_after_disable.effective_handler, "none");
     Ok(())

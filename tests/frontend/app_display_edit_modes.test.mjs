@@ -861,3 +861,106 @@ test("initial startup with closed runtime vaultEpoch 0 and subsequent vault swit
         app.dispose();
     }
 });
+
+test("setEditMode and setRawMode abort cleanly if vaultGeneration changes or pane closes while awaiting save", async () => {
+    const { setEditMode, setRawMode } = await import(
+        "../../plugins/core/app-base/ui/pane_mode_actions.js"
+    );
+
+    let renderCalls = 0;
+    let markDirtyCalls = 0;
+    const makeRuntimeAndControllers = (onEnsureSave) => {
+        const pane = {
+            activeDetail: { file: { entity: { id: WELCOME_ENTITY_ID } }, relativePath: "Welcome.nom" },
+            activeInvalidNom: null,
+            draftTitle: null,
+            editMode: true,
+            highlightedBlockId: null,
+            inlineAutoSaved: false,
+            inlineOriginFile: null,
+            inlineTarget: null,
+            paneId: "win-1",
+            rawMode: false,
+            viewport: { moveFileForm: { hidden: false } },
+        };
+        const windows = new Map([["win-1", pane]]);
+        const runtime = {
+            autocomplete: { close() {} },
+            disposed: false,
+            getPane: (id) => windows.get(id ?? "win-1") ?? null,
+            markSessionStateDirty: () => {
+                markDirtyCalls += 1;
+            },
+            state: {
+                vaultGeneration: 1,
+                workspace: {
+                    focusedPaneId: "win-1",
+                    nextTabNumber: 2,
+                    panes: {
+                        "win-1": {
+                            activeTabId: "tab-1",
+                            tabs: [
+                                {
+                                    editMode: true,
+                                    entityId: WELCOME_ENTITY_ID,
+                                    highlightedBlockId: null,
+                                    history: [WELCOME_ENTITY_ID],
+                                    historyIndex: 0,
+                                    id: "tab-1",
+                                    rawMode: false,
+                                    scrollTop: 0,
+                                    vaultFilePath: null,
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
+            windows,
+        };
+        const controllers = {
+            inline: { clearPendingInlineBlur() {} },
+            renderer: {
+                renderActiveWorkspace() {
+                    renderCalls += 1;
+                },
+            },
+            save: {
+                clearAutoSaveTimer() {},
+                clearRawValidationTimer() {},
+                ensureActiveChangesSaved: async () => onEnsureSave(runtime, pane),
+                isRawDirty: () => false,
+                setNotice() {},
+            },
+        };
+        return { controllers, pane, runtime };
+    };
+
+    // 1. setEditMode(false) while vaultGeneration advances during ensureActiveChangesSaved -> must bail out.
+    const editCase = makeRuntimeAndControllers((rt) => {
+        rt.state.vaultGeneration = 2;
+        return true;
+    });
+    await setEditMode(editCase.runtime, editCase.controllers, false, "win-1");
+    assert.equal(
+        editCase.pane.editMode,
+        true,
+        "setEditMode must not mutate pane.editMode after vaultGeneration changes"
+    );
+    assert.equal(renderCalls, 0);
+    assert.equal(markDirtyCalls, 0);
+
+    // 2. setRawMode(true) while pane is closed/unmounted during ensureActiveChangesSaved -> must bail out.
+    const rawCase = makeRuntimeAndControllers((rt) => {
+        rt.windows.delete("win-1");
+        return true;
+    });
+    await setRawMode(rawCase.runtime, rawCase.controllers, true, "win-1");
+    assert.equal(
+        rawCase.pane.rawMode,
+        false,
+        "setRawMode must not mutate pane.rawMode after pane closes during await"
+    );
+    assert.equal(renderCalls, 0);
+    assert.equal(markDirtyCalls, 0);
+});

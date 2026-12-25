@@ -363,7 +363,10 @@ mod tests {
         )
         .await;
         assert_eq!(list_status, StatusCode::OK);
-        assert!(!entities.as_array().expect("entities array").is_empty());
+        assert_ne!(
+            entities.as_array().expect("entities array"),
+            &Vec::<serde_json::Value>::new()
+        );
 
         let (get_status, welcome) =
             send_json(&router, Method::GET, "/api/entities/4wElC0mE1a", None, &[]).await;
@@ -1997,7 +2000,7 @@ mod tests {
         )
         .await;
         assert_eq!(cached_status, StatusCode::NOT_MODIFIED);
-        assert!(cached_bytes.is_empty());
+        assert_eq!(cached_bytes, b"");
         assert_eq!(
             cached_headers
                 .get(header::ETAG)
@@ -2014,7 +2017,7 @@ mod tests {
         )
         .await;
         assert_eq!(weak_status, StatusCode::NOT_MODIFIED);
-        assert!(weak_bytes.is_empty());
+        assert_eq!(weak_bytes, b"");
 
         let (plugin_status, plugin_headers, _) = send_raw(
             &router,
@@ -2037,7 +2040,7 @@ mod tests {
         )
         .await;
         assert_eq!(plugin_cached_status, StatusCode::NOT_MODIFIED);
-        assert!(plugin_cached_bytes.is_empty());
+        assert_eq!(plugin_cached_bytes, b"");
 
         let (entity_slash_status, entity_slash_body) =
             send_json(&router, Method::GET, "/api/entities/abc%2Fdef", None, &[]).await;
@@ -2098,7 +2101,7 @@ mod tests {
         )
         .await;
         assert_eq!(cached_status, StatusCode::NOT_MODIFIED);
-        assert!(cached_bytes.is_empty());
+        assert_eq!(cached_bytes, b"");
 
         let (partial_status, partial_headers, partial_bytes) = send_raw(
             &router,
@@ -2124,7 +2127,7 @@ mod tests {
         )
         .await;
         assert_eq!(unsatisfiable_status, StatusCode::RANGE_NOT_SATISFIABLE);
-        assert!(unsatisfiable_bytes.is_empty());
+        assert_eq!(unsatisfiable_bytes, b"");
         assert_eq!(
             unsatisfiable_headers
                 .get(header::CONTENT_RANGE)
@@ -2586,7 +2589,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
         )
         .await;
         assert_eq!(unsatisfiable_status, StatusCode::RANGE_NOT_SATISFIABLE);
-        assert!(unsatisfiable_bytes.is_empty());
+        assert_eq!(unsatisfiable_bytes, b"");
         assert_eq!(
             unsatisfiable_headers
                 .get(header::CONTENT_RANGE)
@@ -2602,7 +2605,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
         )
         .await;
         assert_eq!(cached_status, StatusCode::NOT_MODIFIED);
-        assert!(cached_bytes.is_empty());
+        assert_eq!(cached_bytes, b"");
     }
 
     #[tokio::test]
@@ -2931,5 +2934,262 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
         );
 
         let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[tokio::test]
+    async fn http_api_emits_sandbox_csp_on_active_docs_and_exempts_frontend_and_core_mermaid() {
+        let workspace = unique_temp_dir("http-active-doc-csp");
+        let vault_dir = workspace.join("vault");
+        let frontend_dir = workspace.join("frontend");
+        let ext_plugin_dir = vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("ext-active");
+        fs::create_dir_all(ext_plugin_dir.join("ui")).expect("create ext plugin dir");
+        fs::create_dir_all(&frontend_dir).expect("create frontend dir");
+        fs::write(
+            frontend_dir.join("index.html"),
+            "<!doctype html><h1>App</h1>",
+        )
+        .expect("write frontend index");
+        fs::write(
+            vault_dir.join("untrusted.html"),
+            "<!doctype html><script>1</script>",
+        )
+        .expect("write vault html");
+        fs::write(
+            vault_dir.join("vector.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )
+        .expect("write vault svg");
+        fs::write(
+            ext_plugin_dir.join("plugin.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 7eXtHtTp01 2026-12-06T00:00:00Z {\n",
+                "    plugin_spec 0.4.0\n",
+                "    id ext-active\n",
+                "    name \"External active\"\n",
+                "    version 0.1.0\n",
+                "    origin external\n",
+                "    ui ui-main 2026-12-06T00:00:00Z {\n",
+                "        entry \"ui/entry.js\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write ext manifest");
+        fs::write(ext_plugin_dir.join("ui").join("entry.js"), "export {};").expect("write js");
+        fs::write(
+            ext_plugin_dir.join("ui").join("frame.html"),
+            "<!doctype html><script>1</script>",
+        )
+        .expect("write ext html");
+        fs::write(
+            ext_plugin_dir.join("ui").join("badge.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )
+        .expect("write ext svg");
+
+        let state =
+            ServerState::new(RuntimeMode::LocalVault).with_frontend_dir(Some(frontend_dir.clone()));
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("load core plugins");
+        let router = build_router(state);
+        let vault_str = vault_dir.to_str().expect("utf8 path");
+        let (open_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": false })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+        let (allow_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/external-allowed",
+            Some(json!({ "allowed": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(allow_status, StatusCode::OK);
+
+        // Frontend index.html must stay free of sandbox CSP.
+        let (index_status, index_headers, _) = send_raw(&router, Method::GET, "/", &[]).await;
+        assert_eq!(index_status, StatusCode::OK);
+        assert!(
+            index_headers.get("content-security-policy").is_none(),
+            "frontend index.html must not receive sandbox CSP"
+        );
+
+        // Vault raw HTML and SVG must emit sandbox CSP on GET, HEAD, and Range 206.
+        for uri in ["/api/files/raw/untrusted.html", "/api/files/raw/vector.svg"] {
+            for (method, req_headers) in [
+                (Method::GET, &[][..]),
+                (Method::HEAD, &[][..]),
+                (Method::GET, &[("range", "bytes=0-15")][..]),
+            ] {
+                let (status, headers, body) =
+                    send_raw(&router, method.clone(), uri, req_headers).await;
+                assert!(status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT);
+                if method == Method::HEAD {
+                    assert_eq!(body, b"");
+                }
+                assert_eq!(
+                    headers
+                        .get("content-security-policy")
+                        .and_then(|value| value.to_str().ok()),
+                    Some("sandbox; default-src 'none'"),
+                    "vault route `{uri}` ({method}) must emit sandbox CSP"
+                );
+            }
+        }
+
+        // External plugin active docs must emit sandbox CSP; Core mermaid sandbox stays exempt.
+        for ext_uri in [
+            "/api/plugins/ext-active/assets/ui/frame.html",
+            "/api/plugins/ext-active/assets/ui/badge.svg",
+        ] {
+            let (status, headers, _) = send_raw(&router, Method::GET, ext_uri, &[]).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                headers
+                    .get("content-security-policy")
+                    .and_then(|value| value.to_str().ok()),
+                Some("sandbox; default-src 'none'"),
+                "external plugin asset `{ext_uri}` must emit sandbox CSP"
+            );
+        }
+
+        let (mermaid_status, mermaid_headers, _) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/mermaid/assets/ui/mermaid-sandbox.html",
+            &[],
+        )
+        .await;
+        assert_eq!(mermaid_status, StatusCode::OK);
+        assert!(
+            mermaid_headers.get("content-security-policy").is_none(),
+            "Core mermaid sandbox HTML must remain exempt"
+        );
+
+        let (head_asset_status, head_asset_headers, head_asset_body) = send_raw(
+            &router,
+            Method::HEAD,
+            "/api/plugins/ext-active/assets/ui/frame.html",
+            &[],
+        )
+        .await;
+        assert_eq!(head_asset_status, StatusCode::OK);
+        assert_eq!(head_asset_body, b"");
+        assert_eq!(
+            head_asset_headers
+                .get("content-security-policy")
+                .and_then(|value| value.to_str().ok()),
+            Some("sandbox; default-src 'none'")
+        );
+        assert!(head_asset_headers.get(header::CONTENT_LENGTH).is_some());
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[tokio::test]
+    async fn http_unknown_non_get_routes_return_json_404_instead_of_empty_405() {
+        let frontend_dir = unique_temp_dir("fallback-404");
+        fs::create_dir_all(&frontend_dir).expect("frontend dir");
+        fs::write(frontend_dir.join("index.html"), "<!doctype html><p>ok</p>").expect("index.html");
+
+        let state =
+            ServerState::new(RuntimeMode::LocalVault).with_frontend_dir(Some(frontend_dir.clone()));
+        let router = build_router(state);
+
+        for (method, path) in [
+            (Method::POST, "/api/does-not-exist"),
+            (Method::DELETE, "/api/does-not-exist"),
+            (Method::PUT, "/api/unknown-resource/sub"),
+            (Method::PATCH, "/unknown/path"),
+            (Method::DELETE, "/index.html"),
+            (Method::GET, "/api/does-not-exist"),
+        ] {
+            let (status, body) = send_json(
+                &router,
+                method.clone(),
+                path,
+                None,
+                &[("host", "127.0.0.1:3847")],
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "unknown route `{method} {path}` must return 404 Not Found"
+            );
+            assert_eq!(
+                body["code"],
+                json!("not_found"),
+                "unknown route `{method} {path}` must return JSON not_found envelope"
+            );
+        }
+
+        // Registered POST route hit with GET still returns 405 Method Not Allowed.
+        let (wrong_method_status, _, _) = send_raw(
+            &router,
+            Method::GET,
+            "/api/entities/create",
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(wrong_method_status, StatusCode::METHOD_NOT_ALLOWED);
+
+        // HEAD on an existing static asset still strips the body cleanly.
+        let (head_status, _, head_body) = send_raw(
+            &router,
+            Method::HEAD,
+            "/index.html",
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(head_status, StatusCode::OK);
+        assert_eq!(head_body, b"");
+
+        let _ = fs::remove_dir_all(&frontend_dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_api_post_body_cancels_promptly_on_server_shutdown() {
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let handle =
+            stratomicon_server::spawn_http_server("127.0.0.1:0".parse().expect("loopback"), state)
+                .await
+                .expect("spawn server");
+        let address = handle.local_addr();
+
+        let mut stalled = TcpStream::connect(address)
+            .await
+            .expect("connect stalled client");
+        stalled
+            .write_all(
+                format!(
+                    "POST /api/entities/list HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{",
+                    address.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write partial POST /api body");
+        stalled.flush().await.expect("flush partial body");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), handle.stop())
+                .await
+                .is_ok(),
+            "RunningServerHandle::stop() must cancel stalled POST /api/* body reads promptly"
+        );
+        drop(stalled);
     }
 }

@@ -8,37 +8,76 @@
 
 import { canUseCoreBottomPlacement, runCleanup, runMount } from "./shell_dom.js";
 
+const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F]/;
+const CONTROL_CHARS_STRIP_PATTERN = /[\u0000-\u001F\u007F]+/g;
+const DECLARATIVE_VIEW_PREFIX = "declarative-view:";
+const MAX_LABEL_LENGTH = 160;
+const MAX_REGISTRATION_ID_LENGTH = 128;
+const MAX_RIBBON_ACTIONS_PER_PLUGIN = 8;
+const MAX_TOP_BAR_ITEMS_PER_PLUGIN = 8;
+const WHITESPACE_COLLAPSE_PATTERN = /\s+/g;
+
 /**
- * Creates the `registerRibbonAction` handler enforcing Core-only `placement: "bottom"` access.
+ * Creates the `registerRibbonAction` handler enforcing plain-object validation, bounded IDs,
+ * per-plugin caps, duplicate checks, and Core-only `placement: "bottom"` access.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @returns {ShellPluginApi["registerRibbonAction"]}
  */
 export function createRibbonActionRegistrar(context, plugin) {
     const { renderRibbon, state } = context;
+    const pluginId = plugin.id;
     return (spec) => {
+        if (!isPlainSpecObject(spec)) {
+            throw new Error("Ribbon action spec must be a plain object.");
+        }
+        const actionId = validateRegistrationId(spec.id, "Ribbon action");
+        if (typeof spec.onClick !== "function") {
+            throw new Error("Ribbon action onClick must be a function.");
+        }
         /** @type {"top" | "bottom"} */
-        const placement = spec?.placement === "bottom" ? "bottom" : "top";
+        const placement = spec.placement === "bottom" ? "bottom" : "top";
         if (placement === "bottom" && !canUseCoreBottomPlacement(plugin)) {
             throw new Error(
                 "Only verified Core plugins declaring a bottom placement slot may register bottom ribbon actions."
             );
         }
+        if (hasDuplicateRibbonAction(state, pluginId, actionId)) {
+            throw new Error(`Duplicate ribbon action ID ${actionId} for plugin ${pluginId}.`);
+        }
+        if (countOwnedRibbonActions(state, pluginId) >= MAX_RIBBON_ACTIONS_PER_PLUGIN) {
+            throw new Error(
+                `Plugin ${pluginId} exceeded maximum ribbon actions (${MAX_RIBBON_ACTIONS_PER_PLUGIN}).`
+            );
+        }
         const targetList = placement === "bottom" ? state.ribbonBottomActions : state.ribbonActions;
+        const title = sanitizeLabelText(spec.title, actionId);
+        const tooltip = sanitizeLabelText(spec.tooltip, title);
+        const icon =
+            typeof spec.icon === "string" &&
+            spec.icon.trim().length > 0 &&
+            !CONTROL_CHARS_PATTERN.test(spec.icon)
+                ? spec.icon.trim()
+                : "plug";
         const entry = {
-            icon: spec.icon ?? "plug",
-            id: spec.id,
+            icon,
+            id: actionId,
             isActive: typeof spec.isActive === "function" ? spec.isActive : null,
             onClick: spec.onClick,
             order: Number.isFinite(spec.order) ? spec.order : 100,
             placement,
-            pluginId: plugin.id,
-            title: spec.title || spec.id,
-            tooltip: spec.tooltip ?? spec.title ?? spec.id,
+            pluginId,
+            title,
+            tooltip,
         };
         targetList.push(entry);
         renderRibbon();
+        let disposed = false;
         return () => {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
             removeArrayEntry(targetList, entry);
             renderRibbon();
         };
@@ -46,7 +85,8 @@ export function createRibbonActionRegistrar(context, plugin) {
 }
 
 /**
- * Creates the `registerTopBarStatusItem` handler bound to a single plugin ID.
+ * Creates the `registerTopBarStatusItem` handler bound to a single plugin ID with validation,
+ * duplicate rejection, per-plugin cap, and idempotent disposal.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {string} pluginId Verified plugin identifier.
  * @returns {ShellPluginApi["registerTopBarStatusItem"]}
@@ -54,21 +94,50 @@ export function createRibbonActionRegistrar(context, plugin) {
 export function createTopBarStatusItemRegistrar(context, pluginId) {
     const { documentObject, renderTopBar, state } = context;
     return (spec) => {
+        if (!isPlainSpecObject(spec)) {
+            throw new Error("Top bar status item spec must be a plain object.");
+        }
+        const itemId = validateRegistrationId(spec.id, "Top bar status item");
+        if (typeof spec.mount !== "function") {
+            throw new Error("Top bar status item mount must be a function.");
+        }
+        let ownedCount = 0;
+        for (const existing of state.topBarItems) {
+            if (existing.pluginId !== pluginId) {
+                continue;
+            }
+            if (existing.id === itemId) {
+                throw new Error(
+                    `Duplicate top bar status item ID ${itemId} for plugin ${pluginId}.`
+                );
+            }
+            ownedCount += 1;
+        }
+        if (ownedCount >= MAX_TOP_BAR_ITEMS_PER_PLUGIN) {
+            throw new Error(
+                `Plugin ${pluginId} exceeded maximum top bar status items (${MAX_TOP_BAR_ITEMS_PER_PLUGIN}).`
+            );
+        }
         const container = documentObject.createElement("div");
         container.className = "tile-topbar-plugin-item";
         container.setAttribute("data-plugin-id", pluginId);
-        container.setAttribute("data-topbar-item-id", spec.id);
+        container.setAttribute("data-topbar-item-id", itemId);
         const cleanup = runMount(spec.mount, container);
         /** @type {ShellTopBarItemEntry} */
         const entry = {
             container,
-            id: spec.id,
+            id: itemId,
             order: Number.isFinite(spec.order) ? spec.order : 100,
             pluginId,
         };
         state.topBarItems.push(entry);
         renderTopBar();
+        let disposed = false;
         return () => {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
             try {
                 runCleanup(cleanup);
             } finally {
@@ -80,21 +149,41 @@ export function createTopBarStatusItemRegistrar(context, pluginId) {
 }
 
 /**
- * Creates the `registerWindowType` handler enforcing unique window type IDs, Core-only bottom
- * placement, single vs multi window cardinality, and manifest capability verification.
+ * Creates the `registerWindowType` handler enforcing unique window type IDs, reserved prefixes,
+ * non-Core `${pluginId}:` scoping, Core-only bottom placement, single vs multi window cardinality,
+ * and manifest capability verification.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {PluginDescriptor} plugin Verified plugin descriptor.
+ * @param {{ allowDeclarativeViewPrefix?: boolean }} [registrarOptions] Internal host registrar options.
  * @returns {ShellPluginApi["registerWindowType"]}
  */
-export function createWindowTypeRegistrar(context, plugin) {
+export function createWindowTypeRegistrar(context, plugin, registrarOptions = {}) {
     const { workspaceStore } = context;
     const isCore = plugin.origin === "core";
     const pluginId = plugin.id;
+    const allowDeclarativeViewPrefix = Boolean(registrarOptions?.allowDeclarativeViewPrefix);
 
     return (spec) => {
-        const typeId = typeof spec?.id === "string" ? spec.id.trim() : "";
-        if (typeId.length === 0) {
-            throw new Error("Window type ID must be a non-empty string.");
+        if (!isPlainSpecObject(spec)) {
+            throw new Error("Window type spec must be a plain object.");
+        }
+        const typeId = validateRegistrationId(spec.id, "Window type");
+        if (typeof spec.mount !== "function") {
+            throw new Error("Window type mount must be a function.");
+        }
+        if (typeId.startsWith(DECLARATIVE_VIEW_PREFIX) && !allowDeclarativeViewPrefix) {
+            throw new Error(
+                `Window type ID prefix ${DECLARATIVE_VIEW_PREFIX} is reserved for host declarative views.`
+            );
+        }
+        if (
+            !allowDeclarativeViewPrefix &&
+            !isCore &&
+            typeof pluginId === "string" &&
+            pluginId.length > 0 &&
+            !typeId.startsWith(`${pluginId}:`)
+        ) {
+            throw new Error(`External plugin window type ID must start with "${pluginId}:".`);
         }
         if (workspaceStore.getWindowType(typeId) !== null) {
             throw new Error(`Window type ID ${typeId} is already registered.`);
@@ -114,12 +203,18 @@ export function createWindowTypeRegistrar(context, plugin) {
         );
 
         const windowMode = spec.windowMode === "single" ? "single" : "multi";
+        const icon =
+            typeof spec.icon === "string" &&
+            spec.icon.trim().length > 0 &&
+            !CONTROL_CHARS_PATTERN.test(spec.icon)
+                ? spec.icon.trim()
+                : "plug";
         workspaceStore.registerWindowType({
             canRestore: typeof spec.canRestore === "function" ? spec.canRestore : null,
             capabilities: verifiedCapabilities,
             default: Boolean(spec.default),
-            description: typeof spec.description === "string" ? spec.description : "",
-            icon: spec.icon ?? "plug",
+            description: sanitizeLabelText(spec.description, ""),
+            icon,
             minHeightPx: spec.minHeight,
             minWidthPx: spec.minWidth,
             mount: spec.mount,
@@ -133,12 +228,17 @@ export function createWindowTypeRegistrar(context, plugin) {
                     ? spec.ribbonVisible
                     : spec.ribbonVisible !== false,
             singleton: windowMode === "single",
-            title: spec.title || typeId,
+            title: sanitizeLabelText(spec.title, typeId),
             typeId,
             windowMode,
         });
 
+        let disposed = false;
         return () => {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
             workspaceStore.unregisterWindowType(typeId);
         };
     };
@@ -174,4 +274,72 @@ function collectDeclaredWindowCapabilities(plugin, typeId) {
         }
     }
     return allowed;
+}
+
+function countOwnedRibbonActions(state, pluginId) {
+    let count = 0;
+    for (const entry of state.ribbonActions) {
+        if (entry.pluginId === pluginId) {
+            count += 1;
+        }
+    }
+    for (const entry of state.ribbonBottomActions) {
+        if (entry.pluginId === pluginId) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+function hasDuplicateRibbonAction(state, pluginId, actionId) {
+    for (const entry of state.ribbonActions) {
+        if (entry.pluginId === pluginId && entry.id === actionId) {
+            return true;
+        }
+    }
+    for (const entry of state.ribbonBottomActions) {
+        if (entry.pluginId === pluginId && entry.id === actionId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function isPlainSpecObject(spec) {
+    if (spec === null || typeof spec !== "object" || Array.isArray(spec)) {
+        return false;
+    }
+    const prototype = Object.getPrototypeOf(spec);
+    return prototype === Object.prototype || prototype === null;
+}
+
+function sanitizeLabelText(rawText, fallback) {
+    if (typeof rawText !== "string") {
+        return fallback;
+    }
+    const cleaned = rawText
+        .replace(CONTROL_CHARS_STRIP_PATTERN, " ")
+        .replace(WHITESPACE_COLLAPSE_PATTERN, " ")
+        .trim();
+    if (cleaned.length === 0) {
+        return fallback;
+    }
+    return cleaned.slice(0, MAX_LABEL_LENGTH);
+}
+
+function validateRegistrationId(rawId, label) {
+    if (typeof rawId !== "string") {
+        throw new Error(`${label} ID must be a non-empty string.`);
+    }
+    const trimmed = rawId.trim();
+    if (
+        trimmed.length === 0 ||
+        trimmed.length > MAX_REGISTRATION_ID_LENGTH ||
+        CONTROL_CHARS_PATTERN.test(trimmed)
+    ) {
+        throw new Error(
+            `${label} ID must be a non-empty string up to ${MAX_REGISTRATION_ID_LENGTH} characters without control characters.`
+        );
+    }
+    return trimmed;
 }

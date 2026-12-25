@@ -685,7 +685,7 @@ mod tests {
             .complete_commit_synced(&healing_token)
             .expect("must emit Current transition");
         assert_eq!(healed_snapshot.status, IndexHealthStatus::Current);
-        assert!(healed_snapshot.dirty_paths.is_empty());
+        assert_eq!(healed_snapshot.dirty_paths, Vec::<String>::new());
         assert!(!healed_snapshot.recovery_required);
         assert!(healed_snapshot.last_error.is_none());
         assert!(!ledger_file.exists());

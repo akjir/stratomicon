@@ -47,6 +47,9 @@ export function cancelInlineEdit(runtime, controllers, paneId) {
     pane.inlineAutoSaved = false;
 
     if (needsDiskRevert) {
+        if (pane.document !== null && pane.document.refCount <= 1) {
+            pane.document.clearAutoSaveTimer();
+        }
         pane.draftFile = cloneNomFile(originFile);
         controllers.renderer.renderActiveWorkspace(pane.paneId);
         void revertInlineEditToOrigin(runtime, controllers, pane, originFile);
@@ -143,8 +146,9 @@ export async function commitInlineEdit(runtime, controllers, paneId) {
             controllers.renderer.renderActiveWorkspace(pane.paneId);
             return true;
         }
+        const commitFile = resolveMergedDraftForCommit(pane);
         return await controllers.save.saveStructuredEntity(
-            pane.draftFile,
+            commitFile,
             "Saved changes to .nom file.",
             null,
             pane.paneId
@@ -409,14 +413,23 @@ export async function startInlineEdit(runtime, controllers, nextTarget, paneId) 
     if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
         return;
     }
-    const baseFile = pane.document?.state.draftFile ?? pane.activeDetail.file;
-    pane.draftFile = cloneNomFile(baseFile);
-    pane.document?.updateMetadata({ draftFile: pane.draftFile });
+    const sharedDraft =
+        pane.document !== null &&
+        pane.document.state.draftFile !== null &&
+        pane.document.state.draftFile !== pane.activeDetail.file
+            ? pane.document.state.draftFile
+            : null;
+    if (sharedDraft !== null) {
+        pane.draftFile = sharedDraft;
+    } else {
+        pane.draftFile = cloneNomFile(pane.activeDetail.file);
+        pane.document?.updateMetadata({ draftFile: pane.draftFile });
+    }
     pane.draftTitle =
         nextTarget?.kind === "title"
             ? controllers.save.getActiveEntityTitle(pane.paneId)
             : null;
-    pane.inlineOriginFile = cloneNomFile(baseFile);
+    pane.inlineOriginFile = cloneNomFile(pane.draftFile);
     pane.inlineAutoSaved = false;
     pane.highlightedBlockId = null;
     pane.inlineTarget = nextTarget;
@@ -546,6 +559,37 @@ function needsAsyncCommitForPriorTarget(controllers, pane) {
         return true;
     }
     return controllers.save.isStructuredDirty(pane.paneId);
+}
+
+/**
+ * Merges the active pane's edited block (resolved by stable `block.id`) into `doc.state.draftFile`
+ * when concurrent split-view editors diverged across separate draft references.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @returns {NomFile}
+ */
+function resolveMergedDraftForCommit(pane) {
+    const sharedDraft = pane.document?.state.draftFile ?? null;
+    if (
+        sharedDraft === null ||
+        pane.draftFile === null ||
+        sharedDraft === pane.draftFile ||
+        pane.inlineTarget?.kind !== "block" ||
+        typeof pane.inlineTarget.blockId !== "string"
+    ) {
+        return pane.draftFile;
+    }
+    const editedBlockId = pane.inlineTarget.blockId;
+    const editedBlock = pane.draftFile.entity.blocks.find((block) => block.id === editedBlockId);
+    if (!editedBlock) {
+        return pane.draftFile;
+    }
+    const targetIndex = sharedDraft.entity.blocks.findIndex((block) => block.id === editedBlockId);
+    if (targetIndex < 0) {
+        return pane.draftFile;
+    }
+    sharedDraft.entity.blocks[targetIndex] = editedBlock;
+    pane.draftFile = sharedDraft;
+    return sharedDraft;
 }
 
 /**

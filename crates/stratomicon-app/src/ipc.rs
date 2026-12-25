@@ -28,6 +28,7 @@ pub struct AppState {
     server: Arc<Mutex<EmbeddedServerManager>>,
     system_fs: Arc<SystemFsRuntime>,
     window_close_flush_started: Arc<AtomicBool>,
+    window_frame_native: Arc<AtomicBool>,
     window_state: Arc<WindowStateTracker>,
 }
 
@@ -44,7 +45,19 @@ impl AppState {
             server: Arc::new(Mutex::new(EmbeddedServerManager::new())),
             system_fs,
             window_close_flush_started: Arc::new(AtomicBool::new(false)),
+            window_frame_native: Arc::new(AtomicBool::new(cfg!(target_os = "android"))),
             window_state: Arc::new(WindowStateTracker::new()),
+        }
+    }
+
+    /// Returns the cached desktop window frame mode (`"native"` or `"custom"`) lock-free without
+    /// acquiring the [`stratomicon_core::CoreApi`] mutex on the OS UI thread.
+    #[must_use]
+    pub fn cached_window_frame_mode(&self) -> &'static str {
+        if cfg!(target_os = "android") || self.window_frame_native.load(Ordering::Relaxed) {
+            "native"
+        } else {
+            "custom"
         }
     }
 
@@ -184,6 +197,13 @@ impl AppState {
             return Err(error);
         }
         Ok(watch_id)
+    }
+
+    /// Updates the lock-free cached desktop window frame mode (`"native"` vs `"custom"`).
+    pub fn set_cached_window_frame_mode(&self, frame_mode: &str) {
+        let is_native =
+            cfg!(target_os = "android") || frame_mode.trim().eq_ignore_ascii_case("native");
+        self.window_frame_native.store(is_native, Ordering::Relaxed);
     }
 
     /// Enables or disables external plugin activation globally and stops watchers for deactivated plugins.

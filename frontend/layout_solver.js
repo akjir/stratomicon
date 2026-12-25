@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure geometric layout solver for fractal BSP tiling: bottom-up minimum size propagation,
+ * Pure geometric layout solver for BSP tiling: bottom-up minimum size propagation,
  * integer-pixel rect conservation, dwindle axis selection, 6-zone drop hit-testing, and
  * Hyprland-style directional spatial neighbor search.
  */

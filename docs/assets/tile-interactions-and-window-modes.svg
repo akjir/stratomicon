@@ -1,0 +1,196 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-labelledby="title desc">
+  <title id="title">Tile Interactions: 6-Zone Drag-and-Drop, Window Cardinality, and Entity-Blind Routing</title>
+  <desc id="desc">Visual explanation of Stratomicon's six-zone tile drag-and-drop and 16px outer root perimeter docking, side-by-side comparison of plugin window_mode multi versus window_mode single behavior, and entity-blind shell.openEntity routing through the nom_entity_host capability without hardcoding app-base.</desc>
+  <defs>
+    <style>
+      .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
+      .panel { fill: #161b22; stroke: #2a3442; stroke-width: 1.2; }
+      .sub-card { fill: #12171f; stroke: #2c3747; stroke-width: 1.2; }
+      .zone-edge { fill: rgba(94, 159, 248, 0.14); stroke: #5e9ff8; stroke-width: 1.3; }
+      .zone-swap { fill: rgba(70, 190, 138, 0.18); stroke: #46be8a; stroke-width: 1.8; }
+      .zone-root { fill: rgba(227, 170, 79, 0.08); stroke: #e3aa4f; stroke-width: 1.6; stroke-dasharray: 6 3; }
+      .zone-ws { fill: rgba(181, 137, 255, 0.14); stroke: #b589ff; stroke-width: 1.4; }
+      .card-multi { fill: rgba(94, 159, 248, 0.11); stroke: #5e9ff8; stroke-width: 1.5; }
+      .card-single { fill: rgba(227, 170, 79, 0.12); stroke: #e3aa4f; stroke-width: 1.5; }
+      .card-route { fill: rgba(70, 190, 138, 0.11); stroke: #46be8a; stroke-width: 1.4; }
+      .pill-ws { fill: #1c232d; stroke: #313c4b; stroke-width: 1; }
+      .pill-ws-drop { fill: rgba(181, 137, 255, 0.28); stroke: #b589ff; stroke-width: 1.6; }
+      .pipe-blue { stroke: #5e9ff8; stroke-width: 2; fill: none; }
+      .pipe-green { stroke: #46be8a; stroke-width: 2; fill: none; }
+      .pipe-amber { stroke: #e3aa4f; stroke-width: 2; fill: none; }
+      .title-lg { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 18px; font-weight: 700; fill: #e8edf4; }
+      .title-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e8edf4; }
+      .title-sm { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12px; font-weight: 700; fill: #e8edf4; }
+      .label-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11.5px; font-weight: 600; fill: #d8e1ec; }
+      .label-muted { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 10.8px; fill: #93a1b5; }
+      .mono { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #cfe2ff; }
+      .mono-green { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #9be7c4; }
+      .mono-amber { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #f4d08c; }
+      .mono-purple { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #decbff; }
+    </style>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#5e9ff8" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#46be8a" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e3aa4f" />
+    </marker>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="704" rx="12" class="bg-canvas" />
+
+  <!-- Header -->
+  <text x="28" y="38" class="title-lg">Tile Interactions: 6-Zone Drag-and-Drop, Window Modes, and Entity Routing</text>
+  <text x="28" y="57" class="label-muted">How users split, swap, dock, and transfer windows across Workspaces 1..9, and how plugins declare single/multi windows and route notes.</text>
+
+  <!-- ================= LEFT HALF: 6-ZONE DRAG & DROP + ROOT PERIMETER ================= -->
+  <rect x="28" y="76" width="566" height="616" rx="8" class="panel" />
+  <text x="44" y="102" class="title-md">1. Six-Zone Drag-and-Drop &amp; 16px Outer Root Dock</text>
+
+  <!-- Zone 6: Top Bar Workspace Pills -->
+  <rect x="44" y="116" width="534" height="58" rx="6" class="zone-ws" />
+  <text x="58" y="136" class="label-md">Zone 6: Top Bar Workspace Pills (Drop to move window to WS N)</text>
+  <rect x="58" y="144" width="38" height="22" rx="4" class="pill-ws" />
+  <text x="77" y="159" text-anchor="middle" class="mono">1·2</text>
+  <rect x="102" y="144" width="44" height="22" rx="4" class="pill-ws-drop" />
+  <text x="124" y="159" text-anchor="middle" class="mono-purple">2 ★</text>
+  <rect x="152" y="144" width="32" height="22" rx="4" class="pill-ws" />
+  <text x="168" y="159" text-anchor="middle" class="label-muted">3</text>
+  <rect x="190" y="144" width="32" height="22" rx="4" class="pill-ws" />
+  <text x="206" y="159" text-anchor="middle" class="label-muted">4</text>
+  <rect x="228" y="144" width="32" height="22" rx="4" class="pill-ws" />
+  <text x="244" y="159" text-anchor="middle" class="label-muted">5</text>
+  <rect x="266" y="144" width="28" height="22" rx="4" class="pill-ws" />
+  <text x="280" y="159" text-anchor="middle" class="label-md">+</text>
+  <text x="312" y="159" class="mono-purple">Keyboard: Ctrl/Alt+Shift+1..9</text>
+
+  <!-- Outer 16px Root Perimeter Dock -->
+  <rect x="44" y="190" width="534" height="378" rx="8" class="zone-root" />
+  <text x="311" y="210" text-anchor="middle" class="mono-amber">Outer 16px Stage Perimeter: Dock across full stage (root-top / bottom / left / right)</text>
+
+  <!-- Target Tile 5-Zone Map -->
+  <!-- Zone 1: Top 24% -->
+  <rect x="74" y="224" width="474" height="72" rx="5" class="zone-edge" />
+  <text x="311" y="256" text-anchor="middle" class="title-sm">Zone 1: TOP 24% (Split target above)</text>
+  <text x="311" y="274" text-anchor="middle" class="mono">Inserts dragged window above target in column split</text>
+
+  <!-- Zone 2: Left 24% -->
+  <rect x="74" y="302" width="118" height="172" rx="5" class="zone-edge" />
+  <text x="133" y="372" text-anchor="middle" class="title-sm">Zone 2</text>
+  <text x="133" y="390" text-anchor="middle" class="mono">LEFT 24%</text>
+  <text x="133" y="408" text-anchor="middle" class="label-muted">Split left</text>
+
+  <!-- Zone 4: Center 24%..76% -->
+  <rect x="198" y="302" width="226" height="172" rx="5" class="zone-swap" />
+  <text x="311" y="364" text-anchor="middle" class="title-md">Zone 4: CENTER</text>
+  <text x="311" y="384" text-anchor="middle" class="mono-green">24% .. 76% of tile</text>
+  <text x="311" y="406" text-anchor="middle" class="title-sm">SWAP WINDOWS</text>
+  <text x="311" y="424" text-anchor="middle" class="label-muted">Exchanges leaf positions</text>
+  <text x="311" y="440" text-anchor="middle" class="label-muted">with zero DOM reparenting</text>
+
+  <!-- Zone 3: Right 24% -->
+  <rect x="430" y="302" width="118" height="172" rx="5" class="zone-edge" />
+  <text x="489" y="372" text-anchor="middle" class="title-sm">Zone 3</text>
+  <text x="489" y="390" text-anchor="middle" class="mono">RIGHT 24%</text>
+  <text x="489" y="408" text-anchor="middle" class="label-muted">Split right</text>
+
+  <!-- Zone 5: Bottom 24% -->
+  <rect x="74" y="480" width="474" height="72" rx="5" class="zone-edge" />
+  <text x="311" y="512" text-anchor="middle" class="title-sm">Zone 5: BOTTOM 24% (Split target below)</text>
+  <text x="311" y="530" text-anchor="middle" class="mono">Inserts dragged window below target in column split</text>
+
+  <!-- Drag & Resize Notes -->
+  <rect x="44" y="582" width="534" height="96" rx="6" class="sub-card" />
+  <text x="58" y="604" class="label-muted">• Start drag from Window Header grip (⋮⋮) or Alt+Drag anywhere inside a tile; Escape cancels.</text>
+  <text x="58" y="622" class="label-muted">• Iframe pointer shields activate during drag/resize so sandboxed iframes stay responsive.</text>
+  <text x="58" y="640" class="label-muted">• Drag any split gutter to resize (clamped 0.15..0.85 respecting plugin min_width / min_height).</text>
+  <text x="58" y="658" class="mono">• Double-click a gutter or press Alt+B (Balance) to reset splits evenly to 50/50.</text>
+
+  <!-- ================= RIGHT TOP: window_mode multi vs single ================= -->
+  <rect x="612" y="76" width="560" height="356" rx="8" class="panel" />
+  <text x="628" y="102" class="title-md">2. Plugin Window Cardinality (window_mode in plugin.nom)</text>
+
+  <!-- Multi Card -->
+  <rect x="628" y="116" width="258" height="302" rx="7" class="card-multi" />
+  <text x="642" y="140" class="title-sm">window_mode multi (Default)</text>
+  <text x="642" y="158" class="mono">app-base, task-tracker, mock-external</text>
+  <line x1="642" y1="168" x2="872" y2="168" stroke="#2c4461" />
+
+  <rect x="642" y="180" width="230" height="34" rx="5" class="sub-card" />
+  <text x="757" y="201" text-anchor="middle" class="label-md">User clicks Ribbon icon</text>
+  <line x1="757" y1="214" x2="757" y2="234" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <rect x="642" y="238" width="230" height="44" rx="5" class="sub-card" />
+  <text x="757" y="257" text-anchor="middle" class="label-md">Spawn NEW windowId</text>
+  <text x="757" y="273" text-anchor="middle" class="mono">Dwindle split along longest axis</text>
+  <line x1="757" y1="282" x2="757" y2="302" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <rect x="642" y="306" width="230" height="98" rx="5" class="sub-card" />
+  <text x="654" y="326" class="label-muted">• Own drawers &amp; internal tabs</text>
+  <text x="654" y="344" class="label-muted">• Tile 2 notes or boards side</text>
+  <text x="654" y="360" class="label-muted">  by side effortlessly</text>
+  <text x="654" y="380" class="mono">• app-base shares DocumentStore</text>
+  <text x="654" y="394" class="mono">  live across open windows</text>
+
+  <!-- Single Card -->
+  <rect x="898" y="116" width="258" height="302" rx="7" class="card-single" />
+  <text x="912" y="140" class="title-sm">window_mode single</text>
+  <text x="912" y="158" class="mono-amber">app-log (Core placement: bottom)</text>
+  <line x1="912" y1="168" x2="1142" y2="168" stroke="#5a4926" />
+
+  <rect x="912" y="180" width="230" height="34" rx="5" class="sub-card" />
+  <text x="1027" y="201" text-anchor="middle" class="label-md">User clicks Ribbon icon</text>
+  <line x1="1027" y1="214" x2="1027" y2="234" class="pipe-amber" marker-end="url(#arrow-amber)" />
+
+  <rect x="912" y="238" width="230" height="44" rx="5" class="sub-card" />
+  <text x="1027" y="257" text-anchor="middle" class="label-md">Check Live Instances (WS 1..9)</text>
+  <text x="1027" y="273" text-anchor="middle" class="mono-amber">Max 1 live window globally</text>
+  <line x1="1027" y1="282" x2="1027" y2="302" class="pipe-amber" marker-end="url(#arrow-amber)" />
+
+  <rect x="912" y="306" width="230" height="98" rx="5" class="sub-card" />
+  <text x="924" y="326" class="label-muted">• 0 open -&gt; spawn 1st instance</text>
+  <text x="924" y="344" class="label-muted">• In active WS -&gt; focus it</text>
+  <text x="924" y="362" class="label-muted">• In other WS -&gt; switch WS</text>
+  <text x="924" y="378" class="label-muted">  and focus existing window</text>
+  <text x="924" y="395" class="mono-amber">• Zero duplicate log streams</text>
+
+  <!-- ================= RIGHT BOTTOM: ENTITY-BLIND ROUTING ================= -->
+  <rect x="612" y="450" width="560" height="242" rx="8" class="panel" />
+  <text x="628" y="476" class="title-md">3. Entity-Blind Routing (Zero Hardcoded "app-base" Hooks)</text>
+  <text x="628" y="494" class="label-muted">Any plugin or declarative view opens a .nom note through capability discovery, never by plugin ID.</text>
+
+  <!-- Step A -->
+  <rect x="628" y="512" width="154" height="106" rx="6" class="sub-card" />
+  <text x="640" y="534" class="title-sm">Caller Plugin</text>
+  <text x="640" y="552" class="mono-green">e.g. Task board</text>
+  <text x="640" y="574" class="label-muted">Calls:</text>
+  <text x="640" y="592" class="mono">shell.openEntity(</text>
+  <text x="640" y="606" class="mono">  id, blockId)</text>
+
+  <line x1="782" y1="565" x2="808" y2="565" class="pipe-green" marker-end="url(#arrow-green)" />
+
+  <!-- Step B -->
+  <rect x="812" y="512" width="160" height="106" rx="6" class="card-route" />
+  <text x="824" y="534" class="title-sm">Shell Resolver</text>
+  <text x="824" y="552" class="mono-green">Capability Lookup</text>
+  <text x="824" y="574" class="label-muted">Finds window type</text>
+  <text x="824" y="590" class="label-muted">declaring capability:</text>
+  <text x="824" y="606" class="mono-green">nom_entity_host</text>
+
+  <line x1="972" y1="565" x2="998" y2="565" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- Step C -->
+  <rect x="1002" y="512" width="154" height="106" rx="6" class="card-multi" />
+  <text x="1014" y="534" class="title-sm">Target Window</text>
+  <text x="1014" y="552" class="mono">e.g. app-base</text>
+  <text x="1014" y="574" class="label-muted">Focus open host or</text>
+  <text x="1014" y="590" class="label-muted">spawn default -&gt;</text>
+  <text x="1014" y="606" class="mono">onOpenEntity(...)</text>
+
+  <!-- Bare shell guarantee -->
+  <rect x="628" y="632" width="528" height="44" rx="6" class="sub-card" />
+  <text x="642" y="650" class="mono">STRATOMICON_DISABLE_APP_PLUGINS=1 removes app-base &amp; app-log cleanly:</text>
+  <text x="642" y="666" class="label-muted">bare Tile Shell still operates Workspaces 1..9, Settings, Vaults, and External plugins.</text>
+</svg>

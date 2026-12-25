@@ -402,21 +402,6 @@ pub(crate) fn jsonrpc_error(
     JsonValue::Object(envelope)
 }
 
-/// Constructs an [`McpOutcome::Response`] carrying a JSON-RPC error object and HTTP status code.
-#[must_use]
-pub(crate) fn jsonrpc_error_outcome(
-    http_status: StatusCode,
-    id: Option<JsonValue>,
-    code: i64,
-    message: &str,
-    data: Option<JsonValue>,
-) -> McpOutcome {
-    McpOutcome::Response {
-        http_status,
-        payload: jsonrpc_error(id, code, message, data),
-    }
-}
-
 /// Constructs a JSON-RPC 2.0 success response payload moving `id` and `result` without cloning.
 #[must_use]
 pub(crate) fn jsonrpc_result(id: JsonValue, result: JsonValue) -> JsonValue {

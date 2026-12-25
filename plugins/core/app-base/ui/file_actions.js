@@ -629,7 +629,9 @@ function rerenderVisiblePanesAfterMove(runtime, controllers, affectedPaneIds) {
         if (pane.activeVaultFile !== null) {
             controllers.renderer.renderActiveVaultFilePane(pane.paneId);
         } else if (pane.activeDetail !== null || pane.activeInvalidNom !== null) {
-            controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
+            controllers.renderer.renderActiveWorkspace(pane.paneId, {
+                syncRawText: !controllers.save.isRawDirty(pane.paneId),
+            });
         }
     }
     controllers.navigation.pushTabsToShell();
@@ -650,20 +652,17 @@ function syncWorkspaceAfterFolderRename(runtime, oldFolderPath, newFolderPath) {
     const rekeyedDocuments = new Set();
     updateFolderPrefixInWorkspace(runtime.state.workspace, oldFolderPath, newFolderPath);
     for (const pane of runtime.getVisiblePanes()) {
-        if (pane.document !== null && rekeyedDocuments.has(pane.document)) {
-            affectedPaneIds.add(pane.paneId);
-            if (pane.viewport?.moveFileForm) {
-                pane.viewport.moveFileForm.hidden = true;
-            }
-            continue;
-        }
         const rewritten = rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPath, {
             deferDocumentRekey: true,
             hideMoveForm: true,
         });
         if (rewritten.docChanged || rewritten.fileChanged || rewritten.invalidNomChanged) {
             affectedPaneIds.add(pane.paneId);
-            if (pane.document !== null && rewritten.rewrittenPath !== null) {
+            if (
+                pane.document !== null &&
+                rewritten.rewrittenPath !== null &&
+                !rekeyedDocuments.has(pane.document)
+            ) {
                 rekeyedDocuments.add(pane.document);
                 if (runtime.documentStore) {
                     runtime.documentStore.rekey(pane.document, {

@@ -6,11 +6,12 @@
  * bottom sheet on mobile) for switching open windows, closing/moving windows, and spawning plugins.
  */
 
+import { collectFocusableElements, restoreFocusSafely } from "./shell_dom.js";
 import { createShellIcon } from "./shell_icons.js";
 
 /**
  * Creates the Fast Switcher controller.
- * @param {{ documentObject: Document, onCloseWindow: (windowId: string) => void, onFocusWindow: (windowId: string) => void, onMoveWindowToNextWorkspace: (windowId: string) => void, onSpawnType: (typeId: string) => void, store: TileWorkspaceStore }} options Switcher dependencies.
+ * @param {{ documentObject: Document, onCloseWindow: (windowId: string) => void, onFocusWindow: (windowId: string) => void, onMoveWindowToNextWorkspace: (windowId: string) => void, onOpenStateChange?: (open: boolean) => void, onSpawnType: (typeId: string) => void, store: TileWorkspaceStore }} options Switcher dependencies.
  */
 export function createFastSwitcher(options) {
     const {
@@ -18,6 +19,7 @@ export function createFastSwitcher(options) {
         onCloseWindow,
         onFocusWindow,
         onMoveWindowToNextWorkspace,
+        onOpenStateChange = null,
         onSpawnType,
         store,
     } = options;
@@ -85,21 +87,33 @@ export function createFastSwitcher(options) {
     backdrop.appendChild(dialog);
     documentObject.body?.appendChild(backdrop);
 
+    const handleDocumentKeyDown = (event) => {
+        if (!isOpen || event.defaultPrevented || event.key !== "Tab") {
+            return;
+        }
+        if (dialog.contains(event.target) && dialog.contains(documentObject.activeElement)) {
+            return;
+        }
+        event.preventDefault();
+        const focusable = collectFocusableElements(dialog);
+        const target = event.shiftKey
+            ? focusable[focusable.length - 1] ?? searchInput
+            : focusable[0] ?? searchInput;
+        target?.focus?.();
+    };
+
     const closeInternal = (restoreFocus) => {
         if (!isOpen) {
             return;
         }
         isOpen = false;
         backdrop.hidden = true;
+        documentObject.removeEventListener("keydown", handleDocumentKeyDown, true);
+        onOpenStateChange?.(false);
         const restoreTarget = previousFocusElement;
         previousFocusElement = null;
-        if (
-            restoreFocus &&
-            restoreTarget &&
-            typeof restoreTarget.focus === "function" &&
-            restoreTarget.isConnected !== false
-        ) {
-            restoreTarget.focus();
+        if (restoreFocus) {
+            restoreFocusSafely(restoreTarget);
         }
     };
 
@@ -389,8 +403,13 @@ export function createFastSwitcher(options) {
     });
 
     dialog.addEventListener("keydown", (event) => {
+        if (event.defaultPrevented) {
+            return;
+        }
         if (event.key === "Escape") {
             event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation?.();
             close();
             return;
         }
@@ -445,12 +464,17 @@ export function createFastSwitcher(options) {
         close,
         dispose() {
             unsubscribeStore();
+            documentObject.removeEventListener("keydown", handleDocumentKeyDown, true);
+            const wasOpen = isOpen;
             isOpen = false;
             previousFocusElement = null;
             renderedEntries = [];
             renderedRows = [];
             previousSelectedIndex = -1;
             backdrop.remove();
+            if (wasOpen) {
+                onOpenStateChange?.(false);
+            }
         },
         isOpen: () => isOpen,
         open(openOptions = {}) {
@@ -458,9 +482,11 @@ export function createFastSwitcher(options) {
                 previousFocusElement = /** @type {HTMLElement | null} */ (
                     documentObject.activeElement ?? null
                 );
+                documentObject.addEventListener("keydown", handleDocumentKeyDown, true);
             }
             isOpen = true;
             backdrop.hidden = false;
+            onOpenStateChange?.(true);
             searchInput.value = "";
             const desiredScope = openOptions.initialScope ?? "workspace";
             setScope(desiredScope);

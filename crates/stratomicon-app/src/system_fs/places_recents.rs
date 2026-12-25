@@ -22,7 +22,7 @@ use stratomicon_library::percent_decode_utf8;
 use super::dto::{SystemFsEntryDto, SystemPlaceEntryDto};
 #[cfg(target_os = "linux")]
 use super::shared::validate_system_path;
-use super::shared::{build_system_fs_entry, read_regular_file_bounded, MAX_RECENTS};
+use super::shared::{build_system_fs_entry, read_bounded_follow_symlinks, MAX_RECENTS};
 
 /// Maximum bytes read from `recently-used.xbel`, `/proc/mounts`, or `user-dirs.dirs` metadata files (8 MiB).
 const MAX_XDG_METADATA_BYTES: usize = 8 * 1024 * 1024;
@@ -232,7 +232,7 @@ fn collect_recent_paths(limit: usize) -> Vec<PathBuf> {
     let Some(xbel_path) = resolve_linux_xbel_path() else {
         return Vec::new();
     };
-    let Some(bytes) = read_regular_file_bounded(&xbel_path, MAX_XDG_METADATA_BYTES) else {
+    let Some(bytes) = read_bounded_follow_symlinks(&xbel_path, MAX_XDG_METADATA_BYTES) else {
         return Vec::new();
     };
     let Ok(content) = String::from_utf8(bytes) else {
@@ -341,7 +341,7 @@ fn parse_xdg_user_dirs(home: &Path) -> BTreeMap<String, PathBuf> {
     let config_root =
         env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
     let Some(bytes) =
-        read_regular_file_bounded(&config_root.join("user-dirs.dirs"), MAX_XDG_METADATA_BYTES)
+        read_bounded_follow_symlinks(&config_root.join("user-dirs.dirs"), MAX_XDG_METADATA_BYTES)
     else {
         return map;
     };

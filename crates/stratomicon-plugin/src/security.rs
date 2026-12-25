@@ -1129,9 +1129,10 @@ plugin 4fIlEsEx01 2026-12-06T00:00:00Z {
             .is_host_permission_approved("stratomicon-files", PluginPermission::SystemFsTrash));
 
         policy.revoke_host_permissions("stratomicon-files");
-        assert!(policy
-            .approved_host_permissions_for("stratomicon-files")
-            .is_empty());
+        assert_eq!(
+            policy.approved_host_permissions_for("stratomicon-files"),
+            Vec::new()
+        );
 
         let combined_manifest = parse_plugin_manifest(
             r#"NOM 1.0.0

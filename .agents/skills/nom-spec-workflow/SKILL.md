@@ -17,7 +17,7 @@ description: Spec-Driven TDD for NOM Base, STRAT-RULESET, and STRAT-DOCUMENT spe
   - `crates/stratomicon-library/src/{nom_base/,nom_id.rs,identifier.rs,semver.rs,time/,base64.rs,sha256.rs}` (Layer 1 parser/serializer, Base62 IDs, SemVer 2.0.0, canonical `NOM-ADDR-001` addresses)
   - `crates/stratomicon-ruleset/src/` (pure `STRAT-RULESET 0.5.0` compiler/validator/introspector)
   - `crates/stratomicon-core/src/{nom/,error.rs}` (entity-blind Layer 1 domain contracts, `NOM-ADDR-001` inline link parser, `NOM Sync 1.0.0` writer)
-  - `crates/stratomicon-core/src/{storage/vault/,storage/index/,api/}` (entity-blind vault I/O, `rayon` rule-blind `SQLite` v5 `FTS5` index; rebuilding `.stratomicon/index.sqlite3` from `.nom` reproduces identical state)
+  - `crates/stratomicon-core/src/{storage/vault/,storage/index/,api/}` (entity-blind vault I/O, `rayon` rule-blind `SQLite` v6 `FTS5` index; rebuilding `.stratomicon/index.sqlite3` from `.nom` reproduces identical state)
 - **Frontend (`javascript-standards`):** Enforce `.agents/skills/javascript-standards/SKILL.md` in `frontend/nom_plugin_views.js` and `plugins/core/app-base/ui/`; separate stored `.nom` syntax from rendered display text.
 
 ## 3. TDD Steps (`P-TDD-FIRST`)

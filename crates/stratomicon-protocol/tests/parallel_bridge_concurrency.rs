@@ -9,6 +9,8 @@
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc, Barrier};
@@ -17,8 +19,9 @@ mod tests {
 
     use stratomicon_core::{MutationSource, Revision, RuntimeMode};
     use stratomicon_protocol::{
-        CoreBridge, CoreBridgeError, CreateEntityRequestDto, EntityFilterDto, NomArgTokenDto,
-        NomBlockDto, NomBlockMemberDto, NomFieldDto, OpenedVaultFileDto, VaultFileFilterDto,
+        ConfigureWebDavSyncRequestDto, CoreBridge, CoreBridgeError, CreateEntityRequestDto,
+        EntityFilterDto, NomArgTokenDto, NomBlockDto, NomBlockMemberDto, NomFieldDto,
+        OpenedVaultFileDto, VaultFileFilterDto, WebDavSyncModeDto,
     };
 
     fn unique_temp_vault(label: &str) -> PathBuf {
@@ -150,7 +153,7 @@ mod tests {
             let schema = reader_bridge
                 .get_active_schema()
                 .expect("get_active_schema must bypass writer lock");
-            assert!(!schema.entity_rules.is_empty());
+            assert_ne!(schema.entity_rules, Vec::new());
 
             let validation = reader_bridge
                 .validate_raw_nom(Some("notes/Target.nom"), &detail.raw_nom)
@@ -408,5 +411,86 @@ mod tests {
 
         fs::remove_dir_all(&vault_a).expect("remove vault a cleanly");
         fs::remove_dir_all(&vault_b).expect("remove vault b cleanly");
+    }
+
+    #[test]
+    fn core_bridge_trigger_sync_executes_webdav_http_off_core_mutex() {
+        let vault_dir = unique_temp_vault("sync-off-lock");
+        fs::create_dir_all(&vault_dir).expect("create temp vault dir");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock webdav listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let (entered_http_tx, entered_http_rx) = mpsc::channel();
+        let (release_http_tx, release_http_rx) = mpsc::channel();
+
+        let server_thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept PROPFIND");
+            let mut request_buf = [0_u8; 4096];
+            let _ = stream.read(&mut request_buf);
+            // Signal that trigger_sync is actively blocked inside WebDAV HTTP I/O.
+            entered_http_tx.send(()).expect("signal entered HTTP");
+            // Wait until the main thread proves it can lock & mutate CoreApi concurrently!
+            release_http_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("main thread must not deadlock waiting on CoreApi mutex");
+            let body = r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+            let response = format!(
+                "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write 207 response");
+        });
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        bridge
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("configure core plugins");
+        bridge
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+        bridge
+            .configure_webdav_sync(ConfigureWebDavSyncRequestDto {
+                allow_insecure_local_http: true,
+                base_path: String::new(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncModeDto::Manual,
+                url: format!("http://127.0.0.1:{port}/dav"),
+                username: String::new(),
+            })
+            .expect("configure local mock webdav");
+
+        let sync_bridge = bridge.with_source(MutationSource::Sync);
+        let sync_thread = thread::spawn(move || sync_bridge.trigger_sync());
+
+        entered_http_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("trigger_sync should enter PROPFIND HTTP request");
+
+        // While trigger_sync is blocked inside WebDAV HTTP I/O, both reads AND writes on CoreBridge
+        // MUST acquire CoreApi without blocking!
+        let status = bridge
+            .get_sync_status()
+            .expect("get_sync_status must not block during active WebDAV HTTP I/O");
+        assert!(status.sync_in_progress);
+        let created_id = create_doc(&bridge, "ConcurrentUiEdit.nom", "Created during sync HTTP");
+        assert_ne!(created_id, "");
+
+        release_http_tx.send(()).expect("release mock webdav");
+        let summary = sync_thread
+            .join()
+            .expect("sync thread join")
+            .expect("trigger_sync succeeds");
+        assert_eq!(summary.conflicts, Vec::new());
+        server_thread.join().expect("server thread join");
+
+        let _ = bridge.close_vault();
+        fs::remove_dir_all(&vault_dir).expect("remove temp vault dir");
     }
 }

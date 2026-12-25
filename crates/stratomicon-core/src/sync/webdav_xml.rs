@@ -10,6 +10,7 @@
 //! blocks strictly to HTTP `200` status entries.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use stratomicon_library::{days_from_civil, NomUtcTimestamp, SECONDS_PER_DAY};
 
@@ -42,11 +43,12 @@ pub struct DavPropfindEntry {
     pub last_modified: Option<NomUtcTimestamp>,
 }
 
-/// Active XML element frame tracked on the parser's explicit namespace stack.
+/// Active XML element frame tracked on the parser's explicit copy-on-write namespace stack.
 struct ElementFrame {
     local_name: String,
     namespace: String,
-    namespaces: BTreeMap<Option<String>, String>,
+    /// Shared namespace prefix map (`""` key represents the default `xmlns="..."` declaration).
+    namespaces: Rc<BTreeMap<String, String>>,
 }
 
 /// Mutable accumulation state while scanning one `<propstat>` element.
@@ -211,28 +213,25 @@ impl<'a> MultistatusParser<'a> {
             });
         }
 
-        let mut namespaces = self
-            .stack
-            .last()
-            .map_or_else(BTreeMap::new, |parent| parent.namespaces.clone());
+        let mut namespaces = self.stack.last().map_or_else(
+            || Rc::new(BTreeMap::new()),
+            |parent| Rc::clone(&parent.namespaces),
+        );
         for (attr_name, attr_value) in parsed_attrs.attrs {
             if attr_name == "xmlns" {
-                namespaces.insert(None, attr_value);
+                Rc::make_mut(&mut namespaces).insert(String::new(), attr_value);
             } else if let Some(prefix) = attr_name.strip_prefix("xmlns:") {
                 if !prefix.is_empty() {
-                    namespaces.insert(Some(prefix.to_owned()), attr_value);
+                    Rc::make_mut(&mut namespaces).insert(prefix.to_owned(), attr_value);
                 }
             }
         }
 
         let (prefix, local_name) = split_qname(raw_qname);
-        let namespace = match prefix {
-            Some(p) => namespaces
-                .get(&Some(p.to_owned()))
-                .cloned()
-                .unwrap_or_default(),
-            None => namespaces.get(&None).cloned().unwrap_or_default(),
-        };
+        let namespace = namespaces
+            .get(prefix.unwrap_or(""))
+            .cloned()
+            .unwrap_or_default();
 
         let frame = ElementFrame {
             local_name: local_name.to_owned(),
@@ -764,5 +763,39 @@ mod tests {
             parse_propfind_multistatus("<D:multistatus xmlns:D=\"DAV:\"><D:response>"),
             Err(RemoteError::CorruptData { .. })
         ));
+    }
+
+    #[test]
+    fn copy_on_write_namespace_stack_isolates_child_shadowing_from_siblings() {
+        let xml = r#"<multistatus xmlns="DAV:" xmlns:x="DAV:">
+            <response>
+                <href>/dav/first.nom</href>
+                <propstat>
+                    <prop xmlns="urn:custom:override" xmlns:x="urn:custom:shadow">
+                        <getetag>"ignored-shadowed-etag"</getetag>
+                        <x:getcontentlength>99999</x:getcontentlength>
+                    </prop>
+                    <prop>
+                        <getetag>"visible-sibling-etag"</getetag>
+                        <x:getcontentlength>55</x:getcontentlength>
+                    </prop>
+                    <status>HTTP/1.1 200 OK</status>
+                </propstat>
+            </response>
+        </multistatus>"#;
+
+        let entries = parse_propfind_multistatus(xml).expect("parse shadowed xml");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].href, "/dav/first.nom");
+        assert_eq!(
+            entries[0].etag.as_deref(),
+            Some("\"visible-sibling-etag\""),
+            "sibling prop must restore parent default namespace after child override"
+        );
+        assert_eq!(
+            entries[0].content_length,
+            Some(55),
+            "sibling prop must restore parent x: prefix after child shadow"
+        );
     }
 }

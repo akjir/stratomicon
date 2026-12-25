@@ -8,15 +8,39 @@
 
 const BLOCKED_ATTR_NAMES = new Set([
     "action",
+    "class",
+    "data",
     "formaction",
     "href",
+    "is",
     "ping",
     "poster",
     "src",
     "srcdoc",
+    "srcset",
     "style",
     "xlink:href",
+    "xml:base",
+    "xmlns",
 ]);
+const BLOCKED_TAG_NAMES = new Set([
+    "applet",
+    "base",
+    "embed",
+    "iframe",
+    "link",
+    "math",
+    "meta",
+    "noscript",
+    "object",
+    "script",
+    "style",
+    "svg",
+    "template",
+]);
+const CONTENT_EDITABLE_SELECTOR =
+    '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const EDITABLE_TAG_NAMES = new Set(["INPUT", "SELECT", "TEXTAREA"]);
 const ICON_SIZE_CLASSES = Object.freeze({
     md: "",
@@ -24,6 +48,9 @@ const ICON_SIZE_CLASSES = Object.freeze({
     xs: "skit-icon-xs",
 });
 const MAX_CHILD_DEPTH = 16;
+const MAX_SVG_ATTR_LENGTH = 128;
+const SAFE_SVG_FILL_PATTERN =
+    /^(?:none|currentcolor|transparent|#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})|[a-z]{2,32}|var\(--[a-z0-9_-]{1,64}\)|(?:rgb|rgba|hsl|hsla)\([0-9a-z.,%/\s+-]{1,64}\))$/i;
 const SAFE_SVG_SHAPE_TAGS = new Set([
     "circle",
     "ellipse",
@@ -34,6 +61,12 @@ const SAFE_SVG_SHAPE_TAGS = new Set([
     "polyline",
     "rect",
 ]);
+const SAFE_SVG_STROKE_WIDTH_PATTERN = /^\d+(?:\.\d+)?(?:px|em|rem|%)?$/i;
+const SVG_DISALLOWED_CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const SVG_URL_FUNCTION_PATTERN = /url\s*\(/i;
+const SVG_VIEWBOX_PATTERN =
+    /^-?\d+(?:\.\d+)?(?:\s+|,\s*)-?\d+(?:\.\d+)?(?:\s+|,\s*)\d+(?:\.\d+)?(?:\s+|,\s*)\d+(?:\.\d+)?$/;
+const VALID_ATTR_NAME_PATTERN = /^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/;
 
 export const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 
@@ -124,13 +157,18 @@ export function composeClasses(...inputs) {
  * @returns {HTMLElement}
  */
 export function createElement(documentObject, tagName, options = {}) {
+    const normalizedTagName = typeof tagName === "string" ? tagName.trim().toLowerCase() : "";
+    if (normalizedTagName.length === 0 || BLOCKED_TAG_NAMES.has(normalizedTagName)) {
+        throw new RangeError(`Disallowed HTML element tag: ${String(tagName)}`);
+    }
     const safeOptions = options ?? {};
-    const element = documentObject.createElement(tagName);
+    const element = documentObject.createElement(normalizedTagName);
     const resolvedClass = composeClasses(safeOptions.className);
     if (resolvedClass.length > 0) {
         element.className = resolvedClass;
     }
-    if (typeof safeOptions.type === "string" && safeOptions.type.length > 0) {
+    const hasExplicitType = typeof safeOptions.type === "string" && safeOptions.type.length > 0;
+    if (hasExplicitType) {
         /** @type {HTMLButtonElement | HTMLInputElement} */ (element).type = safeOptions.type;
     }
     if (typeof safeOptions.textContent === "string") {
@@ -152,7 +190,7 @@ export function createElement(documentObject, tagName, options = {}) {
         /** @type {HTMLButtonElement | HTMLInputElement} */ (element).disabled = true;
     }
     if (safeOptions.attrs && typeof safeOptions.attrs === "object") {
-        applyAttributes(element, safeOptions.attrs);
+        applyAttributes(element, safeOptions.attrs, { blockTypeAttr: hasExplicitType });
     }
     if (safeOptions.children !== undefined && safeOptions.children !== null) {
         appendChildren(documentObject, element, safeOptions.children);
@@ -194,13 +232,16 @@ export function createSvgIcon(documentObject, shapes, options = {}) {
             : "";
     const className = composeClasses("skit-icon", sizeClass, safeOptions.className);
     svg.setAttribute("class", className);
-    svg.setAttribute("viewBox", safeOptions.viewBox ?? "0 0 24 24");
+    const resolvedViewBox = isValidSvgViewBox(safeOptions.viewBox)
+        ? safeOptions.viewBox.trim()
+        : "0 0 24 24";
+    svg.setAttribute("viewBox", resolvedViewBox);
     svg.setAttribute("aria-hidden", "true");
-    if (typeof safeOptions.fill === "string") {
-        svg.setAttribute("fill", safeOptions.fill);
+    if (isSafeSvgFill(safeOptions.fill)) {
+        svg.setAttribute("fill", safeOptions.fill.trim());
     }
-    if (typeof safeOptions.strokeWidth === "string") {
-        svg.setAttribute("stroke-width", safeOptions.strokeWidth);
+    if (isSafeSvgStrokeWidth(safeOptions.strokeWidth)) {
+        svg.setAttribute("stroke-width", safeOptions.strokeWidth.trim());
     }
 
     const safeShapes = Array.isArray(shapes) ? shapes : [];
@@ -213,7 +254,7 @@ export function createSvgIcon(documentObject, shapes, options = {}) {
             continue;
         }
         const node = createSvgNode(shapeTag);
-        applyAttributes(node, attributes);
+        applyAttributes(node, attributes, { rejectSvgUrlValues: true });
         svg.appendChild(node);
     }
     return svg;
@@ -221,6 +262,7 @@ export function createSvgIcon(documentObject, shapes, options = {}) {
 
 /**
  * Returns true when `target` is an interactive text/form editing control or inside one.
+ * Handles Shadow DOM nodes, SVG nodes, and nested text nodes inside `[contenteditable]` ancestors.
  * @param {unknown} target Event target node.
  * @returns {boolean}
  */
@@ -228,10 +270,20 @@ export function isEditableTarget(target) {
     if (!target || typeof target !== "object") {
         return false;
     }
-    const element = /** @type {{ isContentEditable?: boolean, parentElement?: { isContentEditable?: boolean } | null, tagName?: string }} */ (
-        target
-    );
+    const element =
+        /** @type {{ closest?: (selector: string) => Element | null, isContentEditable?: boolean, parentElement?: { closest?: (selector: string) => Element | null, isContentEditable?: boolean } | null, tagName?: string }} */ (
+            target
+        );
     if (element.isContentEditable === true || element.parentElement?.isContentEditable === true) {
+        return true;
+    }
+    const closestEditable =
+        typeof element.closest === "function"
+            ? element.closest(CONTENT_EDITABLE_SELECTOR)
+            : typeof element.parentElement?.closest === "function"
+              ? element.parentElement.closest(CONTENT_EDITABLE_SELECTOR)
+              : null;
+    if (closestEditable !== null && closestEditable !== undefined) {
         return true;
     }
     const tagName = typeof element.tagName === "string" ? element.tagName.toUpperCase() : "";
@@ -309,15 +361,19 @@ function addSplitClassTokens(targetSet, rawClassString) {
 }
 
 /**
- * Copies safe own string attributes from `attributes` onto `element`, trimming names and rejecting
- * event handlers, executable URL/srcdoc/style attributes, and prototype property names.
+ * Copies safe own string attributes from `attributes` onto `element`, validating attribute names
+ * and rejecting event handlers, executable URL/srcdoc/style/class/xmlns attributes, prototype
+ * property names, optional explicit `type` overrides, and SVG `url()` paint references.
  * @param {Element} element Destination DOM or SVG element.
  * @param {Readonly<Record<string, string | null | undefined>> | null | undefined} attributes Attribute map.
+ * @param {{ blockTypeAttr?: boolean, rejectSvgUrlValues?: boolean }} [options] Optional hardening flags.
  */
-function applyAttributes(element, attributes) {
+function applyAttributes(element, attributes, options = {}) {
     if (!attributes || typeof attributes !== "object") {
         return;
     }
+    const blockTypeAttr = options.blockTypeAttr === true;
+    const rejectSvgUrlValues = options.rejectSvgUrlValues === true;
     for (const key of Object.keys(attributes)) {
         if (!Object.hasOwn(attributes, key)) {
             continue;
@@ -327,8 +383,16 @@ function applyAttributes(element, attributes) {
             continue;
         }
         const trimmedName = key.trim();
-        const normalizedName = trimmedName.toLowerCase();
-        if (isBlockedAttributeName(normalizedName)) {
+        if (isBlockedAttributeName(trimmedName)) {
+            continue;
+        }
+        if (blockTypeAttr && trimmedName.toLowerCase() === "type") {
+            continue;
+        }
+        if (
+            rejectSvgUrlValues &&
+            (SVG_URL_FUNCTION_PATTERN.test(value) || SVG_DISALLOWED_CONTROL_PATTERN.test(value))
+        ) {
             continue;
         }
         element.setAttribute(trimmedName, value);
@@ -391,18 +455,77 @@ function collectSafeChildNodes(documentObject, input) {
 }
 
 /**
- * Returns true when a trimmed lowercase attribute name is blocked for security or prototype safety.
- * @param {string} normalizedName Trimmed lowercase attribute name.
+ * Returns true when a trimmed attribute name is syntactically invalid or blocked for security
+ * or prototype safety.
+ * @param {string} trimmedName Trimmed attribute name.
  * @returns {boolean}
  */
-function isBlockedAttributeName(normalizedName) {
+function isBlockedAttributeName(trimmedName) {
+    if (trimmedName.length === 0 || !VALID_ATTR_NAME_PATTERN.test(trimmedName)) {
+        return true;
+    }
+    const normalizedName = trimmedName.toLowerCase();
     return (
-        normalizedName.length === 0 ||
-        /\s/.test(normalizedName) ||
         normalizedName.startsWith("on") ||
         BLOCKED_ATTR_NAMES.has(normalizedName) ||
         normalizedName === "__proto__" ||
         normalizedName === "constructor" ||
         normalizedName === "prototype"
+    );
+}
+
+/**
+ * Returns true when `rawFill` is a safe bounded SVG `fill` token without `url()` or control chars.
+ * @param {unknown} rawFill Candidate SVG `fill` attribute value.
+ * @returns {boolean}
+ */
+function isSafeSvgFill(rawFill) {
+    if (typeof rawFill !== "string") {
+        return false;
+    }
+    const trimmed = rawFill.trim();
+    return (
+        trimmed.length > 0 &&
+        trimmed.length <= MAX_SVG_ATTR_LENGTH &&
+        !CONTROL_CHAR_PATTERN.test(trimmed) &&
+        !SVG_URL_FUNCTION_PATTERN.test(trimmed) &&
+        SAFE_SVG_FILL_PATTERN.test(trimmed)
+    );
+}
+
+/**
+ * Returns true when `rawStrokeWidth` is a safe bounded numeric SVG `stroke-width` token.
+ * @param {unknown} rawStrokeWidth Candidate SVG `stroke-width` attribute value.
+ * @returns {boolean}
+ */
+function isSafeSvgStrokeWidth(rawStrokeWidth) {
+    if (typeof rawStrokeWidth !== "string") {
+        return false;
+    }
+    const trimmed = rawStrokeWidth.trim();
+    return (
+        trimmed.length > 0 &&
+        trimmed.length <= MAX_SVG_ATTR_LENGTH &&
+        !CONTROL_CHAR_PATTERN.test(trimmed) &&
+        !SVG_URL_FUNCTION_PATTERN.test(trimmed) &&
+        SAFE_SVG_STROKE_WIDTH_PATTERN.test(trimmed)
+    );
+}
+
+/**
+ * Returns true when `rawViewBox` matches a valid four-number SVG `viewBox` specification.
+ * @param {unknown} rawViewBox Candidate SVG `viewBox` attribute value.
+ * @returns {boolean}
+ */
+function isValidSvgViewBox(rawViewBox) {
+    if (typeof rawViewBox !== "string") {
+        return false;
+    }
+    const trimmed = rawViewBox.trim();
+    return (
+        trimmed.length > 0 &&
+        trimmed.length <= MAX_SVG_ATTR_LENGTH &&
+        !CONTROL_CHAR_PATTERN.test(trimmed) &&
+        SVG_VIEWBOX_PATTERN.test(trimmed)
     );
 }

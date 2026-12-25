@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::api::CoreApi;
-use crate::config::{ConfigDocument, ConfigScope, ConfigSnapshot, ConfigValue};
+use crate::config::{ConfigDocument, ConfigScope, ConfigSnapshot, ConfigValue, McpEnabledGate};
 use crate::error::CoreError;
 use crate::events::CoreEvent;
 use crate::services::EventLogSink;
@@ -64,6 +64,12 @@ impl CoreApi {
         key: &str,
     ) -> Result<Option<ConfigValue>, CoreError> {
         self.config.get_option(scope, key)
+    }
+
+    /// Returns a cloned lock-free [`McpEnabledGate`] tracking the active `server.mcp_enabled` toggle.
+    #[must_use]
+    pub fn mcp_enabled_gate(&self) -> McpEnabledGate {
+        self.config.mcp_enabled_gate()
     }
 
     /// Reads one configuration option on behalf of `plugin_id` after enforcing `config:read`

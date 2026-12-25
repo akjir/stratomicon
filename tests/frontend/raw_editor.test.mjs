@@ -787,3 +787,236 @@ test("index:rebuilt preserves unsaved Raw .nom buffer without wiping dirty edits
         app.dispose();
     }
 });
+
+test("Raw .nom Revert reloads latest disk version in Conflict and clears dirty state in save Error", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const base = createFakeTransport({ enforceOcc: true });
+    let failNextSave = false;
+    let getEntityCalls = 0;
+    const transport = {
+        ...base,
+        async getEntity(entityId) {
+            getEntityCalls += 1;
+            return base.getEntity(entityId);
+        },
+        async saveRawNomFile(relativePath, rawNom, expectedRevision) {
+            if (failNextSave) {
+                failNextSave = false;
+                throw new Error("Simulated disk write error");
+            }
+            return base.saveRawNomFile(relativePath, rawNom, expectedRevision);
+        },
+    };
+    const app = mountApp({
+        documentObject,
+        globalObject: createTestGlobal(),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const rawEditor = documentObject.getElementById("raw-nom-editor");
+        const revertButton = documentObject.getElementById("raw-revert-button");
+        const saveButton = documentObject.getElementById("raw-save-button");
+        const firstWindowEl = documentObject.querySelectorAll(".tile-window")[0];
+        const originalRaw = rawEditor.value;
+
+        // 1. Trigger a save Error (Dirty -> Saving -> Error), then click Revert -> must restore Clean (dirty dot hidden).
+        rawEditor.value = originalRaw.replace('"guide"', '"will_fail_save"');
+        rawEditor.dispatchEvent({ type: "input" });
+        failNextSave = true;
+        saveButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(firstWindowEl.querySelector(".tile-window-dirty-dot").hidden, false);
+
+        revertButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(rawEditor.value, originalRaw);
+        assert.equal(
+            firstWindowEl.querySelector(".tile-window-dirty-dot").hidden,
+            true,
+            "Raw Revert from save Error must transition DocumentInstance back to Clean"
+        );
+
+        // 2. Trigger OCC Conflict by advancing disk revision externally, then hitting save -> Conflict.
+        const live = await base.getEntity(WELCOME_ENTITY_ID);
+        const externalFile = JSON.parse(JSON.stringify(live.file));
+        externalFile.entity.fields.find((field) => field.name === "tags").arguments[0].value =
+            "disk_v2_tag";
+        await base.saveEntity(externalFile, live.revision);
+
+        rawEditor.value = originalRaw.replace('"guide"', '"conflicting_local"');
+        rawEditor.dispatchEvent({ type: "input" });
+        saveButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.getElementById("external-change-banner").hidden,
+            false,
+            "OCC conflict banner must be visible"
+        );
+
+        const getCallsBeforeRevert = getEntityCalls;
+        revertButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        await flushMicrotasks();
+        assert.ok(
+            getEntityCalls > getCallsBeforeRevert,
+            "Raw Revert in Conflict must trigger a real backend reload instead of faking Clean with stale cache"
+        );
+        assert.ok(
+            rawEditor.value.includes("disk_v2_tag"),
+            "Raw Revert in Conflict must load the newer disk source into the editor"
+        );
+        assert.equal(documentObject.getElementById("external-change-banner").hidden, true);
+        assert.equal(firstWindowEl.querySelector(".tile-window-dirty-dot").hidden, true);
+    } finally {
+        app.dispose();
+    }
+});
+
+test("legacy saveRawNom path without saveRawNomFile checks targetEntityId before transitioning to Saving", async () => {
+    const brokenRaw =
+        "NOM 1.0.0\n\ndocument 8bRoKeN001 {\n    doc_spec 0.1.0\n    BROKEN_SYNTAX\n}\n";
+    const documentObject = createMockDocumentFromIndexHtml();
+    const base = createFakeTransport({
+        invalidNomFiles: [{ rawNom: brokenRaw, relativePath: "projects/Broken.nom" }],
+    });
+    const transport = {
+        ...base,
+        saveRawNomFile: undefined,
+    };
+    const app = mountApp({
+        documentObject,
+        globalObject: createTestGlobal(),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        const brokenItem = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "projects/Broken.nom");
+        assert.ok(brokenItem);
+        brokenItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const rawEditor = documentObject.getElementById("raw-nom-editor");
+        const initialBroken = rawEditor.value;
+        rawEditor.value = `${initialBroken}\n# edit`;
+        rawEditor.dispatchEvent({ type: "input" });
+        documentObject.getElementById("raw-save-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // Now clicking Revert must still work (proving doc did NOT stay stuck in Saving!).
+        documentObject.getElementById("raw-revert-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(rawEditor.value, initialBroken);
+        assert.equal(
+            documentObject.querySelectorAll(".tile-window")[0].querySelector(".tile-window-dirty-dot")
+                .hidden,
+            true,
+            "invalid .nom must not remain wedged in Saving after legacy saveRawNom early return"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("computeUtf8ByteLength matches TextEncoder and syncRawLineNumbers updates gutter incrementally", async () => {
+    const { computeCursorAndLineCount, computeUtf8ByteLength, formatByteCount } = await import(
+        "../../plugins/core/app-base/ui/workspace_helpers.js"
+    );
+    const { createMockDocument } = await import("./helpers/mock_dom.mjs");
+
+    // 1. UTF-8 byte length parity without Uint8Array allocation.
+    const encoder = new TextEncoder();
+    const samples = [
+        "",
+        "ASCII line\nsecond",
+        "caf\u00e9 \u00df \u0416",
+        "\u20ac \u4e2d\u6587",
+        "\u{1F680}\u{1D400} emoji + math",
+        "lone high \ud800 and low \udc00 surrogates",
+    ];
+    for (const sample of samples) {
+        assert.equal(
+            computeUtf8ByteLength(sample),
+            encoder.encode(sample).length,
+            `computeUtf8ByteLength must match TextEncoder for ${JSON.stringify(sample)}`
+        );
+    }
+    assert.equal(formatByteCount("abc"), "3 B");
+
+    // Single-pass cursor + line count parity.
+    assert.deepEqual(computeCursorAndLineCount("a\nb\nc", 3), { column: 2, line: 2, lineCount: 3 });
+    assert.deepEqual(computeCursorAndLineCount("a\nb\n", 4), { column: 1, line: 3, lineCount: 3 });
+
+    // 2. Incremental gutter DOM updates preserve existing line <div> object identities across +1 / -1 line changes.
+    const documentObject = createMockDocument();
+    const rawLineNumbers = documentObject.createElement("div");
+    const rawLineNumbersList = documentObject.createElement("div");
+    rawLineNumbers.appendChild(rawLineNumbersList);
+    const viewport = {
+        rawEditorHighlights: documentObject.createElement("div"),
+        rawLineNumbers,
+        rawLineNumbersList,
+        rawNomEditor: { scrollLeft: 0, scrollTop: 0 },
+    };
+    const cache = { activeLine: 0, errorEndLine: 0, errorStartLine: 0, lineCount: 0 };
+
+    syncRawLineNumbers(documentObject, viewport, "line1\nline2\nline3", null, cache, 2, 3);
+    assert.equal(rawLineNumbersList.childNodes.length, 3);
+    const line1Node = rawLineNumbersList.childNodes[0];
+    const line2Node = rawLineNumbersList.childNodes[1];
+    const line3Node = rawLineNumbersList.childNodes[2];
+    assert.equal(line2Node.classList.contains("raw-line-number-active"), true);
+
+    // Append 1 line -> existing nodes 1..3 MUST be preserved identically!
+    syncRawLineNumbers(documentObject, viewport, "line1\nline2\nline3\nline4", null, cache, 4, 4);
+    assert.equal(rawLineNumbersList.childNodes.length, 4);
+    assert.equal(
+        rawLineNumbersList.childNodes[0],
+        line1Node,
+        "incremental gutter append must preserve existing line 1 node"
+    );
+    assert.equal(rawLineNumbersList.childNodes[1], line2Node);
+    assert.equal(rawLineNumbersList.childNodes[2], line3Node);
+    assert.equal(rawLineNumbersList.childNodes[3].textContent, "4");
+    assert.equal(line2Node.classList.contains("raw-line-number-active"), false);
+    assert.equal(rawLineNumbersList.childNodes[3].classList.contains("raw-line-number-active"), true);
+
+    // Shrink by 2 lines with error on line 2 -> nodes 1..2 MUST still be the exact same DOM nodes!
+    syncRawLineNumbers(
+        documentObject,
+        viewport,
+        "line1\nline2",
+        { endLine: 2, startLine: 2 },
+        cache,
+        1,
+        2
+    );
+    assert.equal(rawLineNumbersList.childNodes.length, 2);
+    assert.equal(rawLineNumbersList.childNodes[0], line1Node);
+    assert.equal(rawLineNumbersList.childNodes[1], line2Node);
+    assert.equal(line2Node.classList.contains("raw-line-number-error"), true);
+    assert.equal(line2Node.getAttribute("data-error-line"), "true");
+    assert.equal(line1Node.classList.contains("raw-line-number-active"), true);
+
+    // Clear error on line 2 -> removes error class/attr in place preserving nodes!
+    syncRawLineNumbers(documentObject, viewport, "line1\nline2", null, cache, 1, 2);
+    assert.equal(rawLineNumbersList.childNodes[1], line2Node);
+    assert.equal(line2Node.classList.contains("raw-line-number-error"), false);
+    assert.equal(line2Node.getAttribute("data-error-line"), null);
+});

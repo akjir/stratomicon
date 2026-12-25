@@ -136,7 +136,7 @@ pub fn build_router(state: ServerState) -> Router {
             post(mcp_http::handle_mcp_post).fallback(mcp_http::handle_mcp_method_not_allowed),
         )
         .route("/", get(handle_static_index))
-        .fallback(get(handle_static_asset))
+        .fallback(get(handle_static_asset).fallback(handle_not_found))
         .layer(DefaultBodyLimit::disable())
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
@@ -247,7 +247,12 @@ async fn handle_health(State(state): State<ServerState>) -> Result<Response, Ser
     .into_response())
 }
 
-/// Handles fallback `GET /{*path}` for optional local static frontend debugging.
+/// Handles unmatched non-`GET`/`HEAD` routes with a JSON `404 Not Found` envelope.
+async fn handle_not_found() -> ServerError {
+    ServerError::StaticAssetNotFound
+}
+
+/// Handles fallback `GET`/`HEAD /{*path}` for optional local static frontend debugging.
 async fn handle_static_asset(
     State(state): State<ServerState>,
     headers: HeaderMap,

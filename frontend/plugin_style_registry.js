@@ -45,24 +45,22 @@ export function acquirePluginStylesheet(documentObject, pluginId, stylesUrl) {
     ) {
         return NOOP_STYLESHEET_HANDLE;
     }
-    if (hasShellManagedPluginStylesheet(documentObject.head, pluginId, stylesUrl)) {
-        return NOOP_STYLESHEET_HANDLE;
-    }
-
-    let refMap = DOCUMENT_STYLESHEET_REFS.get(documentObject);
-    if (!refMap) {
-        refMap = new Map();
-        DOCUMENT_STYLESHEET_REFS.set(documentObject, refMap);
-    }
-
     const key = `${pluginId}\0${stylesUrl}`;
-    let entry = refMap.get(key) ?? null;
+    let refMap = DOCUMENT_STYLESHEET_REFS.get(documentObject);
+    let entry = refMap?.get(key) ?? null;
     if (entry !== null) {
         if (entry.link.parentNode !== documentObject.head) {
             documentObject.head.appendChild(entry.link);
         }
         entry.count += 1;
     } else {
+        if (hasShellManagedPluginStylesheet(documentObject.head, pluginId, stylesUrl)) {
+            return NOOP_STYLESHEET_HANDLE;
+        }
+        if (!refMap) {
+            refMap = new Map();
+            DOCUMENT_STYLESHEET_REFS.set(documentObject, refMap);
+        }
         const link = documentObject.createElement("link");
         link.setAttribute("rel", "stylesheet");
         link.setAttribute("href", stylesUrl);
@@ -130,9 +128,12 @@ export function purgePluginStylesheets(documentObject, pluginId) {
  * @returns {boolean}
  */
 function hasShellManagedPluginStylesheet(head, pluginId, stylesUrl) {
-    const rawChildren = head.children ?? head.childNodes ?? [];
-    const children = Array.isArray(rawChildren) ? rawChildren : Array.from(rawChildren);
-    for (const child of children) {
+    const children = head.children ?? head.childNodes;
+    if (!children || typeof children.length !== "number") {
+        return false;
+    }
+    for (let index = 0; index < children.length; index += 1) {
+        const child = /** @type {Element} */ (children[index]);
         const isHandlerManaged =
             child.getAttribute?.("data-handler-managed-style") === "true" ||
             child.getAttribute?.("data-nom-handler-style") === "true";

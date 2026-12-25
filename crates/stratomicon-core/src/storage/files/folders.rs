@@ -5,6 +5,8 @@
 
 use std::fs::{self, FileType};
 use std::io::{Error as IoError, ErrorKind};
+#[cfg(windows)]
+use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -291,7 +293,8 @@ fn classify_file_type_conflict(file_type: FileType) -> CoreError {
     }
 }
 
-/// Removes direct non-directory children of `directory` and queues subdirectories onto `stack`.
+/// Removes direct non-directory children and symlinks (including Windows directory symlinks and
+/// NTFS junctions) of `directory` and queues real subdirectories onto `stack`.
 fn enqueue_directory_children_for_removal(
     directory: &Path,
     stack: &mut Vec<(PathBuf, bool)>,
@@ -300,11 +303,38 @@ fn enqueue_directory_children_for_removal(
         let entry = entry_result?;
         let path = entry.path();
         let file_type = entry.file_type()?;
-        if file_type.is_symlink() || !file_type.is_dir() {
-            fs::remove_file(&path)?;
+        if is_non_traversable_leaf(file_type) {
+            remove_leaf_or_symlink(&path, file_type)?;
         } else {
             stack.push((path, false));
         }
+    }
+    Ok(())
+}
+
+/// Returns true when `file_type` should be unlinked directly without recursing into children.
+fn is_non_traversable_leaf(file_type: FileType) -> bool {
+    file_type.is_symlink() || is_windows_symlink_dir(file_type) || !file_type.is_dir()
+}
+
+/// Returns true on Windows when `file_type` is a directory symlink or NTFS junction.
+#[cfg(windows)]
+fn is_windows_symlink_dir(file_type: FileType) -> bool {
+    file_type.is_symlink_dir()
+}
+
+/// Always false on non-Windows targets where symlinks are removed via `fs::remove_file`.
+#[cfg(not(windows))]
+const fn is_windows_symlink_dir(_file_type: FileType) -> bool {
+    false
+}
+
+/// Removes a non-directory entry or symlink using `remove_dir` for Windows directory symlinks/junctions.
+fn remove_leaf_or_symlink(path: &Path, file_type: FileType) -> Result<(), CoreError> {
+    if is_windows_symlink_dir(file_type) {
+        fs::remove_dir(path)?;
+    } else {
+        fs::remove_file(path)?;
     }
     Ok(())
 }

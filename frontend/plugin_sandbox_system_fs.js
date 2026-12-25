@@ -22,7 +22,7 @@ const BROWSER_SYSTEM_FS_CAPABILITIES = Object.freeze({
 
 /**
  * Declarative permission-to-method bindings for desktop `context.systemFs`.
- * @type {ReadonlyArray<readonly [string, string, string, (pluginId: string, ...args: Array<any>) => Array<any>]>}
+ * @type {ReadonlyArray<readonly [string | ReadonlyArray<string>, string, string, (pluginId: string, ...args: Array<any>) => Array<any>]>}
  */
 const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
     ["system_fs:read", "listPlaces", "pluginSystemFsListPlaces", (pluginId) => [pluginId]],
@@ -63,7 +63,7 @@ const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
         (pluginId, watchId) => [pluginId, watchId],
     ],
     [
-        "system_fs:read",
+        Object.freeze(["system_fs:read", "system_fs:write", "system_fs:trash"]),
         "cancelJob",
         "pluginSystemFsCancelJob",
         (pluginId, jobId) => [pluginId, jobId],
@@ -194,8 +194,8 @@ export function createScopedPluginSystemFsApi(rawTransport, plugin) {
         },
     };
 
-    for (const [permission, publicName, transportMethod, buildArgs] of SYSTEM_FS_METHOD_BINDINGS) {
-        const isApproved = declared.has(permission) && approved.has(permission);
+    for (const [requiredPermission, publicName, transportMethod, buildArgs] of SYSTEM_FS_METHOD_BINDINGS) {
+        const isApproved = hasApprovedSystemFsPermission(requiredPermission, declared, approved);
         if (isApproved && typeof rawRecord?.[transportMethod] === "function") {
             api[publicName] = (...args) =>
                 rawRecord[transportMethod](...buildArgs(pluginId, ...args));
@@ -203,4 +203,24 @@ export function createScopedPluginSystemFsApi(rawTransport, plugin) {
     }
 
     return Object.freeze(/** @type {SystemFsHostApi} */ (api));
+}
+
+/**
+ * Returns true when at least one required permission is both declared in the manifest and
+ * present in hash-pinned user host-permission approvals.
+ * @param {string | ReadonlyArray<string>} requiredPermission Single permission or any-of permission list.
+ * @param {Set<string>} declared Manifest-declared permissions.
+ * @param {Set<string>} approved Hash-pinned approved host permissions.
+ * @returns {boolean}
+ */
+function hasApprovedSystemFsPermission(requiredPermission, declared, approved) {
+    if (typeof requiredPermission === "string") {
+        return declared.has(requiredPermission) && approved.has(requiredPermission);
+    }
+    for (const permission of requiredPermission) {
+        if (declared.has(permission) && approved.has(permission)) {
+            return true;
+        }
+    }
+    return false;
 }

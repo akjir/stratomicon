@@ -7,7 +7,7 @@
  * slots, balance/switcher controls, and anchored Vault/Settings buttons.
  */
 
-import { sortByOrderThenId } from "./shell_dom.js";
+import { reconcileElementChildren, sortByOrderThenId } from "./shell_dom.js";
 import { createShellIcon } from "./shell_icons.js";
 
 /**
@@ -72,11 +72,29 @@ export function createRibbonBar(options) {
         const badgeSpan = documentObject.createElement("span");
         badgeSpan.className = "tile-ribbon-count";
 
+        const handleClick = () => {
+            if (entry.kind === "window") {
+                onLaunchPlugin(entry.spec.typeId);
+                return;
+            }
+            if (typeof entry.spec?.onClick !== "function") {
+                return;
+            }
+            try {
+                entry.spec.onClick();
+            } catch {
+                // Isolate plugin ribbon action failures so shell chrome stays responsive.
+            }
+        };
+
         entry = {
             ariaLabel: "",
             badgeActive: null,
             badgeSpan,
             badgeText: "",
+            dispose() {
+                button.removeEventListener("click", handleClick);
+            },
             element: button,
             hasBadge: false,
             iconName: "",
@@ -91,24 +109,7 @@ export function createRibbonBar(options) {
             windowMode: "",
         };
 
-        button.addEventListener(
-            "click",
-            () => {
-                if (entry.kind === "window") {
-                    onLaunchPlugin(entry.spec.typeId);
-                    return;
-                }
-                if (typeof entry.spec?.onClick !== "function") {
-                    return;
-                }
-                try {
-                    entry.spec.onClick();
-                } catch {
-                    // Isolate plugin ribbon action failures so shell chrome stays responsive.
-                }
-            },
-            { signal: abortController.signal }
-        );
+        button.addEventListener("click", handleClick, { signal: abortController.signal });
 
         buttonEntries.set(key, entry);
         return entry;
@@ -195,8 +196,8 @@ export function createRibbonBar(options) {
         return button;
     };
 
-    const syncRibbonActionButton = (action) => {
-        const key = `action:${action.id}`;
+    const syncRibbonActionButton = (action, placementFallback) => {
+        const key = buildRibbonActionKey(action, placementFallback);
         const entry = getOrCreateButtonEntry(key, "action", action);
         const button = entry.element;
         const pressed = evaluateActionActive(action);
@@ -284,16 +285,20 @@ export function createRibbonBar(options) {
         for (const action of renderContext.ribbonActions ?? []) {
             topItems.push({
                 id: action.id,
+                key: buildRibbonActionKey(action, "top"),
                 kind: "action",
                 order: action.order,
+                placement: "top",
                 spec: action,
             });
         }
         for (const action of renderContext.ribbonBottomActions ?? []) {
             bottomItems.push({
                 id: action.id,
+                key: buildRibbonActionKey(action, "bottom"),
                 kind: "action",
                 order: action.order,
+                placement: "bottom",
                 spec: action,
             });
         }
@@ -301,7 +306,7 @@ export function createRibbonBar(options) {
         const activeKeys = new Set();
         const topButtons = [];
         for (const item of sortByOrderThenId(topItems)) {
-            activeKeys.add(`${item.kind}:${item.id}`);
+            activeKeys.add(item.kind === "window" ? `window:${item.id}` : item.key);
             topButtons.push(
                 item.kind === "window"
                     ? syncWindowLauncherButton(
@@ -310,14 +315,14 @@ export function createRibbonBar(options) {
                           totalCountsByType,
                           focusedTypeId
                       )
-                    : syncRibbonActionButton(item.spec)
+                    : syncRibbonActionButton(item.spec, item.placement)
             );
         }
         reconcileElementChildren(actionsHost, topButtons);
 
         const bottomButtons = [];
         for (const item of sortByOrderThenId(bottomItems)) {
-            activeKeys.add(`${item.kind}:${item.id}`);
+            activeKeys.add(item.kind === "window" ? `window:${item.id}` : item.key);
             bottomButtons.push(
                 item.kind === "window"
                     ? syncWindowLauncherButton(
@@ -326,7 +331,7 @@ export function createRibbonBar(options) {
                           totalCountsByType,
                           focusedTypeId
                       )
-                    : syncRibbonActionButton(item.spec)
+                    : syncRibbonActionButton(item.spec, item.placement)
             );
         }
         reconcileElementChildren(bottomPluginsHost, bottomButtons);
@@ -335,8 +340,9 @@ export function createRibbonBar(options) {
             bottomPluginsHost.hidden = shouldHideBottom;
         }
 
-        for (const key of [...buttonEntries.keys()]) {
+        for (const [key, entry] of [...buttonEntries.entries()]) {
             if (!activeKeys.has(key)) {
+                entry.dispose();
                 buttonEntries.delete(key);
             }
         }
@@ -345,6 +351,9 @@ export function createRibbonBar(options) {
     return {
         dispose() {
             abortController.abort();
+            for (const entry of buttonEntries.values()) {
+                entry.dispose();
+            }
             buttonEntries.clear();
             for (const dispose of disposers) {
                 dispose();
@@ -353,6 +362,11 @@ export function createRibbonBar(options) {
         },
         render,
     };
+}
+
+function buildRibbonActionKey(action, fallbackPlacement) {
+    const placement = action?.placement === "bottom" ? "bottom" : fallbackPlacement;
+    return `action:${placement}:${action?.pluginId ?? ""}:${action?.id ?? ""}`;
 }
 
 function createContainer(documentObject, tagName, className) {
@@ -384,57 +398,4 @@ function isWindowTypeVisibleOnRibbon(typeSpec) {
         }
     }
     return typeSpec.ribbonVisible !== false;
-}
-
-function reconcileElementChildren(parent, desiredChildren) {
-    const currentChildren = parent.children;
-    if (currentChildren.length === desiredChildren.length) {
-        let allMatch = true;
-        for (let index = 0; index < desiredChildren.length; index += 1) {
-            if (currentChildren[index] !== desiredChildren[index]) {
-                allMatch = false;
-                break;
-            }
-        }
-        if (allMatch) {
-            return;
-        }
-    }
-
-    const desiredSet = new Set(desiredChildren);
-    for (const existing of [...parent.childNodes]) {
-        if (!desiredSet.has(existing)) {
-            parent.removeChild(existing);
-        }
-    }
-
-    if (typeof parent.insertBefore === "function") {
-        for (let index = 0; index < desiredChildren.length; index += 1) {
-            const desiredNode = desiredChildren[index];
-            const currentAtIndex = parent.children[index] ?? null;
-            if (currentAtIndex === desiredNode) {
-                continue;
-            }
-            parent.insertBefore(desiredNode, currentAtIndex);
-        }
-        return;
-    }
-
-    const remaining = parent.children;
-    let prefixMatches = true;
-    for (let index = 0; index < remaining.length; index += 1) {
-        if (remaining[index] !== desiredChildren[index]) {
-            prefixMatches = false;
-            break;
-        }
-    }
-    if (prefixMatches) {
-        for (let index = remaining.length; index < desiredChildren.length; index += 1) {
-            parent.appendChild(desiredChildren[index]);
-        }
-        return;
-    }
-    for (const desiredNode of desiredChildren) {
-        parent.appendChild(desiredNode);
-    }
 }

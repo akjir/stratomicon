@@ -26,8 +26,8 @@ macro_rules! forward_opened_vault_file {
     };
 }
 
-/// Outcome of an off-lock conditional plugin asset or vault file read supporting zero-read `304`
-/// and bounded HTTP `Range` (`206 Partial Content` / `416 Range Not Satisfiable`).
+/// Outcome of an off-lock conditional plugin asset or vault file read supporting zero-read `304`,
+/// zero-read `HEAD`, and bounded HTTP `Range` (`206 Partial Content` / `416 Range Not Satisfiable`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConditionalBinaryResponse {
     /// Complete resource body (`200 OK`).
@@ -41,6 +41,17 @@ pub enum ConditionalBinaryResponse {
         /// True when the resource supports byte-range requests (`Accept-Ranges: bytes`).
         supports_ranges: bool,
     },
+    /// Zero-body metadata response for full `HEAD` requests (`200 OK`).
+    Head {
+        /// Static MIME `Content-Type` header value.
+        content_type: &'static str,
+        /// Quoted HTTP `ETag` validator.
+        etag: String,
+        /// True when the resource supports byte-range requests (`Accept-Ranges: bytes`).
+        supports_ranges: bool,
+        /// Exact total resource byte size reported in `Content-Length`.
+        total_size: u64,
+    },
     /// Client validator matched without reading or hashing the file body (`304 Not Modified`).
     NotModified {
         /// Matching quoted HTTP `ETag` validator.
@@ -50,6 +61,19 @@ pub enum ConditionalBinaryResponse {
     Partial {
         /// Slice body bytes (`end - start + 1` bytes).
         body: Vec<u8>,
+        /// Static MIME `Content-Type` header value.
+        content_type: &'static str,
+        /// Inclusive zero-based byte end offset.
+        end: u64,
+        /// Quoted HTTP `ETag` validator.
+        etag: String,
+        /// Inclusive zero-based byte start offset.
+        start: u64,
+        /// Total resource size in bytes.
+        total_size: u64,
+    },
+    /// Zero-body metadata response for ranged `HEAD` requests (`206 Partial Content`).
+    PartialHead {
         /// Static MIME `Content-Type` header value.
         content_type: &'static str,
         /// Inclusive zero-based byte end offset.

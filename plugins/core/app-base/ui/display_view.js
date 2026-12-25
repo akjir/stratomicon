@@ -70,6 +70,11 @@ export function renderDisplayWorkspace(
     /** @type {Array<Promise<void>>} */
     const pendingMounts = [];
     const headingNumberMap = computeHeadingNumbers(activeEntity.blocks);
+    const entities = Array.from(entityLookup.values());
+    const diagnosticsByBlockId = groupDiagnosticsByBlockId(
+        detail.validation?.diagnostics,
+        activeEntity.id
+    );
 
     const isRenderStale = () =>
         disposed || (typeof viewState.isStale === "function" && viewState.isStale());
@@ -122,8 +127,10 @@ export function renderDisplayWorkspace(
             blockIndex,
             callbacks,
             detail,
+            diagnosticsByBlockId,
             documentObject,
             editingTarget,
+            entities,
             entityLookup,
             getCurrentTheme: () => currentTheme,
             headingNumberMap,
@@ -146,7 +153,7 @@ export function renderDisplayWorkspace(
         detail,
         diagnostics: detail.validation?.diagnostics ?? [],
         editingTarget,
-        entities: Array.from(entityLookup.values()),
+        entities,
         entityLookup,
         entityRule,
         file: activeFile,
@@ -239,4 +246,40 @@ async function awaitAllMounts(pendingMounts) {
         cursor = pendingMounts.length;
         await Promise.all(batch);
     }
+}
+
+/**
+ * Pre-groups entity validation diagnostics by Top-Level Block ID in a single `O(D)` pass.
+ * Matches exact `<entityId>:<blockId>` and nested `<entityId>:<blockId>:<descendant>` addresses.
+ * @param {Array<ValidationDiagnostic> | null | undefined} diagnostics Entity-level validation diagnostics.
+ * @param {string} entityId Root entity identifier.
+ * @returns {Map<string, Array<ValidationDiagnostic>>}
+ */
+function groupDiagnosticsByBlockId(diagnostics, entityId) {
+    /** @type {Map<string, Array<ValidationDiagnostic>>} */
+    const byBlockId = new Map();
+    if (!Array.isArray(diagnostics) || diagnostics.length === 0 || typeof entityId !== "string") {
+        return byBlockId;
+    }
+    const entityPrefix = `${entityId}:`;
+    const prefixLength = entityPrefix.length;
+    for (const diagnostic of diagnostics) {
+        const address = diagnostic?.address;
+        if (typeof address !== "string" || !address.startsWith(entityPrefix)) {
+            continue;
+        }
+        const nextColon = address.indexOf(":", prefixLength);
+        const blockId =
+            nextColon === -1 ? address.slice(prefixLength) : address.slice(prefixLength, nextColon);
+        if (blockId.length === 0) {
+            continue;
+        }
+        let list = byBlockId.get(blockId);
+        if (!list) {
+            list = [];
+            byBlockId.set(blockId, list);
+        }
+        list.push(diagnostic);
+    }
+    return byBlockId;
 }

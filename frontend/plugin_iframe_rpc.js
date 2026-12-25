@@ -63,12 +63,20 @@ const LIFECYCLE_CORE_EVENTS = new Set([
     "vault_closing",
     "vault_opened",
 ]);
+const MAX_CONCURRENT_PLUGIN_MODALS = 1;
+const MAX_ERROR_MESSAGE_CHARS = 512;
 export const MAX_INFLIGHT_RPC_REQUESTS = 32;
+const MAX_LABEL_CHARS = 80;
+const MAX_MODAL_BODY_CHARS = 2_000;
+const MAX_PROMPT_FIELD_CHARS = 512;
 export const MAX_RPC_DEPTH = 16;
 export const MAX_RPC_METHOD_LENGTH = 96;
 export const MAX_RPC_PAYLOAD_BYTES = 1_048_576;
 export const MAX_RPC_PAYLOAD_NODES = 16_384;
 export const MAX_RPC_REQUESTS_PER_SECOND = 120;
+const MAX_STATE_VERSION = 0xffff_ffff;
+const MAX_TITLE_CHARS = 160;
+const MAX_UNMOUNT_STATE_SAVES = 4;
 const PLUGIN_EVENT_PERMISSION_CACHE = new WeakMap();
 const PUBLIC_EXTERNAL_CONFIG_MODULES = new Set(["editor", "global"]);
 const RATE_WINDOW_MS = 1_000;
@@ -132,8 +140,11 @@ export { PLUGIN_BRIDGE_PROTOCOL };
  * windowShell, and optional `.nom` or file-handler callbacks).
  * @param {{
  *   fileCallbacks?: { onOpenExternally?: () => void } | null,
+ *   globalObject?: typeof globalThis | Record<string, any> | null,
  *   isAlive: () => boolean,
+ *   isAuthorizedInteractive?: () => boolean,
  *   isCurrentEpoch?: () => boolean,
+ *   isModalOpen?: () => boolean,
  *   isPluginActive?: () => boolean,
  *   maxInflight?: number,
  *   maxPayloadBytes?: number,
@@ -145,12 +156,14 @@ export { PLUGIN_BRIDGE_PROTOCOL };
  *   scopedConfig: Readonly<PluginConfigApi>,
  *   scopedFiles?: Readonly<PluginFilesApi> | null,
  *   scopedLog: Readonly<PluginLogApi>,
+ *   scopedState?: Readonly<PluginStateApi> | null,
  *   scopedSystemFs?: Readonly<SystemFsHostApi> | null,
  *   scopedTransport: Readonly<ScopedPluginTransport>,
+ *   sharedModalState?: { activeCount: number } | null,
  *   shellApi?: Readonly<ShellPluginApi> | null,
  *   windowShellCallbacks?: { close?: () => void, focus?: () => void, getMetrics?: () => WindowMetrics, setDirty?: (dirty: boolean) => void, setHeaderBadge?: (text: string | null, tone?: string) => void, setTitle?: (title: string) => void, syncDrawers?: (payload: Record<string, any>) => void } | null,
  * }} options Bound host capabilities and limits.
- * @returns {{ dispose: () => void, handleRequest: (rawMessage: unknown) => Promise<PluginBridgeResponse> }}
+ * @returns {{ beginUnmount: () => void, dispose: () => void, handleRequest: (rawMessage: unknown) => Promise<PluginBridgeResponse>, handleUnmountStateSave: (rawMessage: unknown) => Promise<PluginBridgeResponse> }}
  */
 export function createPluginBridgeRpcDispatcher(options) {
     const maxPayloadBytes =
@@ -172,25 +185,31 @@ export function createPluginBridgeRpcDispatcher(options) {
             ? options.rpcTimeoutMs
             : DEFAULT_RPC_TIMEOUT_MS;
     const nowFunction = typeof options.now === "function" ? options.now : () => Date.now();
-    const methodTable = buildRpcMethodTable(options);
+    /** @type {Set<() => void>} */
+    const activeModalReleasers = new Set();
+    const methodTable = buildRpcMethodTable(options, activeModalReleasers);
 
     let disposed = false;
+    let unmounting = false;
+    let unmountStateSaveCount = 0;
     let inflightCount = 0;
     /** @type {Set<() => void>} */
     const activeInflightAborters = new Set();
-    /** @type {Array<number>} */
-    const requestTimestamps = [];
+    const rateLimiter = createSlidingWindowRateLimiter(
+        maxRequestsPerSecond,
+        RATE_WINDOW_MS,
+        nowFunction
+    );
 
-    const checkRateLimit = () => {
-        const nowMs = nowFunction();
-        while (requestTimestamps.length > 0 && nowMs - requestTimestamps[0] >= RATE_WINDOW_MS) {
-            requestTimestamps.shift();
+    const abortInflightAndModals = () => {
+        for (const releaseModal of [...activeModalReleasers]) {
+            releaseModal();
         }
-        if (requestTimestamps.length >= maxRequestsPerSecond) {
-            return false;
+        activeModalReleasers.clear();
+        for (const abortInflight of [...activeInflightAborters]) {
+            abortInflight();
         }
-        requestTimestamps.push(nowMs);
-        return true;
+        activeInflightAborters.clear();
     };
 
     const handleRequest = async (rawMessage) => {
@@ -198,7 +217,7 @@ export function createPluginBridgeRpcDispatcher(options) {
             ? extractValidRequestId(/** @type {Record<string, any>} */ (rawMessage).id)
             : null;
 
-        if (disposed || !options.isAlive()) {
+        if (disposed || unmounting || !options.isAlive()) {
             return buildErrorResponse(
                 topLevelId,
                 "plugin_unloaded",
@@ -219,7 +238,7 @@ export function createPluginBridgeRpcDispatcher(options) {
                 "Plugin is currently disabled."
             );
         }
-        if (!checkRateLimit()) {
+        if (!rateLimiter.allow()) {
             return buildErrorResponse(
                 topLevelId,
                 "rate_limit_exceeded",
@@ -265,7 +284,7 @@ export function createPluginBridgeRpcDispatcher(options) {
                 effectiveTimeoutMs,
                 activeInflightAborters
             );
-            if (disposed || !options.isAlive()) {
+            if (disposed || unmounting || !options.isAlive()) {
                 return buildErrorResponse(
                     id,
                     "plugin_unloaded",
@@ -296,30 +315,152 @@ export function createPluginBridgeRpcDispatcher(options) {
         }
     };
 
+    const handleUnmountStateSave = async (rawMessage) => {
+        const topLevelId = isPlainObject(rawMessage)
+            ? extractValidRequestId(/** @type {Record<string, any>} */ (rawMessage).id)
+            : null;
+        if (disposed || !unmounting) {
+            return buildErrorResponse(
+                topLevelId,
+                "plugin_unloaded",
+                "Plugin sandbox is no longer active."
+            );
+        }
+        if (typeof options.isCurrentEpoch === "function" && !options.isCurrentEpoch()) {
+            return buildErrorResponse(
+                topLevelId,
+                "stale_vault_epoch",
+                "Active vault changed before plugin request could execute."
+            );
+        }
+        if (typeof options.isPluginActive === "function" && !options.isPluginActive()) {
+            return buildErrorResponse(
+                topLevelId,
+                "plugin_disabled",
+                "Plugin is currently disabled."
+            );
+        }
+        if (unmountStateSaveCount >= MAX_UNMOUNT_STATE_SAVES || !rateLimiter.allow()) {
+            return buildErrorResponse(
+                topLevelId,
+                "rate_limit_exceeded",
+                "Plugin exceeded unmount state flush limit."
+            );
+        }
+        const validated = validatePluginBridgeRequest(rawMessage, maxPayloadBytes);
+        if (!validated.ok) {
+            return buildErrorResponse(
+                validated.id,
+                validated.code ?? "invalid_request",
+                validated.message ?? "Invalid plugin RPC request."
+            );
+        }
+        if (validated.method !== "state.save") {
+            return buildErrorResponse(
+                validated.id,
+                "plugin_unloaded",
+                "Plugin sandbox is unmounting."
+            );
+        }
+        const saveHandler = methodTable.get("state.save");
+        if (typeof saveHandler !== "function") {
+            return buildErrorResponse(
+                validated.id,
+                "plugin_unloaded",
+                "Plugin sandbox is unmounting."
+            );
+        }
+        unmountStateSaveCount += 1;
+        try {
+            // Invoke saveHandler synchronously before awaiting so FIFO unmount teardown never
+            // drops a graceful dirty-provider flush.
+            const pendingResult = saveHandler(validated.params ?? {});
+            const result = await pendingResult;
+            return /** @type {PluginBridgeResponse} */ ({
+                id: validated.id,
+                ok: true,
+                protocol: PLUGIN_BRIDGE_PROTOCOL,
+                result: result === undefined ? null : result,
+                type: "rpc:response",
+            });
+        } catch (error) {
+            return buildErrorResponseFromException(validated.id, error);
+        }
+    };
+
     return {
+        beginUnmount() {
+            unmounting = true;
+            abortInflightAndModals();
+        },
         dispose() {
             disposed = true;
-            requestTimestamps.length = 0;
-            for (const abortInflight of [...activeInflightAborters]) {
-                abortInflight();
-            }
-            activeInflightAborters.clear();
+            unmounting = true;
+            rateLimiter.reset();
+            abortInflightAndModals();
         },
         handleRequest,
+        handleUnmountStateSave,
     };
 }
 
 /**
- * Validates nesting depth, node count, prototype-pollution keys, and bounded UTF-8 size in a
- * single zero-allocation traversal before dispatching untrusted RPC payloads.
- * @param {unknown} value Candidate JSON-compatible payload.
- * @param {number} maxBytes Maximum permitted UTF-8 byte budget.
- * @returns {{ bytes: number, code: string | null, ok: boolean }}
+ * Creates an `O(1)` amortized circular-buffer sliding-window rate limiter without `Array.shift()`.
+ * @param {number} maxCount Maximum permitted events inside one sliding window.
+ * @param {number} [windowMs] Sliding window duration in milliseconds.
+ * @param {() => number} [nowFunction] Clock source returning milliseconds.
+ * @returns {{ allow: () => boolean, reset: () => void }}
  */
-export function inspectUntrustedPayloadBounds(value, maxBytes) {
-    const budget = { bytes: 0, code: null, nodes: 0, ok: true };
-    walkPayloadNode(value, 0, maxBytes, budget);
-    return { bytes: budget.bytes, code: budget.code, ok: budget.ok };
+export function createSlidingWindowRateLimiter(
+    maxCount,
+    windowMs = RATE_WINDOW_MS,
+    nowFunction = () => Date.now()
+) {
+    const capacity = Number.isSafeInteger(maxCount) && maxCount > 0 ? maxCount : 1;
+    const effectiveWindowMs =
+        typeof windowMs === "number" && Number.isFinite(windowMs) && windowMs > 0
+            ? windowMs
+            : RATE_WINDOW_MS;
+    const timestamps = new Float64Array(capacity);
+    let head = 0;
+    let count = 0;
+
+    return {
+        allow() {
+            const nowMs = nowFunction();
+            while (count > 0 && nowMs - timestamps[head] >= effectiveWindowMs) {
+                head = (head + 1) % capacity;
+                count -= 1;
+            }
+            if (count >= capacity) {
+                return false;
+            }
+            const tail = (head + count) % capacity;
+            timestamps[tail] = nowMs;
+            count += 1;
+            return true;
+        },
+        reset() {
+            head = 0;
+            count = 0;
+        },
+    };
+}
+
+/**
+ * Validates and extracts a `plugin-bridge/1` RPC request identifier (`1..MAX_SAFE_INTEGER` or
+ * non-empty string up to `64` characters), returning `null` for malformed identifiers.
+ * @param {unknown} rawId Untrusted candidate request identifier.
+ * @returns {number | string | null}
+ */
+export function extractValidRequestId(rawId) {
+    if (typeof rawId === "number" && Number.isSafeInteger(rawId) && rawId > 0) {
+        return rawId;
+    }
+    if (typeof rawId === "string" && rawId.length > 0 && rawId.length <= 64) {
+        return rawId;
+    }
+    return null;
 }
 
 /**
@@ -383,6 +524,19 @@ export function filterCoreEventForPlugin(envelope, plugin) {
     }
 
     return null;
+}
+
+/**
+ * Validates nesting depth, node count, prototype-pollution keys, and bounded UTF-8 size in a
+ * single zero-allocation traversal before dispatching untrusted RPC payloads.
+ * @param {unknown} value Candidate JSON-compatible payload.
+ * @param {number} maxBytes Maximum permitted UTF-8 byte budget.
+ * @returns {{ bytes: number, code: string | null, ok: boolean }}
+ */
+export function inspectUntrustedPayloadBounds(value, maxBytes) {
+    const budget = { bytes: 0, code: null, nodes: 0, ok: true };
+    walkPayloadNode(value, 0, maxBytes, budget);
+    return { bytes: budget.bytes, code: budget.code, ok: budget.ok };
 }
 
 /**
@@ -570,33 +724,87 @@ function buildErrorResponseFromException(id, error) {
                       expectedRevision: error.expectedRevision,
                   }
                 : null;
-        return buildErrorResponse(id, error.code, error.message, details);
-    }
-    if (error instanceof Error && typeof error.message === "string" && error.message.length > 0) {
-        const errorRecord = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (error));
-        const code =
-            typeof errorRecord.code === "string" && errorRecord.code.length > 0
-                ? errorRecord.code
+        const safeCode =
+            typeof error.code === "string" && error.code.trim().length > 0
+                ? clampString(error.code.trim(), MAX_LABEL_CHARS)
                 : "rpc_error";
-        return buildErrorResponse(id, code, error.message);
+        const normalizedMessage =
+            typeof error.message === "string"
+                ? error.message.replace(/[\r\n\t]+/g, " ").trim()
+                : "";
+        const safeMessage =
+            normalizedMessage.length > 0
+                ? clampString(normalizedMessage, MAX_ERROR_MESSAGE_CHARS)
+                : "Plugin RPC operation failed.";
+        return buildErrorResponse(id, safeCode, safeMessage, details);
     }
     return buildErrorResponse(id, "rpc_error", "Plugin RPC operation failed.");
 }
 
-function buildRpcMethodTable(options) {
+function buildRpcMethodTable(options, activeModalReleasers) {
     const {
         fileCallbacks = null,
+        globalObject = globalThis,
+        isAuthorizedInteractive: explicitInteractiveCheck = null,
+        isModalOpen: explicitModalCheck = null,
         nomCallbacks = null,
         plugin,
         scopedConfig,
         scopedFiles = null,
         scopedLog,
+        scopedState = null,
         scopedSystemFs = null,
         scopedTransport,
+        sharedModalState = null,
         shellApi = null,
         windowShellCallbacks = null,
     } = options;
     const pluginId = String(plugin?.id ?? "");
+    const isCore = plugin?.origin === "core";
+    const modalState =
+        sharedModalState && typeof sharedModalState === "object"
+            ? sharedModalState
+            : { activeCount: 0 };
+
+    const isInteractiveAuthorized = () => {
+        if (typeof explicitInteractiveCheck === "function") {
+            return Boolean(explicitInteractiveCheck());
+        }
+        const shellRecord = /** @type {Record<string, any> | null} */ (shellApi);
+        if (typeof shellRecord?.isAuthorizedInteractive === "function") {
+            return Boolean(shellRecord.isAuthorizedInteractive());
+        }
+        if (shellApi !== null && typeof shellApi.getFocusedWindowId === "function") {
+            return shellApi.getFocusedWindowId() !== null;
+        }
+        return true;
+    };
+
+    const isModalOpen = () => {
+        if (typeof explicitModalCheck === "function" && explicitModalCheck()) {
+            return true;
+        }
+        return typeof shellApi?.isModalOpen === "function" ? Boolean(shellApi.isModalOpen()) : false;
+    };
+
+    const requireExternalLaunchActivation = (methodLabel) => {
+        if (!isInteractiveAuthorized()) {
+            throw new TransportError(
+                "permission_denied",
+                `Plugin ${pluginId} requires active focus to invoke ${methodLabel}.`,
+                "plugin-bridge/1"
+            );
+        }
+        const userActivation = globalObject?.navigator?.userActivation;
+        if (userActivation && !userActivation.isActive) {
+            throw new TransportError(
+                "permission_denied",
+                `Plugin ${pluginId} requires active user interaction to invoke ${methodLabel}.`,
+                "plugin-bridge/1"
+            );
+        }
+    };
+
     const invokeOptionalTransport = (methodName, args) => {
         const candidate = /** @type {Record<string, any>} */ (scopedTransport)?.[methodName];
         if (typeof candidate !== "function") {
@@ -632,30 +840,57 @@ function buildRpcMethodTable(options) {
         ],
         [
             "state.clear",
-            (params) =>
-                scopedTransport.pluginClearWorkspaceState(
-                    pluginId,
-                    params.expectedVaultEpoch ?? null
-                ),
+            (params) => {
+                const expectedVaultEpoch = parseExpectedVaultEpoch(params.expectedVaultEpoch);
+                if (scopedState && typeof scopedState.clear === "function") {
+                    return Promise.resolve(scopedState.clear(expectedVaultEpoch)).then((saved) => ({
+                        saved: Boolean(saved),
+                    }));
+                }
+                return scopedTransport.pluginClearWorkspaceState(pluginId, expectedVaultEpoch);
+            },
         ],
-        ["state.load", () => scopedTransport.pluginGetWorkspaceState(pluginId)],
+        [
+            "state.load",
+            () =>
+                scopedState && typeof scopedState.load === "function"
+                    ? scopedState.load()
+                    : scopedTransport.pluginGetWorkspaceState(pluginId),
+        ],
         [
             "state.save",
-            (params) =>
-                scopedTransport.pluginSaveWorkspaceState(
+            (params) => {
+                const version = parseStateVersion(params.version);
+                const expectedVaultEpoch = parseExpectedVaultEpoch(params.expectedVaultEpoch);
+                if (scopedState && typeof scopedState.save === "function") {
+                    return Promise.resolve(
+                        scopedState.save(params.data, {
+                            expectedVaultEpoch,
+                            immediate: true,
+                            version,
+                        })
+                    ).then((saved) => ({ saved: Boolean(saved) }));
+                }
+                return scopedTransport.pluginSaveWorkspaceState(
                     pluginId,
-                    Number.isInteger(params.version) ? params.version : 1,
+                    version,
                     params.data,
-                    params.expectedVaultEpoch ?? null
-                ),
+                    expectedVaultEpoch
+                );
+            },
         ],
         [
             "transport.call",
-            (params) =>
-                scopedTransport.call(
-                    String(params.command ?? ""),
+            (params) => {
+                const command = String(params.command ?? "");
+                if (command === "open_file_externally" && !isCore) {
+                    requireExternalLaunchActivation("open_file_externally");
+                }
+                return scopedTransport.call(
+                    command,
                     isPlainObject(params.args) ? params.args : {}
-                ),
+                );
+            },
         ],
         [
             "transport.createEntity",
@@ -716,7 +951,12 @@ function buildRpcMethodTable(options) {
         ],
         [
             "transport.openFileExternally",
-            (params) => invokeOptionalTransport("openFileExternally", [params.relativePath]),
+            (params) => {
+                if (!isCore) {
+                    requireExternalLaunchActivation("transport.openFileExternally");
+                }
+                return invokeOptionalTransport("openFileExternally", [params.relativePath]);
+            },
         ],
         [
             "transport.openVaultFile",
@@ -803,16 +1043,55 @@ function buildRpcMethodTable(options) {
     }
 
     attachSystemFsRpcMethods(table, scopedSystemFs, pluginId);
-    attachShellRpcMethods(table, shellApi);
-    attachWindowShellRpcMethods(table, windowShellCallbacks);
-    attachSurfaceRpcMethods(table, nomCallbacks, fileCallbacks, scopedTransport, plugin);
+    attachShellRpcMethods(table, shellApi, pluginId, isCore, modalState, activeModalReleasers);
+    attachWindowShellRpcMethods(table, windowShellCallbacks, isInteractiveAuthorized, isModalOpen);
+    attachSurfaceRpcMethods(
+        table,
+        nomCallbacks,
+        fileCallbacks,
+        plugin,
+        requireExternalLaunchActivation
+    );
     return table;
 }
 
-function attachShellRpcMethods(table, shellApi) {
+function attachShellRpcMethods(
+    table,
+    shellApi,
+    pluginId,
+    isCore,
+    modalState,
+    activeModalReleasers
+) {
     if (shellApi === null) {
         return;
     }
+    const runInteractiveModal = async (invokeModal) => {
+        if (modalState.activeCount >= MAX_CONCURRENT_PLUGIN_MODALS) {
+            throw new TransportError(
+                "too_many_requests",
+                "Plugin already has an active interactive modal dialog.",
+                "plugin-bridge/1"
+            );
+        }
+        modalState.activeCount += 1;
+        let released = false;
+        const release = () => {
+            if (released) {
+                return;
+            }
+            released = true;
+            activeModalReleasers.delete(release);
+            modalState.activeCount = Math.max(0, modalState.activeCount - 1);
+        };
+        activeModalReleasers.add(release);
+        try {
+            return await invokeModal();
+        } finally {
+            release();
+        }
+    };
+
     table.set("shell.closeSettings", () => {
         shellApi.closeSettings();
         return true;
@@ -845,7 +1124,7 @@ function attachShellRpcMethods(table, shellApi) {
             params.tone === "error" || params.tone === "warn" || params.tone === "success"
                 ? params.tone
                 : "info";
-        shellApi.notify(String(params.message ?? ""), tone);
+        shellApi.notify(clampString(String(params.message ?? ""), MAX_MODAL_BODY_CHARS), tone);
         return true;
     });
     table.set("shell.openEntity", (params) =>
@@ -856,26 +1135,37 @@ function attachShellRpcMethods(table, shellApi) {
         )
     );
     table.set("shell.openSettings", (params) => {
-        shellApi.openSettings(params.tabId);
+        const targetTabId = isCore
+            ? params.tabId
+            : normalizeExternalSettingsTabId(pluginId, params.tabId);
+        shellApi.openSettings(targetTabId);
         return true;
     });
     table.set("shell.showConfirm", (params) =>
-        shellApi.showConfirm({
-            body: typeof params.body === "string" ? params.body : "",
-            cancelLabel: typeof params.cancelLabel === "string" ? params.cancelLabel : undefined,
-            confirmDanger: Boolean(params.confirmDanger),
-            confirmLabel: typeof params.confirmLabel === "string" ? params.confirmLabel : undefined,
-            title: String(params.title ?? "Confirm"),
-        })
+        runInteractiveModal(() =>
+            shellApi.showConfirm({
+                body:
+                    typeof params.body === "string"
+                        ? clampString(params.body, MAX_MODAL_BODY_CHARS)
+                        : "",
+                cancelLabel: clampOptionalString(params.cancelLabel, MAX_LABEL_CHARS),
+                confirmDanger: Boolean(params.confirmDanger),
+                confirmLabel: clampOptionalString(params.confirmLabel, MAX_LABEL_CHARS),
+                title: clampString(String(params.title ?? "Confirm"), MAX_TITLE_CHARS),
+            })
+        )
     );
     table.set("shell.showPrompt", (params) =>
-        shellApi.showPrompt({
-            confirmLabel: typeof params.confirmLabel === "string" ? params.confirmLabel : undefined,
-            defaultValue: typeof params.defaultValue === "string" ? params.defaultValue : undefined,
-            label: typeof params.label === "string" ? params.label : undefined,
-            placeholder: typeof params.placeholder === "string" ? params.placeholder : undefined,
-            title: String(params.title ?? "Input"),
-        })
+        runInteractiveModal(() =>
+            shellApi.showPrompt({
+                confirmLabel: clampOptionalString(params.confirmLabel, MAX_LABEL_CHARS),
+                defaultValue: clampOptionalString(params.defaultValue, MAX_PROMPT_FIELD_CHARS),
+                label: clampOptionalString(params.label, MAX_TITLE_CHARS),
+                placeholder: clampOptionalString(params.placeholder, MAX_PROMPT_FIELD_CHARS),
+                selectStem: Boolean(params.selectStem),
+                title: clampString(String(params.title ?? "Input"), MAX_TITLE_CHARS),
+            })
+        )
     );
     table.set("shell.spawnWindow", (params) =>
         shellApi.spawnWindow(
@@ -885,7 +1175,12 @@ function attachShellRpcMethods(table, shellApi) {
     );
 }
 
-function attachWindowShellRpcMethods(table, windowShellCallbacks) {
+function attachWindowShellRpcMethods(
+    table,
+    windowShellCallbacks,
+    isInteractiveAuthorized,
+    isModalOpen
+) {
     if (!windowShellCallbacks) {
         return;
     }
@@ -894,6 +1189,9 @@ function attachWindowShellRpcMethods(table, windowShellCallbacks) {
         return true;
     });
     table.set("windowShell.focus", () => {
+        if (isModalOpen() || !isInteractiveAuthorized()) {
+            return false;
+        }
         windowShellCallbacks.focus?.();
         return true;
     });
@@ -904,13 +1202,15 @@ function attachWindowShellRpcMethods(table, windowShellCallbacks) {
     });
     table.set("windowShell.setHeaderBadge", (params) => {
         windowShellCallbacks.setHeaderBadge?.(
-            typeof params.text === "string" ? params.text : null,
+            typeof params.text === "string" ? clampString(params.text, MAX_LABEL_CHARS) : null,
             typeof params.tone === "string" ? params.tone : "info"
         );
         return true;
     });
     table.set("windowShell.setTitle", (params) => {
-        windowShellCallbacks.setTitle?.(String(params.title ?? ""));
+        windowShellCallbacks.setTitle?.(
+            clampString(String(params.title ?? ""), MAX_TITLE_CHARS)
+        );
         return true;
     });
     table.set("windowShell.syncDrawers", (params) => {
@@ -919,7 +1219,13 @@ function attachWindowShellRpcMethods(table, windowShellCallbacks) {
     });
 }
 
-function attachSurfaceRpcMethods(table, nomCallbacks, fileCallbacks, _scopedTransport, plugin) {
+function attachSurfaceRpcMethods(
+    table,
+    nomCallbacks,
+    fileCallbacks,
+    plugin,
+    requireExternalLaunchActivation
+) {
     if (nomCallbacks !== null) {
         table.set("nom.cancelInline", () => {
             nomCallbacks.onCancelInline?.();
@@ -934,18 +1240,46 @@ function attachSurfaceRpcMethods(table, nomCallbacks, fileCallbacks, _scopedTran
             return true;
         });
         table.set("nom.inputBlock", (params) => {
+            if (!isPlainObject(params.block)) {
+                throw new TransportError(
+                    "invalid_params",
+                    "nom.inputBlock requires a plain object block payload.",
+                    "plugin-bridge/1"
+                );
+            }
             nomCallbacks.onInputBlock?.(params.block);
             return true;
         });
         table.set("nom.inputFile", (params) => {
+            if (!isPlainObject(params.file)) {
+                throw new TransportError(
+                    "invalid_params",
+                    "nom.inputFile requires a plain object file payload.",
+                    "plugin-bridge/1"
+                );
+            }
             nomCallbacks.onInputFile?.(params.file);
             return true;
         });
         table.set("nom.mutateBlock", (params) => {
+            if (!isPlainObject(params.block)) {
+                throw new TransportError(
+                    "invalid_params",
+                    "nom.mutateBlock requires a plain object block payload.",
+                    "plugin-bridge/1"
+                );
+            }
             nomCallbacks.onMutateBlock?.(params.block);
             return true;
         });
         table.set("nom.mutateFile", (params) => {
+            if (!isPlainObject(params.file)) {
+                throw new TransportError(
+                    "invalid_params",
+                    "nom.mutateFile requires a plain object file payload.",
+                    "plugin-bridge/1"
+                );
+            }
             nomCallbacks.onMutateFile?.(params.file);
             return true;
         });
@@ -978,6 +1312,10 @@ function attachSurfaceRpcMethods(table, nomCallbacks, fileCallbacks, _scopedTran
 
     if (fileCallbacks !== null && typeof fileCallbacks.onOpenExternally === "function") {
         const permissions = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
+        const approvedHost = new Set(
+            Array.isArray(plugin?.approvedHostPermissions) ? plugin.approvedHostPermissions : []
+        );
+        const isCore = plugin?.origin === "core";
         table.set("file.openExternally", () => {
             if (!permissions.has("file:read")) {
                 throw new TransportError(
@@ -985,6 +1323,16 @@ function attachSurfaceRpcMethods(table, nomCallbacks, fileCallbacks, _scopedTran
                     `Plugin ${String(plugin?.id ?? "")} lacks required permission file:read.`,
                     "plugin-bridge/1"
                 );
+            }
+            if (!isCore) {
+                if (!permissions.has("os:launch") || !approvedHost.has("os:launch")) {
+                    throw new TransportError(
+                        "permission_denied",
+                        `Plugin ${String(plugin?.id ?? "")} lacks declared and approved host permission os:launch.`,
+                        "plugin-bridge/1"
+                    );
+                }
+                requireExternalLaunchActivation("file.openExternally");
             }
             fileCallbacks.onOpenExternally();
             return true;
@@ -1009,14 +1357,15 @@ function attachSystemFsRpcMethods(table, scopedSystemFs, pluginId) {
     }
 }
 
-function extractValidRequestId(rawId) {
-    if (typeof rawId === "number" && Number.isSafeInteger(rawId) && rawId > 0) {
-        return rawId;
+function clampOptionalString(rawValue, maxLength) {
+    if (typeof rawValue !== "string") {
+        return undefined;
     }
-    if (typeof rawId === "string" && rawId.length > 0 && rawId.length <= 64) {
-        return rawId;
-    }
-    return null;
+    return clampString(rawValue, maxLength);
+}
+
+function clampString(value, maxLength) {
+    return value.length > maxLength ? value.slice(0, maxLength) : value;
 }
 
 function isPlainObject(value) {
@@ -1032,12 +1381,60 @@ function isReadableExternalConfigScope(scope, pluginId) {
         return false;
     }
     if (scope.kind === "plugin") {
+        if (typeof pluginId !== "string" || pluginId.length === 0) {
+            return false;
+        }
         return scope.name === pluginId || scope.name.startsWith(`${pluginId}_`);
     }
     if (scope.kind === "module" || scope.kind === "section") {
         return PUBLIC_EXTERNAL_CONFIG_MODULES.has(scope.name);
     }
     return false;
+}
+
+function normalizeExternalSettingsTabId(pluginId, rawTabId) {
+    if (typeof rawTabId !== "string") {
+        return rawTabId;
+    }
+    const trimmed = rawTabId.trim();
+    if (trimmed.length === 0 || pluginId.length === 0) {
+        return trimmed;
+    }
+    const prefix = `${pluginId}:`;
+    return trimmed.startsWith(prefix) ? trimmed : `${prefix}${trimmed}`;
+}
+
+function parseExpectedVaultEpoch(rawEpoch) {
+    if (rawEpoch === undefined || rawEpoch === null) {
+        return null;
+    }
+    if (typeof rawEpoch === "number" && Number.isSafeInteger(rawEpoch) && rawEpoch >= 0) {
+        return rawEpoch;
+    }
+    throw new TransportError(
+        "invalid_params",
+        "expectedVaultEpoch must be null or a non-negative safe integer.",
+        "plugin-bridge/1"
+    );
+}
+
+function parseStateVersion(rawVersion) {
+    if (rawVersion === undefined) {
+        return 1;
+    }
+    if (
+        typeof rawVersion === "number" &&
+        Number.isSafeInteger(rawVersion) &&
+        rawVersion >= 1 &&
+        rawVersion <= MAX_STATE_VERSION
+    ) {
+        return rawVersion;
+    }
+    throw new TransportError(
+        "invalid_params",
+        "State version must be a safe integer in range [1, 4294967295].",
+        "plugin-bridge/1"
+    );
 }
 
 function measureUtf8ByteLength(text, maxAllowedBytes) {

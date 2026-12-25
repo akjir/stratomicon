@@ -15,6 +15,7 @@ import { commitCatalogDeltaUi } from "../../plugins/core/app-base/ui/catalog_sto
 import { registerCoreEventHandlers } from "../../plugins/core/app-base/ui/core_event_handlers.js";
 import { attachPaneToDocument } from "../../plugins/core/app-base/ui/document_pane_sync.js";
 import { renderFileTree } from "../../plugins/core/app-base/ui/explorer_tree_controller.js";
+import { scheduleReactiveSync } from "../../plugins/core/app-base/ui/external_conflict_sync.js";
 import { createReactiveSyncController } from "../../plugins/core/app-base/ui/reactive_sync.js";
 import {
     scrollToBlock,
@@ -1748,6 +1749,19 @@ test("folder rename rekeys DocumentStore, pluginHostRenderSeq disposes stale hos
     for (const dispose of disposers) {
         dispose();
     }
+    reactive.clearReactiveRefreshTimer();
     resetPaneRuntimeState(pane);
     runtime.documentStore.closeAll();
+
+    // 4. scheduleReactiveSync must not arm timers after runtime disposal.
+    runtime.disposed = true;
+    scheduleReactiveSync(runtime, controllers, {
+        fullCatalogResync: true,
+        refreshActiveEntity: true,
+    });
+    assert.equal(
+        runtime.state.reactiveRefreshTimerId,
+        null,
+        "scheduleReactiveSync must be a no-op once runtime.disposed is true"
+    );
 });

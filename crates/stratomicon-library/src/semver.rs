@@ -499,7 +499,7 @@ mod tests {
             SemVerError::InvalidPreRelease,
             SemVerError::InvalidSyntax,
         ] {
-            assert!(!error_variant.to_string().is_empty());
+            assert_ne!(error_variant.to_string(), "");
             let error_ref: &dyn Error = &error_variant;
             assert!(error_ref.source().is_none());
         }

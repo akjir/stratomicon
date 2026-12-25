@@ -15,7 +15,9 @@ use stratomicon_ruleset::{validate, CompiledRegistry};
 use crate::config::NomFormatOptions;
 use crate::error::CoreError;
 use crate::events::{EventBus, ExternalFileReconcileOutcome};
-use crate::fs_util::{read_regular_file_range, stat_regular_file_etag};
+use crate::fs_util::{
+    hash_regular_file_bounded_revision, read_regular_file_range, stat_regular_file_etag,
+};
 use crate::history::{HistoryRestoreRequest, HistoryRestoreResult};
 use crate::logging::LogStore;
 use crate::mutation::{
@@ -70,6 +72,22 @@ impl ResolvedVaultFileHandle {
     #[must_use]
     pub fn canonical_path(&self) -> &Path {
         self.canonical_path.as_path()
+    }
+
+    /// Computes the canonical SHA-256 [`Revision`] by streaming file bytes in `8 KiB` chunks
+    /// off-lock while enforcing [`MAX_VAULT_BINARY_BYTES`].
+    ///
+    /// Returns `Ok(None)` when the file was removed before hashing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the file is symlinked, exceeds bounds, or fails I/O.
+    pub fn compute_bounded_revision(&self) -> Result<Option<Revision>, CoreError> {
+        hash_regular_file_bounded_revision(
+            &self.canonical_path,
+            MAX_VAULT_BINARY_BYTES,
+            |length, max_length| CoreError::RawTextFileTooLarge { length, max_length },
+        )
     }
 
     /// Returns the inferred static MIME content type for this vault file.

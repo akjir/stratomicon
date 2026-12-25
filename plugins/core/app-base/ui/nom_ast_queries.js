@@ -17,6 +17,13 @@ const MAX_ADDRESS_BLOCK_DEPTH = 7;
  * @returns {T}
  */
 export function cloneNomAst(node) {
+    if (typeof globalThis.structuredClone === "function") {
+        try {
+            return globalThis.structuredClone(node);
+        } catch {
+            // Fall through to JSON serialization when callers pass non-cloneable test stubs.
+        }
+    }
     return JSON.parse(JSON.stringify(node));
 }
 
@@ -257,10 +264,55 @@ export function nomAstEqual(left, right) {
     if (left === right) {
         return true;
     }
-    if (left === null || right === null || left === undefined || right === undefined) {
+    if (
+        left === null ||
+        right === null ||
+        typeof left !== "object" ||
+        typeof right !== "object"
+    ) {
         return false;
     }
-    return JSON.stringify(left) === JSON.stringify(right);
+
+    const leftIsArray = Array.isArray(left);
+    if (leftIsArray !== Array.isArray(right)) {
+        return false;
+    }
+    if (leftIsArray) {
+        const rightArray = /** @type {Array<unknown>} */ (right);
+        if (left.length !== rightArray.length) {
+            return false;
+        }
+        for (let index = 0; index < left.length; index += 1) {
+            if (!nomAstEqual(left[index], rightArray[index])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const leftObj = /** @type {Record<string, unknown>} */ (left);
+    const rightObj = /** @type {Record<string, unknown>} */ (right);
+    const leftKeys = Object.keys(leftObj);
+    let leftDefinedCount = 0;
+    for (let index = 0; index < leftKeys.length; index += 1) {
+        const key = leftKeys[index];
+        const leftValue = leftObj[key];
+        if (leftValue === undefined) {
+            continue;
+        }
+        leftDefinedCount += 1;
+        if (!Object.hasOwn(rightObj, key) || !nomAstEqual(leftValue, rightObj[key])) {
+            return false;
+        }
+    }
+    const rightKeys = Object.keys(rightObj);
+    let rightDefinedCount = 0;
+    for (let index = 0; index < rightKeys.length; index += 1) {
+        if (rightObj[rightKeys[index]] !== undefined) {
+            rightDefinedCount += 1;
+        }
+    }
+    return leftDefinedCount === rightDefinedCount;
 }
 
 /**

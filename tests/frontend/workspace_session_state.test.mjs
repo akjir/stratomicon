@@ -3,7 +3,7 @@
 
 /**
  * End-to-end tests for opt-out per-vault workspace and plugin session state persistence (`version: 2`):
- * - Full restart round-trip across Fractal Tile Shell (multi-window BSP layout, split ratios,
+ * - Full restart round-trip across Tile Shell (multi-window BSP layout, split ratios,
  *   per-window drawer states & widths), `app-base` (multi-window tabs, modes, history, scroll,
  *   collapsed folders, right-drawer filters), and `app-log` (filters + `canRestore` guard).
  * - Multi-vault independence, per-vault `app.restore_workspace_state` toggle deleting active vault
@@ -2429,7 +2429,7 @@ test("session state prevents stale debounced overwrite, guards restoring manual 
     });
     await controller.prepareForOpenVault();
     resolveProviderReset = "defer";
-    brokenApi.registerProvider({
+    const unregisterBroken = brokenApi.registerProvider({
         autoRestore: false,
         capture: () => ({}),
         async resetToDefault() {
@@ -2461,6 +2461,8 @@ test("session state prevents stale debounced overwrite, guards restoring manual 
         { healthyInVaultFour: true },
         "stale handleBrokenPluginState must not delete new vault's cached entry"
     );
+    unregisterBroken();
+    await controller.restoreAllPendingPlugins();
 
     // 6. flush({ immediate: true, keepalive: true }) dispatches immediately even while another flush is in flight!
     batchWrites.length = 0;
@@ -2910,4 +2912,149 @@ test("vault lifecycle guards triggerRebuildIndex, handleRestoreWorkspaceStateCha
     resolvers.refreshFileHandlers();
     const activated = await activatePromise;
     assert.equal(activated?.vaultPath, "/tmp/v2");
+});
+
+test("session state gates dirty/deferred writes during vault activation, uses null-prototype plugin maps, serializes broken clears, and serves in-flight manual loads", async () => {
+    const writeLog = [];
+    let resolveBatchSave = null;
+    let savedBatches = [];
+    const state = {
+        activeVaultEpoch: 1,
+        loadedPlugins: new Map([
+            ["plugin-a", {}],
+            ["__proto__", {}],
+        ]),
+        pluginDescriptors: new Map([
+            ["plugin-a", { active: true, enabled: true, id: "plugin-a", origin: "core", status: "active" }],
+            ["__proto__", { active: true, enabled: true, id: "__proto__", origin: "core", status: "active" }],
+        ]),
+        restoreWorkspaceState: true,
+        transport: {
+            async getWorkspaceState() {
+                return {
+                    enabled: true,
+                    plugins: {
+                        "broken-plugin": { data: { bad: true }, updatedUtc: null, version: 1 },
+                        "plugin-a": { data: { step: 1 }, updatedUtc: null, version: 1 },
+                    },
+                    shell: null,
+                    vaultEpoch: 1,
+                    vaultId: "v1",
+                };
+            },
+            async pluginClearWorkspaceState(pluginId) {
+                writeLog.push(`clear-start:${pluginId}`);
+                await flushMicrotasks();
+                writeLog.push(`clear-end:${pluginId}`);
+                return { saved: true };
+            },
+            saveWorkspaceStateBatch(batch) {
+                savedBatches.push(batch);
+                writeLog.push("batch-start");
+                return new Promise((resolve) => {
+                    resolveBatchSave = () => {
+                        writeLog.push("batch-end");
+                        resolve({ saved: true });
+                    };
+                });
+            },
+        },
+        vaultSnapshot: { entities: [], files: [], folders: [], stats: null, vaultPath: "/tmp/v1" },
+    };
+
+    const workspaceStore = createStubWorkspaceStore([{ windowId: "win-1" }]);
+    const controller = createShellSessionStateController({
+        debounceMs: 5,
+        emit: () => {},
+        ensureDefaultWindowOpen: () => {},
+        reconcileShellView: () => {},
+        settingsController: { setRestoreWorkspaceState() {} },
+        state,
+        workspaceStore,
+    });
+
+    const disposersA = new Set();
+    const apiA = controller.createPluginStateApi(
+        { id: "plugin-a", origin: "core" },
+        disposersA,
+        () => true
+    );
+    const disposersProto = new Set();
+    const apiProto = controller.createPluginStateApi(
+        { id: "__proto__", origin: "core" },
+        disposersProto,
+        () => true
+    );
+    const disposersBroken = new Set();
+    const apiBroken = controller.createPluginStateApi(
+        { id: "broken-plugin", origin: "core" },
+        disposersBroken,
+        () => true
+    );
+
+    // 1. Between prepareForOpenVault() and restoreAllPendingPlugins(), activatingVaultToken is active ->
+    // markShellDirty, markPluginDirty, and deferred save({ immediate: false }) MUST be ignored!
+    await controller.prepareForOpenVault();
+    controller.markShellDirty();
+    apiA.markDirty();
+    assert.equal(await apiA.save({ transient: true }, { immediate: false }), false);
+    assert.equal(
+        controller.hasPendingChanges(),
+        false,
+        "dirty marks and deferred saves must be gated while vault activation is in progress"
+    );
+
+    // Finish activation, then register late broken provider.
+    await controller.restoreAllPendingPlugins();
+    assert.equal(controller.hasPendingChanges(), false);
+    apiBroken.registerProvider({
+        autoRestore: false,
+        capture: () => ({}),
+        restore() {
+            throw new Error("corrupt state");
+        },
+        version: 1,
+    });
+
+    // 2. Deferred save + in-flight manual payload visibility on load() + null-prototype batch.plugins + unsafe key skip.
+    assert.equal(await apiA.save({ step: 2 }, { immediate: false, version: 2 }), true);
+    assert.equal(await apiProto.save({ polluted: true }, { immediate: false, version: 1 }), true);
+    const flushPromise = controller.flush({ immediate: true });
+    await flushMicrotasks();
+    assert.equal(savedBatches.length, 1);
+    assert.equal(
+        Object.getPrototypeOf(savedBatches[0].plugins),
+        null,
+        "batch.plugins must use a null-prototype map"
+    );
+    assert.equal(
+        Object.hasOwn(savedBatches[0].plugins, "__proto__"),
+        false,
+        "unsafe __proto__ plugin keys must be skipped from batch.plugins"
+    );
+
+    // While batch save is STILL in flight, apiA.load() MUST return the in-flight manual payload { step: 2 }, NOT stale { step: 1 }!
+    const inFlightLoaded = await apiA.load();
+    assert.deepEqual(inFlightLoaded?.data, { step: 2 });
+    assert.equal(inFlightLoaded?.version, 2);
+
+    // 3. Trigger broken plugin restore while batch save is STILL in flight -> handleBrokenPluginState clear MUST wait for serialized write queue!
+    const brokenRestorePromise = apiBroken.runRestore();
+    await flushMicrotasks();
+    assert.deepEqual(
+        writeLog,
+        ["batch-start"],
+        "handleBrokenPluginState clear must serialize behind in-flight batch write"
+    );
+
+    resolveBatchSave();
+    await flushPromise;
+    await brokenRestorePromise;
+    assert.deepEqual(
+        writeLog,
+        ["batch-start", "batch-end", "clear-start:broken-plugin", "clear-end:broken-plugin"],
+        "broken plugin state clear must execute strictly after in-flight batch write finishes"
+    );
+
+    controller.dispose();
 });

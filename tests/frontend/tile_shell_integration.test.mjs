@@ -530,3 +530,39 @@ test("header pin persistence, fast switcher, entity-blind openEntity routing, un
         app.dispose();
     }
 });
+
+test("shortcuts modal clears #app-shell inert before restoring focus on Escape and close button", async () => {
+    const { app, appShell, documentObject } = await createProductionTileShellHarness();
+    try {
+        const ribbonBtn = documentObject.getElementById("ribbon-settings-button");
+        assert.ok(ribbonBtn);
+        const focusTrace = [];
+        const originalFocus = ribbonBtn.focus.bind(ribbonBtn);
+        ribbonBtn.focus = () => {
+            focusTrace.push({ inert: Boolean(appShell.inert) });
+            if (!appShell.inert) {
+                originalFocus();
+            }
+        };
+        ribbonBtn.focus();
+        focusTrace.length = 0;
+
+        // Open shortcuts modal via '?' shortcut.
+        documentObject.dispatchEvent({ key: "?", type: "keydown" });
+        assert.equal(appShell.inert, true, "opening shortcuts modal must set #app-shell inert");
+
+        // Close shortcuts modal via Escape on the dialog.
+        const dialog = documentObject.querySelector(".tile-shortcuts-dialog");
+        assert.ok(dialog);
+        dialog.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(appShell.inert, false, "closing shortcuts modal must clear #app-shell inert");
+        assert.deepEqual(
+            focusTrace,
+            [{ inert: false }],
+            "restoreTarget.focus() must run AFTER #app-shell.inert is cleared"
+        );
+        assert.equal(documentObject.activeElement, ribbonBtn);
+    } finally {
+        app.dispose();
+    }
+});

@@ -775,7 +775,7 @@ mod tests {
             !active_path.exists(),
             "disabling must remove local log files"
         );
-        assert!(store.snapshot().lines.is_empty());
+        assert_eq!(store.snapshot().lines, Vec::new());
 
         let _ = fs::remove_dir_all(&dir);
     }

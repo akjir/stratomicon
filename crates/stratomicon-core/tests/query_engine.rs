@@ -19,7 +19,8 @@ mod tests {
 
     use rusqlite::Connection;
     use stratomicon_core::{
-        CoreApi, CoreError, FieldFilterOp, IndexHealthStatus, QueryComparisonOp, QueryFilter,
+        ArgumentToken, BlockMember, BlockNode, CoreApi, CoreError, CreateEntityRequest,
+        FieldFilterOp, FieldNode, IndexHealthStatus, QueryComparisonOp, QueryFilter,
         QueryPagination, QueryResultItem, QuerySort, QuerySortBy, QuerySortDirection, QueryTarget,
         QueryValue, VaultQuery, MAX_QUERY_FILTER_DEPTH, MAX_QUERY_IN_VALUES, MAX_QUERY_LIMIT,
         MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES, MAX_QUERY_SELECT_FIELDS, MAX_QUERY_SORT_TERMS,
@@ -536,7 +537,7 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
             .expect("query with empty field projection");
         assert_eq!(no_fields_query.items.len(), 1);
         if let QueryResultItem::Entity(hit) = &no_fields_query.items[0] {
-            assert!(hit.fields.is_empty());
+            assert_eq!(hit.fields, Vec::new());
         }
 
         // Use case 3: Contracts expiring in a date range (2026-06-01 ..= 2026-09-30), sorted by expires_on.
@@ -1303,6 +1304,124 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
             Err(CoreError::IndexDegraded)
         ));
 
+        let _ = fs::remove_dir_all(vault_dir);
+    }
+
+    #[test]
+    fn vault_query_contains_folds_non_ascii_utf8_case_insensitively_across_writer_and_parallel_reads(
+    ) {
+        let vault_dir = common::unique_temp_vault("unicode-contains");
+        fs::create_dir_all(&vault_dir).expect("create temp vault dir");
+        let vault_str = vault_dir.to_str().expect("utf8 path");
+
+        let mut core = common::core_with_app_plugins();
+        let _ = core.open_vault(vault_str, false).expect("open vault");
+        let created = core
+            .create_entity(&CreateEntityRequest {
+                blocks: vec![BlockNode {
+                    children: vec![BlockMember::Field(FieldNode {
+                        argument_spans: Vec::new(),
+                        arguments: vec![ArgumentToken::QuotedString(
+                            "Äpfel und Öl aus München".to_owned(),
+                        )],
+                        name: "body".to_owned(),
+                        span: None,
+                    })],
+                    directive: "text".to_owned(),
+                    id: "u1".to_owned(),
+                    modified: None,
+                    span: None,
+                }],
+                directive: "document".to_owned(),
+                fields: vec![FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord("0.1.0".to_owned())],
+                    name: "doc_spec".to_owned(),
+                    span: None,
+                }],
+                relative_path: Some("Unicode.nom".to_owned()),
+                title: String::new(),
+            })
+            .expect("create unicode document");
+
+        let ci_lower_query = VaultQuery {
+            filter: Some(QueryFilter::Field {
+                arg_index: None,
+                block_directive: None,
+                case_sensitive: None,
+                field: "body".to_owned(),
+                op: FieldFilterOp::Contains,
+                value: Some(QueryValue::String("äpfel".to_owned())),
+                values: None,
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let ci_upper_query = VaultQuery {
+            filter: Some(QueryFilter::Field {
+                arg_index: None,
+                block_directive: Some("text".to_owned()),
+                case_sensitive: Some(false),
+                field: "body".to_owned(),
+                op: FieldFilterOp::Contains,
+                value: Some(QueryValue::String("ÖL AUS MÜNCHEN".to_owned())),
+                values: None,
+            }),
+            target: QueryTarget::Entities,
+            ..VaultQuery::default()
+        };
+        let cs_mismatch_query = VaultQuery {
+            filter: Some(QueryFilter::Field {
+                arg_index: None,
+                block_directive: None,
+                case_sensitive: Some(true),
+                field: "body".to_owned(),
+                op: FieldFilterOp::Contains,
+                value: Some(QueryValue::String("äpfel".to_owned())),
+                values: None,
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+
+        // Verify on BOTH single-writer VaultIndex AND parallel ReadOnlyVaultIndex connections.
+        for label in ["writer", "parallel"] {
+            let lower_res = if label == "writer" {
+                core.query_vault(&ci_lower_query).expect("writer ci lower")
+            } else {
+                core.read_handle()
+                    .query_vault(&ci_lower_query)
+                    .expect("parallel ci lower")
+            };
+            assert_eq!(
+                lower_res.total_count, 1,
+                "{label}: case-insensitive `contains` must match 'Äpfel' with 'äpfel'"
+            );
+            let upper_res = if label == "writer" {
+                core.query_vault(&ci_upper_query).expect("writer ci upper")
+            } else {
+                core.read_handle()
+                    .query_vault(&ci_upper_query)
+                    .expect("parallel ci upper")
+            };
+            assert_eq!(
+                upper_res.total_count, 1,
+                "{label}: case-insensitive `contains` must match 'Öl aus München' with 'ÖL AUS MÜNCHEN'"
+            );
+            let cs_res = if label == "writer" {
+                core.query_vault(&cs_mismatch_query).expect("writer cs")
+            } else {
+                core.read_handle()
+                    .query_vault(&cs_mismatch_query)
+                    .expect("parallel cs")
+            };
+            assert_eq!(
+                cs_res.total_count, 0,
+                "{label}: case-sensitive `contains` must NOT match 'Äpfel' with 'äpfel'"
+            );
+        }
+
+        assert_eq!(created.relative_path, "Unicode.nom");
         let _ = fs::remove_dir_all(vault_dir);
     }
 }

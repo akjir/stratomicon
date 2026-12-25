@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Integration tests for the 3-Region Fractal Tile App Shell skeleton, per-window drawers,
+ * Integration tests for the 3-Region Tile App Shell skeleton, per-window drawers,
  * multi-window vs single-window plugins, mobile layout policy, and desktop Top Bar chrome.
  */
 
@@ -12,6 +12,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
+import { createShellHost } from "../../frontend/shell_host.js";
 import {
     createMockDocumentFromIndexHtml,
     flushMicrotasks,
@@ -84,7 +85,7 @@ for (const outcome of ["success", "failure", "disposal"]) {
     });
 }
 
-test("index.html defines a pure 3-region Fractal Tile App Shell skeleton without legacy panels or plugin DOM", () => {
+test("index.html defines a pure 3-region Tile App Shell skeleton without legacy panels or plugin DOM", () => {
     const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
     for (const regionId of [
         'id="app-shell"',
@@ -393,7 +394,7 @@ test("Window Shell drawers resize per window session-only, persist in workspace_
     }
 });
 
-test("Fractal Tile Shell tiles multi-window and single-window plugins side-by-side with isolated drawers and Undo toast on close", async () => {
+test("Tile Shell tiles multi-window and single-window plugins side-by-side with isolated drawers and Undo toast on close", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const pluginModules = new Map();
 
@@ -1870,5 +1871,491 @@ test("ultrawide overflow check uses matching 8px gaps via computeSubtreeMinSize 
         });
     } finally {
         app.dispose();
+    }
+});
+
+test("shell host isolates throwing window mount and onOpenEntity without aborting sibling tiling and clears closingWindowIds on dispose", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = createInteractiveGlobal(1344, 860);
+    let siblingApi = null;
+    let resolveStuckGuard = null;
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "bad-host",
+                    name: "Bad host",
+                    origin: "core",
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/bad.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            capabilities: ["nom_entity_host"],
+                            default: true,
+                            icon: "workspace",
+                            id: "bad-host:main",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Bad host",
+                            windowMode: "multi",
+                        },
+                        {
+                            icon: "plug",
+                            id: "bad-host:broken",
+                            order: 20,
+                            placement: "top",
+                            region: "window",
+                            title: "Broken pane",
+                            windowMode: "multi",
+                        },
+                    ],
+                    wasmMode: "none",
+                },
+            ];
+        },
+    });
+
+    const host = createShellHost({
+        documentObject: doc,
+        globalObject,
+        importPluginModule: async () => ({
+            activate(context) {
+                siblingApi = context.shell;
+                const d1 = context.shell.registerWindowType({
+                    capabilities: ["nom_entity_host"],
+                    default: true,
+                    id: "bad-host:main",
+                    mount({ container, windowShell }) {
+                        container.textContent = "Healthy main";
+                        windowShell.onBeforeClose(
+                            () =>
+                                new Promise((resolve) => {
+                                    resolveStuckGuard = resolve;
+                                })
+                        );
+                    },
+                    onOpenEntity() {
+                        throw new Error("onOpenEntity boom");
+                    },
+                    title: "Healthy main",
+                    windowMode: "multi",
+                });
+                const d2 = context.shell.registerWindowType({
+                    id: "bad-host:broken",
+                    mount() {
+                        throw new Error("Broken sibling mount");
+                    },
+                    title: "Broken pane",
+                    windowMode: "multi",
+                });
+                return {
+                    dispose() {
+                        d2();
+                        d1();
+                    },
+                };
+            },
+        }),
+    });
+
+    try {
+        await host.bootstrap(transport);
+        await flushMicrotasks();
+
+        // Spawning broken sibling must not abort reconcile or harm healthy window.
+        assert.doesNotThrow(() => {
+            doc.querySelector('.tile-ribbon-btn[data-type-id="bad-host:broken"]').click();
+        });
+        assert.equal(doc.querySelectorAll(".tile-window").length, 2);
+        assert.ok(
+            doc.querySelector('.tile-window[data-type-id="bad-host:broken"] .plugin-sandbox-error-card'),
+            "broken window must show safe inline fallback"
+        );
+
+        // openEntity with throwing hostType.onOpenEntity must isolate the error.
+        assert.doesNotThrow(() => {
+            assert.equal(siblingApi.openEntity("eNtItY0001"), true);
+        });
+
+        // Start closing the healthy window (blocks in onBeforeClose), then remove via store -> close resolves false & closingWindowIds clears!
+        const mainWinId = siblingApi.getOpenWindows().find((w) => w.typeId === "bad-host:main").windowId;
+        const closePromise = siblingApi.closeWindow(mainWinId);
+        host.workspaceStore.closeWindow(mainWinId);
+        assert.equal(await closePromise, false);
+        resolveStuckGuard?.(true);
+    } finally {
+        host.dispose();
+    }
+});
+
+test("shell host emits window:focused strictly on (workspaceId, focusedWindowId) changes, cancels drag/drop highlight on structural changes, and cleans up event buckets", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = createInteractiveGlobal(1344, 860);
+    let dropHandlerCallback = null;
+    let shellApi = null;
+    const focusedEvents = [];
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "focus-host",
+                    name: "Focus host",
+                    origin: "core",
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/focus.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: true,
+                            icon: "workspace",
+                            id: "focus-host:pane",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Pane",
+                            windowMode: "multi",
+                        },
+                    ],
+                    wasmMode: "none",
+                },
+            ];
+        },
+        subscribeExternalFileDrop(cb) {
+            dropHandlerCallback = cb;
+            return () => {
+                dropHandlerCallback = null;
+            };
+        },
+    });
+
+    const host = createShellHost({
+        documentObject: doc,
+        globalObject,
+        importPluginModule: async () => ({
+            activate(context) {
+                shellApi = context.shell;
+                const d1 = context.shell.registerWindowType({
+                    default: true,
+                    id: "focus-host:pane",
+                    mount({ container }) {
+                        container.textContent = "Focus body";
+                    },
+                    title: "Pane",
+                    windowMode: "multi",
+                });
+                const d2 = context.shell.on("window:focused", (payload) => {
+                    focusedEvents.push(payload);
+                });
+                return {
+                    dispose() {
+                        d2();
+                        d1();
+                    },
+                };
+            },
+        }),
+    });
+
+    try {
+        await host.bootstrap(transport);
+        await flushMicrotasks();
+
+        const win1 = host.workspaceStore.getWorkspaceWindows(1)[0];
+        assert.ok(win1);
+        focusedEvents.length = 0;
+
+        // Renaming or expanding workspace must NOT emit window:focused when (workspaceId, focusedWindowId) is unchanged.
+        host.workspaceStore.renameWorkspace(1, "Work");
+        host.workspaceStore.expandWorkspaces();
+        assert.equal(focusedEvents.length, 0, "rename/expand must not emit spurious window:focused");
+
+        // Spawning win2 changes focusedWindowId -> emits once.
+        const win2 = host.workspaceStore.spawnWindow("focus-host:pane");
+        assert.deepEqual(focusedEvents.at(-1), { windowId: win2.windowId, workspaceId: 1 });
+
+        // Closing win2 restores focus to win1 -> emits window:focused on window-closed!
+        host.workspaceStore.closeWindow(win2.windowId);
+        assert.deepEqual(focusedEvents.at(-1), { windowId: win1.windowId, workspaceId: 1 });
+
+        // Undo restores focus to win2 -> emits window:focused on undo!
+        host.workspaceStore.undoLastLayoutAction();
+        assert.deepEqual(focusedEvents.at(-1), { windowId: win2.windowId, workspaceId: 1 });
+
+        // Active window drag + external drop highlight must cancel/clear on workspace switch.
+        const tile1 = doc.querySelector(`.tile-window[data-window-id="${win1.windowId}"]`);
+        const dragZone = tile1.querySelector(".tile-window-drag-zone");
+        dragZone.dispatchEvent({ button: 0, clientX: 50, clientY: 50, pointerId: 3, type: "pointerdown" });
+        globalObject.dispatchEvent({ clientX: 90, clientY: 50, pointerId: 3, type: "pointermove" });
+        assert.equal(doc.body.classList.contains("tile-is-dragging"), true);
+
+        dropHandlerCallback?.({ clientX: 100, clientY: 100, type: "over" });
+        assert.ok(doc.querySelector(".is-external-drag-over"));
+
+        host.workspaceStore.switchWorkspace(2);
+        assert.equal(
+            doc.body.classList.contains("tile-is-dragging"),
+            false,
+            "workspace switch must cancel active tile drag"
+        );
+        assert.equal(
+            doc.querySelector(".is-external-drag-over"),
+            null,
+            "workspace switch must clear external drop highlight"
+        );
+        assert.deepEqual(focusedEvents.at(-1), { windowId: null, workspaceId: 2 });
+
+        // shell.on() rejects invalid event names without throwing.
+        assert.doesNotThrow(() => {
+            const noop1 = shellApi.on("", () => {});
+            const noop2 = shellApi.on(null, () => {});
+            noop1();
+            noop2();
+        });
+    } finally {
+        host.dispose();
+    }
+});
+
+test("shell host toggles appShell.inert across all modals, moves DOM focus on programmatic/keyboard switches, dismisses popovers on workspace change, and layers Escape cleanly", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = createInteractiveGlobal(1344, 860);
+    let shellApi = null;
+    const inputsByWindow = new Map();
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "kb-host",
+                    name: "Keyboard host",
+                    origin: "core",
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/kb.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: true,
+                            icon: "workspace",
+                            id: "kb-host:pane",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Pane",
+                            windowMode: "multi",
+                        },
+                    ],
+                    wasmMode: "none",
+                },
+            ];
+        },
+    });
+
+    const host = createShellHost({
+        documentObject: doc,
+        globalObject,
+        importPluginModule: async () => ({
+            activate(context) {
+                shellApi = context.shell;
+                const disposeWin = context.shell.registerWindowType({
+                    default: true,
+                    id: "kb-host:pane",
+                    mount({ container, windowId }) {
+                        const input = container.ownerDocument.createElement("input");
+                        input.dataset.winInput = windowId;
+                        container.appendChild(input);
+                        inputsByWindow.set(windowId, input);
+                    },
+                    title: "Pane",
+                    windowMode: "multi",
+                });
+                return { dispose: disposeWin };
+            },
+        }),
+    });
+
+    try {
+        await host.bootstrap(transport);
+        await flushMicrotasks();
+
+        const appShell = doc.getElementById("app-shell");
+        assert.equal(Boolean(appShell.inert), false, "appShell must not be inert when no modal is open");
+
+        const win1 = host.workspaceStore.getWorkspaceWindows(1)[0];
+        const win2 = host.workspaceStore.spawnWindow("kb-host:pane");
+        const tile1 = doc.querySelector(`.tile-window[data-window-id="${win1.windowId}"]`);
+        const tile2 = doc.querySelector(`.tile-window[data-window-id="${win2.windowId}"]`);
+        const input1 = inputsByWindow.get(win1.windowId);
+        const input2 = inputsByWindow.get(win2.windowId);
+
+        // Focus input in tile 1 (recording lastFocusedDescendant), then keyboard focus switch moves focus into tile 2 and back to input1!
+        input1.focus();
+        input1.dispatchEvent({ bubbles: true, type: "focusin" });
+        host.workspaceStore.focusWindow(win1.windowId);
+        assert.equal(doc.activeElement, input1);
+
+        host.workspaceStore.focusWindow(win2.windowId);
+        assert.equal(
+            tile2.contains(doc.activeElement),
+            true,
+            "programmatic focus switch must move DOM focus into newly focused tile"
+        );
+        input2.focus();
+        input2.dispatchEvent({ bubbles: true, type: "focusin" });
+
+        // Switch back to win1 -> restores last focused descendant (input1) inside tile 1!
+        host.workspaceStore.focusWindow(win1.windowId);
+        assert.equal(
+            doc.activeElement,
+            input1,
+            "switching back to a tile must restore its last focused descendant"
+        );
+        assert.equal(tile1.contains(doc.activeElement), true);
+
+        // Popover dismisses on workspace switch.
+        const anchor = doc.createElement("button");
+        doc.body.appendChild(anchor);
+        shellApi.showPopover({ anchor, mount() {} });
+        assert.ok(doc.querySelector(".shell-popover"));
+        host.workspaceStore.switchWorkspace(2);
+        assert.equal(
+            doc.querySelector(".shell-popover"),
+            null,
+            "workspace change must dismiss active shell popover"
+        );
+        host.workspaceStore.switchWorkspace(1);
+
+        // appShell.inert toggles true/false across Settings, Vault Manager, Fast Switcher, Shortcuts, and Overlay modals.
+        doc.getElementById("ribbon-settings-button").click();
+        assert.equal(appShell.inert, true, "opening Settings must set appShell.inert = true");
+        // Context menu opened on top of Settings -> Escape closes ONLY context menu, Settings stays open!
+        shellApi.showContextMenu(10, 10, [{ label: "Copy" }]);
+        doc.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(doc.getElementById("settings-modal").hidden, false);
+        assert.equal(appShell.inert, true);
+        // Next Escape closes Settings -> appShell.inert becomes false!
+        doc.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(doc.getElementById("settings-modal").hidden, true);
+        assert.equal(appShell.inert, false, "closing Settings must clear appShell.inert");
+
+        // Fast Switcher sets appShell.inert = true and clears on Escape.
+        doc.dispatchEvent({ altKey: true, key: "p", type: "keydown" });
+        assert.equal(appShell.inert, true, "Fast Switcher must set appShell.inert = true");
+        doc.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(appShell.inert, false, "closing Fast Switcher must clear appShell.inert");
+
+        // Shortcuts modal sets appShell.inert = true and clears on Escape.
+        doc.getElementById("tile-shortcuts-btn").click();
+        assert.equal(appShell.inert, true, "Shortcuts modal must set appShell.inert = true");
+        doc.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(appShell.inert, false, "closing Shortcuts modal must clear appShell.inert");
+
+        // Overlay confirm sets appShell.inert = true and clears on dismiss.
+        const confirmPromise = shellApi.showConfirm({ body: "Sure?", title: "Confirm" });
+        assert.equal(appShell.inert, true, "Overlay modal must set appShell.inert = true");
+        doc.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(await confirmPromise, false);
+        assert.equal(appShell.inert, false, "closing Overlay modal must clear appShell.inert");
+
+        // Vault Manager sets appShell.inert = true and clears on Escape.
+        doc.getElementById("ribbon-vault-button").click();
+        doc.getElementById("vault-switcher-manage-button").click();
+        assert.equal(appShell.inert, true, "Vault Manager must set appShell.inert = true");
+        doc.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(appShell.inert, false, "closing Vault Manager must clear appShell.inert");
+    } finally {
+        host.dispose();
+    }
+});
+
+test("shell host caches stageRect from ResizeObserver contentRect and caches isCoarsePointer from MediaQueryList", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const stageEl = doc.getElementById("tile-stage");
+    let stageRectReads = 0;
+    stageEl.getBoundingClientRect = () => {
+        stageRectReads += 1;
+        return { bottom: 836, height: 800, left: 44, right: 1344, top: 36, width: 1300 };
+    };
+
+    let resizeObserverCallback = null;
+    let matchMediaCalls = 0;
+    let coarseChangeListener = null;
+    const mockMediaQuery = {
+        addEventListener(type, fn) {
+            if (type === "change") {
+                coarseChangeListener = fn;
+            }
+        },
+        matches: false,
+        removeEventListener() {},
+    };
+
+    const globalObject = createInteractiveGlobal(1344, 860, {
+        ResizeObserver: class MockResizeObserver {
+            constructor(cb) {
+                resizeObserverCallback = cb;
+            }
+            disconnect() {}
+            observe() {}
+        },
+        matchMedia() {
+            matchMediaCalls += 1;
+            return mockMediaQuery;
+        },
+    });
+
+    const host = createShellHost({
+        documentObject: doc,
+        globalObject,
+    });
+
+    try {
+        await host.bootstrap(createSkeletonTransport());
+        await flushMicrotasks();
+
+        const readsAfterBootstrap = stageRectReads;
+        const matchMediaAfterBootstrap = matchMediaCalls;
+        assert.equal(matchMediaAfterBootstrap, 1, "matchMedia must be queried once and cached");
+
+        // Trigger multiple reconciles via ResizeObserver with contentRect -> ZERO getBoundingClientRect or matchMedia calls!
+        resizeObserverCallback([{ contentRect: { height: 700, width: 1100 } }]);
+        resizeObserverCallback([{ contentRect: { height: 680, width: 1080 } }]);
+        assert.equal(
+            stageRectReads,
+            readsAfterBootstrap,
+            "ResizeObserver contentRect updates must not call getBoundingClientRect()"
+        );
+        assert.equal(
+            matchMediaCalls,
+            matchMediaAfterBootstrap,
+            "reconciles must reuse cached isCoarsePointer without re-calling matchMedia()"
+        );
+
+        // Coarse pointer MediaQueryList change updates cached policy without re-calling matchMedia().
+        mockMediaQuery.matches = true;
+        coarseChangeListener?.({ matches: true });
+        assert.equal(matchMediaCalls, matchMediaAfterBootstrap);
+
+        // Window resize invalidates cached stageRect and falls back to getBoundingClientRect() once.
+        globalObject.dispatchEvent({ type: "resize" });
+        assert.equal(
+            stageRectReads,
+            readsAfterBootstrap + 1,
+            "window resize must invalidate cached stageRect and fall back to getBoundingClientRect()"
+        );
+    } finally {
+        host.dispose();
     }
 });

@@ -435,7 +435,7 @@ mod tests {
             let error = PrimitiveType::from_str(invalid)
                 .expect_err("unknown primitive token must fail FromStr");
             assert_eq!(error, ParsePrimitiveTypeError);
-            assert!(!error.to_string().is_empty());
+            assert_ne!(error.to_string(), "");
             assert!(error.source().is_none());
         }
     }

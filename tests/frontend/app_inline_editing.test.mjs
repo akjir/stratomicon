@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
+import { createLinkAutocomplete } from "../../plugins/core/app-base/ui/autocomplete.js";
 import {
     getBlockFieldString,
     getBlockFieldsByName,
@@ -1796,5 +1797,73 @@ test("Ctrl+Shift+B/I/E and IME composing shortcuts do not hijack inline text for
         assert.equal(textarea.value, "**hello**");
     } finally {
         app.dispose();
+    }
+});
+
+test("createLinkAutocomplete skips redundant keyup refreshes for typing keys and refreshes on caret navigation keys", () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const textarea = documentObject.createElement("textarea");
+    documentObject.body.appendChild(textarea);
+
+    let getContextCalls = 0;
+    const autocomplete = createLinkAutocomplete({
+        documentObject,
+        getContext: () => {
+            getContextCalls += 1;
+            return {
+                activeBlocks: [],
+                activeEntityId: WELCOME_ENTITY_ID,
+                entities: [
+                    {
+                        blockCount: 1,
+                        directive: "document",
+                        fields: [],
+                        id: CORE_DESIGN_ENTITY_ID,
+                        relativePath: "projects/Core architecture.nom",
+                        titlePlain: "Core architecture",
+                    },
+                ],
+            };
+        },
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+    });
+
+    try {
+        autocomplete.registerField(textarea, () => {});
+
+        // Typing characters fires input (triggers refresh) + keyup (must NOT double-refresh).
+        textarea.value = "[[core";
+        textarea.setSelectionRange(6, 6);
+        textarea.dispatchEvent({ type: "input" });
+        assert.equal(getContextCalls, 1);
+        assert.equal(autocomplete.isOpen(), true);
+
+        for (const nonCaretKey of ["e", "a", "Backspace", "Shift", "Control", "ArrowDown", "ArrowUp", "Enter"]) {
+            textarea.dispatchEvent({ key: nonCaretKey, type: "keyup" });
+        }
+        assert.equal(
+            getContextCalls,
+            1,
+            "non-caret keyup events must not trigger redundant autocomplete context scans"
+        );
+
+        // Caret navigation keys (ArrowLeft, ArrowRight, Home, End) DO refresh autocomplete.
+        textarea.setSelectionRange(0, 0);
+        textarea.dispatchEvent({ key: "Home", type: "keyup" });
+        assert.equal(autocomplete.isOpen(), false, "moving caret to Home outside [[ must close popover");
+        assert.equal(getContextCalls, 1, "closing popover when no [[ trigger exists avoids wasted getContext");
+
+        textarea.setSelectionRange(6, 6);
+        textarea.dispatchEvent({ key: "End", type: "keyup" });
+        assert.equal(getContextCalls, 2);
+        assert.equal(autocomplete.isOpen(), true, "moving caret to End inside [[core must reopen popover");
+
+        textarea.setSelectionRange(5, 5);
+        textarea.dispatchEvent({ key: "ArrowLeft", type: "keyup" });
+        textarea.setSelectionRange(6, 6);
+        textarea.dispatchEvent({ key: "ArrowRight", type: "keyup" });
+        assert.equal(getContextCalls, 4);
+    } finally {
+        autocomplete.dispose();
     }
 });

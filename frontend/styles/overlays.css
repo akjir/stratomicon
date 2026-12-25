@@ -357,6 +357,8 @@
     align-items: center;
     gap: 10px;
     padding: 8px 12px;
+    max-width: min(440px, calc(100vw - 32px));
+    overflow-wrap: anywhere;
     border-radius: var(--radius);
     border: 1px solid var(--border);
     background: var(--surface);

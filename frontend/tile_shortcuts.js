@@ -31,7 +31,7 @@ export const SHORTCUT_CHEAT_SHEET = Object.freeze([
             { description: "Balance all split ratios to 50/50", keys: ["Ctrl+Shift+B", "Alt+B"] },
             { description: "Drag any tile directly (Hyprland move)", keys: ["Alt+Drag"] },
         ],
-        title: "Fractal tiling",
+        title: "Window tiling",
     },
     {
         items: [
@@ -179,9 +179,12 @@ export function bindTileShortcuts(options) {
 /**
  * Builds the Shell-owned keyboard shortcuts cheat-sheet modal controller.
  * @param {Document} documentObject DOM document root.
+ * @param {{ onModalStateChange?: (() => void) | null }} [options] Optional modal state callback.
  * @returns {{ close: () => void, dispose: () => void, isOpen: () => boolean, open: () => void }}
  */
-export function createShortcutsModal(documentObject) {
+export function createShortcutsModal(documentObject, options = {}) {
+    const onModalStateChange =
+        typeof options?.onModalStateChange === "function" ? options.onModalStateChange : null;
     const backdrop = documentObject.createElement("div");
     backdrop.className = "tile-switcher-backdrop tile-shortcuts-backdrop";
     backdrop.hidden = true;
@@ -246,6 +249,7 @@ export function createShortcutsModal(documentObject) {
             return;
         }
         backdrop.hidden = true;
+        onModalStateChange?.();
         const restoreTarget = previousFocusElement;
         previousFocusElement = null;
         if (
@@ -294,8 +298,13 @@ export function createShortcutsModal(documentObject) {
     return {
         close,
         dispose: () => {
+            const wasOpen = !backdrop.hidden;
+            backdrop.hidden = true;
             previousFocusElement = null;
             backdrop.remove();
+            if (wasOpen) {
+                onModalStateChange?.();
+            }
         },
         isOpen: () => !backdrop.hidden,
         open: () => {
@@ -304,6 +313,7 @@ export function createShortcutsModal(documentObject) {
                     documentObject.activeElement ?? null
                 );
                 backdrop.hidden = false;
+                onModalStateChange?.();
             }
             closeBtn.focus?.();
         },

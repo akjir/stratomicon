@@ -5,6 +5,7 @@
  * DOM event listener wiring for per-window Files explorer, Search drawer, and Workspace viewport panes.
  */
 
+import { reconcileDocumentDirtyFromPanes } from "./document_pane_sync.js";
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { RAW_EDITOR_LINE_HEIGHT_PX, syncRawEditorScroll } from "./raw_editor.js";
 import {
@@ -358,9 +359,9 @@ function bindRawEditorListeners(runtime, controllers, pane) {
                 }
                 return;
             }
-            syncRawInputToDocument(runtime, pane, viewport.rawNomEditor.value);
+            syncRawInputToDocument(runtime, controllers, pane, viewport.rawNomEditor.value);
             controllers.save.refreshRawMetrics(paneId);
-            controllers.save.syncRawEditorVisuals({}, paneId);
+            controllers.save.syncRawEditorVisuals({ skipLineNumbers: true }, paneId);
             controllers.save.scheduleRawValidation(paneId);
             controllers.navigation.pushTabsToShell(paneId);
         },
@@ -411,10 +412,10 @@ function applyRawKeyboardEdit(runtime, controllers, pane, edit, keepCaretVisible
         ensureRawCaretVisible(viewport, edit.nextText, edit.selectionStart);
     }
     if (edit.changed) {
-        syncRawInputToDocument(runtime, pane, textarea.value);
+        syncRawInputToDocument(runtime, controllers, pane, textarea.value);
     }
     controllers.save.refreshRawMetrics(pane.paneId);
-    controllers.save.syncRawEditorVisuals({}, pane.paneId);
+    controllers.save.syncRawEditorVisuals({ skipLineNumbers: true }, pane.paneId);
     controllers.save.scheduleRawValidation(pane.paneId);
 }
 
@@ -695,12 +696,14 @@ function bindViewportHeaderListeners(controllers, pane) {
 
 /**
  * Synchronizes raw `.nom` editor buffer edits into the pane's shared `DocumentInstance`.
- * Transitions `Clean -> Dirty` on divergence and cleanly restores `Clean` when edited back to saved source.
+ * Transitions `Clean -> Dirty` on divergence and restores `Clean` on backspace only when no
+ * retaining sibling pane still holds unsaved Display/inline edits.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Target window runtime.
  * @param {string} currentValue Live raw `.nom` textarea text.
  */
-function syncRawInputToDocument(runtime, pane, currentValue) {
+function syncRawInputToDocument(runtime, controllers, pane, currentValue) {
     const doc = pane.document ?? null;
     if (doc === null || doc.status === DOCUMENT_STATES.CLOSED) {
         return;
@@ -715,6 +718,15 @@ function syncRawInputToDocument(runtime, pane, currentValue) {
         return;
     }
     if (doc.status === DOCUMENT_STATES.DIRTY) {
+        if (reconcileDocumentDirtyFromPanes(runtime, controllers, doc, { checkLivePanesOnly: true })) {
+            doc.transition({
+                draftRawNom: null,
+                sourceViewId: pane.viewId,
+                type: DOCUMENT_EVENTS.LOCAL_EDIT,
+                vaultGeneration: runtime.state.vaultGeneration,
+            });
+            return;
+        }
         const discarded = doc.transition({
             sourceViewId: pane.viewId,
             type: DOCUMENT_EVENTS.DISCARD_REQUESTED,

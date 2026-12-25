@@ -5,19 +5,26 @@
 
 use axum::extract::State;
 use axum::http::header::{IF_NONE_MATCH, RANGE};
-use axum::http::{HeaderMap, Uri};
+use axum::http::{HeaderMap, Method, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use stratomicon_core::PluginOrigin;
 
 use crate::error::ServerError;
 use crate::security;
 use crate::state::{run_blocking, ServerState};
 
-use super::binary;
+use super::binary::{self, ActiveDocumentCspPolicy};
 use super::middleware::{self, BoundedJson};
+
+/// Canonical plugin ID of the bundled Core Mermaid plugin whose isolated sandbox HTML is exempt.
+const MERMAID_CORE_PLUGIN_ID: &str = "mermaid";
+
+/// Canonical relative path of the Core Mermaid sandbox HTML entry document.
+const MERMAID_SANDBOX_ASSET_PATH: &str = "ui/mermaid-sandbox.html";
 
 /// Request wrapper for `POST /api/plugins/invoke`.
 #[derive(Deserialize)]
@@ -121,9 +128,11 @@ async fn handle_list_plugins(State(state): State<ServerState>) -> Result<Respons
     Ok(Json(plugins).into_response())
 }
 
-/// Handles `GET /api/plugins/{plugin_id}/assets/{*asset_path}` with zero-read `304` and bounded `Range` `206`/`416`.
+/// Handles `GET` and `HEAD /api/plugins/{plugin_id}/assets/{*asset_path}` with zero-read
+/// `304`/`HEAD`/`416` and bounded `Range` `206`.
 async fn handle_plugin_asset(
     State(state): State<ServerState>,
+    method: Method,
     headers: HeaderMap,
     uri: Uri,
 ) -> Result<Response, ServerError> {
@@ -144,17 +153,36 @@ async fn handle_plugin_asset(
         .get(RANGE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let outcome = run_blocking(move || {
-        Ok(state.core().read_plugin_asset_conditional_with_range(
-            &plugin_id,
-            &asset_path,
-            if_none_match.as_deref(),
-            range_header.as_deref(),
-        )?)
+    let is_head = method == Method::HEAD;
+    let is_mermaid_sandbox_path =
+        plugin_id == MERMAID_CORE_PLUGIN_ID && asset_path == MERMAID_SANDBOX_ASSET_PATH;
+    let (outcome, origin) = run_blocking(move || {
+        if is_head {
+            Ok(state.core().head_plugin_asset_conditional_with_origin(
+                &plugin_id,
+                &asset_path,
+                if_none_match.as_deref(),
+                range_header.as_deref(),
+            )?)
+        } else {
+            Ok(state.core().read_plugin_asset_conditional_with_origin(
+                &plugin_id,
+                &asset_path,
+                if_none_match.as_deref(),
+                range_header.as_deref(),
+            )?)
+        }
     })
     .await?;
+    let csp_policy = if origin == PluginOrigin::Core && is_mermaid_sandbox_path {
+        ActiveDocumentCspPolicy::Exempt
+    } else {
+        ActiveDocumentCspPolicy::Sandbox
+    };
     middleware::log_debug("plugin", "Handled GET /api/plugins/{plugin_id}/assets.");
-    Ok(binary::build_conditional_binary_response(outcome))
+    Ok(binary::build_conditional_binary_response_with_policy(
+        outcome, csp_policy,
+    ))
 }
 
 /// Handles `POST /api/plugins/external-allowed`.

@@ -20,6 +20,8 @@ const BASE_HTML_ELEMENT =
         ? globalThis.HTMLElement
         : /** @type {typeof HTMLElement} */ (/** @type {unknown} */ (class {}));
 const PDF_MIME_TYPE = "application/pdf";
+/** @type {Map<Document, () => void>} */
+const VISIBILITY_RESTORE_LISTENERS = new Map();
 
 /**
  * Custom element `<stratomicon-pdf-viewer>` rendering a PDF document with optional WASM metadata.
@@ -44,6 +46,7 @@ export class StratomiconPdfViewer extends BASE_HTML_ELEMENT {
         this._signalCleanup = null;
         /** @type {HTMLElement | null} */
         this._statusNode = null;
+        this._trimmed = false;
         /** @type {HTMLElement | null} */
         this._viewerContainer = null;
     }
@@ -119,11 +122,10 @@ export class StratomiconPdfViewer extends BASE_HTML_ELEMENT {
      * Builds the viewer header strip containing file title, size subtitle, and Open externally action.
      * @param {Document} documentObject Owning document factory.
      * @param {PdfPluginHostContext} context Active plugin context.
-     * @param {number} generation Monotonic render generation token.
      * @param {HTMLElement} statusBanner Inline error banner node.
      * @returns {HTMLElement}
      */
-    _buildHeader(documentObject, context, generation, statusBanner) {
+    _buildHeader(documentObject, context, statusBanner) {
         const header = documentObject.createElement("header");
         header.className = "pdf-viewer-header";
 
@@ -146,7 +148,7 @@ export class StratomiconPdfViewer extends BASE_HTML_ELEMENT {
         openButton.className = "btn btn-primary btn-xs pdf-viewer-open-external";
         openButton.textContent = "Open externally";
         openButton.addEventListener("click", () => {
-            this._handleOpenExternally(context, generation, statusBanner);
+            this._handleOpenExternally(context, statusBanner);
         });
         header.appendChild(openButton);
         return header;
@@ -196,9 +198,11 @@ export class StratomiconPdfViewer extends BASE_HTML_ELEMENT {
     _disposeInstance() {
         this._ensureState();
         this._disposed = true;
+        this._trimmed = false;
         this._clearSignalCleanup();
         this._releaseFrameResources();
         ACTIVE_PDF_VIEWERS.delete(this);
+        cleanupUnusedVisibilityRestoreListeners();
     }
 
     /**
@@ -214,6 +218,7 @@ export class StratomiconPdfViewer extends BASE_HTML_ELEMENT {
             this._renderGeneration = 0;
             this._signalCleanup = null;
             this._statusNode = null;
+            this._trimmed = Boolean(this._trimmed);
             this._viewerContainer = this._viewerContainer ?? null;
         }
     }
@@ -221,13 +226,15 @@ export class StratomiconPdfViewer extends BASE_HTML_ELEMENT {
     /**
      * Triggers `open_file_externally` synchronously and reports any failure inline without unhandled rejections.
      * @param {PdfPluginHostContext} context Active plugin context.
-     * @param {number} generation Monotonic render generation token.
      * @param {HTMLElement} statusBanner Inline error banner node.
      */
-    _handleOpenExternally(context, generation, statusBanner) {
+    _handleOpenExternally(context, statusBanner) {
+        if (this._disposed || this._context !== context || Boolean(context.signal?.aborted)) {
+            return;
+        }
         this._clearStatusError(statusBanner);
         const onFailure = (error) => {
-            if (this._isRenderStale(context, generation)) {
+            if (this._disposed || this._context !== context || Boolean(context.signal?.aborted)) {
                 return;
             }
             const detail =
@@ -346,6 +353,12 @@ export class StratomiconPdfViewer extends BASE_HTML_ELEMENT {
         this._renderGeneration += 1;
         this._clearActiveFrame();
         this._revokeBlobUrl();
+        if (!this._disposed && this._context !== null && !this._context.signal?.aborted) {
+            this._trimmed = true;
+            ensureVisibilityRestoreListener(this.ownerDocument ?? globalThis.document);
+        } else {
+            this._trimmed = false;
+        }
     }
 
     /**
@@ -356,6 +369,8 @@ export class StratomiconPdfViewer extends BASE_HTML_ELEMENT {
         if (context === null || this._disposed || context.signal?.aborted) {
             return;
         }
+        this._trimmed = false;
+        cleanupUnusedVisibilityRestoreListeners();
         this._clearActiveFrame();
         this._revokeBlobUrl();
         this._renderGeneration += 1;
@@ -370,7 +385,7 @@ export class StratomiconPdfViewer extends BASE_HTML_ELEMENT {
         statusBanner.setAttribute("role", "alert");
         statusBanner.hidden = true;
 
-        const header = this._buildHeader(documentObject, context, generation, statusBanner);
+        const header = this._buildHeader(documentObject, context, statusBanner);
         const metadataBar = documentObject.createElement("div");
         metadataBar.className = "pdf-viewer-metadata";
         this._renderMetadataNote(
@@ -514,6 +529,12 @@ export function disposePluginRuntime() {
         viewer._disposeInstance();
     }
     ACTIVE_PDF_VIEWERS.clear();
+    for (const [documentObject, listener] of [...VISIBILITY_RESTORE_LISTENERS.entries()]) {
+        if (typeof documentObject.removeEventListener === "function") {
+            documentObject.removeEventListener("visibilitychange", listener);
+        }
+        VISIBILITY_RESTORE_LISTENERS.delete(documentObject);
+    }
 }
 
 /**
@@ -522,6 +543,33 @@ export function disposePluginRuntime() {
 export function trimPluginMemory() {
     for (const viewer of [...ACTIVE_PDF_VIEWERS]) {
         viewer._releaseFrameResources();
+    }
+}
+
+/**
+ * Removes any registered `visibilitychange` restore listeners for documents that no longer have trimmed viewers.
+ */
+function cleanupUnusedVisibilityRestoreListeners() {
+    if (VISIBILITY_RESTORE_LISTENERS.size === 0) {
+        return;
+    }
+    /** @type {Set<Document>} */
+    const activeDocuments = new Set();
+    for (const viewer of ACTIVE_PDF_VIEWERS) {
+        if (viewer._trimmed && !viewer._disposed && viewer._context !== null) {
+            const owner = viewer.ownerDocument ?? globalThis.document;
+            if (owner) {
+                activeDocuments.add(owner);
+            }
+        }
+    }
+    for (const [documentObject, listener] of [...VISIBILITY_RESTORE_LISTENERS.entries()]) {
+        if (!activeDocuments.has(documentObject)) {
+            if (typeof documentObject.removeEventListener === "function") {
+                documentObject.removeEventListener("visibilitychange", listener);
+            }
+            VISIBILITY_RESTORE_LISTENERS.delete(documentObject);
+        }
     }
 }
 
@@ -540,6 +588,25 @@ function decodeBase64ToBytes(base64Content) {
 }
 
 /**
+ * Attaches a single shared `visibilitychange` listener per `Document` to restore trimmed PDF viewers.
+ * @param {Document | null | undefined} documentObject Owning DOM document.
+ */
+function ensureVisibilityRestoreListener(documentObject) {
+    if (
+        !documentObject ||
+        typeof documentObject.addEventListener !== "function" ||
+        VISIBILITY_RESTORE_LISTENERS.has(documentObject)
+    ) {
+        return;
+    }
+    const onVisibilityChange = () => {
+        handleVisibilityRestore(documentObject);
+    };
+    documentObject.addEventListener("visibilitychange", onVisibilityChange);
+    VISIBILITY_RESTORE_LISTENERS.set(documentObject, onVisibilityChange);
+}
+
+/**
  * Formats a byte count into a concise human-readable label.
  * @param {number} rawBytes File size in bytes.
  * @returns {string}
@@ -555,6 +622,29 @@ function formatFileSize(rawBytes) {
         return `${(rawBytes / 1024).toFixed(1)} KiB`;
     }
     return `${Math.floor(rawBytes)} B`;
+}
+
+/**
+ * Re-renders any trimmed PDF viewers belonging to `documentObject` when the document becomes visible again.
+ * @param {Document} documentObject Owning DOM document.
+ */
+function handleVisibilityRestore(documentObject) {
+    if (documentObject.visibilityState !== "visible") {
+        return;
+    }
+    for (const viewer of [...ACTIVE_PDF_VIEWERS]) {
+        if (
+            viewer._trimmed &&
+            !viewer._disposed &&
+            viewer._context !== null &&
+            !viewer._context.signal?.aborted &&
+            (viewer.ownerDocument ?? globalThis.document) === documentObject
+        ) {
+            viewer._trimmed = false;
+            void viewer._renderCurrentContext();
+        }
+    }
+    cleanupUnusedVisibilityRestoreListeners();
 }
 
 if (

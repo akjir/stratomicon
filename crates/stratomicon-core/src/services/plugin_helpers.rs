@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
-use stratomicon_library::{constant_time_eq_bytes, NomUtcTimestamp};
+use stratomicon_library::{constant_time_eq_bytes, truncate_utf8, NomUtcTimestamp};
 use stratomicon_plugin::{ActivePluginRuleset, PluginOrigin, PluginPermission};
 use stratomicon_ruleset::{
     compile as compile_rulesets, CompiledRegistry, RulesetInput, RulesetOrigin,
@@ -21,15 +21,42 @@ use crate::config::{
 use crate::error::CoreError;
 use crate::logging::{LogLevel, LogSource, LogStore};
 
-/// Specifies which single plugin's approval pin is being explicitly updated during policy persistence.
+/// Maximum structured fields accepted from one WASM log entry (mirrors `logging::types::MAX_LOG_FIELD_COUNT`).
+const MAX_WASM_LOG_FIELD_COUNT: usize = 24;
+
+/// Maximum UTF-8 byte length retained per WASM log field key before logger sanitization.
+const MAX_WASM_LOG_FIELD_KEY_BYTES: usize = 64;
+
+/// Maximum UTF-8 byte length retained per WASM log field value (mirrors `logging::types::MAX_LOG_FIELD_VALUE_BYTES`).
+const MAX_WASM_LOG_FIELD_VALUE_BYTES: usize = 512;
+
+/// Specifies the exact targeted policy mutation to persist into `device` `config.nom` without
+/// copying `vault_local` overrides or erasing unrelated `device` entries.
 #[derive(Clone, Copy)]
-pub(super) enum PolicyPinUpdate<'a> {
-    /// Update host-permission approvals and pin to the current loaded digest for one plugin.
-    HostPermissionsApproval(&'a str),
-    /// Preserve all existing stored WASM and host-permission approvals and pins verbatim.
-    PreserveExistingPins,
-    /// Update WASM approval and pin to the current loaded digest for one plugin.
-    WasmApproval(&'a str),
+pub(super) enum PolicyPersistUpdate<'a> {
+    /// Update only the global `plugins.allow_external` boolean in `device` `config.nom`.
+    AllowExternal(bool),
+    /// Update only the global `plugins.wasm_enabled` boolean in `device` `config.nom`.
+    GlobalWasmEnabled(bool),
+    /// Update only host-permission approvals and SHA-256 pin for one plugin in `device` `config.nom`.
+    HostPermissionsApproval {
+        /// Canonical plugin identifier whose host permission approval changed.
+        plugin_id: &'a str,
+    },
+    /// Update only the persisted enablement flag for one plugin in `device` `config.nom`.
+    PluginEnabled {
+        /// Target persisted enablement state (`false` persists `enabled false`, `true` clears it).
+        enabled: bool,
+        /// Canonical plugin identifier whose enablement changed.
+        plugin_id: &'a str,
+    },
+    /// Update only WASM approval and SHA-256 pin for one plugin in `device` `config.nom`.
+    WasmApproval {
+        /// Target WASM approval state (`true` pins current loaded digest, `false` revokes).
+        approved: bool,
+        /// Canonical plugin identifier whose WASM approval changed.
+        plugin_id: &'a str,
+    },
 }
 
 /// Converts a [`ConfigDocument`] into a least-privilege read-only JSON snapshot for WASM guests (`STRAT-CONFIG-010`).
@@ -61,37 +88,39 @@ pub(super) fn build_plugin_config_payload(
     JsonValue::Object(root)
 }
 
-/// Merges disabled plugin flags with existing stored pins, updating hash-pinned WASM or host
-/// permission approvals strictly for the target plugin specified by `pin_update`.
+/// Applies one targeted [`PolicyPersistUpdate`] onto stored `device`-tier plugin policies,
+/// leaving all unrelated `device` entries intact and never copying `vault_local` overrides.
 #[must_use]
 pub(super) fn build_stored_plugin_policies(
-    disabled_ids: &[String],
-    approved_ids: &[String],
     approved_host_map: &BTreeMap<String, BTreeSet<PluginPermission>>,
     existing_policies: &BTreeMap<String, StoredPluginPolicy>,
     loaded_digests: &BTreeMap<String, String>,
-    pin_update: PolicyPinUpdate<'_>,
+    update: PolicyPersistUpdate<'_>,
 ) -> BTreeMap<String, StoredPluginPolicy> {
     let now = NomUtcTimestamp::now();
-    let disabled_set: BTreeSet<&str> = disabled_ids.iter().map(String::as_str).collect();
     let mut next_policies = existing_policies.clone();
 
-    for (plugin_id, entry) in &mut next_policies {
-        if entry.enabled == Some(false) && !disabled_set.contains(plugin_id.as_str()) {
-            entry.enabled = None;
+    match update {
+        PolicyPersistUpdate::AllowExternal(_) | PolicyPersistUpdate::GlobalWasmEnabled(_) => {}
+        PolicyPersistUpdate::PluginEnabled { enabled, plugin_id } => {
+            if enabled {
+                if let Some(entry) = next_policies.get_mut(plugin_id) {
+                    entry.enabled = None;
+                }
+            } else {
+                next_policies
+                    .entry(plugin_id.to_owned())
+                    .or_default()
+                    .enabled = Some(false);
+            }
         }
-    }
-    for plugin_id in disabled_ids {
-        next_policies.entry(plugin_id.clone()).or_default().enabled = Some(false);
-    }
-
-    match pin_update {
-        PolicyPinUpdate::PreserveExistingPins => {}
-        PolicyPinUpdate::WasmApproval(target_id) => {
-            let is_approved = approved_ids.iter().any(|id| id == target_id);
-            let entry = next_policies.entry(target_id.to_owned()).or_default();
-            if is_approved {
-                if let Some(actual_digest) = loaded_digests.get(target_id) {
+        PolicyPersistUpdate::WasmApproval {
+            approved,
+            plugin_id,
+        } => {
+            let entry = next_policies.entry(plugin_id.to_owned()).or_default();
+            if approved {
+                if let Some(actual_digest) = loaded_digests.get(plugin_id) {
                     entry.wasm_approved = true;
                     entry.wasm_approved_present = true;
                     entry.wasm_sha256 = Some(actual_digest.clone());
@@ -104,12 +133,12 @@ pub(super) fn build_stored_plugin_policies(
                 entry.wasm_approved_at = None;
             }
         }
-        PolicyPinUpdate::HostPermissionsApproval(target_id) => {
-            let perms = approved_host_map.get(target_id);
-            let entry = next_policies.entry(target_id.to_owned()).or_default();
+        PolicyPersistUpdate::HostPermissionsApproval { plugin_id } => {
+            let perms = approved_host_map.get(plugin_id);
+            let entry = next_policies.entry(plugin_id.to_owned()).or_default();
             if let (Some(granted), Some(actual_digest)) = (
                 perms.filter(|set| !set.is_empty()),
-                loaded_digests.get(target_id),
+                loaded_digests.get(plugin_id),
             ) {
                 entry.approved_permissions = granted
                     .iter()
@@ -266,20 +295,92 @@ pub(super) fn record_single_wasm_log_entry(
     let message = object.get("message").and_then(JsonValue::as_str);
     let mut fields = BTreeMap::new();
     if let Some(raw_fields) = object.get("fields").and_then(JsonValue::as_object) {
-        for (key, value) in raw_fields {
-            fields.insert(key.clone(), stringify_json_scalar(value));
+        for (key, value) in raw_fields.iter().take(MAX_WASM_LOG_FIELD_COUNT) {
+            let bounded_key = truncate_utf8(key.trim(), MAX_WASM_LOG_FIELD_KEY_BYTES).to_owned();
+            if !bounded_key.is_empty() {
+                fields.insert(bounded_key, stringify_json_scalar(value));
+            }
         }
     }
     logger.record(level, source, event, &fields, message)
 }
 
-/// Converts a JSON value into a compact single-line string for structured log fields.
+/// Converts a JSON value into a bounded single-line string for structured log fields,
+/// summarizing arrays and objects in `O(1)` without unbounded recursive serialization.
 fn stringify_json_scalar(value: &JsonValue) -> String {
     match value {
         JsonValue::Null => "null".to_owned(),
         JsonValue::Bool(flag) => flag.to_string(),
         JsonValue::Number(number) => number.to_string(),
-        JsonValue::String(text) => text.clone(),
-        JsonValue::Array(_) | JsonValue::Object(_) => value.to_string(),
+        JsonValue::String(text) => truncate_utf8(text, MAX_WASM_LOG_FIELD_VALUE_BYTES).to_owned(),
+        JsonValue::Array(items) => format!("[array len={}]", items.len()),
+        JsonValue::Object(entries) => format!("{{object keys={}}}", entries.len()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn record_single_wasm_log_entry_caps_field_count_and_avoids_unbounded_nested_serialization() {
+        let mut logger = LogStore::new();
+        logger.configure_from_settings(true, LogLevel::Debug, true);
+
+        let mut raw_fields = JsonMap::new();
+        for index in 0..40 {
+            raw_fields.insert(format!("field_{index:02}"), json!(index));
+        }
+        raw_fields.insert(
+            "aa_nested_array".to_owned(),
+            json!([1, 2, 3, { "secret_deep": "should_not_serialize_full_tree" }]),
+        );
+        raw_fields.insert(
+            "ab_nested_object".to_owned(),
+            json!({ "a": "x".repeat(4_096), "b": [1, 2, 3] }),
+        );
+        raw_fields.insert("ac_huge_string".to_owned(), json!("z".repeat(4_096)));
+
+        let entry = json!({
+            "level": "info",
+            "event": "wasm.bounded_test",
+            "fields": raw_fields,
+        });
+        let source = LogSource::Plugin("demo".to_owned());
+        assert!(record_single_wasm_log_entry(
+            &mut logger,
+            &source,
+            &entry,
+            false
+        ));
+
+        let snapshot = logger.snapshot();
+        let line = snapshot
+            .lines
+            .iter()
+            .find(|row| row.text.contains("wasm.bounded_test"))
+            .expect("recorded wasm log line");
+        assert!(
+            !line.text.contains("should_not_serialize_full_tree"),
+            "nested array must be summarized rather than serialized recursively: {}",
+            line.text
+        );
+        assert!(
+            line.text.contains("[array len=4]"),
+            "nested array summary expected in log line: {}",
+            line.text
+        );
+        assert!(
+            line.text.contains("{object keys=2}"),
+            "nested object summary expected in log line: {}",
+            line.text
+        );
+        assert!(
+            !line.text.contains("field_39="),
+            "field iteration must stop at MAX_LOG_FIELD_COUNT: {}",
+            line.text
+        );
     }
 }

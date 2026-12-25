@@ -74,6 +74,8 @@ export function createShellEventController(options) {
         if (!clearOptions.preservePendingOpen) {
             advanceVaultTransitionGeneration(runtimeState);
         }
+        configFetchGeneration += 1;
+        pluginsFetchGeneration += 1;
         sessionStateController?.clearVaultContext();
         pluginManager.unloadExternalUiPlugins();
         pluginManager.trimLazyPluginRuntimes?.();
@@ -83,10 +85,23 @@ export function createShellEventController(options) {
         settingsController.setRestoreWorkspaceState?.(state.restoreWorkspaceState, false);
     };
 
+    let configFetchGeneration = 0;
+    let pluginsFetchGeneration = 0;
+
     const runtimeContext = {
         ...options,
         applyConfigSnapshotToShell,
         clearOpenVaultState,
+        getConfigFetchGeneration: () => configFetchGeneration,
+        getPluginsFetchGeneration: () => pluginsFetchGeneration,
+        nextConfigFetchGeneration: () => {
+            configFetchGeneration += 1;
+            return configFetchGeneration;
+        },
+        nextPluginsFetchGeneration: () => {
+            pluginsFetchGeneration += 1;
+            return pluginsFetchGeneration;
+        },
         runtimeState,
     };
 
@@ -104,27 +119,24 @@ export function createShellEventController(options) {
 
     let resyncInFlight = /** @type {Promise<void> | null} */ (null);
     let pendingResyncEnvelope = /** @type {CoreEventEnvelope | null} */ (null);
+    let resyncRequestedWhileInFlight = false;
 
     const handleCoreResync = (envelope) => {
         if (resyncInFlight !== null) {
             pendingResyncEnvelope = envelope;
+            resyncRequestedWhileInFlight = true;
             return resyncInFlight;
         }
         const runResyncPass = async (initialEnvelope) => {
             let currentEnvelope = initialEnvelope;
             while (currentEnvelope !== null && !runtimeState.disposed) {
                 pendingResyncEnvelope = null;
-                const seqBefore = state.lastCoreEventSeq;
+                resyncRequestedWhileInFlight = false;
                 await reconcileCoreResync(runtimeContext, currentEnvelope);
-                const queued = pendingResyncEnvelope;
-                pendingResyncEnvelope = null;
-                if (
-                    queued !== null &&
-                    !runtimeState.disposed &&
-                    (queued.seq > state.lastCoreEventSeq ||
-                        (queued.seq > seqBefore && queued.seq > state.lastCoreEventSeq))
-                ) {
-                    currentEnvelope = queued;
+                if (resyncRequestedWhileInFlight && !runtimeState.disposed) {
+                    currentEnvelope = pendingResyncEnvelope ?? currentEnvelope;
+                    pendingResyncEnvelope = null;
+                    resyncRequestedWhileInFlight = false;
                 } else {
                     currentEnvelope = null;
                 }
@@ -133,6 +145,7 @@ export function createShellEventController(options) {
         resyncInFlight = runResyncPass(envelope).finally(() => {
             resyncInFlight = null;
             pendingResyncEnvelope = null;
+            resyncRequestedWhileInFlight = false;
         });
         return resyncInFlight;
     };
@@ -142,10 +155,25 @@ export function createShellEventController(options) {
             typeof envelope.event?.previousVaultPath === "string"
                 ? envelope.event.previousVaultPath
                 : null;
+        const activeVaultPath = state.vaultSnapshot?.vaultPath ?? null;
+        const hasStaleEpoch =
+            Number.isFinite(envelope.vaultEpoch) && envelope.vaultEpoch < state.activeVaultEpoch;
+        if (hasStaleEpoch) {
+            return;
+        }
+        if (closedPath !== null && activeVaultPath !== null && closedPath !== activeVaultPath) {
+            return;
+        }
+        const incomingVaultActivating =
+            state.openingVaultPath !== null &&
+            activeVaultPath !== null &&
+            activeVaultPath === state.openingVaultPath;
+        if (incomingVaultActivating && (closedPath === null || closedPath !== state.openingVaultPath)) {
+            return;
+        }
         const preservePendingOpen =
             state.openingVaultPath !== null &&
-            closedPath !== null &&
-            closedPath !== state.openingVaultPath;
+            (closedPath === null || closedPath !== state.openingVaultPath);
         clearOpenVaultState({ preservePendingOpen });
         void vaultController.refreshVaults();
         void settingsController.refreshPluginsList();
@@ -185,10 +213,6 @@ export function createShellEventController(options) {
             }
             state.lastCoreEventSeq = envelope.seq;
         }
-        if (Number.isFinite(envelope.vaultEpoch) && envelope.vaultEpoch > state.activeVaultEpoch) {
-            state.activeVaultEpoch = envelope.vaultEpoch;
-        }
-
         if (hasSequenceGap) {
             emit("core:event", { ...envelope, sequenceGapHandled: true });
             void handleCoreResync({
@@ -198,6 +222,14 @@ export function createShellEventController(options) {
                 vaultEpoch: envelope.vaultEpoch,
             });
             return;
+        }
+        if (eventType === "resync_required") {
+            emit("core:event", envelope);
+            void handleCoreResync(envelope);
+            return;
+        }
+        if (Number.isFinite(envelope.vaultEpoch) && envelope.vaultEpoch > state.activeVaultEpoch) {
+            state.activeVaultEpoch = envelope.vaultEpoch;
         }
         emit("core:event", envelope);
         const topic = CORE_EVENT_TOPIC_MAP.get(eventType) ?? null;
@@ -226,10 +258,6 @@ export function createShellEventController(options) {
         }
         if (eventType === "plugins_changed") {
             void handleExternalPluginsChanged(envelope);
-            return;
-        }
-        if (eventType === "resync_required") {
-            void handleCoreResync(envelope);
             return;
         }
         if (topic) {
@@ -381,6 +409,7 @@ async function hydrateVaultSnapshot(context, vaultPath, stats, existingGeneratio
     state.vaultSnapshot = hydratedSnapshot;
     if (typeof state.transport.getConfig === "function") {
         try {
+            context.nextConfigFetchGeneration?.();
             const config = await state.transport.getConfig();
             if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
                 return null;
@@ -433,6 +462,9 @@ async function reconcileCoreResync(context, envelope) {
         return;
     }
     const transitionGeneration = advanceVaultTransitionGeneration(runtimeState);
+    const previousVaultEpoch = state.activeVaultEpoch;
+    context.nextConfigFetchGeneration?.();
+    context.nextPluginsFetchGeneration?.();
     try {
         const runtime = await state.transport.getRuntimeStatus();
         if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
@@ -459,18 +491,26 @@ async function reconcileCoreResync(context, envelope) {
         if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
             return;
         }
+        const isRuntimeVaultOpen =
+            runtime.vaultState === "open" && typeof runtime.vaultPath === "string";
+        const sameOpenVault =
+            isRuntimeVaultOpen &&
+            state.vaultSnapshot !== null &&
+            state.vaultSnapshot.vaultPath === runtime.vaultPath &&
+            (!Number.isFinite(runtime.vaultEpoch) || runtime.vaultEpoch === previousVaultEpoch);
+        if (!sameOpenVault) {
+            pluginManager.unloadExternalUiPlugins();
+        }
         await pluginManager.reconcileUiPlugins(plugins);
         await settingsController.refreshFileHandlers();
         if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
             return;
         }
         let catalogAlreadyHydrated = false;
-        if (runtime.vaultState === "open" && typeof runtime.vaultPath === "string") {
+        if (isRuntimeVaultOpen) {
             settingsController.setExternalPluginsPath(
                 runtime.externalPluginsPath ?? deriveExternalPluginsPath(runtime.vaultPath)
             );
-            const sameOpenVault =
-                state.vaultSnapshot !== null && state.vaultSnapshot.vaultPath === runtime.vaultPath;
             if (!sameOpenVault) {
                 const hydrated = await hydrateVaultSnapshot(
                     context,
@@ -515,6 +555,8 @@ async function reconcileExternalConfigChanged(context, envelope) {
     const {
         applyConfigSnapshotToShell,
         emit,
+        getConfigFetchGeneration,
+        nextConfigFetchGeneration,
         pluginManager,
         refreshWindowState,
         runtimeState,
@@ -524,10 +566,19 @@ async function reconcileExternalConfigChanged(context, envelope) {
     if (runtimeState.disposed) {
         return;
     }
+    const capturedTransitionGeneration = runtimeState.vaultTransitionGeneration ?? 0;
+    const capturedVaultEpoch = state.activeVaultEpoch;
+    const capturedConfigGeneration = nextConfigFetchGeneration();
+    const isStaleVault = () =>
+        isStaleVaultTransition(runtimeState, capturedTransitionGeneration) ||
+        state.activeVaultEpoch !== capturedVaultEpoch;
+    const isStaleConfig = () =>
+        isStaleVault() || getConfigFetchGeneration() !== capturedConfigGeneration;
+
     if (typeof state.transport?.getConfig === "function") {
         try {
             const config = await state.transport.getConfig();
-            if (runtimeState.disposed) {
+            if (isStaleConfig()) {
                 return;
             }
             applyConfigSnapshotToShell(config, { captureOnEnable: true });
@@ -536,21 +587,36 @@ async function reconcileExternalConfigChanged(context, envelope) {
             // Keep existing shell state if config reload fails transiently.
         }
     }
+    if (isStaleConfig()) {
+        return;
+    }
     const scopeName = envelope.event?.scope?.name ?? null;
     const keys = Array.isArray(envelope.event?.keys) ? envelope.event.keys : [];
     if (scopeName === "app" || keys.includes("window_frame")) {
         await refreshWindowState();
+        if (isStaleVault()) {
+            return;
+        }
     }
     if (scopeName === "server") {
         await settingsController.refreshServerStatus();
+        if (isStaleVault()) {
+            return;
+        }
     }
     if (scopeName === "plugins") {
         const plugins = await settingsController.refreshPluginsList();
-        if (runtimeState.disposed) {
+        if (isStaleVault()) {
             return;
         }
         await pluginManager.reconcileUiPlugins(plugins);
+        if (isStaleVault()) {
+            return;
+        }
         await settingsController.refreshFileHandlers();
+        if (isStaleVault()) {
+            return;
+        }
         emit("plugins:changed", { plugins });
     } else if (
         scopeName === "file-handling" ||
@@ -558,8 +624,11 @@ async function reconcileExternalConfigChanged(context, envelope) {
         keys.length === 0
     ) {
         await settingsController.refreshFileHandlers();
+        if (isStaleVault()) {
+            return;
+        }
     }
-    if (!runtimeState.disposed) {
+    if (!isStaleVault()) {
         emit("core:config:changed", envelope);
     }
 }
@@ -571,20 +640,36 @@ async function reconcileExternalConfigChanged(context, envelope) {
  * @returns {Promise<void>}
  */
 async function reconcileExternalPluginsChanged(context, envelope) {
-    const { emit, pluginManager, runtimeState, settingsController } = context;
+    const {
+        emit,
+        getPluginsFetchGeneration,
+        nextPluginsFetchGeneration,
+        pluginManager,
+        runtimeState,
+        settingsController,
+        state,
+    } = context;
     if (runtimeState.disposed) {
         return;
     }
+    const capturedTransitionGeneration = runtimeState.vaultTransitionGeneration ?? 0;
+    const capturedVaultEpoch = state.activeVaultEpoch;
+    const capturedPluginsGeneration = nextPluginsFetchGeneration();
+    const isStale = () =>
+        isStaleVaultTransition(runtimeState, capturedTransitionGeneration) ||
+        state.activeVaultEpoch !== capturedVaultEpoch ||
+        getPluginsFetchGeneration() !== capturedPluginsGeneration;
+
     const plugins = await settingsController.refreshPluginsList();
-    if (runtimeState.disposed) {
+    if (isStale()) {
         return;
     }
     await settingsController.refreshFileHandlers();
-    if (runtimeState.disposed) {
+    if (isStale()) {
         return;
     }
     await pluginManager.reconcileUiPlugins(plugins);
-    if (runtimeState.disposed) {
+    if (isStale()) {
         return;
     }
     emit("plugins:changed", { plugins });

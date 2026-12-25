@@ -3,7 +3,7 @@
 
 /**
  * Mandatory core `app-base` visual workspace plugin entry point for Stratomicon.
- * Wires multi-window runtime state, controllers, Fractal Tile Shell registrations,
+ * Wires multi-window runtime state, controllers, Tile Shell registrations,
  * `context.signal` disposal, and `.nom` Custom Elements purely via `context.shell` and `context.transport`.
  */
 
@@ -34,7 +34,7 @@ import {
  */
 
 /**
- * Activates the core `app-base` UI plugin inside the Stratomicon Fractal Tile App Shell.
+ * Activates the core `app-base` UI plugin inside the Stratomicon Tile App Shell.
  * Honors `context.signal` both when already aborted and on live unload abort.
  * @param {ShellPluginContext} context Host-supplied plugin context (`shell`, `transport`, `signal`, `documentObject`, `globalObject`).
  * @returns {{ dispose: () => void }}

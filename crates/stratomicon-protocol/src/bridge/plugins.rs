@@ -8,8 +8,8 @@ use std::path::Path;
 use serde_json::Value as JsonValue;
 use stratomicon_core::{
     if_none_match_matches, parse_single_byte_range, ByteRangeResult, CoreError,
-    CorePluginLoadReport, CorePluginWhitelist, PluginError, PluginPermission,
-    MAX_HTTP_RANGE_CHUNK_BYTES, MAX_PLUGIN_ASSET_BYTES,
+    CorePluginLoadReport, CorePluginWhitelist, PluginError, PluginOrigin, PluginPermission,
+    ResolvedPluginAsset, MAX_HTTP_RANGE_CHUNK_BYTES, MAX_PLUGIN_ASSET_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -18,6 +18,13 @@ use crate::plugins::PluginDescriptorDto;
 
 /// Maximum host permission entries accepted in one [`CoreBridge::set_plugin_host_permissions`] call.
 const MAX_HOST_PERMISSION_REQUESTS: usize = 32;
+
+/// Selects whether a conditional plugin asset request returns body bytes (`Get`) or metadata only (`Head`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AssetReadMode {
+    Get,
+    Head,
+}
 
 impl CoreBridge {
     /// Loads bundled Core plugins from `directory` into the managed core plugin registry.
@@ -58,6 +65,52 @@ impl CoreBridge {
         self.mutate_core("configure_core_plugins_verified", |api| {
             api.configure_core_plugins_dir_verified(directory, whitelist, excluded_ids)
         })
+    }
+
+    /// Resolves a validated plugin asset off-lock for `HEAD` requests without reading or
+    /// decompressing the asset body, returning both the response metadata and verified [`PluginOrigin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin is missing or disabled, or the asset is missing,
+    /// escapes containment, or exceeds size bounds.
+    pub fn head_plugin_asset_conditional_with_origin(
+        &self,
+        plugin_id: &str,
+        asset_path: &str,
+        if_none_match: Option<&str>,
+        range_header: Option<&str>,
+    ) -> Result<(ConditionalBinaryResponse, PluginOrigin), CoreBridgeError> {
+        self.resolve_plugin_asset_conditional(
+            plugin_id,
+            asset_path,
+            AssetReadMode::Head,
+            if_none_match,
+            range_header,
+        )
+    }
+
+    /// Resolves a validated plugin asset off-lock for `HEAD` requests with zero body reads and
+    /// bounded `304` / `206` / `416` semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin is missing or disabled, or the asset is missing,
+    /// escapes containment, or exceeds size bounds.
+    pub fn head_plugin_asset_conditional_with_range(
+        &self,
+        plugin_id: &str,
+        asset_path: &str,
+        if_none_match: Option<&str>,
+        range_header: Option<&str>,
+    ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
+        self.head_plugin_asset_conditional_with_origin(
+            plugin_id,
+            asset_path,
+            if_none_match,
+            range_header,
+        )
+        .map(|(response, _)| response)
     }
 
     /// Executes a declared WASM plugin command under trust policy and sandbox limits without
@@ -130,8 +183,31 @@ impl CoreBridge {
         self.read_plugin_asset_conditional_with_range(plugin_id, asset_path, if_none_match, None)
     }
 
-    /// Reads a validated plugin asset off-lock with zero-read `304 Not Modified` and bounded HTTP
-    /// `Range` (`206 Partial Content` / `416 Range Not Satisfiable`) support.
+    /// Reads a validated plugin asset off-lock with zero-read `304 Not Modified`, zero-read `416`,
+    /// bounded HTTP `Range` (`206 Partial Content`), and verified [`PluginOrigin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin is missing or disabled, or the asset is missing,
+    /// escapes containment, or exceeds size bounds.
+    pub fn read_plugin_asset_conditional_with_origin(
+        &self,
+        plugin_id: &str,
+        asset_path: &str,
+        if_none_match: Option<&str>,
+        range_header: Option<&str>,
+    ) -> Result<(ConditionalBinaryResponse, PluginOrigin), CoreBridgeError> {
+        self.resolve_plugin_asset_conditional(
+            plugin_id,
+            asset_path,
+            AssetReadMode::Get,
+            if_none_match,
+            range_header,
+        )
+    }
+
+    /// Reads a validated plugin asset off-lock with zero-read `304 Not Modified`, zero-read `416`,
+    /// and bounded HTTP `Range` (`206 Partial Content` / `416 Range Not Satisfiable`) support.
     ///
     /// # Errors
     ///
@@ -144,24 +220,13 @@ impl CoreBridge {
         if_none_match: Option<&str>,
         range_header: Option<&str>,
     ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
-        let (resolved, content_type) = self.read_core("resolve_plugin_asset", |core| {
-            core.resolve_plugin_asset(plugin_id, asset_path)
-        })?;
-        let etag = resolved
-            .compute_etag(MAX_PLUGIN_ASSET_BYTES)
-            .map_err(CoreError::from)?;
-        if if_none_match_matches(if_none_match, &etag) {
-            return Ok(ConditionalBinaryResponse::NotModified { etag });
-        }
-        let body = resolved
-            .read_bytes(MAX_PLUGIN_ASSET_BYTES)
-            .map_err(CoreError::from)?;
-        Ok(slice_asset_conditional_response(
-            body,
-            content_type,
-            etag,
+        self.read_plugin_asset_conditional_with_origin(
+            plugin_id,
+            asset_path,
+            if_none_match,
             range_header,
-        ))
+        )
+        .map(|(response, _)| response)
     }
 
     /// Verifies that `plugin_id` is active and holds an explicit hash-pinned approval for `permission`.
@@ -265,39 +330,103 @@ impl CoreBridge {
         })
         .map(PluginDescriptorDto::from)
     }
+
+    /// Resolves and serves a plugin asset off-lock for either `GET` or `HEAD`, short-circuiting
+    /// `304`, `HEAD`, and `416` strictly from metadata before reading or decompressing bytes.
+    fn resolve_plugin_asset_conditional(
+        &self,
+        plugin_id: &str,
+        asset_path: &str,
+        mode: AssetReadMode,
+        if_none_match: Option<&str>,
+        range_header: Option<&str>,
+    ) -> Result<(ConditionalBinaryResponse, PluginOrigin), CoreBridgeError> {
+        let (resolved, content_type) = self.read_core("resolve_plugin_asset", |core| {
+            core.resolve_plugin_asset(plugin_id, asset_path)
+        })?;
+        let origin = resolved.origin();
+        let response = evaluate_plugin_asset_conditional(
+            &resolved,
+            content_type,
+            mode,
+            if_none_match,
+            range_header,
+        )?;
+        Ok((response, origin))
+    }
 }
 
-/// Builds a `206 Partial Content` response slice (or `416` if bounds overflow `usize`).
-fn build_partial_asset_response(
-    body: Vec<u8>,
+/// Evaluates `If-None-Match`, `Range`, and `HEAD`/`GET` against a resolved plugin asset off-lock.
+fn evaluate_plugin_asset_conditional(
+    resolved: &ResolvedPluginAsset,
     content_type: &'static str,
-    etag: String,
-    start: u64,
-    end: u64,
-    total_size: u64,
-) -> ConditionalBinaryResponse {
-    let begin = usize::try_from(start).ok();
-    let finish = usize::try_from(end)
-        .ok()
-        .and_then(|value| value.checked_add(1));
-    let Some((begin, finish)) = begin.zip(finish) else {
-        return ConditionalBinaryResponse::RangeNotSatisfiable { total_size };
-    };
-    let partial_body = if begin == 0 && finish == body.len() {
-        body
-    } else if let Some(slice) = body.get(begin..finish) {
-        slice.to_vec()
-    } else {
-        return ConditionalBinaryResponse::RangeNotSatisfiable { total_size };
-    };
-    ConditionalBinaryResponse::Partial {
-        body: partial_body,
-        content_type,
-        end,
-        etag,
-        start,
-        total_size,
+    mode: AssetReadMode,
+    if_none_match: Option<&str>,
+    range_header: Option<&str>,
+) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
+    let (etag, total_size) = resolved
+        .stat_etag_and_size(MAX_PLUGIN_ASSET_BYTES)
+        .map_err(CoreError::from)?;
+    if if_none_match_matches(if_none_match, &etag) {
+        return Ok(ConditionalBinaryResponse::NotModified { etag });
     }
+
+    if let Some(raw_range) = range_header {
+        let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
+        match parse_single_byte_range(raw_range, total_size, max_chunk) {
+            ByteRangeResult::Ignore => {}
+            ByteRangeResult::Unsatisfiable => {
+                return Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size });
+            }
+            ByteRangeResult::Satisfied { end, start } => {
+                if mode == AssetReadMode::Head {
+                    return Ok(ConditionalBinaryResponse::PartialHead {
+                        content_type,
+                        end,
+                        etag,
+                        start,
+                        total_size,
+                    });
+                }
+                let expected_len = usize::try_from(end.saturating_sub(start).saturating_add(1))
+                    .unwrap_or(MAX_HTTP_RANGE_CHUNK_BYTES);
+                let body = resolved
+                    .read_range(start, expected_len, MAX_PLUGIN_ASSET_BYTES)
+                    .map_err(CoreError::from)?;
+                if body.is_empty() {
+                    return Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size });
+                }
+                let actual_end =
+                    start.saturating_add(u64::try_from(body.len()).unwrap_or(1).saturating_sub(1));
+                return Ok(ConditionalBinaryResponse::Partial {
+                    body,
+                    content_type,
+                    end: actual_end,
+                    etag,
+                    start,
+                    total_size,
+                });
+            }
+        }
+    }
+
+    if mode == AssetReadMode::Head {
+        return Ok(ConditionalBinaryResponse::Head {
+            content_type,
+            etag,
+            supports_ranges: true,
+            total_size,
+        });
+    }
+    let body = resolved
+        .read_bytes(MAX_PLUGIN_ASSET_BYTES)
+        .map_err(CoreError::from)?;
+    Ok(ConditionalBinaryResponse::Full {
+        body,
+        content_type,
+        etag,
+        supports_ranges: true,
+    })
 }
 
 /// Validates request bounds and parses raw host permission names before locking core state.
@@ -323,39 +452,6 @@ fn parse_host_permissions(
         parsed.push(permission);
     }
     Ok(parsed)
-}
-
-/// Evaluates an optional single HTTP byte `Range` header against a loaded plugin asset body.
-fn slice_asset_conditional_response(
-    body: Vec<u8>,
-    content_type: &'static str,
-    etag: String,
-    range_header: Option<&str>,
-) -> ConditionalBinaryResponse {
-    let Some(raw_range) = range_header else {
-        return ConditionalBinaryResponse::Full {
-            body,
-            content_type,
-            etag,
-            supports_ranges: true,
-        };
-    };
-    let total_size = u64::try_from(body.len()).unwrap_or(u64::MAX);
-    let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
-    match parse_single_byte_range(raw_range, total_size, max_chunk) {
-        ByteRangeResult::Ignore => ConditionalBinaryResponse::Full {
-            body,
-            content_type,
-            etag,
-            supports_ranges: true,
-        },
-        ByteRangeResult::Unsatisfiable => {
-            ConditionalBinaryResponse::RangeNotSatisfiable { total_size }
-        }
-        ByteRangeResult::Satisfied { end, start } => {
-            build_partial_asset_response(body, content_type, etag, start, end, total_size)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -431,8 +527,10 @@ mod tests {
         ));
         let (body, etag) = match response {
             ConditionalBinaryResponse::Full { body, etag, .. } => Some((body, etag)),
-            ConditionalBinaryResponse::NotModified { .. }
+            ConditionalBinaryResponse::Head { .. }
+            | ConditionalBinaryResponse::NotModified { .. }
             | ConditionalBinaryResponse::Partial { .. }
+            | ConditionalBinaryResponse::PartialHead { .. }
             | ConditionalBinaryResponse::RangeNotSatisfiable { .. } => None,
         }
         .expect("expected Full 200 response");
@@ -543,7 +641,9 @@ mod tests {
                 ..
             } => Some((body, start, end, total_size)),
             ConditionalBinaryResponse::Full { .. }
+            | ConditionalBinaryResponse::Head { .. }
             | ConditionalBinaryResponse::NotModified { .. }
+            | ConditionalBinaryResponse::PartialHead { .. }
             | ConditionalBinaryResponse::RangeNotSatisfiable { .. } => None,
         }
         .expect("expected clamped Partial 206 response");
@@ -585,6 +685,67 @@ mod tests {
                 )
                 .expect("empty asset range"),
             ConditionalBinaryResponse::RangeNotSatisfiable { total_size: 0 }
+        );
+
+        // Zero-body HEAD short-circuits for full, ranged, 304, and 416 responses
+        let head_full = bridge
+            .head_plugin_asset_conditional_with_range("range-core", "ui/alphabet.js", None, None)
+            .expect("head full");
+        let head_etag = match &head_full {
+            ConditionalBinaryResponse::Head {
+                content_type: "text/javascript; charset=utf-8",
+                etag,
+                supports_ranges: true,
+                total_size: 26,
+            } => Some(etag.clone()),
+            ConditionalBinaryResponse::Full { .. }
+            | ConditionalBinaryResponse::Head { .. }
+            | ConditionalBinaryResponse::NotModified { .. }
+            | ConditionalBinaryResponse::Partial { .. }
+            | ConditionalBinaryResponse::PartialHead { .. }
+            | ConditionalBinaryResponse::RangeNotSatisfiable { .. } => None,
+        }
+        .expect("expected Head 200 response");
+        assert_eq!(
+            bridge
+                .head_plugin_asset_conditional_with_range(
+                    "range-core",
+                    "ui/alphabet.js",
+                    Some(&head_etag),
+                    Some("bytes=0-3"),
+                )
+                .expect("head 304"),
+            ConditionalBinaryResponse::NotModified {
+                etag: head_etag.clone()
+            }
+        );
+        assert_eq!(
+            bridge
+                .head_plugin_asset_conditional_with_range(
+                    "range-core",
+                    "ui/alphabet.js",
+                    None,
+                    Some("bytes=0-3"),
+                )
+                .expect("head 206"),
+            ConditionalBinaryResponse::PartialHead {
+                content_type: "text/javascript; charset=utf-8",
+                end: 3,
+                etag: head_etag,
+                start: 0,
+                total_size: 26,
+            }
+        );
+        assert_eq!(
+            bridge
+                .head_plugin_asset_conditional_with_range(
+                    "range-core",
+                    "ui/alphabet.js",
+                    None,
+                    Some("bytes=100-200"),
+                )
+                .expect("head 416"),
+            ConditionalBinaryResponse::RangeNotSatisfiable { total_size: 26 }
         );
 
         let _ = fs::remove_dir_all(&root);

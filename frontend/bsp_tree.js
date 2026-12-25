@@ -3,7 +3,7 @@
 
 /**
  * Pure, immutable binary space partitioning (BSP) tree operations and constant-depth flat
- * serialization codec for fractal window tiling.
+ * serialization codec for window tiling.
  */
 
 import {

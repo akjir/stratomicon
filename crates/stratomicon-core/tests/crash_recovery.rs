@@ -132,7 +132,7 @@ fn crash_before_stage3_premarked_ledger_with_unchanged_disk_recovers_idempotentl
     let health = reopened.get_index_health().expect("health");
     assert_eq!(health.status, IndexHealthStatus::Current);
     assert!(!health.recovery_required);
-    assert!(health.dirty_paths.is_empty());
+    assert_eq!(health.dirty_paths, Vec::<String>::new());
 
     // Disk, entity, FTS search, and links remain 100% intact.
     assert_eq!(
@@ -290,8 +290,8 @@ fn crash_between_stage3_and_stage4_repairs_create_update_delete_move_and_folder_
 
     let health = reopened.get_index_health().expect("health");
     assert_eq!(health.status, IndexHealthStatus::Current);
-    assert!(health.dirty_paths.is_empty());
-    assert!(health.dirty_prefixes.is_empty());
+    assert_eq!(health.dirty_paths, Vec::<String>::new());
+    assert_eq!(health.dirty_prefixes, Vec::<String>::new());
 
     // Verify Create.
     let created_detail = reopened.get_entity(created_id).expect("created indexed");
@@ -312,7 +312,7 @@ fn crash_between_stage3_and_stage4_repairs_create_update_delete_move_and_folder_
             ..EntityFilter::default()
         })
         .expect("search stale");
-    assert!(stale_hits.is_empty());
+    assert_eq!(stale_hits, Vec::new());
     let fresh_hits = reopened
         .list_entities(&EntityFilter {
             search_query: Some("Fresh post-crash updated body".to_owned()),
@@ -721,6 +721,56 @@ fn repeated_unrecoverable_index_fault_stays_degraded_preserves_nom_and_recovers_
         .expect("search after recovery");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, entity_id);
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn startup_case_b_dirty_ledger_also_syncs_offline_external_disk_edits() {
+    let vault_dir = common::unique_temp_vault("case-b-offline-sync");
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let doc_dirty = create_document(
+        &mut core,
+        "DirtyDoc.nom",
+        vec![text_block("d1", "Before crash")],
+    )
+    .expect("create dirty doc");
+    let _ = core.close_vault();
+
+    // Mutate DirtyDoc.nom on disk and record it in the Case B dirty ledger.
+    let updated_dirty = doc_dirty
+        .raw_nom
+        .replace("Before crash", "Repaired from dirty ledger");
+    fs::write(vault_dir.join("DirtyDoc.nom"), updated_dirty).expect("update dirty doc on disk");
+    write_recovery_ledger(&vault_dir, &["DirtyDoc.nom"], &[], false, false)
+        .expect("write case B ledger");
+
+    // Simultaneously create an UNLISTED offline .nom file on disk while closed.
+    let offline_raw = "NOM 1.0.0\n\ndocument 8oFfLiNe01 2026-12-24T12:00:00Z {\n    doc_spec 0.1.0\n\n    text t1 2026-12-24T12:00:00Z {\n        body \"Created completely offline\"\n    }\n}\n";
+    fs::write(vault_dir.join("OfflineNew.nom"), offline_raw).expect("write offline doc");
+
+    // Reopening must repair DirtyDoc.nom AND sync OfflineNew.nom from disk!
+    let (reopened, status) = reopen_fresh_core(&vault_dir).expect("reopen case B");
+    assert_eq!(status, IndexHealthStatus::Current);
+    assert!(!ledger_path(&vault_dir).exists());
+
+    let dirty_hits = reopened
+        .list_entities(&EntityFilter {
+            search_query: Some("Repaired from dirty ledger".to_owned()),
+            ..EntityFilter::default()
+        })
+        .expect("search dirty doc");
+    assert_eq!(dirty_hits.len(), 1);
+    assert_eq!(dirty_hits[0].id, doc_dirty.file.entity.id);
+
+    let offline_entity = reopened
+        .get_entity("8oFfLiNe01")
+        .expect("offline disk file must be indexed during Case B dirty-ledger recovery");
+    assert_eq!(offline_entity.relative_path, "OfflineNew.nom");
 
     let _ = fs::remove_dir_all(&vault_dir);
 }

@@ -320,6 +320,8 @@
                 "command": "node",
                 "args": [
                     "--test",
+                    "--test-concurrency=4",
+                    "--test-timeout=60000",
                     "tests/frontend"
                 ],
                 "options": {
@@ -652,7 +654,7 @@
                 "name": "Debug: All frontend tests (Node)",
                 "type": "node-terminal",
                 "request": "launch",
-                "command": "node --test tests/frontend",
+                "command": "node --test --test-concurrency=4 --test-timeout=60000 tests/frontend",
                 "cwd": "${workspaceFolder}"
             }
         ]

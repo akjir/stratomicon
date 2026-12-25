@@ -2,36 +2,22 @@
 
 This practical guide shows plugin authors how to build safe, responsive, Stratomicon-native user interfaces using the built-in `stratomicon-ui` library (`context.ui` v`1.0.0`) inside both **verified Core Tile Windows** and **isolated External `<iframe sandbox="allow-scripts">` Tile Windows**.
 
-For normative rules, see [`docs/specs/strat-ui-kit-spec-0.1.0-draft.md`](../specs/strat-ui-kit-spec-0.1.0-draft.md), [`docs/specs/strat-ui-design-spec-0.1.0-draft.md`](../specs/strat-ui-design-spec-0.1.0-draft.md), and [`docs/specs/strat-ui-framework-spec-0.2.0-draft.md`](../specs/strat-ui-framework-spec-0.2.0-draft.md).
+For normative rules, see [`docs/specs/strat-ui-kit-spec-0.1.0-draft.md`](../specs/strat-ui-kit-spec-0.1.0-draft.md), [`docs/specs/strat-ui-design-spec-0.1.0-draft.md`](../specs/strat-ui-design-spec-0.1.0-draft.md), and [`docs/specs/strat-ui-framework-spec-0.2.0-draft.md`](../specs/strat-ui-framework-spec-0.2.0-draft.md). For the exact signature of every function across all Shell and Plugin APIs, see [Shell and Plugin API Reference](shell-and-plugin-api-reference.md).
 
 ## 1. Visual Overview: How `context.ui` Fits Inside a Tile Window
 
-```mermaid
-flowchart TB
-    subgraph Tile["Tile Window (WindowShell: isolation: isolate)"]
-        Hdr["Window Header (31px / 40px touch)\nTitle, dirty dot, drawer toggles, overflow ⋮"]
-        subgraph Body["Window Body (@container tile-window-body)"]
-            LD["Optional Left Drawer\n(context.ui components)"]
-            Center["Central Surface\n(context.ui components + custom <plugin_id>-* UI)"]
-            RD["Optional Right Drawer\n(context.ui components)"]
-        end
-        BD["Optional Bottom Drawer\n(context.ui components)"]
-    end
-
-    Tokens["STRAT-UI Tier 2 CSS Tokens\n(--bg, --surface, --surface-alt, --accent, ...)"] --> Tile
-    Skit["stratomicon-ui.css (.skit-*)\nLoaded on Host & Injected into External iframes"] --> Body
-```
+![Inside a Tile Window: mini-shell anatomy, STRAT-UI tokens, context.ui, and z-index tiers](../assets/window-mini-shell-and-ui-kit.svg)
 
 Every plugin entrypoint receives a deeply frozen `context.ui` namespace (`ShellPluginContext` in Core `activate(context)`, sandboxed `<iframe>` `context.ui` in External plugins, `NomPluginContext` in `.nom` entity/block handlers, and `PluginFileHostContext` in file handlers), backed by host-loaded `stratomicon-ui/stratomicon-ui.css`:
 
 | Namespace | Available In | Use When You Need |
 | :--- | :--- | :--- |
 | `context.ui.components` | Core, External iframe, Handlers | Ready-made buttons, icon buttons, inputs, selects, textareas, toggles, fields, badges, banners, cards, Archetype 5 framed cards, list rows, toolbars, sections, surfaces, and empty states. |
-| `context.ui.theme` | Core, External iframe, Handlers | Canonical Tier 2 token names (`UI_TOKENS`), z-index tiers (`UI_Z_INDEX`), validated plugin class scoping (`createStyleScope`), polarity checks (`getActiveTheme`), and live computed tokens for Canvas/SVG/Shadow DOM (`readThemeSnapshot`, `readToken`). |
-| `context.ui.dom` | Core, External iframe, Handlers | Safe DOM node builders (`createElement`, `appendChildren`, `replaceChildrenSafe`, `composeClasses`, `createSvgIcon`, `createKbdBadge`, `isEditableTarget`, `readBoundingRect`, `clampNumber`). |
+| `context.ui.theme` | Core, External iframe, Handlers | 28 canonical Tier 2 token names (`UI_TOKENS`), z-index tiers (`UI_Z_INDEX`), validated plugin class scoping (`createStyleScope`), polarity checks (`getActiveTheme`), `tokenVar`, and live camelCase computed tokens for Canvas/SVG/Shadow DOM (`readThemeSnapshot`, `readToken`). |
+| `context.ui.dom` | Core, External iframe, Handlers | Safe DOM node builders (`createElement` blocking executable tags and unsafe/ARIA-overriding attributes, `appendChildren`, `replaceChildrenSafe`, `composeClasses`, `createSvgIcon`, `createKbdBadge`, Shadow-DOM-safe `isEditableTarget`, `readBoundingRect`, `clampNumber`). |
 | `context.ui.overlays` | Core, External iframe, Handlers | `confirm`, `prompt`, multi-action `choose`, `showCustomModal`, `showShortcutsModal`, and anchored `showPopover` (delegating `confirm`/`prompt` to host `shell` when present, or rendering safe-DOM local overlays inside the window). |
 | `context.ui.selection` | Core, External iframe, Handlers | Single click, `Shift` range, `Ctrl` toggle, keyboard cursor navigation, marquee hit-testing, and ordered selected-ID extraction. |
-| `context.ui.shortcuts` | Core, External iframe, Handlers | Window- and modal-guarded keyboard shortcuts that export formatted sections for `overlays.showShortcutsModal`. |
+| `context.ui.shortcuts` | Core, External iframe, Handlers | Shadow-DOM-safe (`composedPath()[0]`) window- and modal-guarded keyboard shortcuts that export formatted sections for `overlays.showShortcutsModal`. |
 | `context.ui.pointerDrag` | Core, Handlers | Pointer-capture drag-and-drop with ghost pill, vertical/horizontal edge auto-scroll, `Escape` cancel, click suppression, and opt-in `Ctrl` copy mode. |
 | `context.ui.splitWorkspace` | Core, Handlers | Optional domain-agnostic internal tab and navigation-history state machine inside a plugin window's central surface. |
 
@@ -216,7 +202,7 @@ function drawChart(canvas, documentObject, globalObject, ui) {
 
 ## 4. In-Window Tabbed State (`context.ui.splitWorkspace`)
 
-Because outer window tiling is managed by the Fractal Tile Shell, plugins no longer project tabs into a global Titlebar. When a plugin wants internal tabs inside its own central surface (for example document tabs inside a workspace window), `context.ui.splitWorkspace` provides a pure, domain-agnostic tab and history state machine storing only generic `{ key, kind, title, tooltip, icon, data }` locations plus serialization helpers (`serializeSplitWorkspace` / `hydrateSplitWorkspace`).
+Because outer window tiling is managed by the Tile Shell, plugins no longer project tabs into a global Titlebar. When a plugin wants internal tabs inside its own central surface (for example document tabs inside a workspace window), `context.ui.splitWorkspace` provides a pure, domain-agnostic tab and history state machine storing only generic `{ key, kind, title, tooltip, icon, data }` locations plus serialization helpers (`serializeSplitWorkspace` / `hydrateSplitWorkspace`).
 
 ## 5. Multi-Selection and Generalized Pointer Drag
 

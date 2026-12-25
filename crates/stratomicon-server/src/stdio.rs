@@ -4,13 +4,14 @@
 //! Bounded newline-delimited JSON-RPC 2.0 stdio transport for MCP clients.
 
 use std::io::ErrorKind;
-use std::mem;
 
 use serde_json::Value as JsonValue;
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::error::{ServerError, JSONRPC_INVALID_REQUEST};
-use crate::mcp::{handle_mcp_raw_message, jsonrpc_error, McpOutcome, MAX_MCP_MESSAGE_BYTES};
+use crate::mcp::{
+    self, build_jsonrpc_error, McpDispatchPlan, McpWireOutcome, MAX_MCP_MESSAGE_BYTES,
+};
 use crate::state::{run_blocking, ServerState};
 
 /// Initial and steady-state capacity retained by the reusable stdio line scratch buffer.
@@ -48,7 +49,7 @@ where
     loop {
         line_buffer.clear();
         let line_kind = read_bounded_line(&mut reader, &mut line_buffer).await?;
-        let step = process_bounded_line(state, line_kind, &mut line_buffer, &mut writer).await?;
+        let step = process_bounded_line(state, line_kind, &line_buffer, &mut writer).await?;
         shrink_line_buffer(&mut line_buffer);
         if matches!(step, LoopStep::Stop) {
             return Ok(());
@@ -83,7 +84,7 @@ const fn finish_eof(output: &[u8], oversized: bool) -> BoundedLine {
 async fn process_bounded_line<W>(
     state: &ServerState,
     line_kind: BoundedLine,
-    line_buffer: &mut Vec<u8>,
+    line_buffer: &[u8],
     writer: &mut W,
 ) -> Result<LoopStep, ServerError>
 where
@@ -92,7 +93,7 @@ where
     match line_kind {
         BoundedLine::Eof => Ok(LoopStep::Stop),
         BoundedLine::Oversized => {
-            let error_payload = jsonrpc_error(
+            let error_payload = build_jsonrpc_error(
                 None,
                 JSONRPC_INVALID_REQUEST,
                 "MCP message exceeds maximum permitted byte size.",
@@ -104,17 +105,24 @@ where
             if line_buffer.iter().all(u8::is_ascii_whitespace) {
                 return Ok(LoopStep::Continue);
             }
-            let payload_bytes = mem::take(line_buffer);
-            let cloned_state = state.clone();
-            let (outcome, returned_buffer) = run_blocking(move || {
-                let outcome = handle_mcp_raw_message(&cloned_state, &payload_bytes);
-                Ok((outcome, payload_bytes))
-            })
-            .await?;
-            *line_buffer = returned_buffer;
+            let outcome = match mcp::prepare_mcp_raw_message(line_buffer) {
+                McpDispatchPlan::Immediate(immediate) => immediate,
+                McpDispatchPlan::Live(live_request) => {
+                    let cloned_state = state.clone();
+                    run_blocking(move || {
+                        Ok(mcp::execute_live_mcp_request(&cloned_state, live_request))
+                    })
+                    .await?
+                }
+            };
             match outcome {
-                McpOutcome::NoResponse => Ok(LoopStep::Continue),
-                McpOutcome::Response { payload, .. } => write_json_line(writer, &payload).await,
+                McpWireOutcome::NoResponse => Ok(LoopStep::Continue),
+                McpWireOutcome::Response { payload, .. } => write_json_line(writer, &payload).await,
+                McpWireOutcome::StaticResult { id, result } => {
+                    let mut encoded = mcp::encode_static_jsonrpc_result(&id, result)?;
+                    encoded.push(b'\n');
+                    write_encoded_line(writer, &encoded).await
+                }
             }
         }
     }
@@ -185,14 +193,12 @@ fn shrink_line_buffer(line_buffer: &mut Vec<u8>) {
     }
 }
 
-/// Serializes `payload` and a trailing `\n` in one write call, treating `BrokenPipe` as clean exit.
-async fn write_json_line<W>(writer: &mut W, payload: &JsonValue) -> Result<LoopStep, ServerError>
+/// Writes a newline-terminated JSON byte buffer in one call, treating `BrokenPipe` as clean exit.
+async fn write_encoded_line<W>(writer: &mut W, encoded: &[u8]) -> Result<LoopStep, ServerError>
 where
     W: AsyncWrite + Unpin,
 {
-    let mut encoded = serde_json::to_vec(payload).map_err(|_| ServerError::StateUnavailable)?;
-    encoded.push(b'\n');
-    if let Err(error) = writer.write_all(&encoded).await {
+    if let Err(error) = writer.write_all(encoded).await {
         if error.kind() == ErrorKind::BrokenPipe {
             return Ok(LoopStep::Stop);
         }
@@ -205,6 +211,16 @@ where
         return Err(ServerError::Io(error));
     }
     Ok(LoopStep::Continue)
+}
+
+/// Serializes `payload` and a trailing `\n` in one write call, treating `BrokenPipe` as clean exit.
+async fn write_json_line<W>(writer: &mut W, payload: &JsonValue) -> Result<LoopStep, ServerError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut encoded = serde_json::to_vec(payload).map_err(|_| ServerError::StateUnavailable)?;
+    encoded.push(b'\n');
+    write_encoded_line(writer, &encoded).await
 }
 
 #[cfg(test)]
@@ -300,7 +316,7 @@ mod tests {
         let mut buffer = Vec::with_capacity(INITIAL_STDIO_LINE_CAPACITY * 8);
         buffer.extend_from_slice(b"large payload");
         shrink_line_buffer(&mut buffer);
-        assert!(buffer.is_empty());
+        assert_eq!(buffer, b"");
         assert!(buffer.capacity() <= INITIAL_STDIO_LINE_CAPACITY * 2);
     }
 }

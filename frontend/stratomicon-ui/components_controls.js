@@ -34,17 +34,17 @@ export function createButton(documentObject, options) {
     const variantClass = lookupMapValue(BUTTON_VARIANT_CLASSES, safeOptions.variant, "");
     const sizeClass = safeOptions.size === "xs" ? "skit-btn-xs" : "";
     /** @type {Record<string, string>} */
-    const extraAttrs = {};
+    const requiredAttrs = {};
     if (typeof safeOptions.pressed === "boolean") {
-        extraAttrs["aria-pressed"] = String(safeOptions.pressed);
+        requiredAttrs["aria-pressed"] = String(safeOptions.pressed);
     }
     if (typeof safeOptions.ariaLabel === "string" && safeOptions.ariaLabel.length > 0) {
-        extraAttrs["aria-label"] = safeOptions.ariaLabel;
+        requiredAttrs["aria-label"] = safeOptions.ariaLabel;
     }
 
     const button = /** @type {HTMLButtonElement} */ (
         createElement(documentObject, "button", {
-            attrs: { ...extraAttrs, ...safeOptions.attrs },
+            attrs: { ...filterStringAttrs(safeOptions.attrs, requiredAttrs), ...requiredAttrs },
             className: composeClasses("skit-btn", variantClass, sizeClass, safeOptions.className),
             disabled: Boolean(safeOptions.disabled),
             title: safeOptions.title,
@@ -67,15 +67,13 @@ export function createButton(documentObject, options) {
  * Wraps a form control with a label, optional helper hint, and live validation error toggle.
  * Associates `<label for="...">` with `options.id` or `control.id` when non-empty.
  * @param {Document} documentObject DOM document factory.
- * @param {UiFieldOptions & { id?: string }} options Field configuration and control element.
+ * @param {UiFieldOptions} options Field configuration and control element.
  * @returns {UiFieldHandle}
  */
 export function createField(documentObject, options) {
-    const safeOptions = /** @type {UiFieldOptions & { id?: string }} */ (
-        options ?? { control: null, label: "" }
-    );
+    const safeOptions = options ?? { control: null, label: "" };
     const root = createElement(documentObject, "div", {
-        attrs: safeOptions.attrs,
+        attrs: filterStringAttrs(safeOptions.attrs),
         className: composeClasses("skit-field", safeOptions.className),
     });
     const labelNode = createElement(documentObject, "label", {
@@ -132,13 +130,13 @@ export function createField(documentObject, options) {
 export function createIconButton(documentObject, options) {
     const safeOptions = options ?? { ariaLabel: "" };
     /** @type {Record<string, string>} */
-    const attrs = { "aria-label": String(safeOptions.ariaLabel ?? "") };
+    const requiredAttrs = { "aria-label": String(safeOptions.ariaLabel ?? "") };
     if (typeof safeOptions.pressed === "boolean") {
-        attrs["aria-pressed"] = String(safeOptions.pressed);
+        requiredAttrs["aria-pressed"] = String(safeOptions.pressed);
     }
     const button = /** @type {HTMLButtonElement} */ (
         createElement(documentObject, "button", {
-            attrs: { ...attrs, ...safeOptions.attrs },
+            attrs: { ...filterStringAttrs(safeOptions.attrs, requiredAttrs), ...requiredAttrs },
             className: composeClasses(
                 "skit-icon-btn",
                 safeOptions.size === "sm" ? "skit-icon-btn-sm" : "",
@@ -172,14 +170,14 @@ export function createInput(documentObject, options = {}) {
             ? safeOptions.type
             : "text";
     /** @type {Record<string, string>} */
-    const attrs = {};
+    const requiredAttrs = {};
     if (typeof safeOptions.ariaLabel === "string" && safeOptions.ariaLabel.length > 0) {
-        attrs["aria-label"] = safeOptions.ariaLabel;
+        requiredAttrs["aria-label"] = safeOptions.ariaLabel;
     }
 
     const input = /** @type {HTMLInputElement} */ (
         createElement(documentObject, "input", {
-            attrs: { ...attrs, ...safeOptions.attrs },
+            attrs: { ...filterStringAttrs(safeOptions.attrs, requiredAttrs), ...requiredAttrs },
             className: composeClasses(
                 "skit-input",
                 safeOptions.mono ? "skit-mono" : "",
@@ -224,13 +222,13 @@ export function createInput(documentObject, options = {}) {
 export function createSelect(documentObject, options) {
     const safeOptions = options ?? { options: [] };
     /** @type {Record<string, string>} */
-    const attrs = {};
+    const requiredAttrs = {};
     if (typeof safeOptions.ariaLabel === "string" && safeOptions.ariaLabel.length > 0) {
-        attrs["aria-label"] = safeOptions.ariaLabel;
+        requiredAttrs["aria-label"] = safeOptions.ariaLabel;
     }
     const select = /** @type {HTMLSelectElement} */ (
         createElement(documentObject, "select", {
-            attrs: { ...attrs, ...safeOptions.attrs },
+            attrs: { ...filterStringAttrs(safeOptions.attrs, requiredAttrs), ...requiredAttrs },
             className: composeClasses(
                 "skit-select",
                 safeOptions.invalid ? "skit-input-invalid" : "",
@@ -280,17 +278,17 @@ export function createSelect(documentObject, options) {
 export function createTextarea(documentObject, options = {}) {
     const safeOptions = options ?? {};
     /** @type {Record<string, string>} */
-    const attrs = {};
+    const requiredAttrs = {};
     if (typeof safeOptions.ariaLabel === "string" && safeOptions.ariaLabel.length > 0) {
-        attrs["aria-label"] = safeOptions.ariaLabel;
+        requiredAttrs["aria-label"] = safeOptions.ariaLabel;
     }
     if (Number.isSafeInteger(safeOptions.rows) && safeOptions.rows > 0) {
-        attrs.rows = String(safeOptions.rows);
+        requiredAttrs.rows = String(safeOptions.rows);
     }
 
     const textarea = /** @type {HTMLTextAreaElement} */ (
         createElement(documentObject, "textarea", {
-            attrs: { ...attrs, ...safeOptions.attrs },
+            attrs: { ...filterStringAttrs(safeOptions.attrs, requiredAttrs), ...requiredAttrs },
             className: composeClasses(
                 "skit-textarea",
                 safeOptions.mono ? "skit-mono" : "",
@@ -323,14 +321,14 @@ export function createTextarea(documentObject, options = {}) {
  * Synchronizes `disabled` and `aria-disabled="true"` on initial render and via `setDisabled`.
  * @param {Document} documentObject DOM document factory.
  * @param {UiToggleOptions} options Toggle switch configuration.
- * @returns {UiToggleHandle & { setDisabled: (disabled: boolean) => void }}
+ * @returns {UiToggleHandle}
  */
 export function createToggle(documentObject, options) {
     const safeOptions = options ?? {};
     let checked = Boolean(safeOptions.checked);
 
     const root = createElement(documentObject, "div", {
-        attrs: safeOptions.attrs,
+        attrs: filterStringAttrs(safeOptions.attrs),
         className: composeClasses("skit-toggle-row", safeOptions.className),
     });
     if (
@@ -412,6 +410,51 @@ export function createToggle(documentObject, options) {
 }
 
 /**
+ * Extracts own string entries from a caller `attrs` map into a prototype-free object while
+ * omitting null/undefined/non-string values and any keys reserved by `requiredAttrs` (case-insensitively).
+ * @param {Readonly<Record<string, string | null | undefined>> | null | undefined} attrs Caller attribute map.
+ * @param {Readonly<Record<string, string>> | null} [requiredAttrs] Required component attributes that always win.
+ * @returns {Record<string, string>}
+ */
+export function filterStringAttrs(attrs, requiredAttrs = null) {
+    /** @type {Set<string> | null} */
+    let reservedNames = null;
+    if (requiredAttrs && typeof requiredAttrs === "object") {
+        reservedNames = new Set();
+        for (const key of Object.keys(requiredAttrs)) {
+            reservedNames.add(key.trim().toLowerCase());
+        }
+    }
+    /** @type {Record<string, string>} */
+    const filtered = Object.create(null);
+    if (!attrs || typeof attrs !== "object") {
+        return filtered;
+    }
+    for (const key of Object.keys(attrs)) {
+        if (!Object.hasOwn(attrs, key)) {
+            continue;
+        }
+        const value = attrs[key];
+        if (typeof value !== "string") {
+            continue;
+        }
+        const normalized = key.trim().toLowerCase();
+        if (
+            normalized === "__proto__" ||
+            normalized === "constructor" ||
+            normalized === "prototype"
+        ) {
+            continue;
+        }
+        if (reservedNames !== null && reservedNames.has(normalized)) {
+            continue;
+        }
+        filtered[key] = value;
+    }
+    return filtered;
+}
+
+/**
  * Safely reads a mapped CSS modifier class from a frozen lookup table without prototype fallback.
  * @param {Readonly<Record<string, string>>} table Frozen class lookup table.
  * @param {unknown} key Candidate variant or tone key.
@@ -463,7 +506,7 @@ function readElementId(element) {
 
 /**
  * Resolves the target control identifier for `createField` from `control.id` or `options.id`.
- * @param {UiFieldOptions & { id?: string }} options Field options.
+ * @param {UiFieldOptions} options Field options.
  * @param {HTMLElement | null} controlElement Form control element.
  * @returns {string}
  */

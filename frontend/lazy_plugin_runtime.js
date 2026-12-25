@@ -17,13 +17,16 @@
 
 /**
  * @typedef {{
+ *   hostPermissionsKey: string | null,
  *   mounts: Set<() => void>,
  *   origin: string,
+ *   packageSha256: string | null,
  * }} ActivePluginMountEntry
  */
 
 /**
  * @typedef {{
+ *   hostPermissionsKey: string | null,
  *   modules: Set<LazyPluginRuntimeModule>,
  *   origin: string,
  *   packageSha256: string | null,
@@ -100,22 +103,40 @@ export function disposeLazyPluginRuntime(pluginId) {
 }
 
 /**
- * Disposes tracked lazy runtimes whose plugin is no longer active or whose verified package
- * SHA-256 digest changed after reload.
+ * Disposes tracked lazy runtimes and active mounts whose plugin is no longer active, whose
+ * verified package SHA-256 digest changed after reload, or whose approved host permissions changed.
  * @param {Map<string, string | null>} activePackageShaById Map of active plugin IDs to package SHA-256 digests.
+ * @param {Map<string, string> | null} [hostPermKeysById] Optional map of active plugin IDs to serialized approved host permission keys.
  * @returns {Array<string>} Disposed plugin IDs.
  */
-export function disposeStaleLazyPluginRuntimes(activePackageShaById) {
+export function disposeStaleLazyPluginRuntimes(activePackageShaById, hostPermKeysById = null) {
     /** @type {Array<string>} */
     const disposedIds = [];
     const trackedIds = new Set([...LAZY_PLUGIN_RUNTIMES.keys(), ...ACTIVE_PLUGIN_MOUNTS.keys()]);
     for (const pluginId of trackedIds) {
-        const entry = LAZY_PLUGIN_RUNTIMES.get(pluginId) ?? null;
+        const runtimeEntry = LAZY_PLUGIN_RUNTIMES.get(pluginId) ?? null;
+        const mountEntry = ACTIVE_PLUGIN_MOUNTS.get(pluginId) ?? null;
         const isActive = activePackageShaById.has(pluginId);
         const nextPackageSha = activePackageShaById.get(pluginId) ?? null;
         const packageChanged =
-            isActive && entry !== null && entry.packageSha256 !== nextPackageSha;
-        if (!isActive || packageChanged) {
+            isActive &&
+            ((runtimeEntry !== null && runtimeEntry.packageSha256 !== nextPackageSha) ||
+                (mountEntry !== null && mountEntry.packageSha256 !== nextPackageSha));
+
+        const hasNextPermKey =
+            hostPermKeysById instanceof Map && hostPermKeysById.has(pluginId);
+        const nextPermKey = hasNextPermKey ? (hostPermKeysById.get(pluginId) ?? null) : null;
+        const permissionsChanged =
+            isActive &&
+            hasNextPermKey &&
+            ((runtimeEntry !== null &&
+                typeof runtimeEntry.hostPermissionsKey === "string" &&
+                runtimeEntry.hostPermissionsKey !== nextPermKey) ||
+                (mountEntry !== null &&
+                    typeof mountEntry.hostPermissionsKey === "string" &&
+                    mountEntry.hostPermissionsKey !== nextPermKey));
+
+        if (!isActive || packageChanged || permissionsChanged) {
             if (disposeLazyPluginRuntime(pluginId)) {
                 disposedIds.push(pluginId);
             }
@@ -125,13 +146,29 @@ export function disposeStaleLazyPluginRuntimes(activePackageShaById) {
 }
 
 /**
- * Safely invokes `disposePluginRuntime()` on an untracked module loaded during an aborted or stale mount.
+ * Safely invokes `disposePluginRuntime()` on an untracked module loaded during an aborted or stale
+ * mount, skipping disposal when `loadedModule` is tracked in any live runtime entry or when
+ * `pluginId` still has active mounts.
  * @param {unknown} loadedModule Dynamically imported plugin module.
+ * @param {string | null} [pluginId] Optional owning plugin identifier.
  */
-export function disposeUnregisteredLazyModule(loadedModule) {
-    if (hasLazyRuntimeHooks(loadedModule)) {
-        invokeModuleHook(/** @type {LazyPluginRuntimeModule} */ (loadedModule), "disposePluginRuntime");
+export function disposeUnregisteredLazyModule(loadedModule, pluginId = null) {
+    if (!hasLazyRuntimeHooks(loadedModule)) {
+        return;
     }
+    const moduleObject = /** @type {LazyPluginRuntimeModule} */ (loadedModule);
+    for (const entry of LAZY_PLUGIN_RUNTIMES.values()) {
+        if (entry.modules.has(moduleObject)) {
+            return;
+        }
+    }
+    if (typeof pluginId === "string" && pluginId.length > 0) {
+        const mountEntry = ACTIVE_PLUGIN_MOUNTS.get(pluginId);
+        if (mountEntry && mountEntry.mounts.size > 0) {
+            return;
+        }
+    }
+    invokeModuleHook(moduleObject, "disposePluginRuntime");
 }
 
 /**
@@ -143,24 +180,77 @@ export function getTrackedLazyPluginIds() {
 }
 
 /**
+ * Registers a lazily imported plugin UI module when it exposes `disposePluginRuntime()` or
+ * `trimPluginMemory()` teardown hooks.
+ * @param {{ approvedHostPermissions?: Array<string>, id: string, origin?: string, packageSha256?: string | null } | null | undefined} plugin Verified plugin metadata.
+ * @param {unknown} loadedModule Dynamically imported ES module namespace.
+ */
+export function registerLazyPluginModule(plugin, loadedModule) {
+    const pluginId = typeof plugin?.id === "string" ? plugin.id : "";
+    if (pluginId.length === 0 || !hasLazyRuntimeHooks(loadedModule)) {
+        return;
+    }
+    const moduleObject = /** @type {LazyPluginRuntimeModule} */ (loadedModule);
+    const origin = plugin?.origin ?? "external";
+    const packageSha256 = plugin?.packageSha256 ?? null;
+    const hostPermissionsKey = serializePluginHostPermissionsKey(plugin);
+    const existing = LAZY_PLUGIN_RUNTIMES.get(pluginId);
+    if (existing) {
+        existing.modules.add(moduleObject);
+        existing.origin = origin;
+        existing.packageSha256 = packageSha256;
+        existing.hostPermissionsKey = hostPermissionsKey;
+        return;
+    }
+    LAZY_PLUGIN_RUNTIMES.set(pluginId, {
+        hostPermissionsKey,
+        modules: new Set([moduleObject]),
+        origin,
+        packageSha256,
+    });
+}
+
+/**
  * Registers an active mounted plugin view disposer under `pluginId` so disabling, reloading, or
  * closing a vault synchronously aborts signals and detaches elements before `disposePluginRuntime()` runs.
  * @param {string} pluginId Verified plugin identifier.
  * @param {() => void} disposeMount Idempotent mount disposal callback.
  * @param {string} [origin] Verified plugin provenance (`"core"` or `"external"`).
+ * @param {{ hostPermissionsKey?: string | null, packageSha256?: string | null } | null} [metadata] Optional package digest and host-permission fingerprint.
  * @returns {() => void} Unregister function invoked when the mount disposes normally.
  */
-export function registerLazyPluginMount(pluginId, disposeMount, origin = "external") {
+export function registerLazyPluginMount(
+    pluginId,
+    disposeMount,
+    origin = "external",
+    metadata = null
+) {
     if (typeof pluginId !== "string" || pluginId.length === 0 || typeof disposeMount !== "function") {
         return () => {};
     }
     const normalizedOrigin = origin === "core" ? "core" : "external";
+    const hasMetadata = metadata !== null && typeof metadata === "object";
+    const nextPackageSha = hasMetadata ? (metadata.packageSha256 ?? null) : null;
+    const nextHostPermKey =
+        hasMetadata && typeof metadata.hostPermissionsKey === "string"
+            ? metadata.hostPermissionsKey
+            : null;
+
     let mountEntry = ACTIVE_PLUGIN_MOUNTS.get(pluginId);
     if (!mountEntry) {
-        mountEntry = { mounts: new Set(), origin: normalizedOrigin };
+        mountEntry = {
+            hostPermissionsKey: nextHostPermKey,
+            mounts: new Set(),
+            origin: normalizedOrigin,
+            packageSha256: nextPackageSha,
+        };
         ACTIVE_PLUGIN_MOUNTS.set(pluginId, mountEntry);
     } else {
         mountEntry.origin = normalizedOrigin;
+        if (hasMetadata) {
+            mountEntry.packageSha256 = nextPackageSha;
+            mountEntry.hostPermissionsKey = nextHostPermKey;
+        }
     }
     mountEntry.mounts.add(disposeMount);
     return () => {
@@ -176,31 +266,15 @@ export function registerLazyPluginMount(pluginId, disposeMount, origin = "extern
 }
 
 /**
- * Registers a lazily imported plugin UI module when it exposes `disposePluginRuntime()` or
- * `trimPluginMemory()` teardown hooks.
- * @param {{ id: string, origin?: string, packageSha256?: string | null } | null | undefined} plugin Verified plugin metadata.
- * @param {unknown} loadedModule Dynamically imported ES module namespace.
+ * Computes a deterministic key representing a plugin's currently approved host permissions.
+ * @param {{ approvedHostPermissions?: ReadonlyArray<string> } | null | undefined} plugin Plugin descriptor DTO.
+ * @returns {string}
  */
-export function registerLazyPluginModule(plugin, loadedModule) {
-    const pluginId = typeof plugin?.id === "string" ? plugin.id : "";
-    if (pluginId.length === 0 || !hasLazyRuntimeHooks(loadedModule)) {
-        return;
-    }
-    const moduleObject = /** @type {LazyPluginRuntimeModule} */ (loadedModule);
-    const origin = plugin?.origin ?? "external";
-    const packageSha256 = plugin?.packageSha256 ?? null;
-    const existing = LAZY_PLUGIN_RUNTIMES.get(pluginId);
-    if (existing) {
-        existing.modules.add(moduleObject);
-        existing.origin = origin;
-        existing.packageSha256 = packageSha256;
-        return;
-    }
-    LAZY_PLUGIN_RUNTIMES.set(pluginId, {
-        modules: new Set([moduleObject]),
-        origin,
-        packageSha256,
-    });
+export function serializePluginHostPermissionsKey(plugin) {
+    const list = Array.isArray(plugin?.approvedHostPermissions)
+        ? [...plugin.approvedHostPermissions].sort()
+        : [];
+    return list.join(",");
 }
 
 /**

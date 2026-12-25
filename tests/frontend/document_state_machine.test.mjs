@@ -633,3 +633,199 @@ test("DocumentStore shares one DocumentInstance across multiple views and closes
     assert.equal(broken.instance.status, "Closed");
     assert.equal(store.size, 0);
 });
+
+test("DocumentStateMachine handles EXTERNAL_CHANGE and DISCARD_REQUESTED in Error and consumes observedExternalRevisionDuringSave", () => {
+    // 1. EXTERNAL_CHANGE in Error (save error -> Conflict; load error -> Loading) and DISCARD_REQUESTED in Error.
+    const saveErrMachine = createDocumentStateMachine({
+        entityId: "4wElC0mE1a",
+        key: "entity:4wElC0mE1a",
+        kind: "nom_entity",
+        relativePath: "Welcome.nom",
+        vaultGeneration: 1,
+    });
+    saveErrMachine.transition({
+        loadSeq: 1,
+        revision: "sha256:rev1",
+        type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+    });
+    saveErrMachine.transition({ type: DOCUMENT_EVENTS.LOCAL_EDIT });
+    const started = saveErrMachine.transition({
+        expectedRevision: "sha256:rev1",
+        type: DOCUMENT_EVENTS.SAVE_STARTED,
+    });
+    saveErrMachine.transition({
+        message: "Disk full",
+        saveSeq: started.saveSeq,
+        type: DOCUMENT_EVENTS.SAVE_FAILED,
+    });
+    assert.equal(saveErrMachine.getState().status, "Error");
+    assert.equal(saveErrMachine.isDirty(), true);
+
+    const extInSaveErr = saveErrMachine.transition({
+        entityId: "4wElC0mE1a",
+        relativePath: "Welcome.nom",
+        revision: "sha256:rev2",
+        type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+    });
+    assert.equal(extInSaveErr.accepted, true, "EXTERNAL_CHANGE must be accepted in Error");
+    assert.equal(
+        extInSaveErr.toState,
+        "Conflict",
+        "EXTERNAL_CHANGE in save Error must transition to Conflict preserving local edits"
+    );
+    assert.equal(saveErrMachine.getState().conflict?.currentRevision, "sha256:rev2");
+
+    // DISCARD_REQUESTED from save Error transitions Error -> Loading -> Clean.
+    const discardMachine = createDocumentStateMachine({
+        entityId: "4wElC0mE1a",
+        key: "entity:4wElC0mE1a",
+        kind: "nom_entity",
+        relativePath: "Welcome.nom",
+        vaultGeneration: 1,
+    });
+    discardMachine.transition({
+        loadSeq: 1,
+        revision: "sha256:rev1",
+        type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+    });
+    discardMachine.transition({ type: DOCUMENT_EVENTS.LOCAL_EDIT });
+    const started2 = discardMachine.transition({
+        expectedRevision: "sha256:rev1",
+        type: DOCUMENT_EVENTS.SAVE_STARTED,
+    });
+    discardMachine.transition({
+        message: "Write denied",
+        saveSeq: started2.saveSeq,
+        type: DOCUMENT_EVENTS.SAVE_FAILED,
+    });
+    const discarded = discardMachine.transition({ type: DOCUMENT_EVENTS.DISCARD_REQUESTED });
+    assert.equal(discarded.accepted, true, "DISCARD_REQUESTED must be accepted from Error");
+    assert.equal(discarded.toState, "Loading");
+    discardMachine.transition({
+        loadSeq: discarded.loadSeq,
+        revision: "sha256:rev1",
+        type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+    });
+    assert.equal(discardMachine.getState().status, "Clean");
+    assert.equal(discardMachine.isDirty(), false);
+
+    // Load error + EXTERNAL_CHANGE transitions Error -> Loading.
+    const loadErrMachine = createDocumentStateMachine({
+        entityId: "4wElC0mE1a",
+        key: "entity:4wElC0mE1a",
+        kind: "nom_entity",
+        relativePath: "Welcome.nom",
+        vaultGeneration: 1,
+    });
+    loadErrMachine.transition({
+        loadSeq: 1,
+        message: "Temporarily unreadable",
+        type: DOCUMENT_EVENTS.LOAD_FAILED,
+    });
+    assert.equal(loadErrMachine.getState().status, "Error");
+    const extInLoadErr = loadErrMachine.transition({
+        entityId: "4wElC0mE1a",
+        revision: "sha256:rev2",
+        type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+    });
+    assert.equal(extInLoadErr.accepted, true);
+    assert.equal(extInLoadErr.toState, "Loading");
+
+    // 2. observedExternalRevisionDuringSave consumed on SAVE_SUCCEEDED (clean -> deferredExternalRevision; stillDirty -> Conflict).
+    const deferredClean = createDocumentStateMachine({
+        entityId: "4wElC0mE1a",
+        key: "entity:4wElC0mE1a",
+        kind: "nom_entity",
+        relativePath: "Welcome.nom",
+        vaultGeneration: 1,
+    });
+    deferredClean.transition({
+        loadSeq: 1,
+        revision: "sha256:rev1",
+        type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+    });
+    deferredClean.transition({ type: DOCUMENT_EVENTS.LOCAL_EDIT });
+    const save3 = deferredClean.transition({
+        expectedRevision: "sha256:rev1",
+        type: DOCUMENT_EVENTS.SAVE_STARTED,
+    });
+    deferredClean.transition({
+        revision: "sha256:rev-ext-3",
+        source: "mcp",
+        type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+    });
+    assert.equal(deferredClean.getState().observedExternalRevisionDuringSave, "sha256:rev-ext-3");
+    const save3Done = deferredClean.transition({
+        revision: "sha256:rev2",
+        saveSeq: save3.saveSeq,
+        type: DOCUMENT_EVENTS.SAVE_SUCCEEDED,
+    });
+    assert.equal(save3Done.toState, "Clean");
+    assert.equal(
+        save3Done.deferredExternalRevision,
+        "sha256:rev-ext-3",
+        "SAVE_SUCCEEDED must expose deferredExternalRevision when an external revision arrived during save"
+    );
+    assert.equal(deferredClean.getState().observedExternalRevisionDuringSave, null);
+
+    // When mid-save edits ALSO arrived, SAVE_SUCCEEDED must transition directly to Conflict.
+    const deferredDirty = createDocumentStateMachine({
+        entityId: "4wElC0mE1a",
+        key: "entity:4wElC0mE1a",
+        kind: "nom_entity",
+        relativePath: "Welcome.nom",
+        vaultGeneration: 1,
+    });
+    deferredDirty.transition({
+        loadSeq: 1,
+        revision: "sha256:rev1",
+        type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+    });
+    deferredDirty.transition({ type: DOCUMENT_EVENTS.LOCAL_EDIT });
+    const save4 = deferredDirty.transition({
+        expectedRevision: "sha256:rev1",
+        type: DOCUMENT_EVENTS.SAVE_STARTED,
+    });
+    deferredDirty.transition({ type: DOCUMENT_EVENTS.LOCAL_EDIT });
+    deferredDirty.transition({
+        revision: "sha256:rev-ext-4",
+        source: "mcp",
+        type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+    });
+    const save4Done = deferredDirty.transition({
+        revision: "sha256:rev2",
+        saveSeq: save4.saveSeq,
+        type: DOCUMENT_EVENTS.SAVE_SUCCEEDED,
+    });
+    assert.equal(
+        save4Done.toState,
+        "Conflict",
+        "SAVE_SUCCEEDED with mid-save local edits and observed external revision must enter Conflict"
+    );
+    assert.equal(deferredDirty.getState().conflict?.currentRevision, "sha256:rev-ext-4");
+
+    // 3. DocumentStore clears autosave timer when transitioning to Saving or Clean.
+    const store = createDocumentStore({ getVaultGeneration: () => 1 });
+    const { instance } = store.acquire(
+        { entityId: "4wElC0mE1a", kind: "nom_entity", relativePath: "Welcome.nom" },
+        "view-a"
+    );
+    instance.transition({
+        loadSeq: instance.loadSeq,
+        revision: "sha256:rev1",
+        type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+    });
+    instance.transition({ type: DOCUMENT_EVENTS.LOCAL_EDIT });
+    instance.scheduleAutoSave(50, () => {});
+    assert.notEqual(instance.autoSaveTimerId, null);
+    instance.transition({
+        expectedRevision: "sha256:rev1",
+        type: DOCUMENT_EVENTS.SAVE_STARTED,
+    });
+    assert.equal(
+        instance.autoSaveTimerId,
+        null,
+        "transitioning to Saving must clear DocumentInstance autosave timer"
+    );
+    store.closeAll();
+});

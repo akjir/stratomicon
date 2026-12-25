@@ -11,6 +11,7 @@
 import { createSettingsFileHandlingController } from "./file_handling_view.js";
 import { createSettingsPluginsActionsController } from "./settings_plugins_actions.js";
 import { createSettingsServerPaneController } from "./settings_server_pane.js";
+import { reconcileElementChildren } from "./shell_dom.js";
 
 const SETTINGS_TAB_TITLES = new Map([
     ["appearance", "Appearance"],
@@ -21,7 +22,7 @@ const SETTINGS_TAB_TITLES = new Map([
 
 /**
  * Creates the Shell Settings controller bound to skeleton DOM elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void }} options Controller dependencies.
  * @returns {ShellSettingsController}
  */
 export function createShellSettingsController(options) {
@@ -32,6 +33,7 @@ export function createShellSettingsController(options) {
         isOverlayModalOpen = null,
         onConfirmAction = null,
         onFileHandlersChanged,
+        onModalStateChange = null,
         onNotify,
         onPluginsChanged,
         onResetWorkspaceState,
@@ -103,7 +105,7 @@ export function createShellSettingsController(options) {
                 SETTINGS_TAB_TITLES.get(normalized) ?? resolvedPluginSection?.title ?? "Settings";
         }
         syncBuiltInSettingsPanes(elements, normalized);
-        renderPluginSettingsSections(documentObject, elements, state, setActiveSettingsTab);
+        renderPluginSettingsSections(elements, state);
         syncRestoreWorkspaceStateControls(elements, state);
 
         if (normalized === "file_handling") {
@@ -112,8 +114,12 @@ export function createShellSettingsController(options) {
             void serverPane.refreshServerStatus();
         } else if (normalized === "plugins") {
             void pluginsActions.refreshPluginsList();
-        } else {
-            resolvedPluginSection?.onActivate?.();
+        } else if (typeof resolvedPluginSection?.onActivate === "function") {
+            try {
+                resolvedPluginSection.onActivate();
+            } catch {
+                // Isolate plugin settings tab activation failures.
+            }
         }
     };
 
@@ -133,6 +139,7 @@ export function createShellSettingsController(options) {
         if (elements.settingsModal) {
             elements.settingsModal.hidden = true;
         }
+        onModalStateChange?.();
     };
 
     const openSettings = (tabId = state.activeTab) => {
@@ -143,6 +150,7 @@ export function createShellSettingsController(options) {
         if (elements.settingsModal) {
             elements.settingsModal.hidden = false;
         }
+        onModalStateChange?.();
     };
 
     const registerPluginSection = (pluginId, spec, sectionOptions = {}) => {
@@ -154,10 +162,15 @@ export function createShellSettingsController(options) {
             state,
             pluginId,
             spec,
-            sectionOptions
+            sectionOptions,
+            setActiveSettingsTab
         );
         state.pluginSections.push(entry);
-        renderPluginSettingsSections(documentObject, elements, state, setActiveSettingsTab);
+        if (elements.settingsPluginPanes) {
+            entry.container.hidden = entry.id !== state.activeTab;
+            elements.settingsPluginPanes.appendChild(entry.container);
+        }
+        renderPluginSettingsSections(elements, state);
         syncRestoreWorkspaceStateControls(elements, state);
         pluginsActions.renderPlugins();
 
@@ -167,16 +180,22 @@ export function createShellSettingsController(options) {
                 return;
             }
             sectionDisposed = true;
-            runSectionCleanup(entry.cleanup);
-            const index = state.pluginSections.indexOf(entry);
-            if (index !== -1) {
-                state.pluginSections.splice(index, 1);
+            try {
+                runSectionCleanup(entry.cleanup);
+            } finally {
+                const index = state.pluginSections.indexOf(entry);
+                if (index !== -1) {
+                    state.pluginSections.splice(index, 1);
+                }
+                if (entry.container.parentNode) {
+                    entry.container.parentNode.removeChild(entry.container);
+                }
             }
             if (state.disposed) {
                 return;
             }
             const wasActive = state.activeTab === entry.id;
-            renderPluginSettingsSections(documentObject, elements, state, setActiveSettingsTab);
+            renderPluginSettingsSections(elements, state);
             syncRestoreWorkspaceStateControls(elements, state);
             pluginsActions.renderPlugins();
             if (wasActive) {
@@ -191,6 +210,7 @@ export function createShellSettingsController(options) {
         documentObject,
         elements,
         isOverlayModalOpen,
+        onModalStateChange,
         onResetWorkspaceState,
         onRestoreWorkspaceStateChange,
         onThemeChange,
@@ -203,7 +223,7 @@ export function createShellSettingsController(options) {
         state,
     });
 
-    renderPluginSettingsSections(documentObject, elements, state, setActiveSettingsTab);
+    renderPluginSettingsSections(elements, state);
     syncRestoreWorkspaceStateControls(elements, state);
 
     return {
@@ -221,6 +241,12 @@ export function createShellSettingsController(options) {
             localDisposers.length = 0;
             for (const section of [...state.pluginSections]) {
                 runSectionCleanup(section.cleanup);
+                if (section.container.parentNode) {
+                    section.container.parentNode.removeChild(section.container);
+                }
+                if (section.navButton?.parentNode) {
+                    section.navButton.parentNode.removeChild(section.navButton);
+                }
             }
             state.pluginSections.length = 0;
         },
@@ -350,6 +376,7 @@ function bindSettingsModalListeners(context) {
         documentObject,
         elements,
         isOverlayModalOpen,
+        onModalStateChange,
         onResetWorkspaceState,
         onRestoreWorkspaceStateChange,
         onThemeChange,
@@ -412,22 +439,23 @@ function bindSettingsModalListeners(context) {
         event.preventDefault();
         void serverPane.handleSaveServerBindAddress();
     });
-    bindListener(
-        elements.externalPluginsWarningCancel,
-        "click",
-        pluginsActions.closeExternalPluginsWarning
-    );
+    bindListener(elements.externalPluginsWarningCancel, "click", () => {
+        pluginsActions.closeExternalPluginsWarning();
+        onModalStateChange?.();
+    });
     bindListener(elements.externalPluginsWarningConfirm, "click", () => {
         pluginsActions.closeExternalPluginsWarning();
+        onModalStateChange?.();
         void pluginsActions.handleToggleAllowExternalPlugins(true);
     });
     bindListener(elements.externalPluginsWarningModal, "click", (event) => {
         if (event.target === elements.externalPluginsWarningModal) {
             pluginsActions.closeExternalPluginsWarning();
+            onModalStateChange?.();
         }
     });
     bindListener(documentObject, "keydown", (event) => {
-        if (event.key !== "Escape") {
+        if (event.defaultPrevented || event.key !== "Escape") {
             return;
         }
         if (typeof isOverlayModalOpen === "function" && isOverlayModalOpen()) {
@@ -435,11 +463,14 @@ function bindSettingsModalListeners(context) {
         }
         if (elements.externalPluginsWarningModal && !elements.externalPluginsWarningModal.hidden) {
             event.preventDefault();
+            event.stopImmediatePropagation?.();
             pluginsActions.closeExternalPluginsWarning();
+            onModalStateChange?.();
             return;
         }
         if (elements.settingsModal && !elements.settingsModal.hidden) {
             event.preventDefault();
+            event.stopImmediatePropagation?.();
             closeSettings();
         }
     });
@@ -485,15 +516,23 @@ function buildPluginSettingsTabMap(pluginSections) {
 }
 
 /**
- * Validates and mounts a plugin settings section descriptor into its container pane.
+ * Validates and mounts a plugin settings section descriptor into its container pane and persistent nav button.
  * @param {Document} documentObject DOM document factory.
  * @param {Record<string, any>} state Settings controller state.
  * @param {string} pluginId Owning plugin identifier.
  * @param {Record<string, any>} spec Plugin section registration spec.
  * @param {{ isCore?: boolean }} sectionOptions Registration flags.
+ * @param {(tabId: string) => void} onSelectTab Tab activation handler.
  * @returns {Record<string, any>}
  */
-function createPluginSettingsSectionEntry(documentObject, state, pluginId, spec, sectionOptions) {
+function createPluginSettingsSectionEntry(
+    documentObject,
+    state,
+    pluginId,
+    spec,
+    sectionOptions,
+    onSelectTab
+) {
     const isCore = Boolean(sectionOptions?.isCore);
     const rawId = typeof spec?.id === "string" ? spec.id.trim() : "";
     const sectionId = rawId.length > 0 ? rawId : String(pluginId ?? "");
@@ -514,18 +553,22 @@ function createPluginSettingsSectionEntry(documentObject, state, pluginId, spec,
     container.setAttribute("data-plugin-id", pluginId);
     container.setAttribute("data-settings-tab", sectionId);
     const cleanup = typeof spec?.mount === "function" ? spec.mount(container) : null;
-    return {
+    const title =
+        typeof spec?.title === "string" && spec.title.trim().length > 0
+            ? spec.title.trim()
+            : sectionId;
+    const section = {
         cleanup,
         container,
         id: sectionId,
         isCore,
+        navButton: /** @type {HTMLButtonElement | null} */ (null),
         onActivate: typeof spec?.onActivate === "function" ? spec.onActivate : null,
         pluginId,
-        title:
-            typeof spec?.title === "string" && spec.title.trim().length > 0
-                ? spec.title.trim()
-                : sectionId,
+        title,
     };
+    section.navButton = buildPluginNavButton(documentObject, section, state.activeTab, onSelectTab);
+    return section;
 }
 
 /**
@@ -538,13 +581,12 @@ function formatSettingsError(error) {
 }
 
 /**
- * Renders Core and External plugin navigation items and attaches mounted section panes.
- * @param {Document} documentObject DOM document factory.
+ * Reconciles Core and External plugin navigation items in place and toggles mounted pane visibility
+ * without detaching or reparenting registered section containers (preserving sandboxed iframes).
  * @param {Record<string, any>} elements Queried shell DOM elements.
  * @param {Record<string, any>} state Settings controller state.
- * @param {(tabId: string) => void} onSelectTab Tab activation handler.
  */
-function renderPluginSettingsSections(documentObject, elements, state, onSelectTab) {
+function renderPluginSettingsSections(elements, state) {
     const coreSections = state.pluginSections.filter((entry) => entry.isCore);
     const externalSections = sortSectionsAlphabetically(
         state.pluginSections.filter((entry) => !entry.isCore)
@@ -564,38 +606,42 @@ function renderPluginSettingsSections(documentObject, elements, state, onSelectT
             }
         }
         for (const section of coreSections) {
-            combinedCoreNav.push({
-                button: buildPluginNavButton(documentObject, section, state.activeTab, onSelectTab),
-                id: section.id,
-                title: section.title,
-            });
+            if (section.navButton) {
+                section.navButton.setAttribute(
+                    "aria-selected",
+                    String(section.id === state.activeTab)
+                );
+                combinedCoreNav.push({
+                    button: section.navButton,
+                    id: section.id,
+                    title: section.title,
+                });
+            }
         }
-        const coreFragment = documentObject.createDocumentFragment();
-        for (const item of sortSectionsAlphabetically(combinedCoreNav)) {
-            coreFragment.appendChild(item.button);
-        }
-        elements.settingsCoreNavList.replaceChildren(coreFragment);
+        const desiredCoreButtons = sortSectionsAlphabetically(combinedCoreNav).map(
+            (item) => item.button
+        );
+        reconcileElementChildren(elements.settingsCoreNavList, desiredCoreButtons);
     }
 
     if (elements.settingsPluginNavSection) {
         elements.settingsPluginNavSection.hidden = externalSections.length === 0;
     }
     if (elements.settingsPluginNavList) {
-        const navFragment = documentObject.createDocumentFragment();
+        const desiredExternalButtons = [];
         for (const section of externalSections) {
-            navFragment.appendChild(
-                buildPluginNavButton(documentObject, section, state.activeTab, onSelectTab)
-            );
+            if (section.navButton) {
+                section.navButton.setAttribute(
+                    "aria-selected",
+                    String(section.id === state.activeTab)
+                );
+                desiredExternalButtons.push(section.navButton);
+            }
         }
-        elements.settingsPluginNavList.replaceChildren(navFragment);
+        reconcileElementChildren(elements.settingsPluginNavList, desiredExternalButtons);
     }
-    if (elements.settingsPluginPanes) {
-        const paneFragment = documentObject.createDocumentFragment();
-        for (const section of sortSectionsAlphabetically(state.pluginSections)) {
-            section.container.hidden = section.id !== state.activeTab;
-            paneFragment.appendChild(section.container);
-        }
-        elements.settingsPluginPanes.replaceChildren(paneFragment);
+    for (const section of state.pluginSections) {
+        section.container.hidden = section.id !== state.activeTab;
     }
 }
 
@@ -604,14 +650,18 @@ function renderPluginSettingsSections(documentObject, elements, state, onSelectT
  * @param {unknown} handle Cleanup callback or `{ dispose }` object.
  */
 function runSectionCleanup(handle) {
-    if (typeof handle === "function") {
-        handle();
-    } else if (
-        typeof handle === "object" &&
-        handle !== null &&
-        typeof (/** @type {{ dispose?: unknown }} */ (handle).dispose) === "function"
-    ) {
-        /** @type {{ dispose: () => void }} */ (handle).dispose();
+    try {
+        if (typeof handle === "function") {
+            handle();
+        } else if (
+            typeof handle === "object" &&
+            handle !== null &&
+            typeof (/** @type {{ dispose?: unknown }} */ (handle).dispose) === "function"
+        ) {
+            /** @type {{ dispose: () => void }} */ (handle).dispose();
+        }
+    } catch {
+        // Isolate plugin settings section cleanup failures.
     }
 }
 

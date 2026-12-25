@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{parse_nom_base_str, serialize_nom_base};
-use stratomicon_library::rewrite_relative_path_prefix;
+use stratomicon_library::{
+    is_forbidden_control_or_bidi, is_valid_folder_name, rewrite_relative_path_prefix,
+};
 use stratomicon_plugin::ActiveCoreVaultSeed;
 
 use crate::error::CoreError;
@@ -806,13 +808,16 @@ pub(crate) fn ensure_vault_directories(vault_root: &Path) -> Result<(), CoreErro
 }
 
 /// Derives a safe cross-platform readable `.nom` filename stem from an arbitrary title string.
+///
+/// Rejects control and Unicode `BiDi` scalars, trims leading/trailing dots and spaces, and falls
+/// back to [`DEFAULT_UNTITLED_STEM`] for empty stems or Windows reserved DOS device names.
 fn derive_filename_stem_from_title(raw_title: &str) -> String {
     let capacity = raw_title.len().min(MAX_DERIVED_FILENAME_STEM_BYTES);
     let mut sanitized = String::with_capacity(capacity);
     let mut previous_was_space = true;
 
     for character in raw_title.chars() {
-        let is_forbidden = character.is_control()
+        let is_forbidden = is_forbidden_control_or_bidi(character)
             || matches!(
                 character,
                 '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
@@ -831,8 +836,8 @@ fn derive_filename_stem_from_title(raw_title: &str) -> String {
         previous_was_space = false;
     }
 
-    let cleaned = sanitized.trim().trim_start_matches(['.', ' ']).trim();
-    if cleaned.is_empty() {
+    let cleaned = sanitized.trim().trim_matches(['.', ' ']).trim();
+    if cleaned.is_empty() || !is_valid_folder_name(cleaned) {
         DEFAULT_UNTITLED_STEM.to_owned()
     } else {
         cleaned.to_owned()
@@ -979,4 +984,45 @@ fn write_nom_file_atomically(target_path: &Path, content: &str) -> Result<(), Co
         true,
         CoreError::InvalidRelativeNomPath,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_filename_stem_strips_bidi_controls_trailing_dots_and_windows_device_names() {
+        assert_eq!(
+            derive_filename_stem_from_title("Hello\u{202E}World\u{0085}Note"),
+            "Hello World Note"
+        );
+        assert_eq!(
+            derive_filename_stem_from_title("  ...Quarterly Report...  "),
+            "Quarterly Report"
+        );
+        assert_eq!(derive_filename_stem_from_title("...   ..."), "Untitled");
+
+        for reserved in [
+            "CON",
+            "con",
+            "PRN",
+            "aux",
+            "NUL",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
+            "CON.notes",
+            "nul.draft",
+        ] {
+            assert_eq!(
+                derive_filename_stem_from_title(reserved),
+                "Untitled",
+                "reserved Windows device title `{reserved}` must fall back to Untitled"
+            );
+        }
+
+        assert_eq!(derive_filename_stem_from_title("Console"), "Console");
+        assert_eq!(derive_filename_stem_from_title("COM0"), "COM0");
+    }
 }

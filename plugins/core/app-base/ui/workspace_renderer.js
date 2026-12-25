@@ -86,6 +86,7 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
                 vaultGeneration: runtime.state.vaultGeneration,
             });
             controllers.save.scheduleAutoSave(paneId);
+            controllers.navigation.pushTabsToShell(paneId);
         },
         onDraftTitleChange: (nextValue) => {
             pane.draftTitle = nextValue;
@@ -103,9 +104,8 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
         onInputFile: (updatedFile) => {
             controllers.inline.handleInputFile(updatedFile, paneId);
         },
-        onMutateBlock: (blockIndex, updatedBlock) => {
-            void controllers.inline.handleMutateBlock(blockIndex, updatedBlock, paneId);
-        },
+        onMutateBlock: (blockIndex, updatedBlock) =>
+            controllers.inline.handleMutateBlock(blockIndex, updatedBlock, paneId),
         onMutateFile: (updatedFile) => {
             void controllers.inline.handleMutateFile(updatedFile, paneId);
         },
@@ -584,7 +584,7 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, opt
             pane.activeRulesetErrors = detail.rulesetErrors ?? [];
             controllers.save.refreshRawMetrics(pane.paneId);
             if (!options.skipRawChrome) {
-                controllers.save.syncRawEditorVisuals({}, pane.paneId);
+                controllers.save.syncRawEditorVisuals({ skipLineNumbers: true }, pane.paneId);
             }
         }
     } else if (invalidNom !== null) {
@@ -605,7 +605,7 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, opt
             pane.activeRulesetErrors = [];
             controllers.save.refreshRawMetrics(pane.paneId);
             if (!options.skipRawChrome) {
-                controllers.save.syncRawEditorVisuals({}, pane.paneId);
+                controllers.save.syncRawEditorVisuals({ skipLineNumbers: true }, pane.paneId);
             }
         }
     }

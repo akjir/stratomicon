@@ -18,5 +18,6 @@ export {
     renderEntityList,
     renderOutgoingLinks,
     syncAutoSizeTextareas,
+    syncBlockOutlineHighlight,
 } from "./inspector_views.js";
 export { renderQuickSwitcherList } from "./quick_switcher_view.js";

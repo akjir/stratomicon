@@ -45,7 +45,7 @@ Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOUL
 
 This specification depends normatively on:
 
-- **[UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md):** Fractal Tile App Shell plugin context injection (`ShellPluginContext`, `WindowMountContext`, `NomPluginContext`, `PluginFileHostContext`), `WindowShellApi`, `ShellOverlayController`, and CSS ownership boundaries.
+- **[UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md):** Tile App Shell plugin context injection (`ShellPluginContext`, `WindowMountContext`, `NomPluginContext`, `PluginFileHostContext`), `WindowShellApi`, `ShellOverlayController`, and CSS ownership boundaries.
 - **[UI Design Language 0.1.0-draft](strat-ui-design-spec-0.1.0-draft.md):** `STRAT-UI-003` through `STRAT-UI-016` (Tier 2 tokens, surface planes, WCAG AA contrast, typography, concentric radii, z-index tiers, deterministic states, utilitarian motion, `24x24` `1.8`-stroke iconography, shared primitives, and Archetype 5 Canonical Framed Block Card).
 - **[STRAT-PLUGIN 0.4.0-draft](strat-plugin-spec-0.4.0-draft.md):** `<plugin_id>` syntax (`[a-z][a-z0-9-]{0,31}`), plugin stylesheet isolation, and handler lifecycle teardown.
 
@@ -170,7 +170,7 @@ Built-in host surfaces, including the zero-code declarative `.nom` view renderer
 
 ### 3.6 Domain-Agnostic Tabbed & Split Workspace State (`context.ui.splitWorkspace`, `STRAT-UIKIT-010`)
 
-`context.ui.splitWorkspace` provides a pure, domain-agnostic tab and navigation-history state machine usable inside any plugin's Tile Window central surface (for single-pane internal document tabs or optional in-window dual-pane layouts, independent of outer Shell fractal tiling):
+`context.ui.splitWorkspace` provides a pure, domain-agnostic tab and navigation-history state machine usable inside any plugin's Tile Window central surface (for single-pane internal document tabs or optional in-window dual-pane layouts, independent of outer Shell window tiling):
 
 1. **Zero Domain Leakage:** Locations use `{ key, kind?, title?, tooltip?, icon?, data? }` (defaulting `kind` to `"default"` and `title` to `defaultTitle` / `"Tab"`, preserving cloned object, array, or `null` `data`). Tabs store `{ id, location, history, historyIndex, historyStates, state }` with zero hardcoded file-manager or document fields. No-op same-pane `moveTab` calls (`clampedIndex === sourceIndex`) return `{ moved: false, splitChanged: false }` without mutating active tab or focus state.
 2. **Plugin Hooks & Bounds:** `createSplitWorkspace(initialLocation, options?)` accepts optional `tabIdPrefix` (default `"skit-tab"`), `defaultTitle` (default `"Tab"`), `maxTabsPerPane` (clamped `1..=64`, default `32`), `maxHistoryEntries` (clamped `1..=256`, default `64`), `createTabState`, `cloneTabState`, `cloneLocationData`, `isSameLocation`, and `onNavigateTab(tab, location, reason)` (`"navigate" | "back" | "forward" | "reuse"`), stored out-of-band in a `WeakMap` to keep state objects monomorphic and serializable.

@@ -10,9 +10,10 @@ const DEFAULT_HISTORY_LIMIT = 64;
 const DEFAULT_TAB_ID_PREFIX = "skit-tab";
 const DEFAULT_TAB_LIMIT = 32;
 const DEFAULT_TAB_TITLE = "Tab";
+const FORBIDDEN_CLONE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_ALLOWED_HISTORY = 256;
 const MAX_ALLOWED_TABS_PER_PANE = 64;
-const MAX_DATA_CLONE_DEPTH = 8;
+const MAX_CLONE_DEPTH = 16;
 
 /** @type {WeakMap<UiSplitWorkspaceState, WorkspaceRuntimeConfig>} */
 const WORKSPACE_CONFIGS = new WeakMap();
@@ -48,9 +49,10 @@ export function cloneLocation(rawLocation, config) {
         rawLocation?.data !== undefined &&
         typeof rawLocation.data === "object"
     ) {
-        data = config.cloneLocationData
+        const clonedData = config.cloneLocationData
             ? config.cloneLocationData(rawLocation.data)
-            : cloneDefaultLocationData(rawLocation.data, 0);
+            : cloneDefaultLocationData(rawLocation.data);
+        data = clonedData !== null && typeof clonedData === "object" ? clonedData : null;
     }
     return { data, icon, key, kind, title, tooltip };
 }
@@ -65,10 +67,12 @@ export function cloneLocation(rawLocation, config) {
 export function cloneTabRecord(workspace, sourceTab, config) {
     const nextLocation = cloneLocation(sourceTab.location, config);
     const nextTab = createTabRecord(workspace, nextLocation, config);
-    nextTab.historyStates = [sourceTab.historyStates[sourceTab.historyIndex] ?? null];
+    nextTab.historyStates = [
+        cloneSafeValue(sourceTab.historyStates[sourceTab.historyIndex] ?? null, 0, new Set()),
+    ];
     nextTab.state = config.cloneTabState
         ? config.cloneTabState(sourceTab.state, nextLocation)
-        : { ...sourceTab.state };
+        : clonePlainRecord(sourceTab.state);
     return nextTab;
 }
 
@@ -261,7 +265,7 @@ export function normalizeWorkspaceConfig(rawOptions) {
 /**
  * Serializes `workspace` into a JSON-compatible snapshot suitable for `context.state`.
  * @param {UiSplitWorkspaceState} workspace Workspace state to serialize.
- * @param {{ serializeLocationData?: (data: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>, serializeTabState?: (state: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown> } | null} [serializeOptions] Optional custom serialization hooks.
+ * @param {{ serializeLocationData?: (data: UiWorkspaceLocationData | null, location: UiWorkspaceLocation) => UiWorkspaceLocationData | null, serializeTabState?: (state: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown> } | null} [serializeOptions] Optional custom serialization hooks.
  * @returns {UiSerializedSplitWorkspace}
  */
 export function serializeSplitWorkspace(workspace, serializeOptions = null) {
@@ -282,25 +286,83 @@ export function serializeSplitWorkspace(workspace, serializeOptions = null) {
 }
 
 /**
- * Clones array or plain-object location data without converting arrays into indexed objects.
+ * Deeply clones array or plain-object location data without prototype pollution or nested aliasing.
  * @param {unknown} value Candidate location data object or array.
- * @param {number} depth Current array clone depth.
- * @returns {any}
+ * @returns {UiWorkspaceLocationData | null}
  */
-function cloneDefaultLocationData(value, depth) {
-    if (Array.isArray(value)) {
-        if (depth >= MAX_DATA_CLONE_DEPTH) {
-            return [...value];
-        }
-        return value.map((entry) =>
-            Array.isArray(entry)
-                ? cloneDefaultLocationData(entry, depth + 1)
-                : isPlainDataObject(entry)
-                  ? { ...entry }
-                  : entry
-        );
+function cloneDefaultLocationData(value) {
+    if (Array.isArray(value) || isPlainDataObject(value)) {
+        return /** @type {UiWorkspaceLocationData | null} */ (cloneSafeValue(value, 0, new Set()));
     }
-    return { .../** @type {Record<string, unknown>} */ (value) };
+    return clonePlainRecord(value);
+}
+
+/**
+ * Deeply clones a plain state record while rejecting prototype keys and bounding nesting depth.
+ * @param {unknown} rawRecord Candidate state object.
+ * @returns {Record<string, unknown>}
+ */
+function clonePlainRecord(rawRecord) {
+    if (!rawRecord || typeof rawRecord !== "object" || Array.isArray(rawRecord)) {
+        return {};
+    }
+    if (isPlainDataObject(rawRecord)) {
+        return /** @type {Record<string, unknown>} */ (cloneSafeValue(rawRecord, 0, new Set()));
+    }
+    const activeAncestors = new Set([rawRecord]);
+    /** @type {Record<string, unknown>} */
+    const cloned = {};
+    const source = /** @type {Record<string, unknown>} */ (rawRecord);
+    for (const key of Object.keys(source)) {
+        if (!Object.hasOwn(source, key) || FORBIDDEN_CLONE_KEYS.has(key)) {
+            continue;
+        }
+        cloned[key] = cloneSafeValue(source[key], 1, activeAncestors);
+    }
+    return cloned;
+}
+
+/**
+ * Recursively clones arrays and plain objects up to `MAX_CLONE_DEPTH` while breaking cycles
+ * and skipping `__proto__`, `constructor`, and `prototype` keys.
+ * @param {unknown} value Candidate value to clone.
+ * @param {number} depth Current container nesting depth.
+ * @param {Set<object>} activeAncestors Ancestor containers currently on the recursion stack.
+ * @returns {unknown}
+ */
+function cloneSafeValue(value, depth, activeAncestors) {
+    if (value === null || typeof value !== "object") {
+        return value;
+    }
+    if (depth >= MAX_CLONE_DEPTH || activeAncestors.has(value)) {
+        return null;
+    }
+    if (Array.isArray(value)) {
+        activeAncestors.add(value);
+        try {
+            return value.map((entry) => cloneSafeValue(entry, depth + 1, activeAncestors));
+        } finally {
+            activeAncestors.delete(value);
+        }
+    }
+    if (!isPlainDataObject(value)) {
+        return value;
+    }
+    activeAncestors.add(value);
+    try {
+        /** @type {Record<string, unknown>} */
+        const cloned = {};
+        const source = /** @type {Record<string, unknown>} */ (value);
+        for (const key of Object.keys(source)) {
+            if (!Object.hasOwn(source, key) || FORBIDDEN_CLONE_KEYS.has(key)) {
+                continue;
+            }
+            cloned[key] = cloneSafeValue(source[key], depth + 1, activeAncestors);
+        }
+        return cloned;
+    } finally {
+        activeAncestors.delete(value);
+    }
 }
 
 /**
@@ -387,7 +449,7 @@ function hydrateSingleWorkspaceTab(
         } else {
             tab.state = config.cloneTabState
                 ? config.cloneTabState(rawTab.state, finalLocation)
-                : { ...rawTab.state };
+                : clonePlainRecord(rawTab.state);
         }
     }
     return tab;
@@ -494,7 +556,7 @@ function isPlainDataObject(value) {
  * `null` and array payloads without coercing `null` into `{}`.
  * @param {UiWorkspaceLocation} location Source location record.
  * @param {WorkspaceRuntimeConfig} config Normalized workspace config.
- * @param {((data: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>) | null} serializeLocationData Optional data serializer.
+ * @param {((data: UiWorkspaceLocationData | null, location: UiWorkspaceLocation) => UiWorkspaceLocationData | null) | null} serializeLocationData Optional data serializer.
  * @returns {UiWorkspaceLocation}
  */
 function serializeSingleLocation(location, config, serializeLocationData) {
@@ -511,7 +573,7 @@ function serializeSingleLocation(location, config, serializeLocationData) {
  * Serializes one pane's tab array and active index into a JSON-friendly snapshot object.
  * @param {UiWorkspacePaneTabState} pane Source pane state.
  * @param {WorkspaceRuntimeConfig} config Normalized workspace config.
- * @param {{ serializeLocationData?: (data: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>, serializeTabState?: (state: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown> } | null} [serializeOptions] Optional serialization hooks.
+ * @param {{ serializeLocationData?: (data: UiWorkspaceLocationData | null, location: UiWorkspaceLocation) => UiWorkspaceLocationData | null, serializeTabState?: (state: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown> } | null} [serializeOptions] Optional serialization hooks.
  * @returns {{ activeTabIndex: number, tabs: Array<UiSerializedWorkspaceTab> }}
  */
 function serializeWorkspacePane(pane, config, serializeOptions = null) {
@@ -538,14 +600,14 @@ function serializeWorkspacePane(pane, config, serializeOptions = null) {
                     ? serializeTabState(tab.state, tab.location)
                     : config.cloneTabState
                       ? config.cloneTabState(tab.state, tab.location)
-                      : { ...tab.state },
+                      : clonePlainRecord(tab.state),
         })),
     };
 }
 
 /**
  * @typedef {{
- *   cloneLocationData: ((data: Record<string, unknown>) => Record<string, unknown>) | null,
+ *   cloneLocationData: ((data: UiWorkspaceLocationData) => UiWorkspaceLocationData | null) | null,
  *   cloneTabState: ((state: Record<string, unknown>, location: UiWorkspaceLocation) => Record<string, unknown>) | null,
  *   createTabState: ((location: UiWorkspaceLocation) => Record<string, unknown>) | null,
  *   defaultTitle: string,

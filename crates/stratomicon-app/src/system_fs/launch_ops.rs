@@ -89,8 +89,7 @@ pub(super) fn list_open_with_apps(raw_path: &str) -> Result<Vec<SystemAppInfoDto
     }
     let file_name = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     let mime_type = resolve_desktop_mime_essence(&file_name);
     Ok(discover_apps_for_mime(mime_type))
 }

@@ -14,6 +14,8 @@
 
 import {
     createPluginBridgeRpcDispatcher,
+    createSlidingWindowRateLimiter,
+    extractValidRequestId,
     filterCoreEventForPlugin,
 } from "./plugin_iframe_rpc.js";
 import {
@@ -31,27 +33,37 @@ import {
     createPluginLogApi,
     isPluginActive,
 } from "./shell_dom.js";
-import { UI_TOKENS, readThemeSnapshot } from "./stratomicon-ui/theme_helpers.js";
+import { UI_TOKENS, getActiveTheme } from "./stratomicon-ui/theme_helpers.js";
 import { fetchPluginAssetText, fetchUiKitStylesText } from "./transport_plugin_assets.js";
 
+const ALL_SANDBOX_THEME_VARS = Object.freeze(
+    Array.from(
+        new Set([
+            ...Object.values(UI_TOKENS),
+            "--on-accent",
+            "--on-danger",
+            "--select-chevron",
+        ])
+    )
+);
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 export const DEFAULT_UNMOUNT_TIMEOUT_MS = 120;
-const EXTRA_SANDBOX_THEME_VARS = Object.freeze([
-    "--on-accent",
-    "--on-danger",
-    "--select-chevron",
-]);
+const HOST_BOUND_FETCH_CACHE = new WeakMap();
 const MAX_CACHED_PLUGIN_ASSETS = 64;
 const MAX_PLUGIN_ERROR_CHARS = 512;
 const MAX_PLUGIN_ERRORS_PER_SECOND = 20;
 const MAX_QUEUED_PRE_MOUNT_EVENTS = 16;
 const MAX_REPORTED_FRAME_HEIGHT_PX = 2_400;
+const MAX_SANDBOX_FOCUS_PER_SECOND = 20;
 const MIN_REPORTED_FRAME_HEIGHT_PX = 48;
+const PLUGIN_ASSET_INFLIGHT_CACHE = new WeakMap();
 const PLUGIN_ASSET_TEXT_CACHE = new WeakMap();
 const PLUGIN_ERROR_RATE_WINDOW_MS = 1_000;
 const QUEUEABLE_PRE_MOUNT_EVENTS = new Set(["slot:action", "slot:activate"]);
+const SANDBOX_FOCUS_RATE_WINDOW_MS = 1_000;
 export const SANDBOX_IFRAME_ATTRIBUTE = "allow-scripts";
 const SANDBOX_IFRAME_DATA_ATTR = "data-stratomicon-plugin-sandbox";
+const THEME_PAYLOAD_CACHE = new WeakMap();
 
 /**
  * Activates an external UI plugin strictly inside sandboxed `<iframe>` instances mapped from its
@@ -79,47 +91,128 @@ export function activateSandboxedExternalPlugin(
     const scopedConfig = createScopedPluginConfigApi(scopedTransport, plugin);
     const scopedFiles = createScopedPluginFilesApi(scopedTransport, plugin);
     const scopedLog = createPluginLogApi(scopedTransport, plugin.id);
+    const scopedState = context.sessionStateController
+        ? context.sessionStateController.createPluginStateApi(
+              plugin,
+              registrationDisposers,
+              isContextAlive
+          )
+        : null;
     const scopedSystemFs = createScopedPluginSystemFsApi(state.transport, plugin);
 
     /** @type {Set<SandboxedIframeMountHandle>} */
     const activeHandles = new Set();
+    /** @type {Set<SandboxedIframeMountHandle>} */
+    const unmountingHandles = new Set();
     const uiSlots = Array.isArray(plugin.uiSlots) ? plugin.uiSlots : [];
+    const sharedModalState = { activeCount: 0 };
+    const isAuthorizedInteractive = () =>
+        isContextAlive() &&
+        !state.disposed &&
+        (context.getFocusedPluginId?.() === plugin.id ||
+            (typeof context.isPluginSettingsTabActive === "function" &&
+                context.isPluginSettingsTabActive(plugin.id)));
+    const isModalOpen = () =>
+        Boolean(
+            (typeof context.isModalOpen === "function" && context.isModalOpen()) ||
+                (typeof shellApi?.isModalOpen === "function" && shellApi.isModalOpen())
+        );
 
     const mountSlotFrame = (container, surface, slotId, extraOptions = {}) => {
-        const handle = mountSandboxedPluginIframe(container, {
+        let capturedVaultEpoch = state.activeVaultEpoch;
+        let epochLocked = state.vaultSnapshot !== null && state.vaultSnapshot !== undefined;
+        let stopInitialVaultWatch = null;
+        /** @type {SandboxedIframeMountHandle | null} */
+        let handle = null;
+        const pushVaultEpoch = (nextEpoch) => {
+            if (Number.isFinite(nextEpoch)) {
+                handle?.sendEvent("vault:epoch", { vaultEpoch: nextEpoch });
+            }
+        };
+        if (!epochLocked && typeof on === "function") {
+            stopInitialVaultWatch = on("vault:opened", () => {
+                if (!epochLocked) {
+                    capturedVaultEpoch = state.activeVaultEpoch;
+                    epochLocked = true;
+                    pushVaultEpoch(capturedVaultEpoch);
+                }
+                if (stopInitialVaultWatch !== null) {
+                    registrationDisposers.delete(stopInitialVaultWatch);
+                    stopInitialVaultWatch();
+                    stopInitialVaultWatch = null;
+                }
+            });
+            registrationDisposers.add(stopInitialVaultWatch);
+        }
+        const isCurrentEpoch = () => {
+            if (!epochLocked && state.vaultSnapshot !== null && state.vaultSnapshot !== undefined) {
+                const previousEpoch = capturedVaultEpoch;
+                capturedVaultEpoch = state.activeVaultEpoch;
+                if (state.openingVaultPath === null || state.openingVaultPath === undefined) {
+                    epochLocked = true;
+                }
+                if (capturedVaultEpoch !== previousEpoch) {
+                    pushVaultEpoch(capturedVaultEpoch);
+                }
+            }
+            return state.activeVaultEpoch === capturedVaultEpoch;
+        };
+
+        handle = mountSandboxedPluginIframe(container, {
             documentObject,
             fetchAssetText: context.fetchPluginAssetText,
+            getVaultEpoch: () => capturedVaultEpoch,
             globalObject,
             isAlive: () => isContextAlive() && !state.disposed,
+            isAuthorizedInteractive,
+            isCurrentEpoch,
+            isModalOpen,
             isPluginActive: () => isPluginActive(state.pluginDescriptors.get(plugin.id)),
             onFocusFromSandbox: extraOptions.onFocusFromSandbox,
             onIframeMounted: context.onSandboxIframeMounted,
             onShellEvent: on,
             plugin,
+            restoreWorkspaceState: state.restoreWorkspaceState !== false,
             scopedConfig,
             scopedFiles,
             scopedLog,
+            scopedState,
             scopedSystemFs,
             scopedTransport,
+            sharedModalState,
             shellApi,
             slotId,
             surface,
             title: extraOptions.title ?? plugin.name ?? plugin.id,
             transport: state.transport,
-            vaultEpoch: state.activeVaultEpoch,
             windowId: extraOptions.windowId ?? null,
             windowShellCallbacks: extraOptions.windowShellCallbacks ?? null,
             workspaceId: extraOptions.workspaceId ?? 1,
         });
         activeHandles.add(handle);
+        const releaseVaultWatch = () => {
+            if (stopInitialVaultWatch !== null) {
+                registrationDisposers.delete(stopInitialVaultWatch);
+                stopInitialVaultWatch();
+                stopInitialVaultWatch = null;
+            }
+        };
         return {
             dispose() {
+                releaseVaultWatch();
                 activeHandles.delete(handle);
-                handle.dispose();
+                unmountingHandles.add(handle);
+                void handle.disposeAsync().finally(() => {
+                    unmountingHandles.delete(handle);
+                });
             },
             disposeAsync(disposeOptions) {
+                releaseVaultWatch();
                 activeHandles.delete(handle);
-                return handle.disposeAsync(disposeOptions);
+                unmountingHandles.add(handle);
+                return handle.disposeAsync(disposeOptions).finally(() => {
+                    unmountingHandles.delete(handle);
+                });
             },
             handle,
         };
@@ -139,6 +232,10 @@ export function activateSandboxedExternalPlugin(
     const disposeAll = () => {
         for (const handle of [...activeHandles]) {
             activeHandles.delete(handle);
+            handle.dispose({ immediate: true });
+        }
+        for (const handle of [...unmountingHandles]) {
+            unmountingHandles.delete(handle);
             handle.dispose({ immediate: true });
         }
     };
@@ -221,7 +318,9 @@ export function mountSandboxedPluginIframe(container, options) {
     let unmounting = false;
     let initialized = false;
     /** @type {Record<string, unknown> | null} */
-    let latestNomContext = options.nomContext ? serializeNomContextSnapshot(options.nomContext) : null;
+    let latestNomContext = options.nomContext
+        ? serializeNomContextSnapshot(options.nomContext, surface)
+        : null;
     /** @type {string | null} */
     let latestNomTheme =
         typeof options.nomContext?.theme === "string" ? options.nomContext.theme : null;
@@ -231,8 +330,22 @@ export function mountSandboxedPluginIframe(container, options) {
     /** @type {Array<{ eventName: string, payload: unknown }>} */
     const pendingPreMountEvents = [];
     const nowFunction = typeof options.now === "function" ? options.now : () => Date.now();
-    /** @type {Array<number>} */
-    const errorLogTimestamps = [];
+    const errorLogRateLimiter = createSlidingWindowRateLimiter(
+        MAX_PLUGIN_ERRORS_PER_SECOND,
+        PLUGIN_ERROR_RATE_WINDOW_MS,
+        nowFunction
+    );
+    const focusRateLimiter = createSlidingWindowRateLimiter(
+        MAX_SANDBOX_FOCUS_PER_SECOND,
+        SANDBOX_FOCUS_RATE_WINDOW_MS,
+        nowFunction
+    );
+    const isModalOpen = () =>
+        Boolean(
+            (typeof options.isModalOpen === "function" && options.isModalOpen()) ||
+                (typeof options.shellApi?.isModalOpen === "function" &&
+                    options.shellApi.isModalOpen())
+        );
     /** @type {MessagePort | null} */
     let activePort = null;
     /** @type {string | null} */
@@ -243,6 +356,9 @@ export function mountSandboxedPluginIframe(container, options) {
     let unmountTimerId = null;
     /** @type {(() => void) | null} */
     let resolveUnmountWaiter = null;
+    let sandboxUnmountedReceived = false;
+    /** @type {Set<Promise<unknown>>} */
+    const pendingUnmountStateSaves = new Set();
     /** @type {Array<() => void>} */
     const hostCleanups = [];
     const fetchAbortController = new AbortController();
@@ -252,21 +368,6 @@ export function mountSandboxedPluginIframe(container, options) {
             clearTimeout(handshakeTimerId);
             handshakeTimerId = null;
         }
-    };
-
-    const canLogPluginError = () => {
-        const nowMs = nowFunction();
-        while (
-            errorLogTimestamps.length > 0 &&
-            nowMs - errorLogTimestamps[0] >= PLUGIN_ERROR_RATE_WINDOW_MS
-        ) {
-            errorLogTimestamps.shift();
-        }
-        if (errorLogTimestamps.length >= MAX_PLUGIN_ERRORS_PER_SECOND) {
-            return false;
-        }
-        errorLogTimestamps.push(nowMs);
-        return true;
     };
 
     const nomCallbacks = options.nomCallbacks
@@ -284,11 +385,14 @@ export function mountSandboxedPluginIframe(container, options) {
 
     const rpcDispatcher = createPluginBridgeRpcDispatcher({
         fileCallbacks: options.fileCallbacks ?? null,
+        globalObject,
         isAlive: () =>
             !disposed &&
             !unmounting &&
             (typeof options.isAlive !== "function" || Boolean(options.isAlive())),
+        isAuthorizedInteractive: options.isAuthorizedInteractive,
         isCurrentEpoch: options.isCurrentEpoch,
+        isModalOpen,
         isPluginActive: options.isPluginActive,
         maxInflight: options.maxInflight,
         maxPayloadBytes: options.maxPayloadBytes,
@@ -300,8 +404,10 @@ export function mountSandboxedPluginIframe(container, options) {
         scopedConfig,
         scopedFiles,
         scopedLog,
+        scopedState: options.scopedState ?? null,
         scopedSystemFs,
         scopedTransport,
+        sharedModalState: options.sharedModalState ?? null,
         shellApi: options.shellApi ?? null,
         windowShellCallbacks: options.windowShellCallbacks ?? null,
     });
@@ -334,7 +440,8 @@ export function mountSandboxedPluginIframe(container, options) {
         rpcDispatcher.dispose();
         runHostCleanups();
         pendingPreMountEvents.length = 0;
-        errorLogTimestamps.length = 0;
+        errorLogRateLimiter.reset();
+        focusRateLimiter.reset();
         if (activePort !== null) {
             if (notifyUnmount) {
                 try {
@@ -371,7 +478,10 @@ export function mountSandboxedPluginIframe(container, options) {
         const alreadySentUnmount = unmounting;
         disposed = true;
         unmounting = true;
+        sandboxUnmountedReceived = false;
+        pendingUnmountStateSaves.clear();
         stopActiveChannel(!alreadySentUnmount);
+        options.windowShellCallbacks?.syncDrawers?.(null);
         if (unmountTimerId !== null) {
             clearTimeout(unmountTimerId);
             unmountTimerId = null;
@@ -396,7 +506,7 @@ export function mountSandboxedPluginIframe(container, options) {
             return;
         }
         const safeMessage = sanitizeHostPluginErrorMessage(reasonMessage, "Plugin error.");
-        const shouldLog = canLogPluginError();
+        const shouldLog = errorLogRateLimiter.allow();
         stopActiveChannel();
         options.windowShellCallbacks?.syncDrawers?.(null);
         if (shouldLog) {
@@ -460,7 +570,7 @@ export function mountSandboxedPluginIframe(container, options) {
         }
         unmounting = true;
         fetchAbortController.abort();
-        rpcDispatcher.dispose();
+        rpcDispatcher.beginUnmount();
         runHostCleanups();
         iframe.hidden = true;
         try {
@@ -473,6 +583,12 @@ export function mountSandboxedPluginIframe(container, options) {
         } catch {
             finalizeTeardown();
             return Promise.resolve();
+        }
+        const portHandle = /** @type {{ unref?: () => void }} */ (
+            /** @type {unknown} */ (activePort)
+        );
+        if (typeof portHandle?.unref === "function") {
+            portHandle.unref();
         }
         return new Promise((resolve) => {
             resolveUnmountWaiter = () => resolve(undefined);
@@ -500,7 +616,8 @@ export function mountSandboxedPluginIframe(container, options) {
                     const themePayload = buildThemePayload(
                         documentObject,
                         globalObject,
-                        explicitTheme
+                        explicitTheme,
+                        payload ?? null
                     );
                     lastSentTheme = themePayload.theme;
                     sendEvent("theme:changed", themePayload);
@@ -512,6 +629,38 @@ export function mountSandboxedPluginIframe(container, options) {
                     if (filtered !== null) {
                         sendEvent("core:event", filtered);
                     }
+                })
+            );
+            hostCleanups.push(
+                options.onShellEvent("core:resync", (envelope) => {
+                    const normalized = normalizeResyncEnvelope(envelope);
+                    const filtered = filterCoreEventForPlugin(normalized, plugin);
+                    if (filtered !== null) {
+                        sendEvent("core:resync", filtered);
+                    }
+                })
+            );
+            hostCleanups.push(
+                options.onShellEvent("session-state:changed", (payload) => {
+                    sendEvent("session-state:changed", {
+                        enabled: Boolean(payload?.enabled),
+                    });
+                })
+            );
+            hostCleanups.push(
+                options.onShellEvent("session-state:flush", (payload) => {
+                    sendEvent("session-state:flush", {
+                        captureAll: Boolean(payload?.captureAll),
+                    });
+                })
+            );
+            hostCleanups.push(
+                options.onShellEvent("session-state:reset", (payload) => {
+                    sendEvent("session-state:reset", {
+                        vaultEpoch: Number.isFinite(payload?.vaultEpoch)
+                            ? payload.vaultEpoch
+                            : null,
+                    });
                 })
             );
         }
@@ -544,6 +693,15 @@ export function mountSandboxedPluginIframe(container, options) {
         }
     };
 
+    const maybeFinalizeAfterUnmount = () => {
+        if (disposed || !unmounting || !sandboxUnmountedReceived) {
+            return;
+        }
+        if (pendingUnmountStateSaves.size === 0) {
+            finalizeTeardown();
+        }
+    };
+
     const bindPortHandlers = (hostPort) => {
         activePort = hostPort;
         hostPort.onmessage = (portEvent) => {
@@ -552,15 +710,44 @@ export function mountSandboxedPluginIframe(container, options) {
                 return;
             }
             if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "sandbox:unmounted") {
-                finalizeTeardown();
+                if (unmounting) {
+                    sandboxUnmountedReceived = true;
+                    maybeFinalizeAfterUnmount();
+                } else if (!disposed) {
+                    renderLocalPluginError("External plugin sandbox terminated unexpectedly.");
+                }
                 return;
             }
             if (disposed || unmounting) {
                 if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "rpc:request") {
+                    const requestId = extractValidRequestId(payload.id);
+                    if (requestId === null) {
+                        return;
+                    }
+                    if (unmounting && !disposed && payload.method === "state.save") {
+                        const savePromise = rpcDispatcher
+                            .handleUnmountStateSave(payload)
+                            .then((response) => {
+                                if (disposed || activePort !== hostPort) {
+                                    return;
+                                }
+                                try {
+                                    hostPort.postMessage(response);
+                                } catch {
+                                    // Ignore closed port errors.
+                                }
+                            })
+                            .finally(() => {
+                                pendingUnmountStateSaves.delete(savePromise);
+                                maybeFinalizeAfterUnmount();
+                            });
+                        pendingUnmountStateSaves.add(savePromise);
+                        return;
+                    }
                     try {
                         hostPort.postMessage({
                             error: { code: "plugin_unloaded", message: "Plugin sandbox is unmounting." },
-                            id: payload.id ?? null,
+                            id: requestId,
                             ok: false,
                             protocol: PLUGIN_BRIDGE_PROTOCOL,
                             type: "rpc:response",
@@ -572,19 +759,26 @@ export function mountSandboxedPluginIframe(container, options) {
                 return;
             }
             if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "sandbox:focus") {
-                if (canAcceptSandboxFocus(documentObject, iframe)) {
+                if (
+                    canAcceptSandboxFocus(documentObject, iframe, isModalOpen) &&
+                    focusRateLimiter.allow()
+                ) {
                     options.onFocusFromSandbox?.();
                 }
                 return;
             }
             if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "plugin:error") {
-                const message = sanitizeHostPluginErrorMessage(
-                    payload.message,
-                    "External plugin encountered an unhandled error."
-                );
                 if (payload.fatal) {
+                    const message = sanitizeHostPluginErrorMessage(
+                        payload.message,
+                        "External plugin encountered an unhandled error."
+                    );
                     renderLocalPluginError(message);
-                } else if (canLogPluginError()) {
+                } else if (errorLogRateLimiter.allow()) {
+                    const message = sanitizeHostPluginErrorMessage(
+                        payload.message,
+                        "External plugin encountered an unhandled error."
+                    );
                     void scopedLog
                         .warn("plugin_sandbox.runtime_error", { surface }, message)
                         .catch(() => {});
@@ -652,6 +846,7 @@ export function mountSandboxedPluginIframe(container, options) {
         plugin,
         renderLocalPluginError,
         revokeFrameBlob,
+        scopedSystemFs,
         setFrameBlobUrl: (url) => {
             frameBlobUrl = url;
         },
@@ -681,7 +876,7 @@ export function mountSandboxedPluginIframe(container, options) {
             if (disposed || unmounting) {
                 return;
             }
-            latestNomContext = serializeNomContextSnapshot(nextNomContext);
+            latestNomContext = serializeNomContextSnapshot(nextNomContext, surface);
             latestNomTheme =
                 typeof nextNomContext?.theme === "string" ? nextNomContext.theme : null;
             if (!initialized || activePort === null) {
@@ -704,32 +899,107 @@ export function mountSandboxedPluginIframe(container, options) {
 
 /**
  * Serializes the safe data-only subset of a `.nom` entity/block view context for cross-realm
- * delivery over `MessageChannel`.
+ * delivery over `MessageChannel`. For `nom_block` surfaces, omits `file` and redacts `detail` to
+ * minimal enclosing entity metadata so block handlers without `file:read` cannot inspect sibling
+ * blocks or full raw `.nom` source.
  * @param {NomHandlerViewContext | null | undefined} nomContext Live `.nom` handler context.
+ * @param {string | null} [surface] Target sandbox surface (`"nom_block"`, `"nom_entity"`, etc.).
  * @returns {Record<string, unknown>}
  */
-export function serializeNomContextSnapshot(nomContext) {
+export function serializeNomContextSnapshot(nomContext, surface = null) {
     if (!nomContext || typeof nomContext !== "object") {
         return {};
     }
-    return {
+    const isBlockSurface = surface === "nom_block";
+    /** @type {unknown} */
+    let safeDetail = nomContext.detail ?? null;
+    if (isBlockSurface && safeDetail && typeof safeDetail === "object") {
+        const detailRecord = /** @type {Record<string, unknown>} */ (safeDetail);
+        safeDetail = {
+            entityDirective:
+                typeof detailRecord.entityDirective === "string"
+                    ? detailRecord.entityDirective
+                    : null,
+            entityId: typeof detailRecord.entityId === "string" ? detailRecord.entityId : null,
+            revision: typeof detailRecord.revision === "string" ? detailRecord.revision : null,
+            title: typeof detailRecord.title === "string" ? detailRecord.title : null,
+        };
+    }
+    /** @type {Record<string, unknown>} */
+    const snapshot = {
         activeSchema: nomContext.activeSchema ?? null,
         block: nomContext.block ?? null,
         blockIndex: Number.isInteger(nomContext.blockIndex) ? nomContext.blockIndex : null,
         blockRule: nomContext.blockRule ?? null,
-        detail: nomContext.detail ?? null,
+        detail: safeDetail,
         diagnostics: Array.isArray(nomContext.diagnostics) ? nomContext.diagnostics : [],
         editingTarget: nomContext.editingTarget ?? null,
         entityRule: nomContext.entityRule ?? null,
-        file: nomContext.file ?? null,
         focusHint: nomContext.focusHint ?? null,
         headingNumberLabel:
-            typeof nomContext.headingNumberLabel === "string" ? nomContext.headingNumberLabel : null,
+            typeof nomContext.headingNumberLabel === "string"
+                ? nomContext.headingNumberLabel
+                : null,
         isEditing: Boolean(nomContext.isEditing),
         readOnly: Boolean(nomContext.readOnly),
         theme: typeof nomContext.theme === "string" ? nomContext.theme : null,
         vaultEpoch: Number.isFinite(nomContext.vaultEpoch) ? nomContext.vaultEpoch : null,
     };
+    if (!isBlockSurface) {
+        snapshot.file = nomContext.file ?? null;
+    }
+    return snapshot;
+}
+
+function awaitSharedInflightAsset(inflightEntry, callerSignal, onAllWaitersAborted) {
+    if (callerSignal?.aborted) {
+        return Promise.reject(new Error("Plugin asset fetch aborted."));
+    }
+    inflightEntry.activeWaiters += 1;
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+            if (callerSignal && typeof callerSignal.removeEventListener === "function") {
+                callerSignal.removeEventListener("abort", onAbort);
+            }
+        };
+        const onAbort = () => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            inflightEntry.activeWaiters = Math.max(0, inflightEntry.activeWaiters - 1);
+            if (inflightEntry.activeWaiters === 0) {
+                onAllWaitersAborted();
+                inflightEntry.controller.abort();
+            }
+            reject(new Error("Plugin asset fetch aborted."));
+        };
+        if (callerSignal && typeof callerSignal.addEventListener === "function") {
+            callerSignal.addEventListener("abort", onAbort, { once: true });
+        }
+        inflightEntry.promise.then(
+            (value) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                cleanup();
+                inflightEntry.activeWaiters = Math.max(0, inflightEntry.activeWaiters - 1);
+                resolve(value);
+            },
+            (error) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                cleanup();
+                inflightEntry.activeWaiters = Math.max(0, inflightEntry.activeWaiters - 1);
+                reject(error);
+            }
+        );
+    });
 }
 
 function buildSandboxErrorCard(documentObject, pluginLabel, reasonMessage) {
@@ -750,40 +1020,74 @@ function buildSandboxErrorCard(documentObject, pluginLabel, reasonMessage) {
     return card;
 }
 
-function buildThemePayload(documentObject, globalObject, explicitTheme = null) {
-    const snapshot = readThemeSnapshot(documentObject, globalObject);
-    const theme =
-        explicitTheme === "light" || explicitTheme === "dark" ? explicitTheme : snapshot.theme;
-    /** @type {Record<string, string>} */
-    const cssVarMap = {};
-    for (const [tokenKey, cssVar] of Object.entries(UI_TOKENS)) {
-        const value = snapshot.tokens[tokenKey];
-        if (typeof value === "string" && value.length > 0) {
-            cssVarMap[cssVar] = value;
+function buildThemePayload(
+    documentObject,
+    globalObject,
+    explicitTheme = null,
+    eventToken = null
+) {
+    const resolvedTheme =
+        explicitTheme === "light" || explicitTheme === "dark"
+            ? explicitTheme
+            : getActiveTheme(documentObject);
+    const getComputedStyleRef =
+        typeof globalObject?.getComputedStyle === "function" ? globalObject.getComputedStyle : null;
+    if (documentObject && typeof documentObject === "object") {
+        const cached = THEME_PAYLOAD_CACHE.get(documentObject);
+        const tokenMatches = eventToken === null || cached?.eventToken === eventToken;
+        if (
+            cached &&
+            cached.theme === resolvedTheme &&
+            cached.getComputedStyleRef === getComputedStyleRef &&
+            tokenMatches
+        ) {
+            return cached.payload;
         }
     }
+
+    /** @type {Record<string, string>} */
+    const cssVarMap = {};
     const rootElement = documentObject?.documentElement ?? null;
     const computedStyle =
-        rootElement && typeof globalObject?.getComputedStyle === "function"
-            ? globalObject.getComputedStyle(rootElement)
+        rootElement && getComputedStyleRef !== null
+            ? getComputedStyleRef.call(globalObject, rootElement)
             : null;
     if (computedStyle && typeof computedStyle.getPropertyValue === "function") {
-        for (const cssVar of EXTRA_SANDBOX_THEME_VARS) {
+        for (const cssVar of ALL_SANDBOX_THEME_VARS) {
             const value = String(computedStyle.getPropertyValue(cssVar) ?? "").trim();
             if (value.length > 0) {
                 cssVarMap[cssVar] = value;
             }
         }
     }
-    return { theme, tokens: cssVarMap };
+    const payload = Object.freeze({
+        theme: resolvedTheme,
+        tokens: Object.freeze(cssVarMap),
+    });
+    if (documentObject && typeof documentObject === "object") {
+        THEME_PAYLOAD_CACHE.set(documentObject, {
+            eventToken,
+            getComputedStyleRef,
+            payload,
+            theme: resolvedTheme,
+        });
+    }
+    return payload;
 }
 
-function canAcceptSandboxFocus(documentObject, iframe) {
+function canAcceptSandboxFocus(documentObject, iframe, isModalOpen = null) {
     if (!iframe || iframe.hidden || !iframe.parentNode) {
         return false;
     }
+    if (typeof isModalOpen === "function" && isModalOpen()) {
+        return false;
+    }
     const activeElement = documentObject?.activeElement ?? null;
-    if (activeElement !== null && activeElement !== iframe) {
+    if (documentObject?.body) {
+        if (activeElement !== iframe) {
+            return false;
+        }
+    } else if (activeElement !== null && activeElement !== iframe) {
         return false;
     }
     const hostWindow =
@@ -801,6 +1105,21 @@ function canAcceptSandboxFocus(documentObject, iframe) {
         }
     }
     return true;
+}
+
+function createHandshakeNonce(globalObject) {
+    const bytes = new Uint8Array(16);
+    const hasExplicitCrypto =
+        globalObject !== null &&
+        globalObject !== undefined &&
+        typeof globalObject === "object" &&
+        "crypto" in globalObject;
+    const cryptoApi = hasExplicitCrypto ? globalObject.crypto : (globalThis?.crypto ?? null);
+    if (!cryptoApi || typeof cryptoApi.getRandomValues !== "function") {
+        throw new Error("Cryptographic RNG (crypto.getRandomValues) is unavailable.");
+    }
+    cryptoApi.getRandomValues(bytes);
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function fetchCachedPluginAssetText(fetchAsset, plugin, assetPath, assetUrl, fetchOptions) {
@@ -823,31 +1142,54 @@ function fetchCachedPluginAssetText(fetchAsset, plugin, assetPath, assetUrl, fet
         cacheForFetcher.set(cacheKey, cachedValue);
         return Promise.resolve(cachedValue);
     }
-    return Promise.resolve(fetchAsset(assetUrl, fetchOptions)).then((assetText) => {
-        if (typeof assetText === "string") {
-            if (cacheForFetcher.size >= MAX_CACHED_PLUGIN_ASSETS) {
-                const oldestKey = cacheForFetcher.keys().next().value;
-                if (oldestKey !== undefined) {
-                    cacheForFetcher.delete(oldestKey);
-                }
-            }
-            cacheForFetcher.set(cacheKey, assetText);
-        }
-        return assetText;
-    });
-}
-
-function createHandshakeNonce(globalObject) {
-    const bytes = new Uint8Array(16);
-    const cryptoApi = globalObject?.crypto ?? globalThis?.crypto ?? null;
-    if (cryptoApi && typeof cryptoApi.getRandomValues === "function") {
-        cryptoApi.getRandomValues(bytes);
-    } else {
-        for (let index = 0; index < bytes.length; index += 1) {
-            bytes[index] = (Date.now() + index * 37) & 0xff;
-        }
+    let inflightForFetcher = PLUGIN_ASSET_INFLIGHT_CACHE.get(fetchAsset);
+    if (!inflightForFetcher) {
+        inflightForFetcher = new Map();
+        PLUGIN_ASSET_INFLIGHT_CACHE.set(fetchAsset, inflightForFetcher);
     }
-    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    let inflightEntry = inflightForFetcher.get(cacheKey);
+    if (!inflightEntry) {
+        const sharedController = new AbortController();
+        const sharedOptions =
+            fetchOptions && typeof fetchOptions === "object"
+                ? { ...fetchOptions, signal: sharedController.signal }
+                : { signal: sharedController.signal };
+        const sharedPromise = Promise.resolve()
+            .then(() => fetchAsset(assetUrl, sharedOptions))
+            .then((assetText) => {
+                if (inflightForFetcher.get(cacheKey) === inflightEntry) {
+                    inflightForFetcher.delete(cacheKey);
+                }
+                if (typeof assetText === "string") {
+                    if (cacheForFetcher.size >= MAX_CACHED_PLUGIN_ASSETS) {
+                        const oldestKey = cacheForFetcher.keys().next().value;
+                        if (oldestKey !== undefined) {
+                            cacheForFetcher.delete(oldestKey);
+                        }
+                    }
+                    cacheForFetcher.set(cacheKey, assetText);
+                }
+                return assetText;
+            })
+            .catch((error) => {
+                if (inflightForFetcher.get(cacheKey) === inflightEntry) {
+                    inflightForFetcher.delete(cacheKey);
+                }
+                throw error;
+            });
+        sharedPromise.catch(() => {});
+        inflightEntry = {
+            activeWaiters: 0,
+            controller: sharedController,
+            promise: sharedPromise,
+        };
+        inflightForFetcher.set(cacheKey, inflightEntry);
+    }
+    return awaitSharedInflightAsset(inflightEntry, fetchOptions?.signal ?? null, () => {
+        if (inflightForFetcher.get(cacheKey) === inflightEntry) {
+            inflightForFetcher.delete(cacheKey);
+        }
+    });
 }
 
 async function initializeSandboxSession(context) {
@@ -870,6 +1212,7 @@ async function initializeSandboxSession(context) {
         plugin,
         renderLocalPluginError,
         revokeFrameBlob,
+        scopedSystemFs,
         setFrameBlobUrl,
         setHandshakeTimer,
         setLastSentTheme,
@@ -944,11 +1287,13 @@ async function initializeSandboxSession(context) {
         }
     }
 
+    const hostFetch = resolveHostFetchImpl(globalObject);
     /** @type {Promise<string | null>} */
     const uiKitFetchPromise =
-        uiKitStylesSource === null && baseHref
+        uiKitStylesSource === null && baseHref && hostFetch !== null
             ? fetchUiKitStylesText({
                   baseHref,
+                  fetchImpl: hostFetch,
                   signal: fetchAbortController.signal,
               }).catch(() => null)
             : Promise.resolve(uiKitStylesSource);
@@ -978,17 +1323,41 @@ async function initializeSandboxSession(context) {
         return false;
     }
 
-    const nonce = createHandshakeNonce(globalObject);
+    let nonce;
+    try {
+        nonce = createHandshakeNonce(globalObject);
+    } catch (error) {
+        renderLocalPluginError(
+            error instanceof Error
+                ? error.message
+                : "Cryptographic RNG (crypto.getRandomValues) is unavailable."
+        );
+        return false;
+    }
+    const systemFsMethods =
+        scopedSystemFs && typeof scopedSystemFs === "object"
+            ? Object.keys(scopedSystemFs).filter(
+                  (name) =>
+                      typeof /** @type {Record<string, unknown>} */ (scopedSystemFs)[name] ===
+                      "function"
+              )
+            : ["getCapabilities"];
     const buildInitPayload = () => {
         const themeSnapshot = buildThemePayload(documentObject, globalObject);
+        const resolvedVaultEpoch =
+            typeof options.getVaultEpoch === "function"
+                ? options.getVaultEpoch()
+                : options.vaultEpoch;
         return {
             entrySource,
             fileContext: options.fileContext ?? null,
             handler: options.handler ?? null,
+            hasShellApi: options.shellApi !== null && options.shellApi !== undefined,
             nomContext: getLatestNomContext(),
             nonce,
             plugin: serializePluginDescriptorSnapshot(plugin),
             protocol: PLUGIN_BRIDGE_PROTOCOL,
+            restoreWorkspaceState: options.restoreWorkspaceState !== false,
             size: {
                 height: Number.isFinite(container.clientHeight) ? container.clientHeight : 0,
                 width: Number.isFinite(container.clientWidth) ? container.clientWidth : 0,
@@ -996,11 +1365,12 @@ async function initializeSandboxSession(context) {
             slotId,
             stylesSource,
             surface,
+            systemFsMethods,
             tagName: options.tagName ?? null,
             themeSnapshot,
             type: "host:init",
             uiKitStylesSource,
-            vaultEpoch: Number.isFinite(options.vaultEpoch) ? options.vaultEpoch : 0,
+            vaultEpoch: Number.isFinite(resolvedVaultEpoch) ? resolvedVaultEpoch : 0,
             windowId,
             workspaceId,
         };
@@ -1030,9 +1400,11 @@ async function initializeSandboxSession(context) {
         };
 
         const handleReadyMessage = (event) => {
+            const frameWindow = iframe.contentWindow ?? null;
             if (
                 isDisposedOrUnmounting() ||
-                event?.source !== iframe.contentWindow ||
+                frameWindow === null ||
+                event?.source !== frameWindow ||
                 event?.origin !== "null" ||
                 event?.data?.protocol !== PLUGIN_BRIDGE_PROTOCOL ||
                 event?.data?.type !== "sandbox:ready" ||
@@ -1047,9 +1419,14 @@ async function initializeSandboxSession(context) {
             try {
                 const initMessage = buildInitPayload();
                 setLastSentTheme(initMessage.themeSnapshot.theme);
-                iframe.contentWindow.postMessage(initMessage, "*", [channel.port2]);
+                frameWindow.postMessage(initMessage, "*", [channel.port2]);
                 finish(true);
             } catch {
+                try {
+                    channel.port2?.close?.();
+                } catch {
+                    // Ignore already-closed port errors.
+                }
                 renderLocalPluginError("Failed to initialize external plugin sandbox channel.");
                 finish(false);
             }
@@ -1102,6 +1479,27 @@ async function initializeSandboxSession(context) {
         finalizeTeardown();
     }
     return ok;
+}
+
+function normalizeResyncEnvelope(envelope) {
+    if (envelope && typeof envelope === "object" && envelope.event?.type === "resync_required") {
+        return envelope;
+    }
+    const rawRecord = /** @type {Record<string, any>} */ (
+        envelope && typeof envelope === "object" ? envelope : {}
+    );
+    const reason =
+        typeof rawRecord.reason === "string"
+            ? rawRecord.reason
+            : typeof rawRecord.event?.reason === "string"
+              ? rawRecord.event.reason
+              : "resync_required";
+    return {
+        event: { reason, type: "resync_required" },
+        seq: Number.isFinite(rawRecord.seq) ? rawRecord.seq : 0,
+        source: typeof rawRecord.source === "string" ? rawRecord.source : "core",
+        vaultEpoch: Number.isFinite(rawRecord.vaultEpoch) ? rawRecord.vaultEpoch : 0,
+    };
 }
 
 function registerManifestSlotsInSandbox(args) {
@@ -1195,8 +1593,12 @@ function registerManifestSlotsInSandbox(args) {
         } else if (slot.region === "settings") {
             hasMountableUiSlot = true;
             let mountedSlot = null;
+            const scopedSettingsId =
+                plugin.origin !== "core" && !slot.id.startsWith(`${plugin.id}:`)
+                    ? `${plugin.id}:${slot.id}`
+                    : slot.id;
             shellApi.registerSettingsSection({
-                id: slot.id,
+                id: scopedSettingsId,
                 mount(container) {
                     mountedSlot = mountSlotFrame(container, "settings", slot.id);
                     return () => {
@@ -1256,6 +1658,24 @@ function registerManifestSlotsInSandbox(args) {
     }
 }
 
+function resolveHostFetchImpl(globalObject) {
+    if (
+        !globalObject ||
+        typeof globalObject !== "object" ||
+        typeof globalObject.fetch !== "function"
+    ) {
+        return null;
+    }
+    const rawFetch = globalObject.fetch;
+    const cached = HOST_BOUND_FETCH_CACHE.get(globalObject);
+    if (cached && cached.rawFetch === rawFetch) {
+        return cached.boundFetch;
+    }
+    const boundFetch = rawFetch.bind(globalObject);
+    HOST_BOUND_FETCH_CACHE.set(globalObject, { boundFetch, rawFetch });
+    return boundFetch;
+}
+
 function resolvePositiveMs(rawMs, fallbackMs) {
     return typeof rawMs === "number" && Number.isFinite(rawMs) && rawMs > 0 ? rawMs : fallbackMs;
 }
@@ -1274,7 +1694,8 @@ function sanitizeHostPluginErrorMessage(rawMessage, fallbackMessage) {
     if (typeof rawMessage !== "string") {
         return fallback;
     }
-    const normalized = rawMessage.replace(/[\r\n\t]+/g, " ").trim();
+    const bounded = rawMessage.slice(0, MAX_PLUGIN_ERROR_CHARS * 4);
+    const normalized = bounded.replace(/[\r\n\t]+/g, " ").trim();
     if (normalized.length === 0) {
         return fallback;
     }

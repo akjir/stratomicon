@@ -1,4 +1,4 @@
-/* Three-Region Outer Skeleton: Top Bar, Left/Bottom Ribbon, and Fractal Tiling Stage */
+/* Three-Region Outer Skeleton: Top Bar, Left/Bottom Ribbon, and Tiling Stage */
 
 #startup-splash {
     position: fixed;
@@ -534,6 +534,8 @@ body.tile-is-resizing-column {
 /* Region C: Tiling Stage */
 .tile-stage {
     position: relative;
+    isolation: isolate;
+    z-index: 0;
     flex: 1;
     min-width: 0;
     min-height: 0;

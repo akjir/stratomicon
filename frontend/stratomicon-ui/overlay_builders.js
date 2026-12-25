@@ -205,6 +205,9 @@ export function buildShortcutsList(documentObject, sections) {
     const fragment = documentObject.createDocumentFragment();
     const safeSections = Array.isArray(sections) ? sections : [];
     for (const section of safeSections) {
+        if (!section || typeof section !== "object") {
+            continue;
+        }
         fragment.appendChild(buildShortcutSection(documentObject, section));
     }
     return fragment;
@@ -293,11 +296,14 @@ function buildShortcutRow(documentObject, item) {
     const row = createElement(documentObject, "div", { className: "skit-shortcuts-row" });
     const description = createElement(documentObject, "span", {
         className: "skit-shortcuts-desc",
-        textContent: item.description,
+        textContent: String(item.description ?? ""),
     });
     const keyGroup = createElement(documentObject, "span", { className: "skit-shortcuts-keys" });
     const keys = Array.isArray(item.keys) ? item.keys : [];
     for (const token of keys) {
+        if (typeof token !== "string" || token.length === 0) {
+            continue;
+        }
         if (token === "/" || token === "+") {
             keyGroup.appendChild(
                 createElement(documentObject, "span", {
@@ -334,11 +340,14 @@ function buildShortcutSection(documentObject, section) {
     block.appendChild(
         createElement(documentObject, "h4", {
             className: "skit-shortcuts-heading",
-            textContent: section.title,
+            textContent: String(section.title ?? ""),
         })
     );
     const items = Array.isArray(section.items) ? section.items : [];
     for (const item of items) {
+        if (!item || typeof item !== "object") {
+            continue;
+        }
         block.appendChild(buildShortcutRow(documentObject, item));
     }
     return block;
@@ -361,6 +370,12 @@ function mountChoiceButtons(documentObject, actions, choices, readApplyAll, onSe
     let defaultButton = null;
 
     for (const option of choices) {
+        if (!option || typeof option !== "object") {
+            continue;
+        }
+        const actionId = typeof option.id === "string" ? option.id : String(option.id ?? "");
+        const label =
+            typeof option.label === "string" ? option.label : String(option.label ?? actionId);
         const variantClass =
             option.variant === "primary"
                 ? "skit-btn skit-btn-solid"
@@ -369,14 +384,14 @@ function mountChoiceButtons(documentObject, actions, choices, readApplyAll, onSe
                   : "skit-btn";
         const button = /** @type {HTMLButtonElement} */ (
             createElement(documentObject, "button", {
-                attrs: { "data-skit-choice": option.id },
+                attrs: { "data-skit-choice": actionId },
                 className: variantClass,
                 disabled: Boolean(option.disabled),
-                textContent: option.label,
+                textContent: label,
                 type: "button",
             })
         );
-        button.addEventListener("click", () => onSelect(option.id, readApplyAll()), { signal });
+        button.addEventListener("click", () => onSelect(actionId, readApplyAll()), { signal });
         actions.appendChild(button);
         if (!option.disabled) {
             enabledButtons.push(button);

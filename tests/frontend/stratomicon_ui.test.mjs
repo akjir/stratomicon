@@ -1730,3 +1730,757 @@ test("regression: split_workspace handles same-pane no-op moveTab, Array locatio
     assert.deepEqual(serialized.panes.left.tabs[1].location.data, ["alpha", ["beta"]]);
     assert.deepEqual(serialized.panes.right.tabs[0].location.data, { keep: 1, serialized: true });
 });
+
+test("regression: dom_helpers blocks executable tags, unsafe attrs, invalid attr names, explicit type override, and SVG injections", () => {
+    const doc = createMockDocument();
+
+    for (const blockedTag of [
+        "script",
+        "SCRIPT",
+        "  script  ",
+        "style",
+        "iframe",
+        "object",
+        "embed",
+        "applet",
+        "base",
+        "meta",
+        "link",
+        "template",
+        "noscript",
+        "svg",
+        "math",
+        "",
+        "   ",
+    ]) {
+        assert.throws(
+            () => createElement(doc, blockedTag),
+            RangeError,
+            `createElement must reject blocked or empty tag "${blockedTag}"`
+        );
+    }
+    assert.throws(() => createElement(doc, /** @type {any} */ (null)), RangeError);
+
+    const strictAttrDoc = Object.create(doc);
+    const seenAttrNames = [];
+    strictAttrDoc.createElement = (tagName) => {
+        const element = doc.createElement(tagName);
+        const originalSetAttribute = element.setAttribute.bind(element);
+        element.setAttribute = (name, value) => {
+            seenAttrNames.push(name);
+            if (!/^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/.test(name)) {
+                throw new Error(`InvalidCharacterError: ${name}`);
+            }
+            originalSetAttribute(name, value);
+        };
+        return element;
+    };
+
+    const guarded = createElement(strictAttrDoc, "div", {
+        attrs: {
+            " CLASS ": "spoofed",
+            " XML:BASE ": "https://evil.example",
+            "1digit": "bad",
+            "a\"b": "bad",
+            "a'b": "bad",
+            "a/b": "bad",
+            "a<b": "bad",
+            "a=b": "bad",
+            "a>b": "bad",
+            "a\0b": "bad",
+            "a\x07b": "bad",
+            class: "override",
+            data: "https://evil.example/payload",
+            "data-ok": "kept",
+            is: "custom-element",
+            srcset: "https://evil.example/a.png 2x",
+            "xml:base": "https://evil.example",
+            xmlns: "http://evil.example/ns",
+        },
+        className: "skit-card",
+    });
+    assert.equal(guarded.className, "skit-card", "attrs.class must never overwrite className");
+    assert.equal(guarded.getAttribute("data-ok"), "kept");
+    assert.deepEqual(seenAttrNames, ["data-ok"]);
+
+    const typedInput = createElement(doc, "input", {
+        attrs: { "  TYPE ": "file", type: "file" },
+        type: "text",
+    });
+    assert.equal(typedInput.type, "text", "explicit options.type must block attrs.type override");
+
+    const safeInput = createInput(doc, {
+        attrs: { type: "file" },
+        type: "search",
+    });
+    assert.equal(safeInput.type, "search", "createInput must block attrs.type bypass");
+
+    const safeButton = createButton(doc, {
+        attrs: { type: "submit" },
+        label: "Save",
+    });
+    assert.equal(safeButton.type, "button", "createButton must block attrs.type submit bypass");
+
+    const safeIconButton = createIconButton(doc, {
+        ariaLabel: "Close",
+        attrs: { type: "submit" },
+    });
+    assert.equal(safeIconButton.type, "button", "createIconButton must block attrs.type bypass");
+
+    const badSvg = createSvgIcon(
+        doc,
+        [
+            [
+                "path",
+                {
+                    "clip-path": "url (#clip)",
+                    d: "M0 0L10 10",
+                    fill: "url(#grad)",
+                    filter: "URL(https://evil.example/f.svg#x)",
+                    mask: "url(#mask)",
+                    stroke: "currentColor",
+                },
+            ],
+        ],
+        {
+            className: ["extra-a", false, null, "extra-b"],
+            fill: "url(#evil)",
+            strokeWidth: "2; stroke:url(#evil)",
+            viewBox: '0 0 24 24" onload="alert(1)',
+        }
+    );
+    assert.equal(badSvg.getAttribute("viewBox"), "0 0 24 24");
+    assert.equal(badSvg.getAttribute("fill"), null);
+    assert.equal(badSvg.getAttribute("stroke-width"), null);
+    assert.equal(badSvg.getAttribute("class"), "skit-icon extra-a extra-b");
+    const shapeNode = badSvg.children[0];
+    assert.equal(shapeNode.getAttribute("d"), "M0 0L10 10");
+    assert.equal(shapeNode.getAttribute("stroke"), "currentColor");
+    assert.equal(shapeNode.getAttribute("fill"), null);
+    assert.equal(shapeNode.getAttribute("filter"), null);
+    assert.equal(shapeNode.getAttribute("clip-path"), null);
+    assert.equal(shapeNode.getAttribute("mask"), null);
+
+    const badSvgControls = createSvgIcon(doc, [], {
+        fill: "none\nred",
+        strokeWidth: "1.8\x00",
+        viewBox: "0 0 -10 10",
+    });
+    assert.equal(badSvgControls.getAttribute("viewBox"), "0 0 24 24");
+    assert.equal(badSvgControls.getAttribute("fill"), null);
+    assert.equal(badSvgControls.getAttribute("stroke-width"), null);
+
+    const goodSvg = createSvgIcon(doc, [], {
+        fill: "var(--accent)",
+        strokeWidth: "1.8",
+        viewBox: "-2, -2, 20.5, 20.5",
+    });
+    assert.equal(goodSvg.getAttribute("viewBox"), "-2, -2, 20.5, 20.5");
+    assert.equal(goodSvg.getAttribute("fill"), "var(--accent)");
+    assert.equal(goodSvg.getAttribute("stroke-width"), "1.8");
+});
+
+test("regression: components preserve required ARIA and state attributes against attrs overrides", () => {
+    const doc = createMockDocument();
+
+    const button = createButton(doc, {
+        ariaLabel: "Save file",
+        attrs: {
+            "ARIA-LABEL": "spoof",
+            "aria-label": undefined,
+            "aria-pressed": null,
+            "data-keep": "yes",
+        },
+        pressed: true,
+    });
+    assert.equal(button.getAttribute("aria-label"), "Save file");
+    assert.equal(button.getAttribute("aria-pressed"), "true");
+    assert.equal(button.getAttribute("ARIA-LABEL"), null);
+    assert.equal(button.getAttribute("data-keep"), "yes");
+
+    const iconButton = createIconButton(doc, {
+        ariaLabel: "Close panel",
+        attrs: { "aria-label": null, "aria-pressed": "true" },
+        pressed: false,
+    });
+    assert.equal(iconButton.getAttribute("aria-label"), "Close panel");
+    assert.equal(iconButton.getAttribute("aria-pressed"), "false");
+
+    const input = createInput(doc, {
+        ariaLabel: "Filter items",
+        attrs: { "aria-label": undefined },
+    });
+    assert.equal(input.getAttribute("aria-label"), "Filter items");
+
+    const select = createSelect(doc, {
+        ariaLabel: "Theme mode",
+        attrs: { "aria-label": null },
+        options: [{ label: "Dark", value: "dark" }],
+    });
+    assert.equal(select.getAttribute("aria-label"), "Theme mode");
+
+    const textarea = createTextarea(doc, {
+        ariaLabel: "Diagram source",
+        attrs: { "aria-label": undefined, rows: "99" },
+        rows: 4,
+    });
+    assert.equal(textarea.getAttribute("aria-label"), "Diagram source");
+    assert.equal(textarea.getAttribute("rows"), "4");
+
+    const dangerBanner = createBanner(doc, {
+        attrs: { "  ROLE ": "none", role: "presentation" },
+        tone: "danger",
+    });
+    assert.equal(dangerBanner.getAttribute("role"), "alert");
+    assert.equal(dangerBanner.getAttribute("ROLE"), null);
+
+    const infoBanner = createBanner(doc, {
+        attrs: { role: undefined },
+        tone: "info",
+    });
+    assert.equal(infoBanner.getAttribute("role"), "status");
+
+    const card = createCard(doc, {
+        attrs: { "DATA-SELECTED": "false", "data-selected": undefined },
+        selected: true,
+    });
+    assert.equal(card.getAttribute("data-selected"), "true");
+    assert.equal(card.getAttribute("DATA-SELECTED"), null);
+
+    const row = createListRow(doc, {
+        attrs: {
+            "aria-disabled": "false",
+            "aria-selected": undefined,
+            "data-cursor": "false",
+            "data-selected": null,
+            role: "presentation",
+        },
+        cursor: true,
+        disabled: true,
+        selected: true,
+        title: "Disabled item",
+    });
+    assert.equal(row.getAttribute("role"), "option");
+    assert.equal(row.getAttribute("aria-selected"), "true");
+    assert.equal(row.getAttribute("aria-disabled"), "true");
+    assert.equal(row.getAttribute("data-selected"), "true");
+    assert.equal(row.getAttribute("data-cursor"), "true");
+
+    const toolbar = createToolbar(doc, {
+        attrs: { Role: "group", role: undefined },
+    });
+    assert.equal(toolbar.getAttribute("role"), "toolbar");
+    assert.equal(toolbar.getAttribute("Role"), null);
+});
+
+test("regression: shortcut_manager resolves Shadow DOM composedPath and isEditableTarget handles contenteditable ancestors", () => {
+    const doc = createMockDocument();
+
+    const editableTrue = doc.createElement("div");
+    editableTrue.setAttribute("contenteditable", "true");
+    const svgPath = doc.createElementNS(SVG_NAMESPACE, "path");
+    const nestedSpan = doc.createElement("span");
+    const nestedText = doc.createTextNode("inside");
+    nestedSpan.appendChild(nestedText);
+    editableTrue.append(svgPath, nestedSpan);
+    assert.equal(isEditableTarget(svgPath), true);
+    assert.equal(isEditableTarget(nestedSpan), true);
+    assert.equal(isEditableTarget(nestedText), true);
+
+    const editableEmpty = doc.createElement("div");
+    editableEmpty.setAttribute("contenteditable", "");
+    const childEmpty = doc.createElement("span");
+    editableEmpty.appendChild(childEmpty);
+    assert.equal(isEditableTarget(childEmpty), true);
+
+    const editablePlaintext = doc.createElement("div");
+    editablePlaintext.setAttribute("contenteditable", "plaintext-only");
+    const childPlaintext = doc.createElement("span");
+    editablePlaintext.appendChild(childPlaintext);
+    assert.equal(isEditableTarget(childPlaintext), true);
+
+    const nonEditable = doc.createElement("div");
+    nonEditable.setAttribute("contenteditable", "false");
+    const childNonEditable = doc.createElement("span");
+    nonEditable.appendChild(childNonEditable);
+    assert.equal(isEditableTarget(childNonEditable), false);
+
+    const triggered = [];
+    const manager = createShortcutManager({
+        bindings: [
+            { action: () => triggered.push("blocked"), combo: "F2" },
+            { action: () => triggered.push("allowed"), allowInInput: true, combo: "Ctrl+Enter" },
+        ],
+    });
+
+    const shadowHost = doc.createElement("div");
+    const shadowInput = doc.createElement("input");
+    const makeComposedEvent = (fields) => ({
+        altKey: false,
+        composedPath: () => [shadowInput, shadowHost, doc.body],
+        ctrlKey: false,
+        defaultPrevented: false,
+        isComposing: false,
+        key: "F2",
+        metaKey: false,
+        preventDefault() {},
+        shiftKey: false,
+        stopPropagation() {},
+        target: shadowHost,
+        ...fields,
+    });
+
+    assert.equal(manager.handleKeyDown(makeComposedEvent({ key: "F2" })), false);
+    assert.equal(
+        manager.handleKeyDown(makeComposedEvent({ ctrlKey: true, key: "Enter" })),
+        true
+    );
+    assert.equal(
+        manager.handleKeyDown(
+            makeComposedEvent({
+                composedPath: () => [svgPath, editableTrue],
+                key: "F2",
+            })
+        ),
+        false
+    );
+    assert.equal(
+        manager.handleKeyDown(
+            makeComposedEvent({
+                composedPath: () => [],
+                key: "F2",
+                target: shadowHost,
+            })
+        ),
+        true
+    );
+    assert.deepEqual(triggered, ["allowed", "blocked"]);
+});
+
+test("regression: split_workspace_codec deep-clones nested data and state with depth cap 16 and prototype-key rejection", () => {
+    const nestedLocationData = { filters: [{ tags: ["a"] }], meta: { sort: "asc" } };
+    const workspace = createSplitWorkspace({
+        data: nestedLocationData,
+        key: "board:nested",
+        title: "Nested",
+    });
+    const leftTab = getActiveTab(workspace, "left");
+    assert.ok(leftTab);
+    nestedLocationData.filters[0].tags.push("mutated");
+    nestedLocationData.meta.sort = "desc";
+    assert.deepEqual(leftTab.location.data, { filters: [{ tags: ["a"] }], meta: { sort: "asc" } });
+
+    leftTab.state.nested = { items: [1, 2] };
+    setHistoryState(workspace, "left", { scroll: { top: 42 } });
+    const splitMove = moveTab(workspace, {
+        sourcePaneId: "left",
+        tabId: leftTab.id,
+        targetIndex: 0,
+        targetPaneId: "right",
+    });
+    assert.deepEqual(splitMove, { moved: true, splitChanged: true });
+    const rightTab = getActiveTab(workspace, "right");
+    assert.ok(rightTab);
+    /** @type {any} */ (rightTab.state.nested).items.push(3);
+    assert.deepEqual(
+        leftTab.state.nested,
+        { items: [1, 2] },
+        "cloning sole tab without cloneTabState must deep-clone nested state"
+    );
+    /** @type {any} */ (getHistoryState(workspace, "right")).scroll.top = 999;
+    assert.deepEqual(
+        getHistoryState(workspace, "left"),
+        { scroll: { top: 42 } },
+        "cloning sole tab must isolate nested historyStates"
+    );
+
+    const untrustedSnapshot = JSON.parse(
+        JSON.stringify({
+            focusedPaneId: "left",
+            panes: {
+                left: {
+                    activeTabIndex: 0,
+                    tabs: [
+                        {
+                            history: [
+                                {
+                                    data: { nested: { values: [10] } },
+                                    key: "board:1",
+                                    kind: "board",
+                                    title: "One",
+                                },
+                            ],
+                            historyIndex: 0,
+                            location: {
+                                data: { nested: { values: [10] } },
+                                key: "board:1",
+                                kind: "board",
+                                title: "One",
+                            },
+                            state: {
+                                filters: [{ id: "f1" }],
+                                nested: { flag: true },
+                            },
+                        },
+                    ],
+                },
+                right: { activeTabIndex: 0, tabs: [] },
+            },
+            split: false,
+            version: 1,
+        })
+    );
+    const maliciousLocationData = JSON.parse(
+        '{"__proto__":{"pollutedLoc":true},"constructor":{"bad":1},"prototype":{"bad":2},"nested":{"__proto__":{"pollutedDeep":true},"values":[10]}}'
+    );
+    const maliciousState = JSON.parse(
+        '{"__proto__":{"pollutedState":true},"constructor":{"bad":1},"prototype":{"bad":2},"filters":[{"id":"f1"}],"nested":{"__proto__":{"pollutedInner":true},"flag":true}}'
+    );
+    untrustedSnapshot.panes.left.tabs[0].location.data = maliciousLocationData;
+    untrustedSnapshot.panes.left.tabs[0].state = maliciousState;
+
+    const hydrated = hydrateSplitWorkspace(untrustedSnapshot, { key: "board:default", title: "Default" });
+    assert.ok(hydrated);
+    const hydratedTab = getActiveTab(hydrated, "left");
+    assert.ok(hydratedTab);
+    assert.equal(Object.hasOwn(hydratedTab.location.data, "__proto__"), false);
+    assert.equal(Object.hasOwn(hydratedTab.location.data, "constructor"), false);
+    assert.equal(Object.hasOwn(hydratedTab.location.data, "prototype"), false);
+    assert.equal(Object.hasOwn(/** @type {any} */ (hydratedTab.location.data).nested, "__proto__"), false);
+    assert.equal(Object.hasOwn(hydratedTab.state, "__proto__"), false);
+    assert.equal(Object.hasOwn(hydratedTab.state, "constructor"), false);
+    assert.equal(Object.hasOwn(hydratedTab.state, "prototype"), false);
+    assert.equal(Object.hasOwn(/** @type {any} */ (hydratedTab.state.nested), "__proto__"), false);
+    assert.equal(/** @type {any} */ ({}).pollutedLoc, undefined);
+    assert.equal(/** @type {any} */ ({}).pollutedState, undefined);
+    assert.equal(/** @type {any} */ ({}).pollutedDeep, undefined);
+    assert.equal(/** @type {any} */ ({}).pollutedInner, undefined);
+
+    maliciousState.filters[0].id = "mutated";
+    maliciousState.nested.flag = false;
+    maliciousLocationData.nested.values.push(99);
+    assert.deepEqual(hydratedTab.state, { filters: [{ id: "f1" }], nested: { flag: true } });
+    assert.deepEqual(hydratedTab.location.data, { nested: { values: [10] } });
+
+    // Depth cap 16 preserves leaves up to depth 16 and safely caps deeper or cyclic objects.
+    let deepObject = /** @type {any} */ ({ leaf: "ok" });
+    for (let depth = 0; depth < 24; depth += 1) {
+        deepObject = { child: deepObject };
+    }
+    const deepWorkspace = createSplitWorkspace({
+        data: deepObject,
+        key: "board:deep",
+        title: "Deep",
+    });
+    const deepTab = getActiveTab(deepWorkspace, "left");
+    assert.ok(deepTab?.location.data);
+    let cursor = /** @type {any} */ (deepTab.location.data);
+    let levels = 0;
+    while (cursor && typeof cursor === "object" && "child" in cursor) {
+        cursor = cursor.child;
+        levels += 1;
+    }
+    assert.equal(levels, 16, "recursive cloner must cap nesting at depth 16");
+    assert.equal(cursor, null, "values beyond depth cap must not alias source objects");
+
+    const cyclicData = /** @type {any} */ ({ label: "root" });
+    cyclicData.self = cyclicData;
+    const cyclicWorkspace = createSplitWorkspace({
+        data: cyclicData,
+        key: "board:cyclic",
+        title: "Cyclic",
+    });
+    const cyclicTab = getActiveTab(cyclicWorkspace, "left");
+    assert.deepEqual(cyclicTab?.location.data, { label: "root", self: null });
+});
+
+test("regression: overlay_service handles sync choose() selection, pre-mount body attach, popover ariaLabel coercion, and malformed builder specs", async () => {
+    const doc = createMockDocument();
+
+    // 1. Synchronous selection during delegated showDialog mount must close handle immediately once returned.
+    let delegatedClosed = 0;
+    const syncOverlay = createOverlayService({
+        documentObject: doc,
+        shell: {
+            showDialog(spec) {
+                const container = doc.createElement("div");
+                const cleanup = typeof spec.body === "function" ? spec.body(container) : null;
+                const button = container.querySelector('[data-skit-choice="now"]');
+                button.click();
+                return {
+                    close() {
+                        delegatedClosed += 1;
+                        cleanup?.();
+                    },
+                };
+            },
+        },
+    });
+    const syncOutcome = await syncOverlay.choose({
+        choices: [{ id: "now", label: "Now", variant: "primary" }],
+        title: "Sync choice",
+    });
+    assert.deepEqual(syncOutcome, { actionId: "now", applyToAll: false });
+    assert.equal(delegatedClosed, 1, "sync selection during mount must close returned dialog handle");
+    assert.equal(syncOverlay.isModalOpen(), false);
+    syncOverlay.dispose();
+
+    // 2. Local fallback showCustomModal attaches to body before invoking spec.body so focus/isConnected work.
+    const localOverlay = createOverlayService({
+        documentObject: doc,
+        globalObject: { innerHeight: 800, innerWidth: 1200 },
+    });
+    let modalWasConnectedDuringMount = false;
+    const modalInput = doc.createElement("input");
+    const modalHandle = localOverlay.showCustomModal({
+        body(container) {
+            modalWasConnectedDuringMount = container.isConnected;
+            container.appendChild(modalInput);
+            modalInput.focus();
+        },
+        title: "Connected modal",
+    });
+    assert.equal(modalWasConnectedDuringMount, true);
+    assert.equal(doc.activeElement, modalInput);
+    modalHandle.close();
+
+    // 3. Local fallback openLocalPopover attaches before spec.mount, re-positions after mount, and coerces ariaLabel.
+    const anchor = doc.createElement("button");
+    anchor.setBoundingRect({ bottom: 780, height: 30, left: 1120, right: 1180, top: 750, width: 60 });
+    doc.body.appendChild(anchor);
+    let popoverWasConnectedDuringMount = false;
+    const popButton = doc.createElement("button");
+    const popoverHandle = localOverlay.showPopover({
+        align: "end",
+        anchor,
+        ariaLabel: /** @type {any} */ ("   "),
+        mount(container) {
+            popoverWasConnectedDuringMount = container.isConnected;
+            container.appendChild(popButton);
+            popButton.focus();
+            container.setBoundingRect({ bottom: 100, height: 100, left: 0, right: 300, top: 0, width: 300 });
+        },
+        placement: "top",
+    });
+    const popoverNode = doc.body.querySelector(".skit-popover");
+    assert.ok(popoverNode);
+    assert.equal(popoverWasConnectedDuringMount, true);
+    assert.equal(doc.activeElement, popButton);
+    assert.equal(popoverNode.getAttribute("aria-label"), "Popover");
+    assert.equal(
+        popoverNode.style.left,
+        "880px",
+        "post-mount positionPopover must use mounted popover width (1180 - 300 = 880)"
+    );
+    assert.equal(
+        popoverNode.style.top,
+        "644px",
+        "post-mount positionPopover must use mounted popover height (750 - 100 - 6 = 644)"
+    );
+    popoverHandle.close();
+
+    const numericLabelPopover = localOverlay.showPopover({
+        anchor,
+        ariaLabel: /** @type {any} */ (42),
+        mount() {},
+    });
+    assert.equal(doc.body.querySelector(".skit-popover")?.getAttribute("aria-label"), "Popover");
+    numericLabelPopover.close();
+
+    // 4. Malformed entries in choices, sections, and section.items must be skipped without TypeError.
+    const malformedChoicePromise = localOverlay.choose({
+        choices: /** @type {any} */ ([null, undefined, "bad", 42, { id: "safe", label: "Safe" }]),
+        title: "Malformed choices",
+    });
+    const safeChoiceButton = doc.body.querySelector('[data-skit-choice="safe"]');
+    assert.ok(safeChoiceButton);
+    safeChoiceButton.click();
+    assert.deepEqual(await malformedChoicePromise, { actionId: "safe", applyToAll: false });
+
+    const malformedShortcutsHandle = localOverlay.showShortcutsModal(
+        "Malformed shortcuts",
+        /** @type {any} */ ([
+            null,
+            undefined,
+            "invalid",
+            {
+                items: [null, 123, { description: "Save", keys: ["Ctrl", null, "+", "S"] }],
+                title: "General",
+            },
+        ])
+    );
+    assert.equal(doc.body.querySelectorAll(".skit-shortcuts-section").length, 1);
+    assert.equal(doc.body.querySelectorAll(".skit-shortcuts-row").length, 1);
+    malformedShortcutsHandle.close();
+    localOverlay.dispose();
+});
+
+test("regression: theme_helpers UI_TOKENS exposes all 28 canonical tokens including onAccent, onDanger, and selectChevron", () => {
+    const keys = Object.keys(UI_TOKENS);
+    assert.equal(keys.length, 28, "UI_TOKENS must expose all 28 canonical Tier 2 tokens");
+    assert.deepEqual(
+        keys,
+        [...keys].sort(),
+        "UI_TOKENS keys must remain alphabetically sorted"
+    );
+    assert.equal(UI_TOKENS.onAccent, "--on-accent");
+    assert.equal(UI_TOKENS.onDanger, "--on-danger");
+    assert.equal(UI_TOKENS.selectChevron, "--select-chevron");
+
+    assert.equal(tokenVar("onAccent"), "var(--on-accent)");
+    assert.equal(tokenVar("--on-danger"), "var(--on-danger)");
+    assert.equal(tokenVar("selectChevron"), "var(--select-chevron)");
+
+    const doc = createMockDocument();
+    const mockGlobal = {
+        getComputedStyle() {
+            return {
+                getPropertyValue(name) {
+                    if (name === "--on-accent") {
+                        return "#0f1318";
+                    }
+                    if (name === "--on-danger") {
+                        return "#ffffff";
+                    }
+                    if (name === "--select-chevron") {
+                        return "url(data:image/svg+xml,chevron)";
+                    }
+                    return "";
+                },
+            };
+        },
+    };
+    assert.equal(readToken(doc, "onAccent", mockGlobal), "#0f1318");
+    assert.equal(readToken(doc, "--on-danger", mockGlobal), "#ffffff");
+    assert.equal(readToken(doc, "selectChevron", mockGlobal), "url(data:image/svg+xml,chevron)");
+
+    const snapshot = readThemeSnapshot(doc, mockGlobal);
+    assert.equal(snapshot.tokens.onAccent, "#0f1318");
+    assert.equal(snapshot.tokens.onDanger, "#ffffff");
+    assert.equal(snapshot.tokens.selectChevron, "url(data:image/svg+xml,chevron)");
+});
+
+test("pointer_drag coalesces pointermove bursts via requestAnimationFrame and scales continuous edge auto-scroll by elapsed frame delta", () => {
+    const doc = createMockDocument();
+    const dropZone = doc.createElement("div");
+    const scrollContainer = doc.createElement("div");
+    scrollContainer.scrollHeight = 1000;
+    scrollContainer.clientHeight = 200;
+    scrollContainer.scrollTop = 100;
+    scrollContainer.scrollWidth = 1000;
+    scrollContainer.clientWidth = 200;
+    scrollContainer.scrollLeft = 100;
+    scrollContainer.setBoundingRect({
+        bottom: 200,
+        height: 200,
+        left: 0,
+        right: 200,
+        top: 0,
+        width: 200,
+    });
+    doc.body.append(dropZone, scrollContainer);
+
+    let nowMs = 1000;
+    let nextRafId = 1;
+    /** @type {Map<number, (ts: number) => void>} */
+    const rafQueue = new Map();
+    const cancelledRafIds = [];
+    const flushNextFrame = (advanceMs = 0) => {
+        nowMs += advanceMs;
+        const entries = [...rafQueue.entries()];
+        rafQueue.clear();
+        for (const [, callback] of entries) {
+            callback(nowMs);
+        }
+    };
+
+    const resolvedCoords = [];
+    const drops = [];
+    const controller = createPointerDragController({
+        documentObject: doc,
+        globalObject: {
+            addEventListener: doc.addEventListener.bind(doc),
+            cancelAnimationFrame(id) {
+                cancelledRafIds.push(id);
+                rafQueue.delete(id);
+            },
+            removeEventListener: doc.removeEventListener.bind(doc),
+            requestAnimationFrame(cb) {
+                const id = nextRafId;
+                nextRafId += 1;
+                rafQueue.set(id, cb);
+                return id;
+            },
+        },
+        now: () => nowMs,
+        onDrop(payload) {
+            drops.push(payload);
+        },
+        resolveDropTarget(pointerX, pointerY) {
+            resolvedCoords.push({ x: pointerX, y: pointerY });
+            return {
+                element: dropZone,
+                scrollContainer,
+                target: { x: pointerX, y: pointerY },
+            };
+        },
+    });
+
+    const sourceEl = doc.createElement("div");
+    controller.beginDrag(
+        { button: 0, clientX: 50, clientY: 50, ctrlKey: false, currentTarget: sourceEl, pointerId: 3 },
+        { items: ["row-1"], sourceElement: sourceEl, sourceZone: "list" }
+    );
+
+    // Burst of 5 high-polling pointermove events before the next animation frame must coalesce into 1 layout read!
+    doc.dispatchEvent({ clientX: 100, clientY: 100, ctrlKey: false, pointerId: 3, type: "pointermove" });
+    doc.dispatchEvent({ clientX: 110, clientY: 110, ctrlKey: false, pointerId: 3, type: "pointermove" });
+    doc.dispatchEvent({ clientX: 120, clientY: 120, ctrlKey: false, pointerId: 3, type: "pointermove" });
+    doc.dispatchEvent({ clientX: 130, clientY: 130, ctrlKey: false, pointerId: 3, type: "pointermove" });
+    doc.dispatchEvent({ clientX: 190, clientY: 190, ctrlKey: false, pointerId: 3, type: "pointermove" });
+    assert.equal(controller.isDragging(), true);
+    assert.equal(
+        resolvedCoords.length,
+        0,
+        "pointermove bursts must coalesce into requestAnimationFrame without synchronous thrashing"
+    );
+    assert.equal(rafQueue.size, 1, "burst must schedule at most one animation frame");
+
+    // First frame at edge (190, 190): executes once with latest coords and applies one 60Hz-baseline scroll step.
+    flushNextFrame(16);
+    assert.deepEqual(resolvedCoords, [{ x: 190, y: 190 }]);
+    const scrollAfterFirstFrame = scrollContainer.scrollTop;
+    assert.ok(scrollAfterFirstFrame > 100, "first edge frame must advance scrollTop");
+    const firstStep = scrollAfterFirstFrame - 100;
+
+    // Continuous auto-scroll scheduled another rAF automatically while pointer rests at edge!
+    assert.equal(rafQueue.size, 1, "edge auto-scroll must schedule next continuous rAF frame");
+
+    // 120Hz frame (8ms delta) must scroll roughly half as far as a 60Hz (~16.67ms) frame.
+    flushNextFrame(8);
+    const stepAt8ms = scrollContainer.scrollTop - scrollAfterFirstFrame;
+    assert.ok(stepAt8ms > 0 && stepAt8ms < firstStep * 0.7, `expected 8ms delta scroll < 70% of baseline, got ${stepAt8ms} vs ${firstStep}`);
+
+    // 30Hz frame (33ms delta) must scroll roughly double the baseline 16.67ms step.
+    const before33ms = scrollContainer.scrollTop;
+    flushNextFrame(33);
+    const stepAt33ms = scrollContainer.scrollTop - before33ms;
+    assert.ok(stepAt33ms > firstStep * 1.5, `expected 33ms delta scroll > 150% of baseline, got ${stepAt33ms} vs ${firstStep}`);
+
+    // Moving pointer back into safe center stops continuous auto-scroll rAF scheduling.
+    doc.dispatchEvent({ clientX: 100, clientY: 100, ctrlKey: false, pointerId: 3, type: "pointermove" });
+    flushNextFrame(16);
+    assert.equal(rafQueue.size, 0, "leaving edge zone must stop scheduling idle auto-scroll frames");
+
+    // pointerup cancels any pending rAF and flushes final coordinates synchronously without auto-scrolling.
+    doc.dispatchEvent({ clientX: 190, clientY: 190, ctrlKey: false, pointerId: 3, type: "pointermove" });
+    assert.equal(rafQueue.size, 1);
+    const scrollBeforeUp = scrollContainer.scrollTop;
+    doc.dispatchEvent({ clientX: 195, clientY: 195, ctrlKey: false, pointerId: 3, type: "pointerup" });
+    assert.equal(rafQueue.size, 0, "pointerup must cancel pending rAF");
+    assert.ok(cancelledRafIds.length >= 1, "pending rAF must be cancelled via cancelAnimationFrame");
+    assert.equal(scrollContainer.scrollTop, scrollBeforeUp, "pointerup must not trigger edge auto-scroll");
+    assert.deepEqual(drops[0].target, { x: 195, y: 195 });
+
+    controller.dispose();
+});

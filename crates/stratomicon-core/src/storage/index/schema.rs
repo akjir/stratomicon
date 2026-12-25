@@ -7,8 +7,9 @@
 use std::fs::{self, DirEntry};
 use std::path::{Path, PathBuf};
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, Statement, Transaction};
+use rusqlite::{params, Connection, Statement, Transaction};
 
 use crate::error::CoreError;
 use crate::fs_util::FileStatSignature;
@@ -107,8 +108,9 @@ DROP TABLE IF EXISTS documents;
 PRAGMA foreign_keys = ON;
 ";
 
-/// DDL statements initializing the universal `SQLite` cache schema (`v6`).
-pub(super) const INDEX_SCHEMA_SQL: &str = "
+/// Core table, `FTS5`, and delete-trigger DDL for the universal `SQLite` cache schema (`v6`)
+/// without secondary B-tree indexes so staging rebuilds can bulk-load rows before indexing.
+pub(super) const INDEX_TABLES_SQL: &str = "
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS index_meta (
@@ -210,7 +212,11 @@ CREATE TRIGGER IF NOT EXISTS trg_entities_after_delete
 AFTER DELETE ON entities BEGIN
     DELETE FROM entity_search_fts WHERE rowid = OLD.rowid;
 END;
+";
 
+/// Secondary B-tree index DDL (`29` indexes) applied immediately on normal open or after bulk row
+/// insertion during off-lock staging rebuilds.
+pub(super) const INDEX_SECONDARY_INDEXES_SQL: &str = "
 CREATE INDEX IF NOT EXISTS idx_entities_modified ON entities(modified DESC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_entities_directive_modified ON entities(directive, modified DESC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_entities_validation ON entities(has_validation_errors, has_missing_required_fields, id);
@@ -677,6 +683,83 @@ pub(super) fn discover_nom_files_under(
             .cmp(right.relative_path.as_str())
     });
     Ok(discovered)
+}
+
+/// RAII guard pinning a `SQLite` WAL connection to a single consistent read-only snapshot via
+/// `BEGIN` / `COMMIT` across multi-statement queries, rolling back automatically on early drop.
+///
+/// Supports safe nesting: if the connection is already inside a transaction, the guard becomes a
+/// no-op so nested helpers share the outer snapshot.
+pub(super) struct ReadSnapshotGuard<'a> {
+    active: bool,
+    connection: &'a Connection,
+}
+
+impl<'a> ReadSnapshotGuard<'a> {
+    /// Starts a deferred read-only transaction if `connection` is currently in autocommit mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] when `BEGIN` fails.
+    pub(super) fn begin(connection: &'a Connection) -> Result<Self, CoreError> {
+        if !connection.is_autocommit() {
+            return Ok(Self {
+                active: false,
+                connection,
+            });
+        }
+        connection
+            .execute_batch("BEGIN")
+            .map_err(wrap_sqlite_error)?;
+        Ok(Self {
+            active: true,
+            connection,
+        })
+    }
+
+    /// Commits and releases the read-only snapshot transaction if owned by this guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] when `COMMIT` fails.
+    pub(super) fn finish(mut self) -> Result<(), CoreError> {
+        if self.active {
+            self.active = false;
+            self.connection
+                .execute_batch("COMMIT")
+                .map_err(wrap_sqlite_error)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ReadSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.connection.execute_batch("ROLLBACK");
+            self.active = false;
+        }
+    }
+}
+
+/// Registers the deterministic Unicode-aware `unicode_lower(text)` scalar function on `connection`
+/// so case-insensitive `VaultQuery` `Contains` filters fold non-ASCII UTF-8 letters consistently.
+///
+/// # Errors
+///
+/// Returns [`CoreError::IndexFailure`] when registering the `SQLite` scalar function fails.
+pub(super) fn register_unicode_lower_function(connection: &Connection) -> Result<(), CoreError> {
+    connection
+        .create_scalar_function(
+            "unicode_lower",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let value: Option<String> = ctx.get(0)?;
+                Ok(value.map(|text| text.to_lowercase()))
+            },
+        )
+        .map_err(wrap_sqlite_error)
 }
 
 /// Wraps a `rusqlite` error into [`CoreError::IndexFailure`].

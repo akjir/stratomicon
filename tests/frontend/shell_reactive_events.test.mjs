@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
+import { createShellEventController } from "../../frontend/shell_events.js";
 import {
     WELCOME_ENTITY_ID,
     createAppBasePluginDescriptor,
@@ -998,4 +999,375 @@ test("vault_closed mid-hydration cannot resurrect closed vault, throwing event l
         process.off("unhandledRejection", onUnhandled);
         app.dispose();
     }
+});
+
+test("shell_events queues in-flight resyncs, rehydrates same-path epoch jumps, and rejects stale plugin/config responses across vault switches", async () => {
+    const emitted = [];
+    const appliedThemes = [];
+    const reconciledPluginBatches = [];
+    let runtimeCallCount = 0;
+    let resolveFirstRuntime = null;
+    let activeRuntime = {
+        eventSeq: 5,
+        vaultEpoch: 1,
+        vaultPath: "/vault-same",
+        vaultState: "open",
+    };
+
+    const configResolvers = [];
+    const pluginResolvers = [];
+    const state = {
+        activeVaultEpoch: 1,
+        disposed: false,
+        lastCoreEventSeq: 5,
+        openingVaultPath: null,
+        restoreWorkspaceState: true,
+        theme: "dark",
+        transport: {
+            getConfig() {
+                return new Promise((resolve) => {
+                    configResolvers.push(resolve);
+                });
+            },
+            getRuntimeStatus() {
+                runtimeCallCount += 1;
+                if (runtimeCallCount === 1) {
+                    return new Promise((resolve) => {
+                        resolveFirstRuntime = () => resolve({ ...activeRuntime });
+                    });
+                }
+                return Promise.resolve({ ...activeRuntime });
+            },
+            listEntities: async () => [],
+            listFolders: async () => [],
+            listVaultFiles: async () => [],
+        },
+        vaultSnapshot: {
+            entities: [],
+            files: [],
+            folders: [],
+            stats: null,
+            vaultPath: "/vault-same",
+        },
+        vaultTransitionGeneration: 1,
+    };
+
+    const controller = createShellEventController({
+        emit: (topic, payload) => emitted.push({ payload, topic }),
+        emitAsync: async (topic, payload) => {
+            emitted.push({ payload, topic });
+        },
+        notify: () => {},
+        pluginManager: {
+            async reconcileUiPlugins(plugins) {
+                reconciledPluginBatches.push(plugins);
+            },
+            unloadExternalUiPlugins: () => {},
+        },
+        refreshWindowState: async () => ({
+            available: false,
+            decorated: true,
+            frameMode: "native",
+            maximized: false,
+            platform: "browser",
+        }),
+        setTheme: (theme) => {
+            state.theme = theme;
+            appliedThemes.push(theme);
+        },
+        setWindowHeaderMode: () => {},
+        settingsController: {
+            refreshFileHandlers: async () => [],
+            refreshPluginsList() {
+                return new Promise((resolve) => {
+                    pluginResolvers.push(resolve);
+                });
+            },
+            refreshServerStatus: async () => {},
+            setExternalPluginsPath: () => {},
+            setPluginPolicy: () => {},
+            setRestoreWorkspaceState: () => {},
+        },
+        state,
+        vaultController: {
+            closeVaultManager: () => {},
+            openVaultManager: () => {},
+            refreshVaults: async () => ({ vaults: [] }),
+            setLanguage: () => {},
+            setVaultPath: () => {},
+        },
+    });
+
+    // 1. Trigger sequence_gap (seq jumps from 5 -> 9), and while pass #1 is in flight, queue another resync_required with seq=0 and epoch=2 at SAME path!
+    controller.handleCoreEvent({
+        event: { type: "entity_updated" },
+        seq: 9,
+        source: "core",
+        vaultEpoch: 1,
+    });
+    await flushMicrotasks();
+    assert.equal(runtimeCallCount, 1);
+
+    // Queue a second resync while pass #1 is still awaiting getRuntimeStatus().
+    activeRuntime = {
+        eventSeq: 9,
+        vaultEpoch: 2,
+        vaultPath: "/vault-same",
+        vaultState: "open",
+    };
+    controller.handleCoreEvent({
+        event: { reason: "lagged", type: "resync_required" },
+        seq: 0,
+        source: "core",
+        vaultEpoch: 2,
+    });
+
+    // Finish pass #1 (saw epoch 1), then update runtime to epoch 2 so pass #2 sees same-path epoch jump!
+    activeRuntime = {
+        eventSeq: 9,
+        vaultEpoch: 1,
+        vaultPath: "/vault-same",
+        vaultState: "open",
+    };
+    resolveFirstRuntime();
+    await flushMicrotasks();
+    configResolvers.shift()?.({ modules: { global: { theme: "dark" } } });
+    await flushMicrotasks();
+    activeRuntime = {
+        eventSeq: 10,
+        vaultEpoch: 2,
+        vaultPath: "/vault-same",
+        vaultState: "open",
+    };
+    pluginResolvers.shift()?.([]);
+    await flushMicrotasks();
+    assert.equal(
+        runtimeCallCount,
+        2,
+        "resync_required queued during in-flight resync must trigger a follow-up resync pass"
+    );
+    // Pass #2 config + plugins + hydration config:
+    configResolvers.shift()?.({ modules: { global: { theme: "dark" } } });
+    await flushMicrotasks();
+    pluginResolvers.shift()?.([]);
+    await flushMicrotasks();
+    configResolvers.shift()?.({ modules: { global: { theme: "dark" } } });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(state.activeVaultEpoch, 2);
+    assert.ok(
+        emitted.some((entry) => entry.topic === "vault:opened"),
+        "same-path reopen with advanced vaultEpoch must trigger full re-hydration"
+    );
+    assert.ok(
+        emitted.some(
+            (entry) => entry.topic === "core:resync" && entry.payload?.catalogAlreadyHydrated === true
+        ),
+        "re-hydrated resync must mark catalogAlreadyHydrated: true"
+    );
+
+    // 2. Out-of-order config_changed: older getConfig() resolving AFTER newer getConfig() must NOT overwrite newer theme.
+    appliedThemes.length = 0;
+    const cfg1 = controller.handleExternalConfigChanged({
+        event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+        seq: 11,
+        source: "core",
+        vaultEpoch: 2,
+    });
+    const cfg2 = controller.handleExternalConfigChanged({
+        event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+        seq: 12,
+        source: "core",
+        vaultEpoch: 2,
+    });
+    assert.equal(configResolvers.length, 2);
+    const resolveCfg1 = configResolvers.shift();
+    const resolveCfg2 = configResolvers.shift();
+    // Newer config resolves first ("light"), older resolves second ("dark").
+    resolveCfg2({ modules: { global: { theme: "light" } } });
+    await cfg2;
+    assert.equal(state.theme, "light");
+    resolveCfg1({ modules: { global: { theme: "dark" } } });
+    await cfg1;
+    assert.equal(state.theme, "light", "stale config_changed fetch must not overwrite newer config");
+
+    // 3. plugins_changed in Vault A resolving after vault switch (epoch/transition changed) must NOT leak Vault A plugins!
+    reconciledPluginBatches.length = 0;
+    const pluginsPromise = controller.handleExternalPluginsChanged({
+        event: { type: "plugins_changed" },
+        seq: 13,
+        source: "core",
+        vaultEpoch: 2,
+    });
+    state.vaultTransitionGeneration += 1;
+    state.activeVaultEpoch = 3;
+    pluginResolvers.shift()?.([{ id: "vault-a-ext", origin: "external" }]);
+    await pluginsPromise;
+    assert.deepEqual(
+        reconciledPluginBatches,
+        [],
+        "stale plugins_changed from Vault A must never reconcile into Vault B or closed vault"
+    );
+});
+
+test("handleVaultClosedEvent ignores stale vault_closed events and reconcileCoreResync unloads external plugins before reconcile on epoch change", async () => {
+    const eventsOrder = [];
+    let sessionClearedCount = 0;
+    let vaultManagerOpenedCount = 0;
+    let restoreStateUpdates = [];
+    const emitted = [];
+
+    const state = {
+        activeVaultEpoch: 3,
+        disposed: false,
+        lastCoreEventSeq: 10,
+        openingVaultPath: "/vault-b",
+        restoreWorkspaceState: true,
+        theme: "dark",
+        transport: {
+            getConfig: async () => ({ modules: { global: { theme: "dark" } } }),
+            getRuntimeStatus: async () => ({
+                eventSeq: 12,
+                vaultEpoch: 4,
+                vaultPath: "/vault-b",
+                vaultState: "open",
+            }),
+            listEntities: async () => [],
+            listFolders: async () => [],
+            listVaultFiles: async () => [],
+        },
+        vaultSnapshot: {
+            entities: [],
+            files: [],
+            folders: [],
+            stats: null,
+            vaultPath: "/vault-b",
+        },
+        vaultTransitionGeneration: 5,
+    };
+
+    const controller = createShellEventController({
+        emit: (topic, payload) => emitted.push({ payload, topic }),
+        emitAsync: async (topic, payload) => emitted.push({ payload, topic }),
+        notify: () => {},
+        pluginManager: {
+            async reconcileUiPlugins(plugins) {
+                eventsOrder.push(`reconcile:${plugins.length}`);
+            },
+            unloadExternalUiPlugins() {
+                eventsOrder.push("unloadExternal");
+            },
+        },
+        refreshWindowState: async () => ({
+            available: false,
+            decorated: true,
+            frameMode: "native",
+            maximized: false,
+            platform: "browser",
+        }),
+        sessionStateController: {
+            captureAndFlushAll: async () => true,
+            clearVaultContext() {
+                sessionClearedCount += 1;
+            },
+            isEnabled: () => true,
+            prepareForOpenVault: async () => {},
+            restoreAllPendingPlugins: async () => {},
+            setEnabled: () => {},
+        },
+        setTheme: () => {},
+        setWindowHeaderMode: () => {},
+        settingsController: {
+            refreshFileHandlers: async () => [],
+            refreshPluginsList: async () => [{ id: "ext-same", origin: "external" }],
+            refreshServerStatus: async () => {},
+            setExternalPluginsPath: () => {},
+            setPluginPolicy: () => {},
+            setRestoreWorkspaceState(enabled, hasVault) {
+                restoreStateUpdates.push({ enabled, hasVault });
+            },
+        },
+        state,
+        vaultController: {
+            closeVaultManager: () => {},
+            openVaultManager() {
+                vaultManagerOpenedCount += 1;
+            },
+            refreshVaults: async () => ({ vaults: [] }),
+            setLanguage: () => {},
+            setVaultPath: () => {},
+        },
+    });
+
+    // 1. Stale vault_closed for outgoing Vault A while Vault B is activating must NOT wipe Vault B!
+    controller.handleCoreEvent({
+        event: { previousVaultPath: "/vault-a", type: "vault_closed" },
+        seq: 11,
+        source: "core",
+        vaultEpoch: 3,
+    });
+    assert.equal(state.vaultSnapshot?.vaultPath, "/vault-b", "stale vault_closed must not wipe state.vaultSnapshot");
+    assert.equal(sessionClearedCount, 0, "stale vault_closed must not clear sessionStateController");
+    assert.equal(restoreStateUpdates.length, 0, "stale vault_closed must not reset restoreWorkspaceState UI");
+    assert.equal(vaultManagerOpenedCount, 0);
+    assert.equal(state.vaultTransitionGeneration, 5, "stale vault_closed must not advance vaultTransitionGeneration");
+    assert.equal(
+        emitted.some((entry) => entry.topic === "core:vault:closed"),
+        false,
+        "stale vault_closed must not emit core:vault:closed"
+    );
+
+    // 2. Stale vault_closed with older vaultEpoch (< activeVaultEpoch) even with null previousVaultPath must be ignored!
+    state.openingVaultPath = null;
+    controller.handleCoreEvent({
+        event: { previousVaultPath: "/vault-b", type: "vault_closed" },
+        seq: 12,
+        source: "core",
+        vaultEpoch: 2,
+    });
+    assert.equal(state.vaultSnapshot?.vaultPath, "/vault-b", "vault_closed with older vaultEpoch must be ignored");
+    assert.equal(sessionClearedCount, 0);
+
+    // 3. vault_closed with missing previousVaultPath while incoming openingVaultPath is activating must not wipe!
+    state.openingVaultPath = "/vault-b";
+    controller.handleCoreEvent({
+        event: { type: "vault_closed" },
+        seq: 13,
+        source: "core",
+        vaultEpoch: 3,
+    });
+    assert.equal(state.vaultSnapshot?.vaultPath, "/vault-b");
+    assert.equal(sessionClearedCount, 0);
+    state.openingVaultPath = null;
+
+    // 4. reconcileCoreResync when vaultEpoch advances (!sameOpenVault) must call unloadExternalUiPlugins BEFORE reconcileUiPlugins!
+    eventsOrder.length = 0;
+    await controller.handleCoreResync({
+        event: { reason: "lagged", type: "resync_required" },
+        seq: 0,
+        source: "core",
+        vaultEpoch: 4,
+    });
+    const unloadIndex = eventsOrder.indexOf("unloadExternal");
+    const reconcileIndex = eventsOrder.indexOf("reconcile:1");
+    assert.ok(unloadIndex >= 0, "resync on changed vaultEpoch must unload external UI plugins");
+    assert.ok(
+        reconcileIndex > unloadIndex,
+        `unloadExternalUiPlugins must run BEFORE reconcileUiPlugins, got ${JSON.stringify(eventsOrder)}`
+    );
+
+    // 5. reconcileCoreResync when vault path and epoch are unchanged (sameOpenVault) must NOT unload external plugins!
+    eventsOrder.length = 0;
+    await controller.handleCoreResync({
+        event: { reason: "lagged", type: "resync_required" },
+        seq: 0,
+        source: "core",
+        vaultEpoch: 4,
+    });
+    assert.equal(
+        eventsOrder.includes("unloadExternal"),
+        false,
+        "resync on unchanged open vault and epoch must preserve external UI plugins"
+    );
 });

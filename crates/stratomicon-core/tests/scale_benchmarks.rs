@@ -180,7 +180,7 @@ mod tests {
             .list_entities(&EntityFilter::default())
             .expect("list_entities baseline");
         let full_list_ms = duration_ms(full_list_start.elapsed());
-        assert!(!full_list.is_empty());
+        assert_ne!(full_list, Vec::new());
 
         // Scoped non-recursive list_vault_files_page vs full list_vault_files.
         let files_page_start = Instant::now();

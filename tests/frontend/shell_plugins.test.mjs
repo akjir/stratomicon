@@ -10,6 +10,11 @@ import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
 import { createShellApiForPlugin } from "../../frontend/shell_plugin_api.js";
+import {
+    createRibbonActionRegistrar,
+    createTopBarStatusItemRegistrar,
+    createWindowTypeRegistrar,
+} from "../../frontend/shell_plugin_registrars.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
@@ -881,4 +886,364 @@ test("external plugin shell API enforces focus on openSettings(tabId), focus+fil
         abortWithRead.abort();
         fileCallerAbort.abort();
     }
+});
+
+test("shell_plugin_api enforces modal focus gating, external spawn limits, alive/permission guards, frozen snapshots, and contextMenu ownership", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    let focusedPluginId = "ext-alpha";
+    let modalOpen = false;
+    let activeSettingsPluginId = null;
+    let settingsClosedCount = 0;
+    const contextMenuOpenCalls = [];
+    const notifiedCalls = [];
+    const focusedWindowCalls = [];
+    const spawnedWindowCalls = [];
+    const fileHandlerEvents = [];
+    const setFileHandlersCalls = [];
+
+    const openWindows = [
+        { dirty: false, icon: "plug", pluginId: "ext-alpha", title: "Own 1", typeId: "ext-alpha:win", windowId: "win-own-1", workspaceId: 1 },
+        { dirty: false, icon: "plug", pluginId: "other-plugin", title: "Foreign", typeId: "other-plugin:win", windowId: "win-foreign-1", workspaceId: 1 },
+    ];
+    const windowTypes = new Map([
+        ["ext-alpha:win", { pluginId: "ext-alpha", singleton: false, typeId: "ext-alpha:win" }],
+    ]);
+
+    const extPluginWithRead = {
+        active: true,
+        blockHandlers: [{ appliesTo: ["document"], directive: "alpha_blk", priority: 100, tagName: "alpha-blk-el" }],
+        enabled: true,
+        fileHandlers: [{ extensions: [".alp"], mimeTypes: ["application/alpha"], mode: "view", priority: 100 }],
+        id: "ext-alpha",
+        name: "Ext alpha",
+        origin: "external",
+        permissions: ["file:read"],
+        ui: { entry: "ui/alpha.js", styles: null, tagName: "alpha-file-el" },
+        uiSlots: [],
+    };
+    const extPluginNoRead = {
+        ...extPluginWithRead,
+        id: "ext-noread",
+        permissions: [],
+    };
+    const corePlugin = {
+        active: true,
+        enabled: true,
+        id: "core-host",
+        name: "Core host",
+        origin: "core",
+        permissions: ["file:read", "file:write"],
+        ui: { entry: "ui/core.js", styles: null, tagName: null },
+        uiSlots: [],
+    };
+
+    let resolveSetFileHandler;
+    const state = {
+        activeVaultEpoch: 5,
+        disposed: false,
+        pluginDescriptors: new Map([
+            [extPluginWithRead.id, extPluginWithRead],
+            [extPluginNoRead.id, extPluginNoRead],
+            [corePlugin.id, corePlugin],
+        ]),
+        theme: "dark",
+        transport: {
+            kind: "tauri",
+            resolvePluginAssetUrl: (id, path) => `mock-plugin://${id}/${path}`,
+            setFileHandler: () =>
+                new Promise((resolve) => {
+                    resolveSetFileHandler = resolve;
+                }),
+        },
+        vaultSnapshot: { vaultPath: "/tmp/vault-a" },
+    };
+
+    const baseContext = {
+        closeWindowById: async () => true,
+        contextMenu: {
+            containsNode: () => false,
+            isOpen: () => false,
+            open: (x, y, items, ownerId) => contextMenuOpenCalls.push({ items, ownerId, x, y }),
+        },
+        copyText: async () => true,
+        documentObject: doc,
+        emit: (topic, payload) => {
+            if (topic === "file-handlers:changed") {
+                fileHandlerEvents.push(payload);
+            }
+        },
+        focusWindowById: (windowId) => {
+            focusedWindowCalls.push(windowId);
+            return true;
+        },
+        getFocusedPluginId: () => focusedPluginId,
+        globalObject: { addEventListener() {}, removeEventListener() {} },
+        importPluginModule: async () => ({}),
+        isModalOpen: () => modalOpen,
+        isPluginSettingsTabActive: (pluginId) => activeSettingsPluginId === pluginId,
+        notify: (message, tone, undoHandler) => notifiedCalls.push({ message, tone, undoHandler }),
+        on: () => () => {},
+        openEntity: () => true,
+        openVaultPath: async () => null,
+        overlayController: null,
+        reconcileShellView() {},
+        renderRibbon() {},
+        renderTopBar() {},
+        setTheme() {},
+        settingsController: {
+            closeSettings: () => {
+                settingsClosedCount += 1;
+            },
+            openSettings() {},
+            registerPluginSection: () => () => {},
+            setFileHandlers: (handlers) => setFileHandlersCalls.push(handlers),
+        },
+        spawnWindowByType: (typeId, options) => {
+            spawnedWindowCalls.push({ options, typeId });
+            const created = {
+                dirty: false,
+                icon: "plug",
+                pluginId: "ext-alpha",
+                title: options?.title ?? "Spawned",
+                typeId,
+                windowId: `win-spawned-${spawnedWindowCalls.length}`,
+                workspaceId: 1,
+            };
+            openWindows.push(created);
+            return created;
+        },
+        state,
+        toggleTheme() {},
+        triggerRebuildIndex: async () => null,
+        vaultController: { openQuickSwitcher() {} },
+        workspaceStore: {
+            getActiveWorkspace: () => ({ focusedWindowId: "win-own-1" }),
+            getAllWindows: () => [...openWindows],
+            getWindow: (id) => openWindows.find((entry) => entry.windowId === id) ?? null,
+            getWindowType: (typeId) => windowTypes.get(typeId) ?? null,
+        },
+    };
+
+    const extDisposers = new Set();
+    const extAbort = new AbortController();
+    const extApi = createShellApiForPlugin(baseContext, extPluginWithRead, extDisposers, extAbort.signal);
+    const noReadApi = createShellApiForPlugin(baseContext, extPluginNoRead, new Set(), null);
+    const coreDisposers = new Set();
+    const coreApi = createShellApiForPlugin(baseContext, corePlugin, coreDisposers, null);
+
+    // 1. When modal is open, focused plugin behind modal is NOT authorized; only active settings tab is.
+    modalOpen = true;
+    focusedPluginId = "ext-alpha";
+    activeSettingsPluginId = null;
+    extApi.notify("blocked behind modal");
+    assert.equal(notifiedCalls.length, 0, "non-Core plugin focused behind open modal must be blocked");
+    assert.equal(extApi.focusWindow("win-own-1"), false, "non-Core focusWindow must require interactive auth");
+    assert.equal(extApi.spawnWindow("ext-alpha:win"), null, "non-Core spawnWindow must require interactive auth");
+
+    // Non-Core closeSettings is strictly restricted to isPluginSettingsTabActive(pluginId).
+    modalOpen = false;
+    extApi.closeSettings();
+    assert.equal(settingsClosedCount, 0, "non-Core closeSettings must be blocked when settings tab is not active");
+    modalOpen = true;
+    activeSettingsPluginId = "ext-alpha";
+    extApi.closeSettings();
+    assert.equal(settingsClosedCount, 1, "non-Core closeSettings must succeed when its settings tab is active");
+
+    // 2. showContextMenu passes pluginId as 4th argument.
+    modalOpen = false;
+    activeSettingsPluginId = null;
+    extApi.showContextMenu(10, 20, [{ label: "Act" }]);
+    assert.equal(contextMenuOpenCalls.length, 1);
+    assert.equal(contextMenuOpenCalls[0].ownerId, "ext-alpha");
+
+    // 3. External spawnWindow strips workspaceId, ignores foreign targetWindowId, allows own targetWindowId, caps at 8.
+    const spawnedId = extApi.spawnWindow("ext-alpha:win", {
+        targetWindowId: "win-foreign-1",
+        workspaceId: 4,
+    });
+    assert.ok(spawnedId);
+    assert.equal(spawnedWindowCalls[0].options.targetWindowId, undefined, "foreign targetWindowId must be ignored");
+    assert.equal(spawnedWindowCalls[0].options.workspaceId, undefined, "external workspaceId override must be disallowed");
+
+    extApi.spawnWindow("ext-alpha:win", { targetWindowId: "win-own-1" });
+    assert.equal(spawnedWindowCalls[1].options.targetWindowId, "win-own-1", "own targetWindowId must be allowed");
+
+    // Spawn up to 8 total owned windows (already have 1 initial + 2 spawned = 3 -> 5 more succeed, 9th fails).
+    for (let index = 0; index < 5; index += 1) {
+        assert.ok(extApi.spawnWindow("ext-alpha:win"), `spawn ${index + 4} must succeed within cap`);
+    }
+    assert.equal(
+        extApi.spawnWindow("ext-alpha:win"),
+        null,
+        "external plugin must be capped at 8 open windows"
+    );
+
+    // 4. getOpenWindows returns frozen array; getVaultSnapshot requires file:read and returns frozen clone.
+    const openWinList = extApi.getOpenWindows();
+    assert.equal(Object.isFrozen(openWinList), true, "getOpenWindows outer array must be frozen");
+    assert.equal(noReadApi.getVaultSnapshot(), null, "external plugin without file:read must get null vault snapshot");
+    const extSnapshot = extApi.getVaultSnapshot();
+    assert.deepEqual(extSnapshot, { vaultPath: "/tmp/vault-a" });
+    assert.equal(Object.isFrozen(extSnapshot), true, "vault snapshot clone must be shallow-frozen");
+    assert.notEqual(extSnapshot, state.vaultSnapshot, "vault snapshot must be cloned, not raw state ref");
+
+    // 5. nomViews.resolve* returns frozen appliesTo (cannot mutate host pluginDescriptors).
+    const resolvedBlock = extApi.nomViews.resolveBlockHandler("document", "alpha_blk");
+    assert.ok(resolvedBlock);
+    assert.equal(Object.isFrozen(resolvedBlock.handler.appliesTo), true, "appliesTo must be frozen");
+    assert.throws(() => {
+        resolvedBlock.handler.appliesTo.push("injected");
+    });
+    assert.deepEqual(extPluginWithRead.blockHandlers[0].appliesTo, ["document"]);
+
+    // 6. notify undoHandler is guarded with try/catch and isAlive().
+    let undoRuns = 0;
+    extApi.notify("With undo", "info", () => {
+        undoRuns += 1;
+        throw new Error("Undo exploded");
+    });
+    assert.equal(notifiedCalls.length, 1);
+    assert.doesNotThrow(() => notifiedCalls[0].undoHandler(), "throwing undoHandler must be caught");
+    assert.equal(undoRuns, 1);
+
+    // 7. fileViews.renderBinaryUnsupportedView / renderRawTextFileView reject non-host containers and revoked plugins.
+    const fakeContainer = { nodeType: 1, ownerDocument: doc, replaceChildren() {} };
+    assert.equal(
+        extApi.fileViews.renderRawTextFileView(fakeContainer, { content: "x", fileName: "a.txt", relativePath: "a.txt", sizeBytes: 1 }, {}),
+        null,
+        "spoofed container must be rejected by shell.fileViews.renderRawTextFileView"
+    );
+
+    // 8. After revocation (abort), getFocusedWindowId, getOpenWindows, getVaultSnapshot, nomViews.resolve*, undoHandler, render* are inert.
+    extAbort.abort();
+    assert.equal(extApi.getFocusedWindowId(), null);
+    assert.deepEqual(extApi.getOpenWindows(), []);
+    assert.equal(extApi.getVaultSnapshot(), null);
+    assert.equal(extApi.nomViews.resolveBlockHandler("document", "alpha_blk"), null);
+    assert.equal(extApi.nomViews.resolveEntityHandler("document"), null);
+    notifiedCalls[0].undoHandler();
+    assert.equal(undoRuns, 1, "revoked plugin undoHandler must not execute");
+    const hostDiv = doc.createElement("div");
+    extApi.fileViews.renderBinaryUnsupportedView(hostDiv, { detectedType: "bin", fileName: "x.bin", relativePath: "x.bin", sizeBytes: 1 }, {});
+    assert.equal(hostDiv.childNodes.length, 0, "revoked renderBinaryUnsupportedView must be no-op");
+
+    // 9. setAlwaysOpenExternally guards post-await against stale vaultEpoch.
+    const pendingPref = coreApi.fileViews.setAlwaysOpenExternally(".bin", true);
+    state.activeVaultEpoch = 6;
+    resolveSetFileHandler([{ extension: ".bin" }]);
+    await pendingPref;
+    assert.deepEqual(
+        setFileHandlersCalls,
+        [],
+        "stale vaultEpoch after await must suppress setFileHandlers update"
+    );
+    assert.deepEqual(
+        fileHandlerEvents,
+        [],
+        "stale vaultEpoch after await must suppress file-handlers:changed emit"
+    );
+});
+
+test("shell_plugin_registrars validates specs, enforces per-plugin caps, reserves prefixes, and makes disposers idempotent", () => {
+    const doc = createMockDocumentFromIndexHtml();
+    let ribbonRenders = 0;
+    let topBarRenders = 0;
+    const registeredTypes = new Map();
+    let unregisterCalls = 0;
+
+    const state = {
+        ribbonActions: [],
+        ribbonBottomActions: [],
+        topBarItems: [],
+    };
+    const context = {
+        documentObject: doc,
+        renderRibbon: () => {
+            ribbonRenders += 1;
+        },
+        renderTopBar: () => {
+            topBarRenders += 1;
+        },
+        state,
+        workspaceStore: {
+            getWindowType: (typeId) => registeredTypes.get(typeId) ?? null,
+            registerWindowType: (reg) => registeredTypes.set(reg.typeId, reg),
+            unregisterWindowType: (typeId) => {
+                unregisterCalls += 1;
+                return registeredTypes.delete(typeId);
+            },
+        },
+    };
+    const extPlugin = { id: "ext-reg", origin: "external", uiSlots: [] };
+    const corePlugin = { id: "core-reg", origin: "core", uiSlots: [] };
+
+    const registerRibbon = createRibbonActionRegistrar(context, extPlugin);
+    const registerTopBar = createTopBarStatusItemRegistrar(context, extPlugin.id);
+    const registerExtWindow = createWindowTypeRegistrar(context, extPlugin);
+    const registerCoreWindow = createWindowTypeRegistrar(context, corePlugin);
+
+    // Invalid specs rejected.
+    assert.throws(() => registerRibbon(null));
+    assert.throws(() => registerRibbon({ id: "bad\x00id", onClick() {} }));
+    assert.throws(() => registerRibbon({ id: "x".repeat(129), onClick() {} }));
+    assert.throws(() => registerRibbon({ id: "no-click", onClick: "nope" }));
+    assert.throws(() => registerTopBar({ id: "no-mount", mount: null }));
+    assert.throws(() => registerExtWindow({ id: "ext-reg:no-mount", mount: null }));
+
+    // Control chars sanitized in title/tooltip; duplicate IDs and > 8 cap rejected.
+    const ribbonDisposers = [];
+    for (let index = 0; index < 8; index += 1) {
+        ribbonDisposers.push(
+            registerRibbon({
+                id: `act-${index}`,
+                onClick() {},
+                title: `Action\x07 ${index}`,
+                tooltip: `Tip\x1B ${index}`,
+            })
+        );
+    }
+    assert.equal(state.ribbonActions[0].title, "Action 0");
+    assert.equal(state.ribbonActions[0].tooltip, "Tip 0");
+    assert.throws(() => registerRibbon({ id: "act-0", onClick() {} }), /Duplicate/i);
+    assert.throws(() => registerRibbon({ id: "act-overflow", onClick() {} }), /maximum/i);
+
+    // Idempotent ribbon disposer: calling twice renders only once.
+    const rendersBeforeRibbonDispose = ribbonRenders;
+    ribbonDisposers[0]();
+    ribbonDisposers[0]();
+    assert.equal(ribbonRenders, rendersBeforeRibbonDispose + 1);
+
+    // Top bar duplicate & > 8 cap & idempotent disposer.
+    let topBarCleanups = 0;
+    const topBarDisposers = [];
+    for (let index = 0; index < 8; index += 1) {
+        topBarDisposers.push(
+            registerTopBar({
+                id: `pill-${index}`,
+                mount() {
+                    return () => {
+                        topBarCleanups += 1;
+                    };
+                },
+            })
+        );
+    }
+    assert.throws(() => registerTopBar({ id: "pill-0", mount() {} }), /Duplicate/i);
+    assert.throws(() => registerTopBar({ id: "pill-overflow", mount() {} }), /maximum/i);
+    const rendersBeforeTopBarDispose = topBarRenders;
+    topBarDisposers[0]();
+    topBarDisposers[0]();
+    assert.equal(topBarCleanups, 1, "top bar disposer must be idempotent");
+    assert.equal(topBarRenders, rendersBeforeTopBarDispose + 1);
+
+    // Window type prefix rules: declarative-view: reserved; non-Core requires `${pluginId}:`.
+    assert.throws(() => registerCoreWindow({ id: "declarative-view:spoof:v1", mount() {} }));
+    assert.throws(() => registerExtWindow({ id: "declarative-view:ext-reg:v1", mount() {} }));
+    assert.throws(() => registerExtWindow({ id: "other-plugin:hijack", mount() {} }));
+    assert.throws(() => registerExtWindow({ id: "unprefixed", mount() {} }));
+
+    const disposeWin = registerExtWindow({ id: "ext-reg:panel", mount() {}, title: "Panel" });
+    disposeWin();
+    disposeWin();
+    assert.equal(unregisterCalls, 1, "window type disposer must be idempotent");
 });

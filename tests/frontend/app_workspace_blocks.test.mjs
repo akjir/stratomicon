@@ -913,3 +913,123 @@ test("Blocks outline highlight toggles in place without tearing down active inli
         app.dispose();
     }
 });
+
+test("resting checklist optimistic toggle reverts checkbox state when app-base saveEntity fails", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport();
+    const transport = {
+        ...baseTransport,
+        async saveEntity() {
+            throw new Error("Simulated disk write failure");
+        },
+    };
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        const checklistCard = displayBlocks.querySelector(".block-card-checklist");
+        assert.ok(checklistCard, "Welcome document must render a checklist block");
+        const firstRow = checklistCard.querySelector(".checklist-row");
+        const firstCheckbox = firstRow?.querySelector('input[type="checkbox"]');
+        assert.ok(firstRow && firstCheckbox);
+        const initialChecked = firstCheckbox.checked;
+
+        firstCheckbox.checked = !initialChecked;
+        firstCheckbox.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await flushMicrotasks();
+
+        assert.equal(
+            firstCheckbox.checked,
+            initialChecked,
+            "resting checklist checkbox must revert when app-base saveEntity rejects"
+        );
+        assert.equal(
+            firstRow.classList.contains("checklist-row-done"),
+            initialChecked,
+            "resting checklist row done class must revert on save failure"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("renderBlockOutline memoizes unchanged block lists in place while updating highlight and latest callback", async () => {
+    const { renderBlockOutline } = await import(
+        "../../plugins/core/app-base/ui/inspector_views.js"
+    );
+    const { createMockDocument } = await import("./helpers/mock_dom.mjs");
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+
+    const blocks = [
+        {
+            children: [
+                { arguments: [{ kind: "bare", value: "1" }], kind: "field", name: "level" },
+                { arguments: [{ kind: "quoted", value: "Intro" }], kind: "field", name: "text" },
+            ],
+            directive: "heading",
+            id: "h1",
+        },
+        {
+            children: [{ arguments: [{ kind: "quoted", value: "Body" }], kind: "field", name: "body" }],
+            directive: "text",
+            id: "t1",
+        },
+    ];
+
+    const clicks = [];
+    renderBlockOutline(container, blocks, "h1", (id) => clicks.push(`first:${id}`));
+    const firstItemNode = container.childNodes[0];
+    const secondItemNode = container.childNodes[1];
+    assert.ok(firstItemNode && secondItemNode);
+    assert.equal(firstItemNode.classList.contains("outline-item-active"), true);
+    assert.equal(secondItemNode.classList.contains("outline-item-active"), false);
+
+    // Re-render with identical blocks, shifted highlight, and new callback -> must reuse exact DOM nodes!
+    renderBlockOutline(container, blocks, "t1", (id) => clicks.push(`second:${id}`));
+    assert.equal(
+        container.childNodes[0],
+        firstItemNode,
+        "unchanged outline must reuse exact DOM button nodes"
+    );
+    assert.equal(container.childNodes[1], secondItemNode);
+    assert.equal(firstItemNode.classList.contains("outline-item-active"), false);
+    assert.equal(secondItemNode.classList.contains("outline-item-active"), true);
+    assert.equal(secondItemNode.getAttribute("aria-pressed"), "true");
+
+    secondItemNode.dispatchEvent({ type: "click" });
+    assert.deepEqual(
+        clicks,
+        ["second:t1"],
+        "reused memoized outline item must invoke the latest onSelectBlock callback"
+    );
+
+    // Mutate heading text -> signature changes and DOM updates cleanly.
+    const updatedBlocks = [
+        {
+            children: [
+                { arguments: [{ kind: "bare", value: "1" }], kind: "field", name: "level" },
+                { arguments: [{ kind: "quoted", value: "Renamed Intro" }], kind: "field", name: "text" },
+            ],
+            directive: "heading",
+            id: "h1",
+        },
+        blocks[1],
+    ];
+    renderBlockOutline(container, updatedBlocks, "t1", (id) => clicks.push(`third:${id}`));
+    assert.ok(container.childNodes[0].textContent.includes("Renamed Intro"));
+});

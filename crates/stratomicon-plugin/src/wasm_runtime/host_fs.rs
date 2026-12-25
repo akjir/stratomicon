@@ -6,6 +6,7 @@
 
 use std::fs::{self, File};
 use std::io::{ErrorKind as IoErrorKind, Read, Seek, SeekFrom};
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use wasmi::{Caller, Engine, Extern, Linker, Memory, StoreLimits};
@@ -36,26 +37,16 @@ pub(crate) enum OpenedScopedFile {
 }
 
 impl OpenedScopedFile {
-    /// Opens `input` safely without following symlinks on disk.
+    /// Opens `input` safely without following symlinks or escaping any declared canonical root.
     pub(crate) fn open(input: &WasmFileInput) -> Result<Self, PluginError> {
         match input {
             WasmFileInput::None => Ok(Self::None),
             WasmFileInput::Bytes(bytes) => Ok(Self::Bytes(Arc::clone(bytes))),
-            WasmFileInput::File(path) => {
-                let link_metadata = fs::symlink_metadata(path)?;
-                if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
-                    return Err(PluginError::InvalidRelativePath);
-                }
-                let file = File::open(path)?;
-                let open_metadata = file.metadata()?;
-                if !open_metadata.is_file() {
-                    return Err(PluginError::InvalidRelativePath);
-                }
-                Ok(Self::File {
-                    file,
-                    length: open_metadata.len(),
-                })
-            }
+            WasmFileInput::ContainedFile {
+                canonical_root,
+                path,
+            } => open_contained_scoped_file(canonical_root, path),
+            WasmFileInput::File(path) => open_regular_scoped_file(path),
         }
     }
 
@@ -192,6 +183,74 @@ fn handle_host_read_file_slice(
     read_disk_slice_into_guest(caller, memory, offset_u64, dest_offset, to_read)
 }
 
+/// Opens a regular non-symlink file strictly contained inside `canonical_root`, walking every
+/// relative segment with `symlink_metadata` to defeat intermediate directory symlink TOCTOU swaps.
+fn open_contained_scoped_file(
+    canonical_root: &Path,
+    path: &Path,
+) -> Result<OpenedScopedFile, PluginError> {
+    let root_metadata = fs::symlink_metadata(canonical_root)?;
+    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    let verified_root = fs::canonicalize(canonical_root)?;
+    let relative = path
+        .strip_prefix(&verified_root)
+        .or_else(|_| path.strip_prefix(canonical_root))
+        .map_err(|_| PluginError::InvalidRelativePath)?;
+
+    let mut current = verified_root.clone();
+    let mut saw_segment = false;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(segment) = component else {
+            return Err(PluginError::InvalidRelativePath);
+        };
+        saw_segment = true;
+        current.push(segment);
+        let metadata = fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() {
+            return Err(PluginError::InvalidRelativePath);
+        }
+        let is_final = components.peek().is_none();
+        if (is_final && !metadata.is_file()) || (!is_final && !metadata.is_dir()) {
+            return Err(PluginError::InvalidRelativePath);
+        }
+    }
+    if !saw_segment {
+        return Err(PluginError::InvalidRelativePath);
+    }
+
+    let canonical_target = fs::canonicalize(&current)?;
+    if !canonical_target.starts_with(&verified_root) {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    open_regular_scoped_file(&canonical_target)
+}
+
+/// Opens a verified regular non-symlink file on disk without `ParentDir` traversal segments.
+fn open_regular_scoped_file(path: &Path) -> Result<OpenedScopedFile, PluginError> {
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    let link_metadata = fs::symlink_metadata(path)?;
+    if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    let file = File::open(path)?;
+    let open_metadata = file.metadata()?;
+    if !open_metadata.is_file() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(OpenedScopedFile::File {
+        file,
+        length: open_metadata.len(),
+    })
+}
+
 /// Reads up to `to_read` bytes from an open disk file at `offset_u64` into guest linear memory
 /// using a single reusable scratch buffer on [`SandboxStoreState`].
 fn read_disk_slice_into_guest(
@@ -307,5 +366,57 @@ mod tests {
             max_chunk: 4,
         };
         assert!(read_exact_or_eof(&mut failing, 0, &mut destination).is_err());
+    }
+
+    #[test]
+    fn opened_scoped_file_enforces_canonical_root_containment_and_rejects_escape() {
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-host-fs-contained-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let outside = root.join("outside");
+        fs::create_dir_all(vault.join("docs")).expect("create vault docs");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        let inside_file = vault.join("docs").join("ok.pdf");
+        let outside_file = outside.join("secret.pdf");
+        fs::write(&inside_file, b"inside-payload").expect("write inside");
+        fs::write(&outside_file, b"outside-secret").expect("write outside");
+
+        let canonical_vault = fs::canonicalize(&vault).expect("canonical vault");
+        let canonical_inside = fs::canonicalize(&inside_file).expect("canonical inside");
+        let canonical_outside = fs::canonicalize(&outside_file).expect("canonical outside");
+
+        let opened = OpenedScopedFile::open(&WasmFileInput::ContainedFile {
+            canonical_root: canonical_vault.clone(),
+            path: canonical_inside,
+        })
+        .expect("contained file inside canonical root must open");
+        assert_eq!(opened.byte_length(), Some(14));
+
+        assert!(matches!(
+            OpenedScopedFile::open(&WasmFileInput::ContainedFile {
+                canonical_root: canonical_vault.clone(),
+                path: canonical_outside,
+            }),
+            Err(PluginError::InvalidRelativePath)
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_dir = vault.join("linked");
+            symlink(&outside, &link_dir).expect("create directory symlink");
+            assert!(matches!(
+                OpenedScopedFile::open(&WasmFileInput::ContainedFile {
+                    canonical_root: canonical_vault,
+                    path: link_dir.join("secret.pdf"),
+                }),
+                Err(PluginError::InvalidRelativePath)
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

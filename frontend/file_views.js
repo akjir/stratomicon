@@ -9,6 +9,7 @@ import {
     disposeUnregisteredLazyModule,
     registerLazyPluginModule,
     registerLazyPluginMount,
+    serializePluginHostPermissionsKey,
 } from "./lazy_plugin_runtime.js";
 import { mountSandboxedPluginIframe } from "./plugin_iframe_host.js";
 import {
@@ -67,9 +68,11 @@ export function formatVaultFileSize(rawBytes) {
  */
 export async function mountPluginHostView(container, openedFile, options) {
     const documentObject = container.ownerDocument;
+    const globalObject = options.globalObject ?? globalThis;
     const targetPlugin = resolveFileHostPluginDescriptor(openedFile, options.plugin);
     const isCore = targetPlugin.origin === "core";
     const importModule = options.importModule ?? defaultDynamicImport;
+    const tagName = String(openedFile.uiTagName ?? "");
     const mountAbortController = new AbortController();
     let disposed = false;
     let styleHandle = { release() {} };
@@ -112,16 +115,12 @@ export async function mountPluginHostView(container, openedFile, options) {
         const activeElement = mountedElement;
         mountedElement = null;
         try {
-            if (activeElement !== null && typeof activeElement.disconnectedCallback === "function") {
-                activeElement.disconnectedCallback();
-            }
+            detachAndDisconnectElement(activeElement, container, globalObject, tagName);
         } finally {
             detachStylesheet();
-            container.replaceChildren();
         }
     };
 
-    const tagName = String(openedFile.uiTagName ?? "");
     const uiEntry = openedFile.uiEntry ?? null;
     if (!CUSTOM_ELEMENT_TAG_PATTERN.test(tagName) || typeof uiEntry !== "string") {
         renderPluginUnavailableCard(
@@ -151,6 +150,7 @@ export async function mountPluginHostView(container, openedFile, options) {
 
     if (!isCore) {
         if (isStale()) {
+            disposed = true;
             return { dispose };
         }
         const sandboxHandle = mountSandboxedPluginIframe(container, {
@@ -170,12 +170,12 @@ export async function mountPluginHostView(container, openedFile, options) {
                     relativePath: openedFile.relativePath,
                     sizeBytes: openedFile.sizeBytes,
                 },
-                handler: openedFile.handler,
+                handler: freezeFileHandlerSpec(openedFile.handler),
                 hasWasm: Boolean(openedFile.hasWasm),
                 syncRules: openedFile.syncRules ?? null,
                 wasmEnabled: Boolean(openedFile.wasmEnabled),
             },
-            globalObject: options.globalObject ?? globalThis,
+            globalObject,
             handshakeTimeoutMs: options.handshakeTimeoutMs,
             isAlive: () => !disposed,
             isCurrentEpoch: options.isCurrentEpoch,
@@ -201,12 +201,16 @@ export async function mountPluginHostView(container, openedFile, options) {
             disposed = true;
             unregisterMount();
             unregisterMount = () => {};
-            sandboxHandle.dispose();
+            sandboxHandle.dispose({ immediate: true });
         };
         unregisterMount = registerLazyPluginMount(
             openedFile.pluginId,
             disposeSandbox,
-            targetPlugin.origin
+            targetPlugin.origin,
+            {
+                hostPermissionsKey: serializePluginHostPermissionsKey(targetPlugin),
+                packageSha256: targetPlugin.packageSha256 ?? null,
+            }
         );
         return {
             dispose: disposeSandbox,
@@ -227,23 +231,21 @@ export async function mountPluginHostView(container, openedFile, options) {
     try {
         const loadedModule = await importModule(entryUrl);
         if (isStale()) {
+            disposed = true;
             mountAbortController.abort();
-            disposeUnregisteredLazyModule(loadedModule);
+            disposeUnregisteredLazyModule(loadedModule, openedFile.pluginId);
             detachStylesheet();
             return { dispose };
         }
-        registerLazyPluginModule(
-            options.plugin ?? {
-                id: openedFile.pluginId,
-                origin: targetPlugin.origin,
-                packageSha256,
-            },
-            loadedModule
-        );
+        registerLazyPluginModule(targetPlugin, loadedModule);
         unregisterMount = registerLazyPluginMount(
             openedFile.pluginId,
             dispose,
-            targetPlugin.origin
+            targetPlugin.origin,
+            {
+                hostPermissionsKey: serializePluginHostPermissionsKey(targetPlugin),
+                packageSha256: targetPlugin.packageSha256 ?? null,
+            }
         );
         const element = /** @type {PluginHostElement} */ (documentObject.createElement(tagName));
         element.className = "plugin-mounted-element";
@@ -258,7 +260,7 @@ export async function mountPluginHostView(container, openedFile, options) {
                 relativePath: openedFile.relativePath,
                 sizeBytes: openedFile.sizeBytes,
             }),
-            handler: openedFile.handler,
+            handler: freezeFileHandlerSpec(openedFile.handler),
             hasWasm: Boolean(openedFile.hasWasm),
             log: createPluginLogApi(scopedTransport, openedFile.pluginId),
             pluginId: openedFile.pluginId,
@@ -283,13 +285,7 @@ export async function mountPluginHostView(container, openedFile, options) {
         } catch {
             // Continue mount failure cleanup even if an abort listener throws.
         }
-        if (failedElement !== null && typeof failedElement.disconnectedCallback === "function") {
-            try {
-                failedElement.disconnectedCallback();
-            } catch {
-                // Isolate teardown errors while recovering from a failed plugin mount.
-            }
-        }
+        detachAndDisconnectElement(failedElement, container, globalObject, tagName);
         detachStylesheet();
         if (!isStale()) {
             renderPluginUnavailableCard(
@@ -299,7 +295,7 @@ export async function mountPluginHostView(container, openedFile, options) {
                 options.onOpenExternally
             );
         } else {
-            container.replaceChildren();
+            disposed = true;
         }
     }
 
@@ -310,7 +306,7 @@ export async function mountPluginHostView(container, openedFile, options) {
  * Renders the clear notice page for unsupported binary files with external-open controls.
  * @param {HTMLElement} container Fallback pane container.
  * @param {{ alwaysOpenExternally?: boolean, detectedType: string, extension?: string | null, fileName: string, folderPath?: string, isKnownExtension?: boolean, relativePath: string, sizeBytes: number }} openedFile Binary file metadata.
- * @param {{ onOpenExternally: (relativePath: string) => void, onToggleAlwaysOpenExternally?: (extension: string, enabled: boolean, checkboxElement: HTMLInputElement) => void }} callbacks Action callbacks.
+ * @param {{ onOpenExternally?: (relativePath: string) => void, onToggleAlwaysOpenExternally?: (extension: string, enabled: boolean, checkboxElement: HTMLInputElement) => void } | null | undefined} callbacks Action callbacks.
  */
 export function renderBinaryUnsupportedView(container, openedFile, callbacks) {
     const documentObject = container.ownerDocument;
@@ -353,7 +349,9 @@ export function renderBinaryUnsupportedView(container, openedFile, callbacks) {
     openButton.setAttribute("data-action", "open-externally");
     openButton.textContent = "Open externally";
     openButton.addEventListener("click", () => {
-        callbacks.onOpenExternally(openedFile.relativePath);
+        if (typeof callbacks?.onOpenExternally === "function") {
+            callbacks.onOpenExternally(openedFile.relativePath);
+        }
     });
     actions.appendChild(openButton);
 
@@ -396,7 +394,7 @@ export function renderBinaryUnsupportedView(container, openedFile, callbacks) {
  * Renders a plain, unadorned raw UTF-8 text editor for non-`.nom` text files with automatic saving hooks.
  * @param {HTMLElement} container Raw text pane container.
  * @param {{ content: string, fileName: string, relativePath: string, sizeBytes: number }} openedFile Raw text file payload.
- * @param {{ onBlur?: (content: string) => void, onInput?: (content: string) => void, onOpenExternally: (relativePath: string) => void }} callbacks Editor callbacks.
+ * @param {{ onBlur?: (content: string) => void, onInput?: (content: string) => void, onOpenExternally?: (relativePath: string) => void } | null | undefined} callbacks Editor callbacks.
  * @returns {{ getContent: () => string, isDirty: () => boolean, markSaved: (savedContent: string, savedSizeBytes?: number) => void, textarea: HTMLTextAreaElement }}
  */
 export function renderRawTextFileView(container, openedFile, callbacks) {
@@ -429,7 +427,9 @@ export function renderRawTextFileView(container, openedFile, callbacks) {
     openExternalButton.className = "btn btn-subtle btn-xs";
     openExternalButton.textContent = "Open externally";
     openExternalButton.addEventListener("click", () => {
-        callbacks.onOpenExternally(openedFile.relativePath);
+        if (typeof callbacks?.onOpenExternally === "function") {
+            callbacks.onOpenExternally(openedFile.relativePath);
+        }
     });
     controls.appendChild(openExternalButton);
 
@@ -446,12 +446,12 @@ export function renderRawTextFileView(container, openedFile, callbacks) {
     const isDirty = () => textarea.value !== savedContent;
 
     textarea.addEventListener("input", () => {
-        if (typeof callbacks.onInput === "function") {
+        if (typeof callbacks?.onInput === "function") {
             callbacks.onInput(textarea.value);
         }
     });
     textarea.addEventListener("blur", () => {
-        if (typeof callbacks.onBlur === "function") {
+        if (typeof callbacks?.onBlur === "function") {
             callbacks.onBlur(textarea.value);
         }
     });
@@ -502,6 +502,56 @@ function appendMetadataRow(documentObject, listElement, label, value) {
  */
 function defaultDynamicImport(moduleUrl) {
     return import(moduleUrl);
+}
+
+/**
+ * Detaches `activeElement` from `container` and invokes `disconnectedCallback()` only when the
+ * browser Custom Elements runtime did not already fire it natively on detach.
+ * @param {PluginHostElement | null} activeElement Mounted custom element instance.
+ * @param {HTMLElement} container Host mount container.
+ * @param {StratomiconGlobalObject} globalObject Target window or test global scope.
+ * @param {string} tagName Registered custom element tag name.
+ */
+function detachAndDisconnectElement(activeElement, container, globalObject, tagName) {
+    if (activeElement === null) {
+        return;
+    }
+    const wasConnected = Boolean(activeElement.isConnected);
+    const isNativeConnectedCustomElement =
+        wasConnected &&
+        typeof globalObject?.HTMLElement === "function" &&
+        activeElement instanceof globalObject.HTMLElement &&
+        Boolean(globalObject?.customElements?.get?.(tagName));
+    if (activeElement.parentNode === container) {
+        container.removeChild(activeElement);
+    }
+    if (!isNativeConnectedCustomElement && typeof activeElement.disconnectedCallback === "function") {
+        try {
+            activeElement.disconnectedCallback();
+        } catch {
+            // Isolate custom element teardown errors so cleanup completes cleanly.
+        }
+    }
+}
+
+/**
+ * Clones and freezes a `FileHandlerSpec` including its `extensions` and `mimeTypes` arrays.
+ * @param {FileHandlerSpec | null | undefined} handler Source file handler specification.
+ * @returns {Readonly<FileHandlerSpec>}
+ */
+function freezeFileHandlerSpec(handler) {
+    return /** @type {Readonly<FileHandlerSpec>} */ (
+        Object.freeze({
+            extensions: Object.freeze(
+                Array.isArray(handler?.extensions) ? [...handler.extensions] : []
+            ),
+            mimeTypes: Object.freeze(
+                Array.isArray(handler?.mimeTypes) ? [...handler.mimeTypes] : []
+            ),
+            mode: String(handler?.mode ?? "view"),
+            priority: Number.isFinite(handler?.priority) ? handler.priority : 100,
+        })
+    );
 }
 
 /**

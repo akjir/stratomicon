@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Fault-isolated Fractal Tile Shell layout and plugin provider restoration and reset routines
+ * Fault-isolated Tile Shell layout and plugin provider restoration and reset routines
  * for the App Shell workspace session state coordinator (`version: 2`).
  */
 
@@ -32,11 +32,11 @@ import {
  *   enabled: boolean,
  *   flushGeneration: number,
  *   inFlightFlush: Promise<boolean> | null,
+ *   inFlightManualPayloads: Map<string, WorkspaceStatePayload>,
  *   pendingManualPayloads: Map<string, WorkspaceStatePayload>,
  *   preparingVaultToken: number,
  *   providers: Map<string, any>,
  *   queuedFlush: Promise<boolean> | null,
- *   queuedFlushKeepalive: boolean,
  *   restoreDepth: number,
  *   writeQueueTail: Promise<void> | null,
  * }} SessionRuntimeState
@@ -45,6 +45,7 @@ import {
 /**
  * @typedef {{
  *   clearDebounceTimer: () => void,
+ *   emit?: (eventName: string, payload?: unknown) => void,
  *   enqueueSerializedWrite: <T>(operation: () => Promise<T> | T) => Promise<T>,
  *   ensureDefaultWindowOpen: () => void,
  *   logPluginWarning: (pluginId: string, eventName: string, fields: Record<string, unknown>) => void,
@@ -127,6 +128,7 @@ export async function prepareSessionForOpenVault(runtime, deps) {
     runtime.dirtyShell = false;
     runtime.dirtyPlugins.clear();
     runtime.pendingManualPayloads.clear();
+    runtime.inFlightManualPayloads.clear();
     runtime.flushGeneration += 1;
 
     runtime.activationTokenCounter += 1;
@@ -194,6 +196,7 @@ export async function resetSavedSessionState(runtime, deps) {
     runtime.dirtyShell = false;
     runtime.dirtyPlugins.clear();
     runtime.pendingManualPayloads.clear();
+    runtime.inFlightManualPayloads.clear();
     runtime.flushGeneration += 1;
 
     const cleared = await enqueueSerializedWrite(async () => {
@@ -208,6 +211,7 @@ export async function resetSavedSessionState(runtime, deps) {
         runtime.dirtyShell = false;
         runtime.dirtyPlugins.clear();
         runtime.pendingManualPayloads.clear();
+        runtime.inFlightManualPayloads.clear();
         const result =
             typeof state.transport?.clearWorkspaceState === "function"
                 ? Boolean((await state.transport.clearWorkspaceState())?.saved)
@@ -242,6 +246,7 @@ export async function resetSavedSessionState(runtime, deps) {
     try {
         workspaceStore.resetToEmpty();
         ensureDefaultWindowOpen();
+        deps.emit?.("session-state:reset", { vaultEpoch: targetEpoch });
         for (const [pluginId, provider] of [...runtime.providers.entries()]) {
             if (provider.isAlive()) {
                 await runProviderReset(pluginId, provider, deps.logPluginWarning);
@@ -437,7 +442,16 @@ async function handleBrokenPluginState(
         typeof state.transport?.pluginClearWorkspaceState === "function"
     ) {
         try {
-            await state.transport.pluginClearWorkspaceState(pluginId, targetEpoch);
+            await deps.enqueueSerializedWrite(async () => {
+                if (
+                    runtime.disposed ||
+                    state.activeVaultEpoch !== targetEpoch ||
+                    typeof state.transport?.pluginClearWorkspaceState !== "function"
+                ) {
+                    return;
+                }
+                await state.transport.pluginClearWorkspaceState(pluginId, targetEpoch);
+            });
         } catch {
             // Keep default UI active even if clearing a broken state entry fails transiently.
         }

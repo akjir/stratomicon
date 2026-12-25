@@ -190,7 +190,7 @@ mod tests {
             PercentDecodeError::MalformedEscape,
             PercentDecodeError::NullByte,
         ] {
-            assert!(!variant.to_string().is_empty());
+            assert_ne!(variant.to_string(), "");
             let error_ref: &dyn Error = &variant;
             assert!(error_ref.source().is_none());
         }

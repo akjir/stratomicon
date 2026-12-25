@@ -1181,4 +1181,124 @@ test("catalog_store pure reducer handles invalid .nom transitions, template flag
     assert.equal(applyEntityCreatedCatalogDelta(state, { type: "entity_created" }).needsResync, true);
     assert.equal(applyEntityMovedCatalogDelta(state, {}).needsResync, true);
     assert.equal(applyEntityDeletedCatalogDelta(state, "missing-id").changed, false);
+
+    // Derived folder Set and index maps remain coherent after external array replacement and incremental deltas.
+    state.allEntities = [
+        {
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: "4eXtErN001",
+            modified: "2026-12-23T00:00:00Z",
+            relativePath: "alpha/One.nom",
+            titlePlain: "One",
+        },
+    ];
+    state.vaultFiles = [
+        {
+            entityDirective: "document",
+            entityId: "4eXtErN001",
+            fileName: "One.nom",
+            isNom: true,
+            relativePath: "alpha/One.nom",
+            sizeBytes: 42,
+        },
+    ];
+    state.vaultFolders = ["alpha"];
+    syncCatalogIndexes(state);
+
+    const extCreate = applyEntityCreatedCatalogDelta(state, {
+        blockCount: 1,
+        entityDirective: "document",
+        entityId: "4eXtErN002",
+        modified: "2026-12-23T00:05:00Z",
+        relativePath: "alpha/nested/Two.nom",
+        revision: "sha256:two1",
+        title: "Two",
+        type: "entity_created",
+    });
+    assert.equal(extCreate.structureChanged, true);
+    assert.deepEqual(state.vaultFolders, ["alpha", "alpha/nested"]);
+    assert.equal(state.allEntities.length, 2);
+
+    // External direct replacement of vaultFolders is picked up cleanly by the cached folder Set.
+    state.vaultFolders = ["alpha"];
+    const nestedUpdate = applyEntityUpdatedCatalogDelta(state, {
+        blockCount: 3,
+        entityDirective: "document",
+        entityId: "4eXtErN002",
+        modified: "2026-12-23T00:06:00Z",
+        relativePath: "alpha/nested/Two.nom",
+        revision: "sha256:two2",
+        title: "Two",
+        type: "entity_updated",
+    });
+    assert.equal(nestedUpdate.structureChanged, true);
+    assert.deepEqual(state.vaultFolders, ["alpha", "alpha/nested"]);
+    assert.equal(state.entityLookup.get("4eXtErN002")?.blockCount, 3);
+});
+
+test("folder_deleted event skips redundant tab strip pushes when no open pane or tab is inside the deleted folder", async () => {
+    const harness = createCountingReactiveHarness();
+    const folderPaths = [];
+    for (let index = 1; index <= 6; index += 1) {
+        const id = `9bUlKdE00${index}`;
+        const relativePath = `disposable/Note${index}.nom`;
+        const record = harness.makeEntityRecord(id, relativePath, `Body ${index}`);
+        harness.entitiesById.set(id, record);
+        folderPaths.push(relativePath);
+    }
+    harness.nonNomFiles.set("disposable/extra.txt", {
+        entityDirective: null,
+        entityId: null,
+        fileName: "extra.txt",
+        isNom: false,
+        relativePath: "disposable/extra.txt",
+        sizeBytes: 12,
+    });
+    harness.setVaultFolders(["disposable", "notes"]);
+
+    const app = mountApp({
+        autoSaveDebounceMs: 5000,
+        documentObject: harness.doc,
+        globalObject: harness.globalObject,
+        transport: harness.transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        const tabList = harness.doc.querySelector(".app-base-tab-list");
+        assert.ok(tabList, "mounted window must render .app-base-tab-list");
+        let tabStripRedraws = 0;
+        const originalReplaceChildren = tabList.replaceChildren.bind(tabList);
+        tabList.replaceChildren = (...nodes) => {
+            tabStripRedraws += 1;
+            return originalReplaceChildren(...nodes);
+        };
+
+        // Delete folder `disposable` containing 6 entities and 1 non-.nom file, none open in any tab.
+        for (let index = 1; index <= 6; index += 1) {
+            harness.entitiesById.delete(`9bUlKdE00${index}`);
+        }
+        harness.nonNomFiles.delete("disposable/extra.txt");
+        harness.setVaultFolders(["notes"]);
+
+        harness.emitCoreEvent({ relativePath: "disposable", type: "folder_deleted" }, "mcp");
+        await flushMicrotasks();
+
+        assert.equal(
+            tabStripRedraws,
+            0,
+            "deleting a folder with no open tabs or active panes must perform zero redundant pushTabsToShell redraws"
+        );
+        assert.equal(
+            harness.doc.getElementById("document-list")?.querySelector('[data-folder-path="disposable"]'),
+            null,
+            "deleted folder must still be removed from file tree"
+        );
+    } finally {
+        app.dispose();
+    }
 });

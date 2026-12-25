@@ -3,7 +3,7 @@
 
 /**
  * Shared constants, numeric bounds, safe-key guards, and factory helpers for the Stratomicon
- * Fractal Tile App Shell.
+ * Tile App Shell.
  */
 
 export const DEFAULT_BOTTOM_DRAWER_HEIGHT_PX = 160;

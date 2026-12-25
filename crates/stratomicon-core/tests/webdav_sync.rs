@@ -987,7 +987,7 @@ mod tests {
         // Sync A pushes its edits, then B merges disjoint blocks + `.tdf` union cleanly.
         let _ = dev_a.sync().expect("sync A disjoint");
         let summary_b = dev_b.sync().expect("sync B disjoint merge");
-        assert!(summary_b.conflicts.is_empty());
+        assert_eq!(summary_b.conflicts, Vec::new());
         assert!(summary_b.merged.contains(&"Notes/Roadmap.nom".to_owned()));
         assert!(summary_b.merged.contains(&"board.tdf".to_owned()));
         let _ = dev_a.sync().expect("sync A pull merged");
@@ -1050,7 +1050,7 @@ mod tests {
         });
 
         let summary_race = dev_a.sync().expect("sync A survives real HTTP 412 race");
-        assert!(summary_race.conflicts.is_empty());
+        assert_eq!(summary_race.conflicts, Vec::new());
         let race_log = server.take_request_log();
         assert!(
             race_log
@@ -1142,7 +1142,7 @@ mod tests {
             .core
             .get_sync_conflict(&conflict_id)
             .expect("get_sync_conflict");
-        assert!(!conflict_detail.block_diffs.is_empty());
+        assert_ne!(conflict_detail.block_diffs, Vec::new());
         let mut choices = BTreeMap::new();
         choices.insert("blk1".to_owned(), SyncBlockMergeChoice::Local);
         let resolved = dev_b
@@ -1713,6 +1713,166 @@ mod tests {
                 stats.conflicts_resolved += 1;
             }
         }
+    }
+
+    #[test]
+    fn webdav_base_path_404_allows_initial_empty_baseline_but_aborts_without_wiping_tracked_vault()
+    {
+        let server = TestWebDavServer::start();
+        let temp = TempDir::new("base-path-404");
+        let start_time = utc("2026-07-01T10:00:00Z");
+
+        // 1. Fresh non-empty base_path that does not yet exist on server (PROPFIND -> 404)
+        //    must succeed on initial sync when local baseline is empty, auto-creating collection.
+        let mut device = WebDavDevice::new(
+            temp.path(),
+            "vault-fresh",
+            server.endpoint_url(),
+            "fresh-subfolder",
+            WebDavAuth::None,
+            start_time,
+            SyncEngineConfig::default(),
+        );
+        let created = device
+            .core
+            .create_entity(&doc_create_request(
+                "KeepMe.nom",
+                vec![text_block(
+                    "k1",
+                    "Must survive missing remote folder",
+                    start_time,
+                )],
+            ))
+            .expect("create KeepMe.nom");
+        let first_summary = device.sync().expect("initial sync on fresh base_path");
+        assert_eq!(first_summary.pushed, vec!["KeepMe.nom".to_owned()]);
+        assert_eq!(
+            device
+                .core
+                .get_sync_status()
+                .expect("status")
+                .baseline_entry_count,
+            1
+        );
+
+        // 2. Once baseline is populated, HTTP 404 on base_path MUST abort sync and preserve local files.
+        server.inject_fault(InjectedFault::HttpStatus {
+            method_filter: Some("PROPFIND".to_owned()),
+            path_contains: Some("fresh-subfolder".to_owned()),
+            retry_after: None,
+            status: 404,
+        });
+        let err = device
+            .sync()
+            .expect_err("missing base_path on populated baseline must abort sync");
+        assert!(
+            matches!(err, CoreError::SyncRemoteUnavailable { .. }),
+            "expected SyncRemoteUnavailable on missing base_path, got: {err:?}"
+        );
+        let surviving = device
+            .core
+            .get_entity(&created.file.entity.id)
+            .expect("KeepMe.nom MUST NOT be wiped when remote base_path returns 404");
+        assert_eq!(surviving.relative_path, "KeepMe.nom");
+
+        // 3. Empty base_path ("/") returning HTTP 404 must ALWAYS fail even with an empty baseline.
+        let mut root_device = WebDavDevice::new(
+            temp.path(),
+            "vault-root-404",
+            server.endpoint_url(),
+            "",
+            WebDavAuth::None,
+            utc("2026-07-01T10:05:00Z"),
+            SyncEngineConfig::default(),
+        );
+        server.inject_fault(InjectedFault::HttpStatus {
+            method_filter: Some("PROPFIND".to_owned()),
+            path_contains: None,
+            retry_after: None,
+            status: 404,
+        });
+        let root_err = root_device
+            .sync()
+            .expect_err("404 on root WebDAV endpoint must always fail");
+        assert!(
+            matches!(root_err, CoreError::SyncRemoteUnavailable { .. }),
+            "expected SyncRemoteUnavailable on root 404, got: {root_err:?}"
+        );
+    }
+
+    #[test]
+    fn webdav_mid_cycle_failure_persists_partial_baseline_and_conflicts() {
+        let server = TestWebDavServer::start();
+        server.seed_collection("partial-vault");
+        let temp = TempDir::new("partial-persist");
+        let start_time = utc("2026-07-02T10:00:00Z");
+
+        let mut device = WebDavDevice::new(
+            temp.path(),
+            "vault-partial",
+            server.endpoint_url(),
+            "partial-vault",
+            WebDavAuth::None,
+            start_time,
+            SyncEngineConfig::default(),
+        );
+        let _ = device
+            .core
+            .create_entity(&doc_create_request(
+                "A_First.nom",
+                vec![text_block("a1", "First doc pushes cleanly", start_time)],
+            ))
+            .expect("create A_First.nom");
+        let _ = device
+            .core
+            .create_entity(&doc_create_request(
+                "C_Third.nom",
+                vec![text_block("c1", "Third doc fails mid-cycle", start_time)],
+            ))
+            .expect("create C_Third.nom");
+        // Seed a corrupt remote B_Second.nom so B records a conflict before C fails.
+        server.seed_object(
+            "partial-vault/B_Second.nom",
+            b"NOT VALID NOM SYNTAX {{{".to_vec(),
+        );
+
+        // Inject a fatal non-retried HTTP 500 on PUT for C_Third.nom.
+        server.inject_fault(InjectedFault::HttpStatus {
+            method_filter: Some("PUT".to_owned()),
+            path_contains: Some("C_Third.nom".to_owned()),
+            retry_after: None,
+            status: 500,
+        });
+
+        let err = device
+            .sync()
+            .expect_err("expected mid-cycle HTTP 500 failure on C_Third.nom");
+        assert!(
+            matches!(err, CoreError::SyncRemoteUnavailable { .. }),
+            "expected SyncRemoteUnavailable, got: {err:?}"
+        );
+
+        // Partial progress MUST be durably persisted: A_First.nom in baseline AND B_Second.nom conflict!
+        let status = device.core.get_sync_status().expect("sync status");
+        assert_eq!(
+            status.baseline_entry_count, 1,
+            "A_First.nom baseline entry must persist despite mid-cycle failure on C_Third.nom"
+        );
+        assert_eq!(
+            status.unresolved_conflict_count, 1,
+            "B_Second.nom conflict must persist despite mid-cycle failure on C_Third.nom"
+        );
+
+        // Follow-up sync after server recovers must treat A_First.nom as unchanged and push C_Third.nom.
+        let retry_summary = device.sync().expect("follow-up sync recovers cleanly");
+        assert!(
+            retry_summary.unchanged.contains(&"A_First.nom".to_owned()),
+            "A_First.nom should already be in baseline as unchanged: {retry_summary:?}"
+        );
+        assert!(
+            retry_summary.pushed.contains(&"C_Third.nom".to_owned()),
+            "C_Third.nom should push cleanly on retry: {retry_summary:?}"
+        );
     }
 
     #[test]

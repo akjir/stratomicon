@@ -11,17 +11,28 @@
  * @param {number} pointerY Active pointer viewport Y coordinate.
  * @param {number} edgePx Edge trigger zone thickness in pixels.
  * @param {number} stepPx Vertical scroll step per pointermove event in pixels.
+ * @param {{ bottom: number, top: number } | null} [cachedBounds] Optional pre-measured container bounds.
  */
-export function applyEdgeAutoScroll(scrollContainer, pointerY, edgePx, stepPx) {
-    if (
-        scrollContainer === null ||
-        typeof scrollContainer.getBoundingClientRect !== "function" ||
-        !Number.isFinite(scrollContainer.scrollTop)
-    ) {
+export function applyEdgeAutoScroll(
+    scrollContainer,
+    pointerY,
+    edgePx,
+    stepPx,
+    cachedBounds = null
+) {
+    if (scrollContainer === null || !Number.isFinite(scrollContainer.scrollTop)) {
         return;
     }
-    const bounds = scrollContainer.getBoundingClientRect();
-    if (!Number.isFinite(bounds?.top) || !Number.isFinite(bounds?.bottom)) {
+    const bounds =
+        cachedBounds ??
+        (typeof scrollContainer.getBoundingClientRect === "function"
+            ? scrollContainer.getBoundingClientRect()
+            : null);
+    if (
+        !Number.isFinite(bounds?.top) ||
+        !Number.isFinite(bounds?.bottom) ||
+        bounds.bottom <= bounds.top
+    ) {
         return;
     }
     if (pointerY < bounds.top + edgePx) {

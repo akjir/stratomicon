@@ -12,6 +12,7 @@
  */
 
 import { computeStageLayout } from "./layout_solver.js";
+import { restoreFocusSafely } from "./shell_dom.js";
 import { createShellIcon } from "./shell_icons.js";
 import { createWindowShell } from "./window_shell.js";
 
@@ -35,9 +36,9 @@ export function createTilingStage(options) {
         store,
     } = options;
 
-    /** @type {Map<string, MountedWindowShell>} */
+    /** @type {Map<string, MountedWindowShell & { focusTile?: () => void }>} */
     const mountedShells = new Map();
-    /** @type {Map<string, { element: HTMLElement, gutter: TileGutterDescriptor }>} */
+    /** @type {Map<string, { axis: string, element: HTMLElement, gutter: TileGutterDescriptor, heightPx: number, leftPx: number, topPx: number, valueNow: number, widthPx: number }>} */
     const mountedGutters = new Map();
     /** @type {WeakMap<HTMLIFrameElement, string>} */
     const iframeToWindowId = new WeakMap();
@@ -54,9 +55,18 @@ export function createTilingStage(options) {
     let activeActionMenu = null;
     /** @type {HTMLElement | null} */
     let activeActionMenuAnchor = null;
+    /** @type {Array<HTMLButtonElement>} */
+    let activeActionMenuItems = [];
     /** @type {string | null} */
     let activeActionMenuWindowId = null;
     let lastEmptyLaunchpadSignature = "";
+    let lastDropPreviewHidden = true;
+    let lastDropPreviewLeft = Number.NaN;
+    let lastDropPreviewTop = Number.NaN;
+    let lastDropPreviewWidth = -1;
+    let lastDropPreviewHeight = -1;
+    let lastDropPreviewKind = "";
+    let lastDropPreviewLabel = "";
 
     const windowsLayer = documentObject.createElement("div");
     windowsLayer.className = "tile-stage-windows";
@@ -84,9 +94,10 @@ export function createTilingStage(options) {
         }
         const anchorToRestore = restoreFocus ? activeActionMenuAnchor : null;
         activeActionMenuAnchor = null;
+        activeActionMenuItems = [];
         activeActionMenuWindowId = null;
-        if (anchorToRestore && typeof anchorToRestore.focus === "function") {
-            anchorToRestore.focus();
+        if (anchorToRestore) {
+            restoreFocusSafely(anchorToRestore);
         }
     };
 
@@ -97,10 +108,50 @@ export function createTilingStage(options) {
     };
 
     const handleActionMenuKeyDown = (event) => {
-        if (activeActionMenu && event.key === "Escape") {
+        if (event.defaultPrevented || !activeActionMenu) {
+            return;
+        }
+        if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
+            event.stopImmediatePropagation?.();
             closeActionMenu(true);
+            return;
+        }
+        if (activeActionMenuItems.length === 0) {
+            return;
+        }
+        if (event.key === "ArrowDown") {
+            event.preventDefault();
+            event.stopPropagation();
+            const currentIndex = activeActionMenuItems.indexOf(
+                /** @type {HTMLButtonElement} */ (documentObject.activeElement)
+            );
+            const nextIndex = (currentIndex + 1) % activeActionMenuItems.length;
+            activeActionMenuItems[nextIndex]?.focus?.();
+            return;
+        }
+        if (event.key === "ArrowUp") {
+            event.preventDefault();
+            event.stopPropagation();
+            const currentIndex = activeActionMenuItems.indexOf(
+                /** @type {HTMLButtonElement} */ (documentObject.activeElement)
+            );
+            const nextIndex =
+                currentIndex <= 0 ? activeActionMenuItems.length - 1 : currentIndex - 1;
+            activeActionMenuItems[nextIndex]?.focus?.();
+            return;
+        }
+        if (event.key === "Home") {
+            event.preventDefault();
+            event.stopPropagation();
+            activeActionMenuItems[0]?.focus?.();
+            return;
+        }
+        if (event.key === "End") {
+            event.preventDefault();
+            event.stopPropagation();
+            activeActionMenuItems[activeActionMenuItems.length - 1]?.focus?.();
         }
     };
 
@@ -141,6 +192,8 @@ export function createTilingStage(options) {
         const activeWorkspace = store.getActiveWorkspace();
         const isMaximized = activeWorkspace?.layoutMode === "maximized";
 
+        /** @type {Array<HTMLButtonElement>} */
+        const menuItems = [];
         const addItem = (label, iconName, onClick, danger = false) => {
             const btn = documentObject.createElement("button");
             btn.type = "button";
@@ -154,6 +207,7 @@ export function createTilingStage(options) {
                 closeActionMenu();
                 onClick();
             });
+            menuItems.push(btn);
             menu.appendChild(btn);
         };
 
@@ -246,7 +300,9 @@ export function createTilingStage(options) {
         menu.style.top = `${Math.round(top)}px`;
         activeActionMenu = menu;
         activeActionMenuAnchor = anchorElement;
+        activeActionMenuItems = menuItems;
         activeActionMenuWindowId = windowId;
+        menuItems[0]?.focus?.();
     };
 
     const ensureShellMounted = (record) => {
@@ -306,7 +362,7 @@ export function createTilingStage(options) {
         const subtitle = documentObject.createElement("p");
         subtitle.className = "tile-empty-subtitle";
         subtitle.textContent =
-            "Open a plugin window below or from the Ribbon. Additional windows auto-tile fractally.";
+            "Open a plugin window below or from the Ribbon. Additional windows tile automatically.";
 
         const grid = documentObject.createElement("div");
         grid.className = "tile-empty-grid";
@@ -350,7 +406,16 @@ export function createTilingStage(options) {
                 handle.setAttribute("role", "separator");
                 handle.setAttribute("aria-label", "Resize split panes");
                 handle.tabIndex = 0;
-                entry = { element: handle, gutter };
+                entry = {
+                    axis: "",
+                    element: handle,
+                    gutter,
+                    heightPx: -1,
+                    leftPx: Number.NaN,
+                    topPx: Number.NaN,
+                    valueNow: -1,
+                    widthPx: -1,
+                };
                 mountedGutters.set(gutter.splitId, entry);
 
                 const currentEntry = entry;
@@ -389,42 +454,40 @@ export function createTilingStage(options) {
             }
 
             const handle = entry.element;
-            const nextClass =
-                gutter.axis === "row"
+            const isRow = gutter.axis === "row";
+            if (entry.axis !== gutter.axis) {
+                entry.axis = gutter.axis;
+                handle.className = isRow
                     ? "tile-split-gutter tile-split-gutter-row"
                     : "tile-split-gutter tile-split-gutter-column";
-            if (handle.className !== nextClass) {
-                handle.className = nextClass;
+                handle.setAttribute("aria-orientation", isRow ? "vertical" : "horizontal");
             }
-            const nextOrientation = gutter.axis === "row" ? "vertical" : "horizontal";
-            if (handle.getAttribute("aria-orientation") !== nextOrientation) {
-                handle.setAttribute("aria-orientation", nextOrientation);
-            }
-            const nextValueNow = String(Math.round(gutter.ratio * 100));
-            if (handle.getAttribute("aria-valuenow") !== nextValueNow) {
-                handle.setAttribute("aria-valuenow", nextValueNow);
+            const nextValueNow = Math.round(gutter.ratio * 100);
+            if (entry.valueNow !== nextValueNow) {
+                entry.valueNow = nextValueNow;
+                handle.setAttribute("aria-valuenow", String(nextValueNow));
             }
 
-            if (gutter.axis === "row") {
-                const offset = Math.round((hitPx - gutter.width) / 2);
-                const leftStyle = `${gutter.x - offset}px`;
-                const topStyle = `${gutter.y}px`;
-                const widthStyle = `${hitPx}px`;
-                const heightStyle = `${gutter.height}px`;
-                if (handle.style.left !== leftStyle) handle.style.left = leftStyle;
-                if (handle.style.top !== topStyle) handle.style.top = topStyle;
-                if (handle.style.width !== widthStyle) handle.style.width = widthStyle;
-                if (handle.style.height !== heightStyle) handle.style.height = heightStyle;
-            } else {
-                const offset = Math.round((hitPx - gutter.height) / 2);
-                const leftStyle = `${gutter.x}px`;
-                const topStyle = `${gutter.y - offset}px`;
-                const widthStyle = `${gutter.width}px`;
-                const heightStyle = `${hitPx}px`;
-                if (handle.style.left !== leftStyle) handle.style.left = leftStyle;
-                if (handle.style.top !== topStyle) handle.style.top = topStyle;
-                if (handle.style.width !== widthStyle) handle.style.width = widthStyle;
-                if (handle.style.height !== heightStyle) handle.style.height = heightStyle;
+            const offset = Math.round((hitPx - (isRow ? gutter.width : gutter.height)) / 2);
+            const nextLeft = isRow ? gutter.x - offset : gutter.x;
+            const nextTop = isRow ? gutter.y : gutter.y - offset;
+            const nextWidth = isRow ? hitPx : gutter.width;
+            const nextHeight = isRow ? gutter.height : hitPx;
+            if (entry.leftPx !== nextLeft) {
+                entry.leftPx = nextLeft;
+                handle.style.left = `${nextLeft}px`;
+            }
+            if (entry.topPx !== nextTop) {
+                entry.topPx = nextTop;
+                handle.style.top = `${nextTop}px`;
+            }
+            if (entry.widthPx !== nextWidth) {
+                entry.widthPx = nextWidth;
+                handle.style.width = `${nextWidth}px`;
+            }
+            if (entry.heightPx !== nextHeight) {
+                entry.heightPx = nextHeight;
+                handle.style.height = `${nextHeight}px`;
             }
         }
         for (const [splitId, entry] of [...mountedGutters.entries()]) {
@@ -437,6 +500,30 @@ export function createTilingStage(options) {
 
     const reconcile = (stageRect, policy, liveSplitOverride = null) => {
         latestEffectiveMode = policy.effectiveMode;
+        if (liveSplitOverride !== null && policy.effectiveMode === "tiled") {
+            const tiledLayout = computeStageLayout(liveSplitOverride, stageRect, {
+                gapPx: policy.gapPx,
+                minSizeByWindowId: store.getMinSizeMap(),
+                outerGapPx: policy.outerGapPx,
+            });
+            latestLayout = tiledLayout;
+            const focusedWindowId = store.getActiveWorkspace()?.focusedWindowId ?? null;
+            for (const [windowId, rect] of tiledLayout.leafRects.entries()) {
+                const shell = mountedShells.get(windowId);
+                if (!shell) {
+                    continue;
+                }
+                shell.setHidden(false);
+                shell.setFocused(windowId === focusedWindowId);
+                shell.applyGeometry(rect, {
+                    headerMode: policy.headerMode,
+                    isMaximized: false,
+                });
+            }
+            renderGutters(tiledLayout.gutters, policy.gutterHitPx);
+            return tiledLayout;
+        }
+
         const allWindows = store.getAllWindows();
         const aliveById = new Map(allWindows.map((record) => [record.windowId, record]));
 
@@ -477,41 +564,66 @@ export function createTilingStage(options) {
         }
 
         emptyLaunchpad.hidden = true;
-        const tiledLayout = computeStageLayout(activeTree, stageRect, {
-            gapPx: policy.effectiveMode === "tiled" ? policy.gapPx : 6,
-            minSizeByWindowId: store.getMinSizeMap(),
-            outerGapPx: policy.effectiveMode === "tiled" ? policy.outerGapPx : 6,
-        });
-        latestLayout = tiledLayout;
-
         const isMaximized = policy.effectiveMode !== "tiled";
         const focusedWindowId = activeWorkspace?.focusedWindowId ?? null;
 
+        if (isMaximized) {
+            const maxRect = {
+                height: Math.max(0, Math.round(stageRect.height)),
+                width: Math.max(0, Math.round(stageRect.width)),
+                x: 0,
+                y: 0,
+            };
+            /** @type {Map<string, TileRect>} */
+            const maxLeafRects = new Map();
+            const focusedRecord = focusedWindowId ? (aliveById.get(focusedWindowId) ?? null) : null;
+            if (
+                focusedWindowId &&
+                focusedRecord !== null &&
+                focusedRecord.workspaceId === activeWorkspaceId &&
+                mountedShells.has(focusedWindowId)
+            ) {
+                maxLeafRects.set(focusedWindowId, maxRect);
+            }
+            latestLayout = {
+                exceedsStageBounds: false,
+                gutters: [],
+                leafRects: maxLeafRects,
+                requiredSize: { height: maxRect.height, width: maxRect.width },
+                splitRects: new Map(),
+            };
+            for (const [windowId, shell] of mountedShells.entries()) {
+                const isTarget = maxLeafRects.has(windowId);
+                shell.setHidden(!isTarget);
+                shell.setFocused(isTarget);
+                if (isTarget) {
+                    shell.applyGeometry(maxRect, {
+                        headerMode: policy.headerMode,
+                        isMaximized: true,
+                    });
+                }
+            }
+            if (activeActionMenuWindowId !== null && !maxLeafRects.has(activeActionMenuWindowId)) {
+                closeActionMenu(false);
+            }
+            clearGutters();
+            return latestLayout;
+        }
+
+        const tiledLayout = computeStageLayout(activeTree, stageRect, {
+            gapPx: policy.gapPx,
+            minSizeByWindowId: store.getMinSizeMap(),
+            outerGapPx: policy.outerGapPx,
+        });
+        latestLayout = tiledLayout;
+
         for (const [windowId, shell] of mountedShells.entries()) {
-            const record = store.getWindow(windowId);
+            const record = aliveById.get(windowId) ?? null;
             if (!record || record.workspaceId !== activeWorkspaceId) {
                 shell.setHidden(true);
                 shell.setFocused(false);
                 continue;
             }
-            if (isMaximized) {
-                const isTarget = windowId === focusedWindowId;
-                shell.setHidden(!isTarget);
-                shell.setFocused(isTarget);
-                if (isTarget) {
-                    shell.applyGeometry(
-                        {
-                            height: Math.round(stageRect.height),
-                            width: Math.round(stageRect.width),
-                            x: 0,
-                            y: 0,
-                        },
-                        { headerMode: policy.headerMode, isMaximized: true }
-                    );
-                }
-                continue;
-            }
-
             const rect = tiledLayout.leafRects.get(windowId);
             if (!rect) {
                 shell.setHidden(true);
@@ -527,55 +639,80 @@ export function createTilingStage(options) {
         }
 
         if (activeActionMenuWindowId !== null) {
-            const menuRecord = store.getWindow(activeActionMenuWindowId);
+            const menuRecord = aliveById.get(activeActionMenuWindowId) ?? null;
             const menuWindowVisible =
                 menuRecord !== null &&
                 mountedShells.has(activeActionMenuWindowId) &&
                 menuRecord.workspaceId === activeWorkspaceId &&
-                (isMaximized
-                    ? activeActionMenuWindowId === focusedWindowId
-                    : tiledLayout.leafRects.has(activeActionMenuWindowId));
+                tiledLayout.leafRects.has(activeActionMenuWindowId);
             if (!menuWindowVisible) {
                 closeActionMenu(false);
             }
         }
 
-        if (isMaximized) {
-            clearGutters();
-        } else {
-            renderGutters(tiledLayout.gutters, policy.gutterHitPx);
-        }
-
+        renderGutters(tiledLayout.gutters, policy.gutterHitPx);
         return tiledLayout;
     };
 
     const setDropPreview = (dropTarget) => {
         if (!dropTarget || !dropTarget.previewRect) {
-            dropPreview.hidden = true;
+            if (!lastDropPreviewHidden) {
+                lastDropPreviewHidden = true;
+                dropPreview.hidden = true;
+            }
             return;
         }
         const { previewRect } = dropTarget;
-        dropPreview.style.left = `${Math.round(previewRect.x)}px`;
-        dropPreview.style.top = `${Math.round(previewRect.y)}px`;
-        dropPreview.style.width = `${Math.round(previewRect.width)}px`;
-        dropPreview.style.height = `${Math.round(previewRect.height)}px`;
-        dropPreview.dataset.dropKind = dropTarget.placement === "center" ? "swap" : "split";
-        dropPreviewLabel.textContent = formatPreviewLabel(dropTarget);
-        dropPreview.hidden = false;
+        const nextLeft = Math.round(previewRect.x);
+        const nextTop = Math.round(previewRect.y);
+        const nextWidth = Math.round(previewRect.width);
+        const nextHeight = Math.round(previewRect.height);
+        const nextKind = dropTarget.placement === "center" ? "swap" : "split";
+        const nextLabel = formatPreviewLabel(dropTarget);
+        if (nextLeft !== lastDropPreviewLeft) {
+            lastDropPreviewLeft = nextLeft;
+            dropPreview.style.left = `${nextLeft}px`;
+        }
+        if (nextTop !== lastDropPreviewTop) {
+            lastDropPreviewTop = nextTop;
+            dropPreview.style.top = `${nextTop}px`;
+        }
+        if (nextWidth !== lastDropPreviewWidth) {
+            lastDropPreviewWidth = nextWidth;
+            dropPreview.style.width = `${nextWidth}px`;
+        }
+        if (nextHeight !== lastDropPreviewHeight) {
+            lastDropPreviewHeight = nextHeight;
+            dropPreview.style.height = `${nextHeight}px`;
+        }
+        if (nextKind !== lastDropPreviewKind) {
+            lastDropPreviewKind = nextKind;
+            dropPreview.dataset.dropKind = nextKind;
+        }
+        if (nextLabel !== lastDropPreviewLabel) {
+            lastDropPreviewLabel = nextLabel;
+            dropPreviewLabel.textContent = nextLabel;
+        }
+        if (lastDropPreviewHidden) {
+            lastDropPreviewHidden = false;
+            dropPreview.hidden = false;
+        }
     };
 
-    const resolveWindowAtPoint = (clientX, clientY) => {
+    const resolveWindowAtPoint = (clientX, clientY, getCachedStageClientRect = null) => {
         const activeWorkspace = store.getActiveWorkspace();
         if (!activeWorkspace || !activeWorkspace.root) {
             return null;
         }
-        const stageClientRect =
-            typeof container.getBoundingClientRect === "function"
-                ? container.getBoundingClientRect()
-                : null;
         if (latestEffectiveMode !== "tiled") {
             return activeWorkspace.focusedWindowId ?? null;
         }
+        const stageClientRect =
+            typeof getCachedStageClientRect === "function"
+                ? getCachedStageClientRect()
+                : typeof container.getBoundingClientRect === "function"
+                  ? container.getBoundingClientRect()
+                  : null;
         if (stageClientRect && stageClientRect.width > 0 && stageClientRect.height > 0) {
             const localX = clientX - stageClientRect.left;
             const localY = clientY - stageClientRect.top;

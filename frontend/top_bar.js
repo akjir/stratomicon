@@ -8,7 +8,7 @@
  * shortcuts trigger, theme toggle, and pinned desktop OS window controls.
  */
 
-import { sortByOrderThenId } from "./shell_dom.js";
+import { reconcileElementChildren, sortByOrderThenId } from "./shell_dom.js";
 import { createShellIcon } from "./shell_icons.js";
 import { MAX_WORKSPACES } from "./tile_types.js";
 
@@ -369,58 +369,4 @@ function createSpan(documentObject, className, text) {
     span.className = className;
     span.textContent = text;
     return span;
-}
-
-function reconcileElementChildren(parent, desiredChildren) {
-    const currentChildren = parent.children;
-    if (currentChildren.length === desiredChildren.length) {
-        let allMatch = true;
-        for (let index = 0; index < desiredChildren.length; index += 1) {
-            if (currentChildren[index] !== desiredChildren[index]) {
-                allMatch = false;
-                break;
-            }
-        }
-        if (allMatch) {
-            return;
-        }
-    }
-
-    const desiredSet = new Set(desiredChildren);
-    for (const existing of [...parent.childNodes]) {
-        if (!desiredSet.has(existing)) {
-            parent.removeChild(existing);
-        }
-    }
-
-    if (typeof parent.insertBefore === "function") {
-        for (let index = 0; index < desiredChildren.length; index += 1) {
-            const desiredNode = desiredChildren[index];
-            const currentAtIndex = parent.children[index] ?? null;
-            if (currentAtIndex === desiredNode) {
-                continue;
-            }
-            parent.insertBefore(desiredNode, currentAtIndex);
-        }
-        return;
-    }
-
-    // Fallback for minimal mock DOM implementations without insertBefore.
-    const remaining = parent.children;
-    let prefixMatches = true;
-    for (let index = 0; index < remaining.length; index += 1) {
-        if (remaining[index] !== desiredChildren[index]) {
-            prefixMatches = false;
-            break;
-        }
-    }
-    if (prefixMatches) {
-        for (let index = remaining.length; index < desiredChildren.length; index += 1) {
-            parent.appendChild(desiredChildren[index]);
-        }
-        return;
-    }
-    for (const desiredNode of desiredChildren) {
-        parent.appendChild(desiredNode);
-    }
 }

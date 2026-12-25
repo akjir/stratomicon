@@ -348,16 +348,17 @@ impl SyncLocalStore {
             })
     }
 
-    /// Atomically persists `baseline.json` and garbage-collects unreferenced `.blob` files
-    /// while preserving blobs still referenced by active conflicts in `conflicts.json`.
+    /// Atomically persists `baseline.json`, runs blob GC when `conflicts.json` is readable or
+    /// absent, and returns an optional sanitized warning message when GC was skipped because
+    /// loading `conflicts.json` failed with a non-`NotFound` error.
     ///
     /// # Errors
     ///
     /// Returns [`SyncError`] when entry/size bounds are exceeded, symlinks are present, or writing fails.
-    pub(crate) fn save_baseline_state(
+    pub(crate) fn save_baseline_state_reporting_gc_warning(
         &self,
         state: &PersistentBaselineState,
-    ) -> Result<(), SyncError> {
+    ) -> Result<Option<String>, SyncError> {
         if state.entries.len() > MAX_SYNC_BASELINE_ENTRIES {
             return Err(SyncError::StoreLimitExceeded {
                 limit: MAX_SYNC_BASELINE_ENTRIES,
@@ -385,13 +386,26 @@ impl SyncLocalStore {
             false,
             CoreError::InvalidRelativeVaultPath,
         )?;
-        let active_conflicts = self.load_conflict_map().unwrap_or_default();
-        self.gc_unreferenced_blobs(state, &active_conflicts)?;
-        Ok(())
+        match self.load_conflict_map() {
+            Ok(active_conflicts) => {
+                self.gc_unreferenced_blobs(state, &active_conflicts)?;
+                Ok(None)
+            }
+            Err(ref error) if is_not_found_sync_error(error) => {
+                self.gc_unreferenced_blobs(state, &BTreeMap::new())?;
+                Ok(None)
+            }
+            Err(error) => Ok(Some(format!(
+                "Skipped sync blob GC after saving baseline.json because conflicts.json failed to load: {error}"
+            ))),
+        }
     }
 
     /// Atomically persists `conflicts.json` and garbage-collects unreferenced `.blob` files
     /// while preserving blobs referenced by `baseline.json` or remaining active conflicts.
+    ///
+    /// Skips blob GC without failing when `baseline.json` cannot be loaded due to a non-`NotFound`
+    /// error, preserving referenced baseline blobs on disk.
     ///
     /// # Errors
     ///
@@ -400,6 +414,21 @@ impl SyncLocalStore {
         &self,
         conflicts: &BTreeMap<String, SyncConflictReport>,
     ) -> Result<(), SyncError> {
+        let _ = self.save_conflict_map_reporting_gc_warning(conflicts)?;
+        Ok(())
+    }
+
+    /// Atomically persists `conflicts.json`, runs blob GC when `baseline.json` is readable or
+    /// absent, and returns an optional sanitized warning message when GC was skipped because
+    /// loading `baseline.json` failed with a non-`NotFound` error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when conflict count/size bounds are exceeded or writing fails.
+    pub(crate) fn save_conflict_map_reporting_gc_warning(
+        &self,
+        conflicts: &BTreeMap<String, SyncConflictReport>,
+    ) -> Result<Option<String>, SyncError> {
         if conflicts.len() > MAX_STORED_SYNC_CONFLICTS {
             return Err(SyncError::StoreLimitExceeded {
                 limit: MAX_STORED_SYNC_CONFLICTS,
@@ -427,9 +456,19 @@ impl SyncLocalStore {
             false,
             CoreError::InvalidRelativeVaultPath,
         )?;
-        let baseline_state = self.load_baseline_state().unwrap_or_default();
-        self.gc_unreferenced_blobs(&baseline_state, conflicts)?;
-        Ok(())
+        match self.load_baseline_state() {
+            Ok(baseline_state) => {
+                self.gc_unreferenced_blobs(&baseline_state, conflicts)?;
+                Ok(None)
+            }
+            Err(ref error) if is_not_found_sync_error(error) => {
+                self.gc_unreferenced_blobs(&PersistentBaselineState::default(), conflicts)?;
+                Ok(None)
+            }
+            Err(error) => Ok(Some(format!(
+                "Skipped sync blob GC after saving conflicts.json because baseline.json failed to load: {error}"
+            ))),
+        }
     }
 
     /// Persists optional lossless conflict side byte snapshots (`base`, `local`, `remote`) into
@@ -573,6 +612,17 @@ impl SyncLocalStore {
         }
         Ok(())
     }
+}
+
+/// Returns `true` when `error` represents a missing companion manifest file (`NotFound`).
+fn is_not_found_sync_error(error: &SyncError) -> bool {
+    matches!(
+        error,
+        SyncError::Io(io_error) if io_error.kind() == ErrorKind::NotFound
+    ) || matches!(
+        error,
+        SyncError::Core(CoreError::Io(io_error)) if io_error.kind() == ErrorKind::NotFound
+    )
 }
 
 /// Serializes [`PersistentBaselineState`] into deterministic JSON schema v1.
@@ -1106,7 +1156,7 @@ mod tests {
             .expect("empty baseline")
             .entries
             .is_empty());
-        assert!(store.list_conflicts().expect("empty conflicts").is_empty());
+        assert_eq!(store.list_conflicts().expect("empty conflicts"), Vec::new());
 
         let bytes_v1 = b"NOM 1.0.0\n\ndocument 1aBcDeFgHi 2026-06-01T10:00:00Z {\n}\n";
         let rev_v1 = store.write_baseline_blob(bytes_v1).expect("write v1 blob");
@@ -1132,7 +1182,9 @@ mod tests {
         state
             .entries
             .insert("Note.nom".to_owned(), entry_v1.clone());
-        store.save_baseline_state(&state).expect("save v1");
+        store
+            .save_baseline_state_reporting_gc_warning(&state)
+            .expect("save v1");
 
         let reloaded = store.load_baseline_state().expect("reload v1");
         assert_eq!(reloaded, state);
@@ -1162,7 +1214,9 @@ mod tests {
         assert!(entry_v2.has_prior_etag(&etag_v1));
         state.entries.insert("Note.nom".to_owned(), entry_v2);
         state.record_sync_generation(4);
-        store.save_baseline_state(&state).expect("save v2");
+        store
+            .save_baseline_state_reporting_gc_warning(&state)
+            .expect("save v2");
 
         let v1_blob_count = fs::read_dir(vault_root.join(".stratomicon/sync/blobs"))
             .expect("read blobs dir")
@@ -1204,7 +1258,95 @@ mod tests {
             .clear_conflict(&report.conflict_id)
             .expect("clear conflict");
         assert!(removed);
-        assert!(remaining.is_empty());
+        assert_eq!(remaining, Vec::<String>::new());
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn corrupt_companion_manifest_skips_blob_gc_and_preserves_blobs() {
+        let vault_root = unique_temp_vault("corrupt-companion-gc");
+        let store = SyncLocalStore::new(&vault_root);
+
+        let conflict_blob_bytes = b"conflict-side-payload-must-survive";
+        let conflict_rev = store
+            .write_baseline_blob(conflict_blob_bytes)
+            .expect("write conflict blob");
+        let baseline_blob_bytes = b"baseline-payload-must-survive";
+        let baseline_rev = store
+            .write_baseline_blob(baseline_blob_bytes)
+            .expect("write baseline blob");
+
+        // Corrupt conflicts.json -> saving baseline.json must skip GC and preserve conflict_rev.
+        fs::write(&store.conflicts_path, b"{not valid json")
+            .expect("write corrupt conflicts manifest");
+        let mut baseline_state = PersistentBaselineState::default();
+        baseline_state.entries.insert(
+            "Doc.nom".to_owned(),
+            PersistentBaselineEntry {
+                byte_size: baseline_blob_bytes.len() as u64,
+                entity_id: None,
+                entity_modified: None,
+                max_block_modified: None,
+                previous_remote_etags: Vec::new(),
+                relative_path: "Doc.nom".to_owned(),
+                remote_etag: RemoteEtag::new("\"e1\"").expect("etag"),
+                source_digest: baseline_rev.clone(),
+                sync_generation: 1,
+                synced_at: utc("2026-06-01T10:00:00Z"),
+            },
+        );
+        let baseline_warning = store
+            .save_baseline_state_reporting_gc_warning(&baseline_state)
+            .expect("save baseline with corrupt companion conflicts.json");
+        assert!(
+            baseline_warning.is_some(),
+            "expected GC skipped warning when conflicts.json is corrupt"
+        );
+        assert_eq!(
+            store
+                .read_blob_by_revision(conflict_rev.as_str())
+                .expect("read preserved conflict blob")
+                .as_deref(),
+            Some(conflict_blob_bytes.as_slice()),
+            "conflict blob must NOT be garbage-collected when conflicts.json fails to load"
+        );
+
+        // Corrupt baseline.json -> saving conflicts.json must skip GC and preserve baseline_rev.
+        fs::write(&store.baseline_path, b"{corrupt baseline")
+            .expect("write corrupt baseline manifest");
+        let conflict_warning = store
+            .save_conflict_map_reporting_gc_warning(&BTreeMap::new())
+            .expect("save conflicts with corrupt companion baseline.json");
+        assert!(
+            conflict_warning.is_some(),
+            "expected GC skipped warning when baseline.json is corrupt"
+        );
+        assert_eq!(
+            store
+                .read_blob_by_revision(baseline_rev.as_str())
+                .expect("read preserved baseline blob")
+                .as_deref(),
+            Some(baseline_blob_bytes.as_slice()),
+            "baseline blob must NOT be garbage-collected when baseline.json fails to load"
+        );
+
+        // Remove baseline.json cleanly (NotFound) -> saving empty conflicts.json DOES run GC.
+        fs::remove_file(&store.baseline_path).expect("remove baseline");
+        let clean_warning = store
+            .save_conflict_map_reporting_gc_warning(&BTreeMap::new())
+            .expect("save conflicts with absent baseline.json");
+        assert!(
+            clean_warning.is_none(),
+            "missing companion manifest is normal and must run GC without warning"
+        );
+        assert!(
+            store
+                .read_blob_by_revision(baseline_rev.as_str())
+                .expect("check gc'd blob")
+                .is_none(),
+            "unreferenced blob should be garbage-collected once companion manifest is absent"
+        );
 
         let _ = fs::remove_dir_all(&vault_root);
     }

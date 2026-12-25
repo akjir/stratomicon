@@ -164,8 +164,8 @@ fn assert_conflict_invariants_for_file(
         "index health must remain Current after rejected write"
     );
     assert!(!health.recovery_required);
-    assert!(health.dirty_paths.is_empty());
-    assert!(health.dirty_prefixes.is_empty());
+    assert_eq!(health.dirty_paths, Vec::<String>::new());
+    assert_eq!(health.dirty_prefixes, Vec::<String>::new());
     assert_no_orphaned_tmp_files(vault_root);
     assert_eq!(
         core.current_event_seq(),
@@ -289,7 +289,7 @@ fn editor_vs_mcp_multi_block_conflict_preserves_blocks_and_converges_after_rerea
         .expect("merged save against rev2 must succeed");
     assert_ne!(final_saved.revision, rev2);
     assert_eq!(final_saved.file.entity.blocks.len(), 5);
-    assert!(final_saved.file.deleted.is_empty());
+    assert_eq!(final_saved.file.deleted, Vec::new());
     assert_index_matches_entity_on_disk(&core, &vault_dir, &entity_id)
         .expect("index must match disk");
     assert_no_orphaned_tmp_files(&vault_dir);
@@ -447,7 +447,7 @@ fn barrier_synchronized_multi_thread_writers_elect_single_winner_and_converge() 
         1 + WORKER_COUNT,
         "seed block plus all 8 worker blocks must be preserved"
     );
-    assert!(final_detail.file.deleted.is_empty());
+    assert_eq!(final_detail.file.deleted, Vec::new());
     let block_ids: BTreeSet<String> = final_detail
         .file
         .entity

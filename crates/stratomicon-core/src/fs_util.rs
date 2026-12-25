@@ -69,6 +69,75 @@ impl FileStatSignature {
 }
 
 /// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] of a regular non-symlink file
+/// by streaming its exact on-disk bytes in bounded `8 KiB` chunks while enforcing `max_bytes`.
+///
+/// Returns `Ok(None)` when `path` does not exist (`ErrorKind::NotFound`).
+///
+/// # Errors
+///
+/// Returns `too_large_error` when `path` exceeds `max_bytes`, or [`CoreError::Io`] when `path`
+/// is a symlink, directory, special file, or cannot be read.
+pub(crate) fn hash_regular_file_bounded_revision<F>(
+    path: &Path,
+    max_bytes: usize,
+    too_large_error: F,
+) -> Result<Option<Revision>, CoreError>
+where
+    F: FnOnce(usize, usize) -> CoreError,
+{
+    let link_metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    let link_type = link_metadata.file_type();
+    if link_type.is_symlink() || !link_type.is_file() {
+        return Err(CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "Revision target must be a regular non-symlink file.",
+        )));
+    }
+    let pre_open_length = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
+    if pre_open_length > max_bytes {
+        return Err(too_large_error(pre_open_length, max_bytes));
+    }
+    let mut file = match File::open(path) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    let open_metadata = file.metadata()?;
+    if !open_metadata.is_file() {
+        return Err(CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "Revision target must be a regular file.",
+        )));
+    }
+    let open_length = usize::try_from(open_metadata.len()).unwrap_or(usize::MAX);
+    if open_length > max_bytes {
+        return Err(too_large_error(open_length, max_bytes));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; HASH_READ_BUFFER_BYTES];
+    let mut total_read: usize = 0;
+    loop {
+        let bytes_read = file.read(&mut buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(bytes_read);
+        if total_read > max_bytes {
+            return Err(too_large_error(total_read, max_bytes));
+        }
+        if let Some(chunk) = buffer.get(..bytes_read) {
+            hasher.update(chunk);
+        }
+    }
+    Ok(Some(Revision::from_sha256_hex(&hasher.finalize_hex())))
+}
+
+/// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] of a regular non-symlink file
 /// by streaming its exact on-disk bytes in bounded `8 KiB` chunks.
 ///
 /// Returns `Ok(None)` when `path` does not exist (`ErrorKind::NotFound`).

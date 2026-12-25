@@ -29,6 +29,7 @@ pub(crate) mod types;
 
 pub use self::store::PluginRegistry;
 pub use self::types::{
-    ActiveCoreVaultSeed, ActivePluginRuleset, PluginDescriptor, PreparedWasmInvocation,
-    ResolvedPluginAsset, StagedExternalPlugins, MAX_REGISTERED_PLUGINS,
+    ActiveCoreVaultSeed, ActivePluginRuleset, ExternalPluginLoadReport, PluginDescriptor,
+    PreparedWasmInvocation, ResolvedPluginAsset, SkippedPluginCandidate, StagedExternalPlugins,
+    MAX_REGISTERED_PLUGINS,
 };

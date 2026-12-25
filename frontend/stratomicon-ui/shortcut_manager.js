@@ -130,7 +130,15 @@ export function createShortcutManager(options) {
         if (!bucket) {
             return false;
         }
-        const inEditable = isEditableTarget(event.target);
+        const eventPath = typeof event.composedPath === "function" ? event.composedPath() : null;
+        const resolvedTarget =
+            Array.isArray(eventPath) &&
+            eventPath.length > 0 &&
+            eventPath[0] !== null &&
+            eventPath[0] !== undefined
+                ? eventPath[0]
+                : event.target;
+        const inEditable = isEditableTarget(resolvedTarget);
         for (const entry of bucket) {
             if (inEditable && !entry.allowInInput) {
                 continue;

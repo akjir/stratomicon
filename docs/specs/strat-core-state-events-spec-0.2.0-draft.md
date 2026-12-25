@@ -8,6 +8,8 @@ This document defines Stratomicon's internal `stratomicon-core` service modulari
 
 ## 1. Internal Service Architecture and `MutationCoordinator` (`stratomicon-core`)
 
+![Five-stage MutationCoordinator write pipeline, crash recovery, and reactive events](../assets/mutation-pipeline-and-events.svg)
+
 `CoreApi` (`crates/stratomicon-core/src/api/`) acts as a thin, stable public facade with zero direct storage logic. All domain logic lives in strictly acyclic internal modules:
 
 - **Internal services (`services/`):**

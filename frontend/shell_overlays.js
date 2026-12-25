@@ -6,6 +6,8 @@
  * Synchronizes automatically with `shell.isModalOpen()` and tears down plugin-owned overlays on unload.
  */
 
+import { collectFocusableElements, restoreFocusSafely } from "./shell_dom.js";
+
 const POPOVER_ESTIMATED_HEIGHT_PX = 200;
 const POPOVER_ESTIMATED_WIDTH_PX = 220;
 const POPOVER_GAP_PX = 6;
@@ -13,12 +15,14 @@ const POPOVER_MARGIN_PX = 8;
 
 /**
  * Creates a leak-free App Shell overlay controller managing modal dialogs and single-instance popovers.
- * @param {{ documentObject: Document, globalObject?: StratomiconGlobalObject }} options Overlay options.
- * @returns {ShellOverlayController}
+ * @param {{ documentObject: Document, globalObject?: StratomiconGlobalObject, onModalStateChange?: () => void }} options Overlay options.
+ * @returns {ShellOverlayController & { closePopover: () => void }}
  */
 export function createShellOverlayController(options) {
     const documentObject = options.documentObject;
     const globalObject = options.globalObject ?? globalThis;
+    const onModalStateChange =
+        typeof options.onModalStateChange === "function" ? options.onModalStateChange : null;
 
     /** @type {Array<{ close: () => void, ownerPluginId: string | null }>} */
     const activeModals = [];
@@ -29,7 +33,11 @@ export function createShellOverlayController(options) {
         if (activePopover !== null) {
             const current = activePopover;
             activePopover = null;
-            current.close();
+            try {
+                current.close();
+            } catch {
+                // Isolate popover teardown failures.
+            }
         }
     };
 
@@ -39,13 +47,22 @@ export function createShellOverlayController(options) {
         }
         for (const modal of [...activeModals]) {
             if (modal.ownerPluginId === ownerPluginId) {
-                modal.close();
+                try {
+                    modal.close();
+                } catch {
+                    // Isolate modal teardown failures.
+                }
             }
         }
     };
 
     const mountModalBackdrop = (dialogElement, ownerPluginId, onDismiss) => {
         closeActivePopover();
+        /** @type {HTMLElement | null} */
+        let previousFocusElement = /** @type {HTMLElement | null} */ (
+            documentObject.activeElement ?? null
+        );
+        dialogElement.tabIndex = -1;
         const backdrop = documentObject.createElement("div");
         backdrop.className = "shell-overlay-backdrop";
         backdrop.setAttribute("role", "dialog");
@@ -61,17 +78,26 @@ export function createShellOverlayController(options) {
                 return;
             }
             closed = true;
-            backdrop.removeEventListener("mousedown", handleBackdropMouseDown);
-            documentObject.removeEventListener("keydown", handleKeyDown, true);
-            const modalIndex = activeModals.indexOf(record);
-            if (modalIndex !== -1) {
-                activeModals.splice(modalIndex, 1);
-            }
-            if (backdrop.parentNode) {
-                backdrop.parentNode.removeChild(backdrop);
-            }
-            if (typeof onDismiss === "function") {
-                onDismiss();
+            try {
+                if (typeof onDismiss === "function") {
+                    onDismiss();
+                }
+            } catch {
+                // Isolate modal dismiss and cleanup failures.
+            } finally {
+                backdrop.removeEventListener("mousedown", handleBackdropMouseDown);
+                documentObject.removeEventListener("keydown", handleKeyDown, true);
+                const modalIndex = activeModals.indexOf(record);
+                if (modalIndex !== -1) {
+                    activeModals.splice(modalIndex, 1);
+                }
+                if (backdrop.parentNode) {
+                    backdrop.parentNode.removeChild(backdrop);
+                }
+                onModalStateChange?.();
+                const restoreTarget = previousFocusElement;
+                previousFocusElement = null;
+                restoreFocusSafely(restoreTarget);
             }
         };
 
@@ -81,23 +107,47 @@ export function createShellOverlayController(options) {
             }
         };
         const handleKeyDown = (event) => {
-            if (event.key !== "Escape") {
-                return;
-            }
-            if (activePopover !== null) {
+            if (event.defaultPrevented) {
                 return;
             }
             if (activeModals[activeModals.length - 1] !== record) {
                 return;
             }
-            event.preventDefault();
-            event.stopPropagation();
-            event.stopImmediatePropagation?.();
-            close();
+            if (event.key === "Escape") {
+                if (activePopover !== null) {
+                    return;
+                }
+                event.preventDefault();
+                event.stopPropagation();
+                event.stopImmediatePropagation?.();
+                close();
+                return;
+            }
+            if (event.key === "Tab") {
+                const focusable = collectFocusableElements(dialogElement);
+                if (focusable.length === 0) {
+                    event.preventDefault();
+                    dialogElement.focus?.();
+                    return;
+                }
+                const firstElement = focusable[0];
+                const lastElement = focusable[focusable.length - 1];
+                const activeElement = documentObject.activeElement;
+                if (event.shiftKey) {
+                    if (activeElement === firstElement || !dialogElement.contains(activeElement)) {
+                        event.preventDefault();
+                        lastElement.focus?.();
+                    }
+                } else if (activeElement === lastElement || !dialogElement.contains(activeElement)) {
+                    event.preventDefault();
+                    firstElement.focus?.();
+                }
+            }
         };
 
         const record = { close, ownerPluginId };
         activeModals.push(record);
+        onModalStateChange?.();
         backdrop.addEventListener("mousedown", handleBackdropMouseDown);
         documentObject.addEventListener("keydown", handleKeyDown, true);
         return close;
@@ -145,8 +195,17 @@ export function createShellOverlayController(options) {
 
             const submit = () => {
                 const candidate = refs.input.value.trim();
-                const errorText =
-                    typeof spec?.validate === "function" ? spec.validate(candidate) : null;
+                let errorText = null;
+                if (typeof spec?.validate === "function") {
+                    try {
+                        errorText = spec.validate(candidate);
+                    } catch (error) {
+                        errorText =
+                            error instanceof Error && error.message.length > 0
+                                ? error.message
+                                : "Validation failed.";
+                    }
+                }
                 if (typeof errorText === "string" && errorText.length > 0) {
                     refs.errorNode.textContent = errorText;
                     refs.errorNode.hidden = false;
@@ -187,15 +246,29 @@ export function createShellOverlayController(options) {
             if (typeof bodyCleanup === "function") {
                 const cleanup = bodyCleanup;
                 bodyCleanup = null;
-                cleanup();
+                try {
+                    cleanup();
+                } catch {
+                    // Isolate custom dialog cleanup failures.
+                }
             }
         };
 
         const closeModal = mountModalBackdrop(dialog, ownerPluginId, runBodyCleanup);
+        if (!dialog.contains(documentObject.activeElement)) {
+            const focusable = collectFocusableElements(dialog);
+            const initialTarget = focusable[0] ?? dialog;
+            if (typeof initialTarget.focus === "function") {
+                initialTarget.focus();
+            }
+        }
         return {
             close() {
-                runBodyCleanup();
-                closeModal();
+                try {
+                    runBodyCleanup();
+                } finally {
+                    closeModal();
+                }
             },
         };
     };
@@ -221,6 +294,9 @@ export function createShellOverlayController(options) {
             }
         };
         const handleKeyDown = (event) => {
+            if (event.defaultPrevented) {
+                return;
+            }
             if (event.key === "Escape") {
                 event.preventDefault();
                 event.stopPropagation();
@@ -228,34 +304,56 @@ export function createShellOverlayController(options) {
                 close();
             }
         };
+        const handleWindowDismiss = () => {
+            close();
+        };
 
         const close = () => {
             if (closed) {
                 return;
             }
             closed = true;
-            if (activePopover && activePopover.close === close) {
-                activePopover = null;
-            }
-            documentObject.removeEventListener("mousedown", handleOutsideMouseDown, true);
-            documentObject.removeEventListener("keydown", handleKeyDown, true);
-            if (typeof mountCleanup === "function") {
-                const cleanup = mountCleanup;
-                mountCleanup = null;
-                cleanup();
-            }
-            if (popover.parentNode) {
-                popover.parentNode.removeChild(popover);
+            try {
+                if (typeof mountCleanup === "function") {
+                    const cleanup = mountCleanup;
+                    mountCleanup = null;
+                    cleanup();
+                }
+            } catch {
+                // Isolate popover cleanup failures.
+            } finally {
+                if (activePopover && activePopover.close === close) {
+                    activePopover = null;
+                }
+                documentObject.removeEventListener("mousedown", handleOutsideMouseDown, true);
+                documentObject.removeEventListener("keydown", handleKeyDown, true);
+                if (typeof globalObject.removeEventListener === "function") {
+                    globalObject.removeEventListener("resize", handleWindowDismiss);
+                    globalObject.removeEventListener("blur", handleWindowDismiss);
+                }
+                if (popover.parentNode) {
+                    popover.parentNode.removeChild(popover);
+                }
             }
         };
 
-        const returned = spec.mount(popover, close);
+        let returned = null;
+        try {
+            returned = spec.mount(popover, close);
+        } catch {
+            close();
+            return { close };
+        }
         mountCleanup = typeof returned === "function" ? returned : null;
         if (closed) {
             if (typeof mountCleanup === "function") {
                 const cleanup = mountCleanup;
                 mountCleanup = null;
-                cleanup();
+                try {
+                    cleanup();
+                } catch {
+                    // Isolate popover cleanup failures.
+                }
             }
             return { close };
         }
@@ -273,17 +371,27 @@ export function createShellOverlayController(options) {
         activePopover = { close, ownerPluginId };
         documentObject.addEventListener("mousedown", handleOutsideMouseDown, true);
         documentObject.addEventListener("keydown", handleKeyDown, true);
+        if (typeof globalObject.addEventListener === "function") {
+            globalObject.addEventListener("resize", handleWindowDismiss);
+            globalObject.addEventListener("blur", handleWindowDismiss);
+        }
         return { close };
     };
 
     return {
         closeForOwner,
+        closePopover: closeActivePopover,
         dispose() {
             closeActivePopover();
             for (const modal of [...activeModals]) {
-                modal.close();
+                try {
+                    modal.close();
+                } catch {
+                    // Isolate modal teardown failures on controller dispose.
+                }
             }
             activeModals.length = 0;
+            onModalStateChange?.();
         },
         isModalOpen() {
             return activeModals.length > 0;
@@ -365,8 +473,19 @@ function buildCustomDialogElement(documentObject, spec) {
 
     let bodyCleanup = null;
     if (typeof spec?.body === "function") {
-        const returned = spec.body(bodyHost);
-        bodyCleanup = typeof returned === "function" ? returned : null;
+        try {
+            const returned = spec.body(bodyHost);
+            bodyCleanup = typeof returned === "function" ? returned : null;
+        } catch (error) {
+            bodyCleanup = null;
+            const errorNode = documentObject.createElement("p");
+            errorNode.className = "shell-dialog-error";
+            errorNode.textContent =
+                error instanceof Error && error.message.length > 0
+                    ? error.message
+                    : "Dialog content failed to load.";
+            bodyHost.replaceChildren(errorNode);
+        }
     } else if (typeof spec?.body === "string") {
         bodyHost.textContent = spec.body;
     }

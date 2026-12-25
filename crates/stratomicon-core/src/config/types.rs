@@ -477,16 +477,14 @@ impl ConfigDocument {
             .unwrap_or(false);
         let base_path = self
             .get_module_str("sync", "webdav_base_path")
-            .map(str::trim)
-            .unwrap_or_default()
+            .map_or_default(str::trim)
             .to_owned();
         let enabled = self
             .get_module_bool("sync", "webdav_enabled")
             .unwrap_or(false);
         let endpoint_url = self
             .get_module_str("sync", "webdav_url")
-            .map(str::trim)
-            .unwrap_or_default()
+            .map_or_default(str::trim)
             .to_owned();
         let sync_interval_seconds =
             match self.get_module_i64("sync", "webdav_sync_interval_seconds") {

@@ -296,3 +296,99 @@ test("createBlockDragController activates past threshold, tracks drop indicators
         controller.dispose();
     }
 });
+
+test("createBlockDragController measures card and scroll bounds once on drag activation and tracks scrollTop delta without layout thrashing", () => {
+    const { documentObject, globalObject } = createMockDom();
+    let scrollRectCalls = 0;
+    const scrollContainer = new MockElement(documentObject, "div", {
+        bottom: 600,
+        height: 520,
+        left: 0,
+        right: 1000,
+        top: 80,
+        width: 1000,
+    });
+    const baseScrollRect = scrollContainer.getBoundingClientRect.bind(scrollContainer);
+    scrollContainer.getBoundingClientRect = () => {
+        scrollRectCalls += 1;
+        return baseScrollRect();
+    };
+    scrollContainer.clientHeight = 520;
+    scrollContainer.scrollHeight = 1400;
+    scrollContainer.scrollTop = 0;
+
+    const stack = new MockElement(documentObject, "div");
+    const cardRectCalls = [0, 0, 0, 0];
+    const cards = [0, 1, 2, 3].map((index) => {
+        const top = 100 + index * 72;
+        const card = new MockElement(documentObject, "section", {
+            bottom: top + 60,
+            height: 60,
+            left: 44,
+            right: 956,
+            top,
+            width: 912,
+        });
+        card.className = "block-card";
+        const baseRect = card.getBoundingClientRect.bind(card);
+        card.getBoundingClientRect = () => {
+            cardRectCalls[index] += 1;
+            return baseRect();
+        };
+        stack.appendChild(card);
+        return card;
+    });
+
+    const reorders = [];
+    const controller = createBlockDragController({
+        documentObject,
+        globalObject,
+        scrollContainer,
+    });
+
+    try {
+        controller.beginDrag(
+            { button: 0, clientX: 24, clientY: 130, pointerId: 7 },
+            {
+                blockIndex: 0,
+                cardElement: cards[0],
+                containerElement: stack,
+                onReorder: (from, to) => reorders.push({ from, to }),
+            }
+        );
+
+        // Sub-threshold movement must not measure sibling cards.
+        documentObject.dispatchEvent({ clientX: 24, clientY: 132, pointerId: 7, type: "pointermove" });
+        assert.deepEqual(cardRectCalls, [0, 0, 0, 0]);
+        assert.equal(scrollRectCalls, 0);
+
+        // First move crossing threshold measures all cards and scroll container once.
+        documentObject.dispatchEvent({ clientX: 24, clientY: 185, pointerId: 7, type: "pointermove" });
+        assert.equal(controller.isDragging(), true);
+        assert.deepEqual(cardRectCalls, [1, 1, 1, 1]);
+        assert.equal(scrollRectCalls, 1);
+
+        // Subsequent pointermoves (including while scrollTop advances) must NOT re-read getBoundingClientRect.
+        documentObject.dispatchEvent({ clientX: 24, clientY: 215, pointerId: 7, type: "pointermove" });
+        documentObject.dispatchEvent({ clientX: 24, clientY: 230, pointerId: 7, type: "pointermove" });
+        // Scroll down by 144px: viewport Y=230 now corresponds to original document Y=374 (past card 3 midpoint 346).
+        scrollContainer.scrollTop = 144;
+        documentObject.dispatchEvent({ clientX: 24, clientY: 230, pointerId: 7, type: "pointermove" });
+        assert.equal(cards[3].classList.contains("block-card-drop-after"), true);
+
+        documentObject.dispatchEvent({ clientX: 24, clientY: 230, pointerId: 7, type: "pointerup" });
+        assert.deepEqual(reorders, [{ from: 0, to: 3 }]);
+        assert.deepEqual(
+            cardRectCalls,
+            [1, 1, 1, 1],
+            "block card getBoundingClientRect must run only once per drag session"
+        );
+        assert.equal(
+            scrollRectCalls,
+            1,
+            "scrollContainer getBoundingClientRect must run only once per drag session"
+        );
+    } finally {
+        controller.dispose();
+    }
+});

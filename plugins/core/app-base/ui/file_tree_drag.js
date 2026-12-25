@@ -35,6 +35,8 @@ const GHOST_OFFSET_Y_PX = 12;
  *   active: boolean,
  *   captureTarget: HTMLElement | null,
  *   displayName: string,
+ *   folderMetrics: Array<FolderDropRectMetric>,
+ *   folderRowsByPath: Map<string, Element>,
  *   ghostElement: HTMLDivElement | null,
  *   hasPointerCapture: boolean,
  *   highlightedFolderRow: Element | null,
@@ -42,9 +44,12 @@ const GHOST_OFFSET_Y_PX = 12;
  *   itemElement: HTMLElement,
  *   onDropToFolder: (sourceRelativePath: string, targetFolderPath: string) => void,
  *   pointerId: number | null,
+ *   rootBounds: { bottom: number, left: number, right: number, top: number } | null,
+ *   scrollBounds: { bottom: number, left: number, right: number, top: number } | null,
  *   sourceRelativePath: string,
  *   startPointerX: number,
  *   startPointerY: number,
+ *   startScrollTop: number,
  *   targetFolderPath: string | null,
  * }} FileDragSession
  */
@@ -140,22 +145,29 @@ export function createFileTreeDragController(options) {
         activeSession = null;
     };
 
-    const updateDropTarget = (pointerX, pointerY) => {
+    const updateDropTarget = (pointerX, pointerY, allowAutoScroll = true) => {
         if (activeSession === null || !Number.isFinite(pointerX) || !Number.isFinite(pointerY)) {
             return;
         }
-        applyEdgeAutoScroll(scrollContainer, pointerY, AUTO_SCROLL_EDGE_PX, AUTO_SCROLL_STEP_PX);
+        if (allowAutoScroll) {
+            applyEdgeAutoScroll(
+                scrollContainer,
+                pointerY,
+                AUTO_SCROLL_EDGE_PX,
+                AUTO_SCROLL_STEP_PX,
+                activeSession.scrollBounds
+            );
+        }
         positionDragGhost(activeSession.ghostElement, pointerX, pointerY);
 
-        const rootElement = scrollContainer ?? treeContainer;
-        const rootBounds = readBoundingRect(rootElement);
-        const folderMetrics = collectFolderMetrics(treeContainer);
+        const scrollDelta = readScrollTop(scrollContainer) - activeSession.startScrollTop;
         const resolution = resolveFileDropTarget(
-            folderMetrics,
-            rootBounds,
+            activeSession.folderMetrics,
+            activeSession.rootBounds,
             activeSession.sourceRelativePath,
             pointerX,
-            pointerY
+            pointerY,
+            scrollDelta
         );
 
         clearDropHighlights(activeSession);
@@ -165,7 +177,8 @@ export function createFileTreeDragController(options) {
             return;
         }
         if (resolution.targetKind === "folder" && resolution.targetFolderPath !== null) {
-            const folderRow = findFolderRowElement(treeContainer, resolution.targetFolderPath);
+            const folderRow =
+                activeSession.folderRowsByPath.get(resolution.targetFolderPath) ?? null;
             if (folderRow !== null) {
                 folderRow.classList.add("tree-folder-drop-target");
                 activeSession.highlightedFolderRow = folderRow;
@@ -201,6 +214,13 @@ export function createFileTreeDragController(options) {
             if (distance < DRAG_ACTIVATION_THRESHOLD_PX) {
                 return;
             }
+            const scrollBounds = readBoundingRect(scrollContainer);
+            activeSession.scrollBounds = scrollBounds;
+            activeSession.rootBounds =
+                scrollContainer !== null ? scrollBounds : readBoundingRect(treeContainer);
+            activeSession.startScrollTop = readScrollTop(scrollContainer);
+            activeSession.folderMetrics = collectFolderMetrics(treeContainer);
+            activeSession.folderRowsByPath = collectFolderRowsByPath(treeContainer);
             activeSession.active = true;
             activeSession.hasPointerCapture = capturePointerSafely(
                 activeSession.captureTarget,
@@ -231,7 +251,7 @@ export function createFileTreeDragController(options) {
             return;
         }
         if (activeSession.active && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
-            updateDropTarget(event.clientX, event.clientY);
+            updateDropTarget(event.clientX, event.clientY, false);
         }
         const wasActive = activeSession.active;
         const sourceRelativePath = activeSession.sourceRelativePath;
@@ -285,6 +305,8 @@ export function createFileTreeDragController(options) {
                 active: false,
                 captureTarget,
                 displayName: dragOptions.displayName || dragOptions.relativePath,
+                folderMetrics: [],
+                folderRowsByPath: new Map(),
                 ghostElement: null,
                 hasPointerCapture: false,
                 highlightedFolderRow: null,
@@ -292,9 +314,12 @@ export function createFileTreeDragController(options) {
                 itemElement: dragOptions.itemElement,
                 onDropToFolder: dragOptions.onDropToFolder,
                 pointerId,
+                rootBounds: null,
+                scrollBounds: null,
                 sourceRelativePath: dragOptions.relativePath,
                 startPointerX,
                 startPointerY,
+                startScrollTop: 0,
                 targetFolderPath: null,
             };
 
@@ -339,6 +364,7 @@ export function createFileTreeDragController(options) {
  * @param {string} sourceRelativePath Normalized relative path of the dragged file.
  * @param {number} pointerX Active pointer viewport X coordinate.
  * @param {number} pointerY Active pointer viewport Y coordinate.
+ * @param {number} [folderScrollOffsetY] Optional scroll delta added to `pointerY` against cached folder rects.
  * @returns {{ changed: boolean, targetFolderPath: string | null, targetKind: "folder" | "root" | null }}
  */
 export function resolveFileDropTarget(
@@ -346,7 +372,8 @@ export function resolveFileDropTarget(
     rootBounds,
     sourceRelativePath,
     pointerX,
-    pointerY
+    pointerY,
+    folderScrollOffsetY = 0
 ) {
     if (
         typeof sourceRelativePath !== "string" ||
@@ -358,6 +385,8 @@ export function resolveFileDropTarget(
         return { changed: false, targetFolderPath: null, targetKind: null };
     }
 
+    const folderPointerY =
+        pointerY + (Number.isFinite(folderScrollOffsetY) ? folderScrollOffsetY : 0);
     const currentParent = parentFolderPath(sourceRelativePath);
     /** @type {FolderDropRectMetric | null} */
     let bestFolder = null;
@@ -365,7 +394,7 @@ export function resolveFileDropTarget(
         if (!metric || typeof metric.folderPath !== "string" || metric.folderPath.length === 0) {
             continue;
         }
-        if (!isPointInsideRect(metric, pointerX, pointerY)) {
+        if (!isPointInsideRect(metric, pointerX, folderPointerY)) {
             continue;
         }
         if (bestFolder === null || metric.depth > bestFolder.depth) {
@@ -415,22 +444,24 @@ function collectFolderMetrics(treeContainer) {
 }
 
 /**
- * Finds the `.tree-folder-row` element matching `folderPath` inside `treeContainer`.
+ * Indexes rendered `.tree-folder-row` elements by `data-folder-path` once at drag activation.
  * @param {HTMLElement | null} treeContainer File-tree root container.
- * @param {string} folderPath Normalized relative folder path.
- * @returns {Element | null}
+ * @returns {Map<string, Element>}
  */
-function findFolderRowElement(treeContainer, folderPath) {
+function collectFolderRowsByPath(treeContainer) {
+    /** @type {Map<string, Element>} */
+    const rowsByPath = new Map();
     if (treeContainer === null || typeof treeContainer.querySelectorAll !== "function") {
-        return null;
+        return rowsByPath;
     }
     const rows = Array.from(treeContainer.querySelectorAll(".tree-folder-row"));
     for (const row of rows) {
-        if (row.getAttribute?.("data-folder-path") === folderPath) {
-            return row;
+        const folderPath = row.getAttribute?.("data-folder-path") ?? "";
+        if (folderPath.length > 0) {
+            rowsByPath.set(folderPath, row);
         }
     }
-    return null;
+    return rowsByPath;
 }
 
 /**
@@ -477,13 +508,17 @@ function mountDragGhost(documentObject, displayName, pointerX, pointerY) {
     ghost.className = "tree-drag-ghost";
     ghost.setAttribute("aria-hidden", "true");
     ghost.textContent = displayName;
+    if (ghost.style) {
+        ghost.style.left = "0px";
+        ghost.style.top = "0px";
+    }
     positionDragGhost(ghost, pointerX, pointerY);
     documentObject.body.appendChild(ghost);
     return ghost;
 }
 
 /**
- * Positions the floating drag ghost slightly offset from the pointer coordinates.
+ * Positions the floating drag ghost slightly offset from the pointer coordinates via `translate3d`.
  * @param {HTMLDivElement | null} ghostElement Floating drag ghost element.
  * @param {number} pointerX Active pointer X coordinate.
  * @param {number} pointerY Active pointer Y coordinate.
@@ -492,8 +527,7 @@ function positionDragGhost(ghostElement, pointerX, pointerY) {
     if (ghostElement === null || !ghostElement.style) {
         return;
     }
-    ghostElement.style.left = `${Math.round(pointerX + GHOST_OFFSET_X_PX)}px`;
-    ghostElement.style.top = `${Math.round(pointerY + GHOST_OFFSET_Y_PX)}px`;
+    ghostElement.style.transform = `translate3d(${Math.round(pointerX + GHOST_OFFSET_X_PX)}px, ${Math.round(pointerY + GHOST_OFFSET_Y_PX)}px, 0)`;
 }
 
 /**
@@ -522,4 +556,15 @@ function readBoundingRect(element) {
         right: rect.right,
         top: rect.top,
     };
+}
+
+/**
+ * Reads a finite scroll offset from `scrollContainer`, defaulting to `0` when unavailable.
+ * @param {HTMLElement | null} scrollContainer Scrollable container element.
+ * @returns {number}
+ */
+function readScrollTop(scrollContainer) {
+    return scrollContainer !== null && Number.isFinite(scrollContainer.scrollTop)
+        ? scrollContainer.scrollTop
+        : 0;
 }

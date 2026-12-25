@@ -55,7 +55,7 @@ pub(super) fn list_directory(
         if !include_hidden && is_hidden_entry_name(&item.file_name()) {
             continue;
         }
-        let Ok(entry) = build_system_fs_entry(&item.path(), true) else {
+        let Ok(entry) = build_system_fs_entry(&item.path(), false) else {
             continue;
         };
         if !include_hidden && entry.is_hidden {

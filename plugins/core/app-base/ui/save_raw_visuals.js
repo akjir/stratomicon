@@ -25,7 +25,7 @@ import {
     setNotice,
 } from "./save_queue.js";
 import {
-    computeCursorLineColumn,
+    computeCursorAndLineCount,
     formatByteCount,
     updateModeButtons,
 } from "./workspace_helpers.js";
@@ -95,7 +95,7 @@ export function formatRawBuffer(runtime, controllers, paneId) {
     textarea.scrollTop = previousScrollTop;
     textarea.scrollLeft = previousScrollLeft;
     refreshRawMetrics(runtime, pane.paneId);
-    syncRawEditorVisuals(runtime, {}, pane.paneId);
+    syncRawEditorVisuals(runtime, { skipLineNumbers: true }, pane.paneId);
     scheduleRawValidation(runtime, controllers, pane.paneId);
     setNotice(
         runtime,
@@ -139,21 +139,42 @@ export function refreshRawMetrics(runtime, paneId) {
     const text = textarea.value ?? "";
     const cursorOffset = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : 0;
     const selectionEnd = Number.isFinite(textarea.selectionEnd) ? textarea.selectionEnd : cursorOffset;
+    const cache = pane.rawLineNumbersCache;
+    const diagnostic = pane.activeNomDiagnostic;
+    const gutterCount = viewport.rawLineNumbersList?.childNodes?.length ?? 0;
+    const textUnchanged = cache.lastText === text;
+    if (
+        textUnchanged &&
+        cache.lastCursorOffset === cursorOffset &&
+        cache.lastSelectionEnd === selectionEnd &&
+        cache.lineCount === gutterCount &&
+        cache.lastDiagnostic === diagnostic &&
+        gutterCount > 0
+    ) {
+        return;
+    }
     const selectedLength = Math.max(0, selectionEnd - cursorOffset);
-    const position = computeCursorLineColumn(text, cursorOffset);
+    const metrics = computeCursorAndLineCount(text, cursorOffset);
     viewport.rawCursorPosition.textContent =
         selectedLength > 0
-            ? `Line ${position.line}, Col ${position.column} (${selectedLength} sel)`
-            : `Line ${position.line}, Col ${position.column}`;
-    viewport.rawByteCount.textContent = formatByteCount(text);
+            ? `Line ${metrics.line}, Col ${metrics.column} (${selectedLength} sel)`
+            : `Line ${metrics.line}, Col ${metrics.column}`;
+    if (!textUnchanged || !viewport.rawByteCount.textContent) {
+        viewport.rawByteCount.textContent = formatByteCount(text);
+    }
     syncRawLineNumbers(
         runtime.documentObject,
         viewport,
         text,
-        pane.activeNomDiagnostic,
-        pane.rawLineNumbersCache,
-        position.line
+        diagnostic,
+        cache,
+        metrics.line,
+        metrics.lineCount
     );
+    cache.lastText = text;
+    cache.lastCursorOffset = cursorOffset;
+    cache.lastSelectionEnd = selectionEnd;
+    cache.lastDiagnostic = diagnostic ?? null;
 }
 
 /**
@@ -177,6 +198,32 @@ export function revertRawEntity(runtime, controllers, paneId) {
         return false;
     }
     clearRawValidationTimer(runtime, pane.paneId);
+    const doc = pane.document ?? null;
+    if (doc !== null && doc.status === DOCUMENT_STATES.CONFLICT) {
+        const discarded = doc.transition({
+            sourceViewId: pane.viewId,
+            type: DOCUMENT_EVENTS.DISCARD_REQUESTED,
+            vaultGeneration: runtime.state.vaultGeneration,
+        });
+        if (!discarded.accepted) {
+            return false;
+        }
+        if (typeof controllers.reactive?.reloadActiveEntityFromDisk === "function") {
+            void controllers.reactive.reloadActiveEntityFromDisk({
+                force: true,
+                paneId: pane.paneId,
+            });
+        } else if (pane.activeDetail !== null) {
+            void controllers.navigation?.loadActiveTabFromBackend?.(pane.paneId, false);
+        } else if (pane.activeInvalidNom !== null) {
+            void controllers.navigation?.loadVaultFileIntoActiveTab?.(
+                pane.activeInvalidNom.relativePath,
+                pane.paneId
+            );
+        }
+        setNotice(runtime, controllers, "Reloading latest disk version...", "info");
+        return true;
+    }
     const textarea = viewport.rawNomEditor;
     const previousText = textarea.value ?? "";
     const previousCaret = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : 0;
@@ -189,10 +236,9 @@ export function revertRawEntity(runtime, controllers, paneId) {
     pane.activeNomDiagnostic = pane.activeInvalidNom?.diagnostic ?? null;
     pane.activeLayer2Validation = pane.activeDetail?.validation ?? null;
     pane.activeRulesetErrors = pane.activeDetail?.rulesetErrors ?? [];
-    const doc = pane.document ?? null;
     if (
         doc !== null &&
-        (doc.status === DOCUMENT_STATES.DIRTY || doc.status === DOCUMENT_STATES.CONFLICT)
+        (doc.status === DOCUMENT_STATES.DIRTY || doc.status === DOCUMENT_STATES.ERROR)
     ) {
         const discarded = doc.transition({
             sourceViewId: pane.viewId,
@@ -221,7 +267,7 @@ export function revertRawEntity(runtime, controllers, paneId) {
     refreshRawMetrics(runtime, pane.paneId);
     syncRawEditorVisuals(
         runtime,
-        { scrollToError: pane.activeNomDiagnostic !== null },
+        { scrollToError: pane.activeNomDiagnostic !== null, skipLineNumbers: true },
         pane.paneId
     );
     if (typeof controllers.navigation?.pushTabsToShell === "function") {
@@ -276,7 +322,7 @@ export function showRawError(pane, message) {
 /**
  * Synchronizes line numbers, error highlights, zero-shift error overlay, toolbar state, and Raw lock state for `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {{ scrollToError?: boolean }} [options] Optional scroll behavior.
+ * @param {{ scrollToError?: boolean, skipLineNumbers?: boolean }} [options] Optional scroll and deduplication flags.
  * @param {string} [paneId] Target window ID (defaults to focused window).
  */
 export function syncRawEditorVisuals(runtime, options = {}, paneId) {
@@ -289,22 +335,26 @@ export function syncRawEditorVisuals(runtime, options = {}, paneId) {
     const text = viewport.rawNomEditor.value ?? "";
     const diagnostic = pane.activeNomDiagnostic;
     const dirty = isRawDirty(runtime, pane.paneId);
-    const cursorOffset = Number.isFinite(viewport.rawNomEditor.selectionStart)
-        ? viewport.rawNomEditor.selectionStart
-        : 0;
-    const activeLine = computeCursorLineColumn(text, cursorOffset).line;
 
     syncRawEditorTabSize(viewport, state.editorConfig.tabWidth);
     const layer2Notice = buildRawLayer2Notice(pane);
     syncRawErrorOverlay(viewport, diagnostic, null, layer2Notice);
-    syncRawLineNumbers(
-        documentObject,
-        viewport,
-        text,
-        diagnostic,
-        pane.rawLineNumbersCache,
-        activeLine
-    );
+    if (!options.skipLineNumbers) {
+        const cursorOffset = Number.isFinite(viewport.rawNomEditor.selectionStart)
+            ? viewport.rawNomEditor.selectionStart
+            : 0;
+        const metrics = computeCursorAndLineCount(text, cursorOffset);
+        syncRawLineNumbers(
+            documentObject,
+            viewport,
+            text,
+            diagnostic,
+            pane.rawLineNumbersCache,
+            metrics.line,
+            metrics.lineCount
+        );
+        pane.rawLineNumbersCache.lastDiagnostic = diagnostic ?? null;
+    }
     syncRawErrorHighlight(documentObject, viewport, text, diagnostic);
 
     const rawLocked = isRawModeLocked(pane, dirty);

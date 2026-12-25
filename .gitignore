@@ -4,6 +4,8 @@
 /plugins/**/wasm/target
 /crates/stratomicon-app/gen
 Cargo.lock
+__pycache__/
+*.py[cod]
 *.swp
 *.swo
 .DS_Store

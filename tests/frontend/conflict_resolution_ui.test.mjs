@@ -1166,3 +1166,85 @@ test("transport parity: Tauri IPC and HTTP adapters normalize WebDAV sync comman
         app.dispose();
     }
 });
+
+test("reconcileOpenDocumentsAfterSyncResolution transitions open document to Error on reload failure instead of wedging in Loading", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = createMockGlobalObject();
+    const detail = makeSampleSyncDetail({
+        conflictId: "sc_fail_reload",
+        entityId: WELCOME_ENTITY_ID,
+        relativePath: "Welcome.nom",
+    });
+    const harnessTransport = createSyncConflictHarnessTransport({
+        initialConflictDetails: [detail],
+    });
+    let failReloads = false;
+    const originalGetEntity = harnessTransport.getEntity.bind(harnessTransport);
+    const originalOpenVaultFile = harnessTransport.openVaultFile.bind(harnessTransport);
+    harnessTransport.getEntity = async (entityId) => {
+        if (failReloads) {
+            throw new Error("Transient read failure during sync reconcile");
+        }
+        return originalGetEntity(entityId);
+    };
+    harnessTransport.openVaultFile = async (relativePath) => {
+        if (failReloads) {
+            throw new Error("Transient file open failure during sync reconcile");
+        }
+        return originalOpenVaultFile(relativePath);
+    };
+    const app = mountApp({
+        documentObject,
+        globalObject,
+        transport: harnessTransport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Open sync conflict dialog and resolve while reload fails transiently.
+        documentObject
+            .getElementById("sync-conflicts-status-button")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const reviewBtn = findDescendant(
+            documentObject.body,
+            (node) => node.dataset?.conflictInspect === "sc_fail_reload"
+        );
+        assert.ok(reviewBtn);
+        reviewBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        failReloads = true;
+        const keepRemoteBtn = findDescendant(
+            documentObject.body,
+            (node) => node.dataset?.conflictAction === "sync-keep_remote"
+        );
+        assert.ok(keepRemoteBtn);
+        keepRemoteBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        await flushMicrotasks();
+        failReloads = false;
+
+        // If the document remained wedged in Loading, editing + saving in Raw mode would fail
+        // because Loading rejects LOCAL_EDIT and SAVE_STARTED. Editing and saving MUST succeed!
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const rawEditor = documentObject.getElementById("raw-nom-editor");
+        rawEditor.value = rawEditor.value.replace('"guide"', '"edited_after_fail"');
+        rawEditor.dispatchEvent({ type: "input" });
+        documentObject.getElementById("raw-save-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const saved = await originalGetEntity(WELCOME_ENTITY_ID);
+        assert.ok(
+            saved.rawNom.includes("edited_after_fail"),
+            "open document must settle to Error (not wedge in Loading) when sync resolution reload fails"
+        );
+    } finally {
+        app.dispose();
+    }
+});

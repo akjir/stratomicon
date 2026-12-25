@@ -102,7 +102,6 @@ export function projectDocumentToPane(pane, doc) {
     pane.draftFile = docState.draftFile;
     pane.lastSavedRawSource = docState.lastSavedRawSource;
     pane.externalChangeConflict = docState.conflict !== null ? { ...docState.conflict } : null;
-    pane.autoSaveTimerId = doc.autoSaveTimerId;
 }
 
 /**
@@ -111,9 +110,10 @@ export function projectDocumentToPane(pane, doc) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {DocumentInstance} doc Shared document instance.
+ * @param {{ checkLivePanesOnly?: boolean }} [options] When `checkLivePanesOnly` is true, returns false if no retaining pane currently has live edits.
  * @returns {boolean} True when any retaining pane holds unsaved edits.
  */
-export function reconcileDocumentDirtyFromPanes(runtime, controllers, doc) {
+export function reconcileDocumentDirtyFromPanes(runtime, controllers, doc, options = {}) {
     const retainingPanes = getPanesForDocument(runtime, doc);
     for (const pane of retainingPanes) {
         if (pane.activeVaultFile?.kind === "raw_text" && pane.rawTextEditor?.isDirty()) {
@@ -148,7 +148,7 @@ export function reconcileDocumentDirtyFromPanes(runtime, controllers, doc) {
             }
         }
     }
-    return doc.isDirty();
+    return options.checkLivePanesOnly ? false : doc.isDirty();
 }
 
 /**
@@ -207,7 +207,7 @@ function handleDocumentUpdateForPane(runtime, controllers, pane, doc, result, ev
         event.type === DOCUMENT_EVENTS.CONFLICT_RESOLVED
     ) {
         if (!isOriginView) {
-            syncSiblingViewOnLocalEdit(controllers, pane, doc);
+            syncSiblingViewOnLocalEdit(controllers, pane, doc, event);
         }
         return;
     }
@@ -216,12 +216,36 @@ function handleDocumentUpdateForPane(runtime, controllers, pane, doc, result, ev
         if (!isOriginView) {
             syncSiblingViewOnSaveSucceeded(runtime, controllers, pane, doc, result);
         }
+        if (
+            typeof result.deferredExternalRevision === "string" &&
+            result.deferredExternalRevision.length > 0 &&
+            doc.status === DOCUMENT_STATES.CLEAN
+        ) {
+            triggerDeferredExternalReload(
+                runtime,
+                controllers,
+                doc,
+                result.deferredExternalRevision
+            );
+        }
         return;
     }
 
     if (event.type === DOCUMENT_EVENTS.LOAD_SUCCEEDED) {
         if (!isOriginView && event.renderViews !== false) {
             syncViewOnLoadSucceeded(runtime, controllers, pane, doc);
+        }
+        if (
+            typeof result.deferredExternalRevision === "string" &&
+            result.deferredExternalRevision.length > 0 &&
+            doc.status === DOCUMENT_STATES.CLEAN
+        ) {
+            triggerDeferredExternalReload(
+                runtime,
+                controllers,
+                doc,
+                result.deferredExternalRevision
+            );
         }
         return;
     }
@@ -327,17 +351,20 @@ function syncSiblingDirtyIndicator(controllers, pane, isDirty) {
 
 /**
  * Mirrors a local edit made in another split view onto `pane` without disturbing `pane`'s own mode.
+ * Skips full sibling Display rebuilds when only `draftRawNom` changed, since Raw typing does not
+ * alter the rendered structured AST until explicit Save.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Sibling viewport pane runtime.
  * @param {DocumentInstance} doc Shared document instance.
+ * @param {DocumentTransitionEvent} event Dispatched edit event.
  */
-function syncSiblingViewOnLocalEdit(controllers, pane, doc) {
+function syncSiblingViewOnLocalEdit(controllers, pane, doc, event) {
     const docState = doc.state;
     if (pane.rawMode && typeof docState.draftRawNom === "string" && pane.viewport?.rawNomEditor) {
         if (pane.viewport.rawNomEditor.value !== docState.draftRawNom) {
             pane.viewport.rawNomEditor.value = docState.draftRawNom;
             controllers.save?.refreshRawMetrics(pane.paneId);
-            controllers.save?.syncRawEditorVisuals({}, pane.paneId);
+            controllers.save?.syncRawEditorVisuals({ skipLineNumbers: true }, pane.paneId);
         }
         syncSiblingDirtyIndicator(controllers, pane, doc.isDirty());
         return;
@@ -353,7 +380,11 @@ function syncSiblingViewOnLocalEdit(controllers, pane, doc) {
         syncSiblingDirtyIndicator(controllers, pane, doc.isDirty());
         return;
     }
-    if (!pane.rawMode && pane.activeDetail !== null && pane.inlineTarget === null) {
+    const isRawNomOnlyEdit =
+        event.type === DOCUMENT_EVENTS.LOCAL_EDIT &&
+        Object.hasOwn(event, "draftRawNom") &&
+        !Object.hasOwn(event, "draftFile");
+    if (!pane.rawMode && pane.activeDetail !== null && pane.inlineTarget === null && !isRawNomOnlyEdit) {
         renderSiblingDisplayPreservingScroll(controllers, pane);
         return;
     }
@@ -499,4 +530,31 @@ function syncViewOnLoadSucceeded(runtime, controllers, pane, doc) {
     if (docState.vaultFile !== null) {
         controllers.renderer?.renderActiveVaultFilePane(pane.paneId);
     }
+}
+
+/**
+ * Transitions a clean document to `Loading` and schedules a debounced reactive reload when an
+ * external revision arrived while a save or load was in flight.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {DocumentInstance} doc Shared document instance.
+ * @param {string} externalRevision Observed external revision token.
+ */
+function triggerDeferredExternalReload(runtime, controllers, doc, externalRevision) {
+    const transitionResult = doc.transition({
+        entityId: doc.state.entityId,
+        relativePath: doc.state.relativePath,
+        revision: externalRevision,
+        source: "external",
+        type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+        vaultGeneration: runtime.state.vaultGeneration,
+    });
+    if (!transitionResult.accepted || transitionResult.toState !== DOCUMENT_STATES.LOADING) {
+        return;
+    }
+    const isNomKind = doc.state.kind === "nom_entity" || doc.state.kind === "invalid_nom";
+    controllers.reactive?.scheduleReactiveSync?.({
+        refreshActiveEntity: isNomKind,
+        refreshActiveFile: !isNomKind,
+    });
 }

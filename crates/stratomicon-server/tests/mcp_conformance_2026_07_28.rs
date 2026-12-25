@@ -904,7 +904,7 @@ mod tests {
         )
         .await;
         assert_eq!(accepted_status, StatusCode::ACCEPTED);
-        assert!(accepted_bytes.is_empty());
+        assert_eq!(accepted_bytes, b"");
 
         let bad_params_notification = json!({
             "jsonrpc": "2.0",

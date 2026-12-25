@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Error as IoError, ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::error::PluginError;
 use crate::manifest::parser;
@@ -20,8 +21,8 @@ use crate::package::directory::{PluginPackageFormat, PluginPackageSource};
 use crate::package::whitelist::{self, CorePluginLoadReport, CorePluginWhitelist};
 use crate::registry::assets;
 use crate::registry::types::{
-    DiscoveredPlugin, RegisteredPlugin, StagedExternalPlugins, MAX_DISCOVERED_PACKAGES,
-    MAX_REGISTERED_PLUGINS,
+    DiscoveredPlugin, ExternalPluginLoadReport, RegisteredPlugin, SkippedPluginCandidate,
+    StagedExternalPlugins, MAX_DISCOVERED_PACKAGES, MAX_REGISTERED_PLUGINS,
 };
 
 /// Scans `directory` for Core plugin packages and loads only candidates verified against `whitelist`.
@@ -85,6 +86,103 @@ pub(crate) fn load_core_plugins_dir_verified(
     }
     report.loaded_ids.sort_unstable();
     Ok(report)
+}
+
+/// Scans `directory` for external plugins while isolating per-candidate discovery errors so one
+/// malformed `plugin.nom`, corrupt `.nomp`, hijacked Core ID, or ambiguous version tie logs a
+/// diagnostic and is skipped instead of aborting vault open.
+pub(crate) fn load_external_plugins_dir_resilient(
+    plugins: &mut BTreeMap<String, RegisteredPlugin>,
+    directory: &Path,
+) -> Result<ExternalPluginLoadReport, PluginError> {
+    if !directory.exists() {
+        return Ok(ExternalPluginLoadReport::default());
+    }
+
+    let child_paths = collect_sorted_child_paths(directory)?;
+    let mut grouped: BTreeMap<String, Vec<DiscoveredPlugin>> = BTreeMap::new();
+    let mut skipped: Vec<SkippedPluginCandidate> = Vec::new();
+
+    for path in child_paths {
+        let candidate_name = path.file_name().map_or_else(
+            || "<unknown>".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        match discover_plugin_candidate(&path, PluginOrigin::External, &[], true) {
+            Ok(Some(candidate)) => {
+                if plugins.contains_key(&candidate.manifest.id) {
+                    skipped.push(SkippedPluginCandidate {
+                        candidate_name,
+                        reason: PluginError::DuplicatePluginId.to_string(),
+                    });
+                    continue;
+                }
+                grouped
+                    .entry(candidate.manifest.id.clone())
+                    .or_default()
+                    .push(candidate);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                skipped.push(SkippedPluginCandidate {
+                    candidate_name,
+                    reason: error.to_string(),
+                });
+            }
+        }
+    }
+
+    let mut loaded_count = 0;
+    for (plugin_id, candidates) in grouped {
+        let winner = match select_winning_package(candidates) {
+            Ok(selected) => selected,
+            Err(error) => {
+                skipped.push(SkippedPluginCandidate {
+                    candidate_name: plugin_id,
+                    reason: error.to_string(),
+                });
+                continue;
+            }
+        };
+        if plugins.len() >= MAX_REGISTERED_PLUGINS {
+            skipped.push(SkippedPluginCandidate {
+                candidate_name: plugin_id,
+                reason: PluginError::RegistryLimitExceeded {
+                    max_plugins: MAX_REGISTERED_PLUGINS,
+                }
+                .to_string(),
+            });
+            continue;
+        }
+        let package_sha256 = match winner.package_source.compute_sha256_hex() {
+            Ok(digest) => digest,
+            Err(error) => {
+                skipped.push(SkippedPluginCandidate {
+                    candidate_name: plugin_id,
+                    reason: error.to_string(),
+                });
+                continue;
+            }
+        };
+        plugins.insert(
+            plugin_id,
+            RegisteredPlugin::new(
+                winner.manifest,
+                PluginOrigin::External,
+                winner.package_source,
+                package_sha256,
+                None,
+                winner.declarative_views,
+                winner.declarative_view_diagnostics,
+            ),
+        );
+        loaded_count += 1;
+    }
+
+    Ok(ExternalPluginLoadReport {
+        loaded_count,
+        skipped,
+    })
 }
 
 /// Scans direct child folders and `.nomp` archives in `directory`, resolves versions, and inserts winners.
@@ -356,7 +454,7 @@ fn load_archive_candidate(
         origin,
         excluded_ids,
         strict_origin_match,
-        PluginPackageSource::Archive(archive),
+        PluginPackageSource::Archive(Arc::new(archive)),
     )
 }
 

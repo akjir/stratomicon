@@ -6,6 +6,8 @@
 //! Runs inside `rayon` worker threads so full [`FileNode`] ASTs are dropped immediately per file
 //! and each `QuotedString` argument is inline-scanned once via `extract_plain_text_and_links`.
 
+use std::borrow::Cow;
+
 use rusqlite::types::Value as SqlValue;
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{
@@ -15,7 +17,7 @@ use stratomicon_library::{is_valid_entity_id, parse_node_address, truncate_utf8}
 use stratomicon_ruleset::{
     validate, ArgSlotRule, BlockRule, BlocksMode, CompiledRegistry, DiagnosticCode,
     DiagnosticSeverity, EntityRule, EntityValidationStatus, FieldRule, PrimitiveType, SubBlockRule,
-    WildcardFieldRule,
+    ValidationReport, WildcardFieldRule,
 };
 
 use crate::error::CoreError;
@@ -153,6 +155,19 @@ pub(super) fn prepare_entity_rows(
     stat: FileStatSignature,
     revision: &str,
 ) -> PreparedEntityRows {
+    prepare_entity_rows_with_validation(relative_path, file, registry, stat, revision, None)
+}
+
+/// Pre-extracts all bounded `SQLite` rows from `file` in a single pass, reusing a caller-supplied
+/// Layer 2 [`ValidationReport`] when already computed during mutation preparation.
+pub(super) fn prepare_entity_rows_with_validation(
+    relative_path: &RelativeNomPath,
+    file: &FileNode,
+    registry: &CompiledRegistry,
+    stat: FileStatSignature,
+    revision: &str,
+    precomputed_validation: Option<&ValidationReport>,
+) -> PreparedEntityRows {
     let entity = &file.entity;
     let entity_rule = registry.entity_rule(&entity.directive);
     let entity_context = entity_rule.map(ActiveRuleContext::Entity);
@@ -180,7 +195,10 @@ pub(super) fn prepare_entity_rows(
         blocks.push(block_row);
     }
 
-    let validation = validate(file, registry);
+    let validation: Cow<'_, ValidationReport> = match precomputed_validation {
+        Some(existing) => Cow::Borrowed(existing),
+        None => Cow::Owned(validate(file, registry)),
+    };
     let validation_status = match validation.entity_status {
         EntityValidationStatus::Matched { .. } => "matched",
         EntityValidationStatus::MetaRuleset => "meta_ruleset",
@@ -241,6 +259,8 @@ pub(super) fn prepare_entity_rows(
 
 /// Appends one bounded lowercased fragment to `fts_buffer` separated by a newline so distinct
 /// fields or blocks never match across boundaries in trigram `FTS5` search.
+///
+/// Uses a zero-allocation byte fast-path when `trimmed` is pure ASCII.
 fn append_fts_fragment(fts_buffer: &mut String, fragment: &str) {
     let trimmed = fragment.trim();
     if trimmed.is_empty() || fts_buffer.len() >= MAX_FTS_BODY_BYTES {
@@ -253,20 +273,33 @@ fn append_fts_fragment(fts_buffer: &mut String, fragment: &str) {
         fts_buffer.push('\n');
     }
     let remaining = MAX_FTS_BODY_BYTES.saturating_sub(fts_buffer.len());
-    let lowered = trimmed.to_lowercase();
-    fts_buffer.push_str(truncate_utf8(&lowered, remaining));
+    if trimmed.is_ascii() {
+        let len = trimmed.len().min(remaining);
+        fts_buffer.reserve(len);
+        for &byte in &trimmed.as_bytes()[..len] {
+            fts_buffer.push(char::from(byte.to_ascii_lowercase()));
+        }
+    } else {
+        let lowered = trimmed.to_lowercase();
+        fts_buffer.push_str(truncate_utf8(&lowered, remaining));
+    }
 }
 
-/// Appends one trimmed plain-text fragment to `plain_buffer` separated by a single ASCII space.
+/// Appends one trimmed plain-text fragment to `plain_buffer` separated by a single ASCII space,
+/// capping early at [`MAX_INDEXED_VALUE_BYTES`] so long blocks never allocate megabytes only to truncate.
 fn append_plain_fragment(plain_buffer: &mut String, fragment: &str) {
     let trimmed = fragment.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || plain_buffer.len() >= MAX_INDEXED_VALUE_BYTES {
         return;
     }
     if !plain_buffer.is_empty() {
+        if plain_buffer.len().saturating_add(1) >= MAX_INDEXED_VALUE_BYTES {
+            return;
+        }
         plain_buffer.push(' ');
     }
-    plain_buffer.push_str(trimmed);
+    let remaining = MAX_INDEXED_VALUE_BYTES.saturating_sub(plain_buffer.len());
+    plain_buffer.push_str(truncate_utf8(trimmed, remaining));
 }
 
 /// Extracts bounded block-field rows, plain text, links, and single-copy untruncated FTS text
@@ -451,7 +484,6 @@ fn extract_flattened_block(
             }
         }
     }
-    let plain_text = truncate_utf8(&plain_buffer, MAX_INDEXED_VALUE_BYTES).to_owned();
     let modified = item.block.modified.map(|timestamp| timestamp.to_string());
     PreparedBlockRow {
         block_id: item.block.id.clone(),
@@ -459,7 +491,7 @@ fn extract_flattened_block(
         directive: item.block.directive.clone(),
         modified,
         parent_path: item.parent_path.clone(),
-        plain_text,
+        plain_text: plain_buffer,
         position: i64::try_from(item.position).unwrap_or(i64::MAX),
     }
 }

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-labelledby="title desc">
   <title id="title">Logical BSP Tree to Flat Zero-Reparent DOM Projection</title>
-  <desc id="desc">Visual explanation of how Stratomicon's Fractal Tile Shell separates the logical Binary Space Partitioning tree in JavaScript memory from the flat DOM window layer so dragging, splitting, maximizing, or switching workspaces never reparents DOM nodes and never reloads sandboxed external plugin iframes.</desc>
+  <desc id="desc">Visual explanation of how Stratomicon's Tile Shell separates the logical Binary Space Partitioning tree in JavaScript memory from the flat DOM window layer so dragging, splitting, maximizing, or switching workspaces never reparents DOM nodes and never reloads sandboxed external plugin iframes.</desc>
   <defs>
     <style>
       .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
@@ -55,7 +55,7 @@
   <!-- Right Nested Split -->
   <rect x="204" y="232" width="164" height="50" rx="6" class="node-split" />
   <text x="286" y="253" text-anchor="middle" class="label-md">Split: column (0.58)</text>
-  <text x="286" y="270" text-anchor="middle" class="mono">Nested fractal split</text>
+  <text x="286" y="270" text-anchor="middle" class="mono">Nested BSP split</text>
 
   <!-- Child Leaf W2 -->
   <rect x="148" y="334" width="116" height="50" rx="6" class="node-leaf" />

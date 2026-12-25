@@ -965,3 +965,247 @@ test("vault file tree reuses exact DOM nodes via O(1) active toggle and delegate
         app.dispose();
     }
 });
+
+test("multi-window folder rename updates relativePath and header chrome across ALL sibling panes", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport({ includeRawTextFile: true });
+    let subscribedHandler = null;
+    transport.subscribeEvents = (handler) => {
+        subscribedHandler = handler;
+        return () => {
+            subscribedHandler = null;
+        };
+    };
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Open projects/Core architecture.nom in Window 1 and split into Window 2 (shared DocumentInstance).
+        const coreItem = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
+        assert.ok(coreItem);
+        coreItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const secondWindowId = documentObject.querySelectorAll(".tile-window")[1]?.dataset.windowId;
+        assert.ok(secondWindowId);
+        const secondEl = (id) => documentObject.getElementById(`${secondWindowId}-${id}`);
+
+        assert.equal(
+            documentObject.getElementById("doc-path-button").textContent,
+            "projects/Core architecture.nom"
+        );
+        assert.equal(
+            secondEl("doc-path-button").textContent,
+            "projects/Core architecture.nom"
+        );
+
+        // 1. Local UI folder rename (file_actions.js path) updates BOTH Window 1 and Window 2 even if
+        // background detail reload fails (proving syncWorkspaceAfterFolderRename updates all sibling panes).
+        const originalGetEntity = transport.getEntity;
+        transport.getEntity = async () => {
+            throw new Error("transient_reload_failure");
+        };
+        const projectsRow = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-folder-row")
+            .find((row) => row.dataset.folderPath === "projects");
+        assert.ok(projectsRow);
+        projectsRow.dispatchEvent({ key: "F2", type: "keydown" });
+        const renameInput = documentObject
+            .getElementById("document-list")
+            .querySelector(".tree-rename-input");
+        assert.ok(renameInput);
+        renameInput.value = "initiatives";
+        renameInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+        transport.getEntity = originalGetEntity;
+
+        assert.equal(
+            documentObject.getElementById("doc-path-button").textContent,
+            "initiatives/Core architecture.nom"
+        );
+        assert.equal(
+            secondEl("doc-path-button").textContent,
+            "initiatives/Core architecture.nom",
+            "local UI folder rename must update sibling window doc-path-button"
+        );
+        assert.equal(
+            secondEl("move-path-input").value,
+            "initiatives/Core architecture.nom",
+            "local UI folder rename must update sibling window move-path-input"
+        );
+
+        // Put Window 2 into Edit -> Raw mode with unsaved edit before external folder_renamed so
+        // reactive reload skips dirty panes and core_event_handlers.js directly updates sibling DOM.
+        secondEl("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        secondEl("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const secondRaw = secondEl("raw-nom-editor");
+        const unsavedRawText = `${secondRaw.value}# unsaved sibling note\n`;
+        secondRaw.value = unsavedRawText;
+        secondRaw.dispatchEvent({ type: "input" });
+        await flushMicrotasks();
+
+        // 2. External core:folder:renamed event (core_event_handlers.js path) updates BOTH Window 1 and Window 2.
+        await transport.pluginRenameFolder("app-base", "initiatives", "roadmap");
+        subscribedHandler({
+            event: {
+                newRelativePath: "roadmap",
+                oldRelativePath: "initiatives",
+                type: "folder_renamed",
+            },
+            seq: 1,
+            source: "mcp",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        await new Promise((resolve) => setTimeout(resolve, 60));
+
+        assert.equal(
+            documentObject.getElementById("doc-path-button").textContent,
+            "roadmap/Core architecture.nom"
+        );
+        assert.equal(
+            secondEl("doc-path-button").textContent,
+            "roadmap/Core architecture.nom",
+            "external folder_renamed event must update sibling window doc-path-button"
+        );
+        assert.equal(
+            secondEl("move-path-input").value,
+            "roadmap/Core architecture.nom",
+            "external folder_renamed event must update sibling window move-path-input"
+        );
+        assert.equal(
+            secondEl("raw-nom-editor").value,
+            unsavedRawText,
+            "external folder_renamed event must preserve sibling window unsaved raw edits"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("createFileTreeDragController caches folder and scroll bounds on drag activation, tracks scrollTop delta, and positions ghost via translate3d", () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const scrollContainer = documentObject.createElement("div");
+    const treeContainer = documentObject.createElement("div");
+    let scrollRectCalls = 0;
+    let folderRectCalls = 0;
+    let treeQueryCalls = 0;
+
+    scrollContainer.scrollTop = 0;
+    scrollContainer.scrollHeight = 800;
+    scrollContainer.clientHeight = 300;
+    scrollContainer.getBoundingClientRect = () => {
+        scrollRectCalls += 1;
+        return { bottom: 300, left: 0, right: 240, top: 0 };
+    };
+    treeContainer.getBoundingClientRect = () => ({ bottom: 800, left: 0, right: 240, top: 0 });
+
+    const makeFolder = (folderPath, top, bottom) => {
+        const group = documentObject.createElement("div");
+        group.className = "tree-folder-group";
+        group.setAttribute("data-folder-group-path", folderPath);
+        group.getBoundingClientRect = () => {
+            folderRectCalls += 1;
+            return { bottom, left: 8, right: 232, top };
+        };
+        const row = documentObject.createElement("button");
+        row.className = "tree-folder-row";
+        row.setAttribute("data-folder-path", folderPath);
+        group.appendChild(row);
+        treeContainer.appendChild(group);
+        return { group, row };
+    };
+
+    const projects = makeFolder("projects", 80, 140);
+    const archive = makeFolder("archive", 320, 380);
+
+    const fileItem = documentObject.createElement("button");
+    fileItem.className = "tree-file-item";
+    treeContainer.appendChild(fileItem);
+    scrollContainer.appendChild(treeContainer);
+    documentObject.body.appendChild(scrollContainer);
+
+    const originalQuerySelectorAll = treeContainer.querySelectorAll.bind(treeContainer);
+    treeContainer.querySelectorAll = (selector) => {
+        treeQueryCalls += 1;
+        return originalQuerySelectorAll(selector);
+    };
+
+    const drops = [];
+    const controller = createFileTreeDragController({
+        documentObject,
+        globalObject: { addEventListener() {}, removeEventListener() {} },
+        scrollContainer,
+        treeContainer,
+    });
+
+    try {
+        controller.beginDrag(
+            { button: 0, clientX: 40, clientY: 20, currentTarget: fileItem, pointerId: 11 },
+            {
+                displayName: "Welcome",
+                itemElement: fileItem,
+                onDropToFolder: (src, dst) => drops.push([src, dst]),
+                relativePath: "Welcome.nom",
+            }
+        );
+
+        // Activate drag over `projects` (y=100).
+        documentObject.dispatchEvent({ clientX: 50, clientY: 100, pointerId: 11, type: "pointermove" });
+        assert.equal(controller.isDragging(), true);
+        assert.equal(projects.row.classList.contains("tree-folder-drop-target"), true);
+        assert.equal(scrollRectCalls, 1);
+        assert.equal(folderRectCalls, 2);
+        const queryCallsAfterActivation = treeQueryCalls;
+
+        const ghost = documentObject.body.querySelector(".tree-drag-ghost");
+        assert.ok(ghost, "active drag must mount drag ghost");
+        assert.equal(
+            ghost.style.transform,
+            "translate3d(64px, 112px, 0)",
+            "drag ghost must position using GPU-composited translate3d"
+        );
+        assert.notEqual(ghost.style.left, "64px");
+        assert.notEqual(ghost.style.top, "112px");
+
+        // Move multiple times and scroll down by 180px so `archive` (320..380) is under viewport Y=170 (170+180=350).
+        documentObject.dispatchEvent({ clientX: 55, clientY: 110, pointerId: 11, type: "pointermove" });
+        scrollContainer.scrollTop = 180;
+        documentObject.dispatchEvent({ clientX: 60, clientY: 170, pointerId: 11, type: "pointermove" });
+        assert.equal(archive.row.classList.contains("tree-folder-drop-target"), true);
+        assert.equal(projects.row.classList.contains("tree-folder-drop-target"), false);
+        assert.equal(ghost.style.transform, "translate3d(74px, 182px, 0)");
+
+        // Commit drop onto scrolled-into-view `archive` folder.
+        documentObject.dispatchEvent({ clientX: 60, clientY: 170, pointerId: 11, type: "pointerup" });
+        assert.deepEqual(drops, [["Welcome.nom", "archive"]]);
+        assert.equal(scrollRectCalls, 1, "scrollContainer bounds must be measured only once");
+        assert.equal(folderRectCalls, 2, "folder rects must be measured only once on drag activation");
+        assert.equal(
+            treeQueryCalls,
+            queryCallsAfterActivation,
+            "pointermove and pointerup must not re-query DOM inside treeContainer"
+        );
+    } finally {
+        controller.dispose();
+    }
+});

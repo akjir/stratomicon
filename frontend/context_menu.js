@@ -16,7 +16,7 @@ const SUBMENU_OVERLAP_PX = 2;
 /**
  * Creates a reusable, leak-free custom context menu attached to `documentObject.body`.
  * @param {{ documentObject: Document, globalObject?: StratomiconGlobalObject }} options Controller options.
- * @returns {ContextMenuController}
+ * @returns {ContextMenuController & { closeForOwner: (ownerPluginId: string | null) => void, open: (clientX: number, clientY: number, items: ContextMenuItem[], ownerPluginId?: string | null) => void }}
  */
 export function createContextMenu(options) {
     const documentObject = options.documentObject;
@@ -31,8 +31,9 @@ export function createContextMenu(options) {
         documentObject.body.appendChild(rootMenuElement);
     }
 
-    /** @type {{ panels: Array<{ actionEntries: Array<{ button: HTMLButtonElement, children: Array<ContextMenuItem> | null, item: ContextMenuItem }>, activeIndex: number, element: HTMLElement, parentButton: HTMLButtonElement | null }> }} */
+    /** @type {{ ownerPluginId: string | null, panels: Array<{ actionEntries: Array<{ button: HTMLButtonElement, children: Array<ContextMenuItem> | null, item: ContextMenuItem }>, activeIndex: number, element: HTMLElement, parentButton: HTMLButtonElement | null }> }} */
     const state = {
+        ownerPluginId: null,
         panels: [],
     };
 
@@ -53,8 +54,20 @@ export function createContextMenu(options) {
 
     const close = () => {
         closeSubmenusFrom(0);
+        state.ownerPluginId = null;
         rootMenuElement.hidden = true;
         rootMenuElement.replaceChildren();
+    };
+
+    const closeForOwner = (ownerPluginId) => {
+        if (
+            !rootMenuElement.hidden &&
+            typeof ownerPluginId === "string" &&
+            ownerPluginId.length > 0 &&
+            state.ownerPluginId === ownerPluginId
+        ) {
+            close();
+        }
     };
 
     const highlightPanelIndex = (panel, nextIndex) => {
@@ -132,7 +145,11 @@ export function createContextMenu(options) {
                 }
                 close();
                 if (typeof item.onSelect === "function") {
-                    item.onSelect();
+                    try {
+                        item.onSelect();
+                    } catch {
+                        // Isolate context menu item selection failures.
+                    }
                 }
             });
 
@@ -173,7 +190,7 @@ export function createContextMenu(options) {
         };
     };
 
-    const open = (clientX, clientY, rawItems) => {
+    const open = (clientX, clientY, rawItems, ownerPluginId = null) => {
         const cleanedItems = normalizeMenuItems(rawItems);
         if (cleanedItems.length === 0) {
             close();
@@ -181,6 +198,8 @@ export function createContextMenu(options) {
         }
 
         closeSubmenusFrom(0);
+        state.ownerPluginId =
+            typeof ownerPluginId === "string" && ownerPluginId.length > 0 ? ownerPluginId : null;
         const rootPanel = populateMenuPanel(rootMenuElement, cleanedItems, 0, null);
         state.panels = [rootPanel];
         rootMenuElement.hidden = false;
@@ -205,7 +224,7 @@ export function createContextMenu(options) {
     };
 
     const handleKeyDown = (event) => {
-        if (rootMenuElement.hidden || state.panels.length === 0) {
+        if (event.defaultPrevented || rootMenuElement.hidden || state.panels.length === 0) {
             return;
         }
         const activeDepth = state.panels.length - 1;
@@ -213,6 +232,7 @@ export function createContextMenu(options) {
         if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
+            event.stopImmediatePropagation?.();
             close();
             return;
         }
@@ -287,6 +307,7 @@ export function createContextMenu(options) {
 
     return {
         close,
+        closeForOwner,
         containsNode,
         dispose() {
             close();

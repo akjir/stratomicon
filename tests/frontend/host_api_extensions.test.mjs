@@ -12,6 +12,7 @@ import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
 import { createContextMenu } from "../../frontend/context_menu.js";
+import { mountSandboxedPluginIframe } from "../../frontend/plugin_iframe_host.js";
 import {
     createScopedPluginFilesApi,
     createScopedPluginSystemFsApi,
@@ -1380,4 +1381,148 @@ test("context menu uses passive scroll capture and ignores scroll events origina
     assert.equal(controller.isOpen(), false, "scrolling outside context menu must dismiss it");
 
     controller.dispose();
+});
+
+test("systemFs binds cancelJob for read, write, or trash and mirrors exact host-enabled methods into external iframes", async () => {
+    const cancelCalls = [];
+    const desktopTransport = {
+        kind: "tauri",
+        async pluginSystemFsCancelJob(pluginId, jobId) {
+            cancelCalls.push({ jobId, pluginId });
+            return true;
+        },
+        async pluginSystemFsCreateDirectory(pluginId, parentPath, name) {
+            return { name, path: `${parentPath}/${name}` };
+        },
+        async pluginSystemFsGetCapabilities() {
+            return {
+                canChmod: false,
+                canCompress: false,
+                canOpenTerminal: false,
+                canOpenWith: false,
+                canRead: false,
+                canRecents: false,
+                canTrash: true,
+                canWatch: false,
+                canWrite: true,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async pluginSystemFsListDirectory() {
+            return { entries: [], parentPath: null, path: "/", truncated: false };
+        },
+        async pluginSystemFsListTrash() {
+            return [];
+        },
+        async pluginSystemFsOpenTerminal() {
+            return null;
+        },
+    };
+
+    const writeOnlyPlugin = {
+        approvedHostPermissions: ["system_fs:write"],
+        id: "write-only",
+        origin: "external",
+        permissions: ["system_fs:write"],
+    };
+    const writeOnlyApi = createScopedPluginSystemFsApi(desktopTransport, writeOnlyPlugin);
+    assert.equal(typeof writeOnlyApi.cancelJob, "function", "write-only plugin must have cancelJob");
+    assert.equal(await writeOnlyApi.cancelJob("job-write"), true);
+
+    const trashOnlyPlugin = {
+        approvedHostPermissions: ["system_fs:trash"],
+        id: "trash-only",
+        origin: "external",
+        permissions: ["system_fs:trash"],
+    };
+    const trashOnlyApi = createScopedPluginSystemFsApi(desktopTransport, trashOnlyPlugin);
+    assert.equal(typeof trashOnlyApi.cancelJob, "function", "trash-only plugin must have cancelJob");
+    assert.equal(await trashOnlyApi.cancelJob("job-trash"), true);
+
+    const launchOnlyPlugin = {
+        approvedHostPermissions: ["os:launch"],
+        id: "launch-only",
+        origin: "external",
+        permissions: ["os:launch"],
+    };
+    const launchOnlyApi = createScopedPluginSystemFsApi(desktopTransport, launchOnlyPlugin);
+    assert.equal(launchOnlyApi.cancelJob, undefined, "os:launch-only plugin must not get cancelJob");
+    assert.deepEqual(cancelCalls, [
+        { jobId: "job-write", pluginId: "write-only" },
+        { jobId: "job-trash", pluginId: "trash-only" },
+    ]);
+
+    // External iframe feature-detection must mirror host-enabled scopedSystemFs methods exactly
+    // (e.g. HTTP transport exposes only getCapabilities even if system_fs:read was approved).
+    const doc = createMockDocumentFromIndexHtml();
+    const httpContainer = doc.createElement("div");
+    const desktopContainer = doc.createElement("div");
+    doc.body.append(httpContainer, desktopContainer);
+
+    const observedHttpKeys = [];
+    const observedDesktopKeys = [];
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-http-sysfs": {
+                activate(ctx) {
+                    observedHttpKeys.push(...Object.keys(ctx.systemFs).sort());
+                    return { dispose() {} };
+                },
+            },
+            "ext-write-sysfs": {
+                activate(ctx) {
+                    observedDesktopKeys.push(...Object.keys(ctx.systemFs).sort());
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+
+    const httpHandle = mountSandboxedPluginIframe(httpContainer, {
+        documentObject: doc,
+        entrySource: "mock-http-sysfs",
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: {
+            approvedHostPermissions: ["system_fs:read"],
+            id: "ext-http-sysfs",
+            origin: "external",
+            permissions: ["system_fs:read"],
+        },
+        surface: "window",
+        transport: { kind: "http" },
+    });
+    const desktopHandle = mountSandboxedPluginIframe(desktopContainer, {
+        documentObject: doc,
+        entrySource: "mock-desktop-sysfs",
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: {
+            approvedHostPermissions: ["system_fs:write", "system_fs:trash"],
+            id: "ext-write-sysfs",
+            origin: "external",
+            permissions: ["system_fs:write"],
+        },
+        surface: "window",
+        transport: desktopTransport,
+    });
+
+    try {
+        await Promise.all([httpHandle.ready, desktopHandle.ready]);
+        await settleSandboxMessages();
+        assert.deepEqual(
+            observedHttpKeys,
+            ["getCapabilities"],
+            "HTTP transport must not expose desktop systemFs methods inside external iframe"
+        );
+        assert.deepEqual(
+            observedDesktopKeys,
+            ["cancelJob", "createDirectory", "getCapabilities"],
+            "desktop external iframe must expose exact declared+approved+host-supported systemFs methods"
+        );
+    } finally {
+        await httpHandle.disposeAsync();
+        await desktopHandle.disposeAsync();
+    }
 });

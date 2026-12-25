@@ -451,8 +451,7 @@ async fn handle_webdav_request(
         .map(str::to_owned);
     let body_bytes = to_bytes(request.into_body(), MAX_TEST_BODY_BYTES)
         .await
-        .map(|bytes| bytes.to_vec())
-        .unwrap_or_default();
+        .map_or_default(|bytes| bytes.to_vec());
 
     let Some(relative_path) = decode_mount_relative_path(&raw_path) else {
         return simple_response(StatusCode::NOT_FOUND, &[], Vec::new());

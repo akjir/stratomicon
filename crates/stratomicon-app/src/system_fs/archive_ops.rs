@@ -205,8 +205,7 @@ fn resolve_archive_format(
     }
     let lower_name = target_path
         .file_name()
-        .map(|name| name.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().to_ascii_lowercase());
     let has_tgz_extension = target_path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("tgz"));

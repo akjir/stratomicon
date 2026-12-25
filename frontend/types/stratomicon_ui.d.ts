@@ -5,14 +5,15 @@
  * Ambient TypeScript contracts for the built-in `STRAT-UI` kit (`context.ui`).
  */
 
-/** Safe child value or flat array accepted by `context.ui.dom` and `context.ui.components`. */
+/** Safe child value, nested array, or iterable accepted by `context.ui.dom` and `context.ui.components`. */
 type UiChildInput =
     | Node
     | string
     | false
     | null
     | undefined
-    | ReadonlyArray<Node | string | false | null | undefined>;
+    | ReadonlyArray<UiChildInput>
+    | Iterable<UiChildInput>;
 
 /** Safe element creation options accepted by `context.ui.dom.createElement`. */
 interface UiElementOptions {
@@ -30,7 +31,7 @@ interface UiElementOptions {
 
 /** Inline SVG icon presentation options accepted by `context.ui.dom.createSvgIcon`. */
 interface UiSvgIconOptions {
-    className?: string;
+    className?: string | ReadonlyArray<string | false | null | undefined> | null;
     fill?: string;
     size?: "md" | "sm" | "xs";
     strokeWidth?: string;
@@ -59,8 +60,11 @@ interface UiThemeTokenMap {
     readonly dangerSoft: string;
     readonly fontMono: string;
     readonly fontSans: string;
+    readonly onAccent: string;
+    readonly onDanger: string;
     readonly radius: string;
     readonly radiusSm: string;
+    readonly selectChevron: string;
     readonly shadowPopover: string;
     readonly success: string;
     readonly successSoft: string;
@@ -176,6 +180,7 @@ interface UiFieldOptions {
     control: HTMLElement | null;
     error?: string | null;
     hint?: string;
+    id?: string;
     label: string;
 }
 
@@ -342,6 +347,7 @@ interface UiToggleHandle {
     isChecked: () => boolean;
     root: HTMLElement;
     setChecked: (checked: boolean) => void;
+    setDisabled: (disabled: boolean) => void;
 }
 
 /** Horizontal toolbar options accepted by `context.ui.components.createToolbar`. */
@@ -506,14 +512,17 @@ interface UiShortcutManagerOptions {
 
 /** Attached keyboard shortcut dispatcher returned by `context.ui.shortcuts.createShortcutManager`. */
 interface UiShortcutManager {
-    attach: (documentObject: Document, signal: AbortSignal) => void;
+    attach: (documentObject: Document, signal?: AbortSignal | null) => void;
     getSections: () => UiOverlayShortcutSection[];
     handleKeyDown: (event: KeyboardEvent) => boolean;
 }
 
+/** Structured location payload accepted and stored by `context.ui.splitWorkspace`. */
+type UiWorkspaceLocationData = Record<string, unknown> | ReadonlyArray<unknown>;
+
 /** Caller input describing a generic tab location for `context.ui.splitWorkspace`. */
 interface UiWorkspaceLocationInput {
-    data?: Record<string, unknown> | null;
+    data?: UiWorkspaceLocationData | null;
     icon?: string | null;
     key: string;
     kind?: string;
@@ -523,7 +532,7 @@ interface UiWorkspaceLocationInput {
 
 /** Normalized domain-agnostic tab location stored by `context.ui.splitWorkspace`. */
 interface UiWorkspaceLocation {
-    data: Record<string, unknown> | null;
+    data: UiWorkspaceLocationData | null;
     icon: string | null;
     key: string;
     kind: string;
@@ -549,7 +558,7 @@ interface UiWorkspacePaneTabState {
 
 /** Optional configuration and plugin hooks passed to `context.ui.splitWorkspace.createSplitWorkspace`. */
 interface UiSplitWorkspaceOptions {
-    cloneLocationData?: (data: Record<string, unknown>) => Record<string, unknown>;
+    cloneLocationData?: (data: UiWorkspaceLocationData) => UiWorkspaceLocationData | null;
     cloneTabState?: (
         state: Record<string, unknown>,
         location: UiWorkspaceLocation
@@ -839,9 +848,9 @@ interface StratomiconUiSplitWorkspaceApi {
         workspace: UiSplitWorkspaceState,
         serializeOptions?: {
             serializeLocationData?: (
-                data: Record<string, unknown>,
+                data: UiWorkspaceLocationData | null,
                 location: UiWorkspaceLocation
-            ) => Record<string, unknown>;
+            ) => UiWorkspaceLocationData | null;
             serializeTabState?: (
                 state: Record<string, unknown>,
                 location: UiWorkspaceLocation

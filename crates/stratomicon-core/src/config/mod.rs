@@ -14,6 +14,7 @@ mod store;
 mod types;
 mod validation;
 
+pub use self::store::McpEnabledGate;
 pub use self::types::{
     config_value_to_json, json_to_config_value, ConfigDocument, ConfigScope, ConfigSnapshot,
     ConfigValue, CONFIG_FILE_NAME, DEFAULT_EDITOR_TAB_WIDTH, DEFAULT_SERVER_BIND_ADDRESS,

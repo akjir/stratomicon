@@ -54,6 +54,7 @@ export function mountCreateVaultSubView(context) {
         elements,
         findActiveVault,
         onBeforeVaultChange,
+        onRunVaultTransition,
         onVaultActivated,
         showOverviewView,
         state,
@@ -127,28 +128,37 @@ export function mountCreateVaultSubView(context) {
                 setInlineError(errorBanner, "Creating vaults is unavailable on this transport.");
                 return;
             }
-            if (typeof onBeforeVaultChange === "function") {
-                await onBeforeVaultChange();
-            }
-            if (state.disposed || !state.transport) {
-                return;
-            }
-            const result = await state.transport.createVault(
-                parentPath,
-                vaultName,
-                Boolean(seedToggle.checkbox.checked)
+            const targetPreviewPath = joinVaultPreviewPath(parentPath, vaultName);
+            await runWithVaultTransitionGuard(
+                { onBeforeVaultChange, onRunVaultTransition, state },
+                targetPreviewPath,
+                true,
+                async (transition) => {
+                    if (state.disposed || !state.transport || transition.isStale()) {
+                        return;
+                    }
+                    const result = await state.transport.createVault(
+                        parentPath,
+                        vaultName,
+                        Boolean(seedToggle.checkbox.checked)
+                    );
+                    if (state.disposed || transition.isStale()) {
+                        return;
+                    }
+                    transition.setTargetPath(result.snapshot?.vaultPath ?? result.vault?.path ?? null);
+                    applyRegistrySnapshot(result.registry);
+                    if (result.snapshot) {
+                        await onVaultActivated(
+                            result.snapshot,
+                            `Created vault ${result.vault.name}.`
+                        );
+                    }
+                    if (state.disposed) {
+                        return;
+                    }
+                    closeVaultManager();
+                }
             );
-            if (state.disposed) {
-                return;
-            }
-            applyRegistrySnapshot(result.registry);
-            if (result.snapshot) {
-                await onVaultActivated(result.snapshot, `Created vault ${result.vault.name}.`);
-            }
-            if (state.disposed) {
-                return;
-            }
-            closeVaultManager();
         },
         { isDisposed: () => state.disposed, submitButton: submitActions.submitButton }
     );
@@ -167,7 +177,9 @@ export function mountMoveVaultSubView(context, vaultEntry) {
         completeVaultMutation,
         documentObject,
         elements,
+        findActiveVault,
         onBeforeVaultChange,
+        onRunVaultTransition,
         showOverviewView,
         state,
     } = context;
@@ -224,17 +236,24 @@ export function mountMoveVaultSubView(context, vaultEntry) {
                 setInlineError(errorBanner, "Moving vaults is unavailable on this transport.");
                 return;
             }
-            if (typeof onBeforeVaultChange === "function") {
-                await onBeforeVaultChange();
-            }
-            if (state.disposed || !state.transport) {
-                return;
-            }
-            const result = await state.transport.moveVault(vaultEntry.id, destination);
-            if (state.disposed) {
-                return;
-            }
-            await completeVaultMutation(result, `Moved vault to ${result.vault.path}.`);
+            const willSwitchVault = isTargetVaultActive(vaultEntry, findActiveVault, state);
+            const targetPreviewPath = joinVaultPreviewPath(destination, vaultEntry.name);
+            await runWithVaultTransitionGuard(
+                { onBeforeVaultChange, onRunVaultTransition, state },
+                targetPreviewPath,
+                willSwitchVault,
+                async (transition) => {
+                    if (state.disposed || !state.transport || transition.isStale()) {
+                        return;
+                    }
+                    const result = await state.transport.moveVault(vaultEntry.id, destination);
+                    if (state.disposed || transition.isStale()) {
+                        return;
+                    }
+                    transition.setTargetPath(result.snapshot?.vaultPath ?? result.vault?.path ?? null);
+                    await completeVaultMutation(result, `Moved vault to ${result.vault.path}.`);
+                }
+            );
         },
         { isDisposed: () => state.disposed, submitButton: submitActions.submitButton }
     );
@@ -324,7 +343,9 @@ export function mountRenameVaultSubView(context, vaultEntry) {
         completeVaultMutation,
         documentObject,
         elements,
+        findActiveVault,
         onBeforeVaultChange,
+        onRunVaultTransition,
         showOverviewView,
         state,
     } = context;
@@ -372,17 +393,27 @@ export function mountRenameVaultSubView(context, vaultEntry) {
                 setInlineError(errorBanner, "Renaming vaults is unavailable on this transport.");
                 return;
             }
-            if (typeof onBeforeVaultChange === "function") {
-                await onBeforeVaultChange();
-            }
-            if (state.disposed || !state.transport) {
-                return;
-            }
-            const result = await state.transport.renameVault(vaultEntry.id, nextName);
-            if (state.disposed) {
-                return;
-            }
-            await completeVaultMutation(result, `Renamed vault to ${result.vault.name}.`);
+            const willSwitchVault = isTargetVaultActive(vaultEntry, findActiveVault, state);
+            const targetPreviewPath = joinVaultPreviewPath(
+                vaultEntry.parentPath || extractParentPath(vaultEntry.path),
+                nextName
+            );
+            await runWithVaultTransitionGuard(
+                { onBeforeVaultChange, onRunVaultTransition, state },
+                targetPreviewPath,
+                willSwitchVault,
+                async (transition) => {
+                    if (state.disposed || !state.transport || transition.isStale()) {
+                        return;
+                    }
+                    const result = await state.transport.renameVault(vaultEntry.id, nextName);
+                    if (state.disposed || transition.isStale()) {
+                        return;
+                    }
+                    transition.setTargetPath(result.snapshot?.vaultPath ?? result.vault?.path ?? null);
+                    await completeVaultMutation(result, `Renamed vault to ${result.vault.name}.`);
+                }
+            );
         },
         { isDisposed: () => state.disposed, submitButton: submitActions.submitButton }
     );
@@ -578,6 +609,25 @@ function focusInputIfAvailable(input) {
 }
 
 /**
+ * Returns true when `vaultEntry` refers to the currently active vault.
+ * @param {VaultEntry} vaultEntry Target vault descriptor.
+ * @param {(() => VaultEntry | undefined) | undefined} findActiveVault Active vault lookup helper.
+ * @param {Record<string, any>} state Vault controller state.
+ * @returns {boolean}
+ */
+function isTargetVaultActive(vaultEntry, findActiveVault, state) {
+    const activeEntry = typeof findActiveVault === "function" ? findActiveVault() : undefined;
+    if (activeEntry && activeEntry.id === vaultEntry.id) {
+        return true;
+    }
+    return (
+        typeof state.activeVaultPath === "string" &&
+        state.activeVaultPath.length > 0 &&
+        vaultEntry.path === state.activeVaultPath
+    );
+}
+
+/**
  * Joins a parent directory and child vault folder name preserving Windows or POSIX separators.
  * @param {string} rawParent Raw parent path input string.
  * @param {string} vaultName Child folder name string.
@@ -653,4 +703,30 @@ function mountSubViewShell(documentObject, elements, title, description, onBack)
     elements.vaultManagerSubview.replaceChildren(wrapper);
     elements.vaultManagerSubview.hidden = false;
     return { errorBanner, form };
+}
+
+/**
+ * Runs a vault mutation through the shell transition guard when provided, falling back to
+ * `onBeforeVaultChange` in standalone controller tests.
+ * @param {{ onBeforeVaultChange?: () => Promise<void> | void, onRunVaultTransition?: Function, state: Record<string, any> }} deps Transition guard dependencies.
+ * @param {string} targetPreviewPath Expected destination vault path.
+ * @param {boolean} willSwitchVault True when the mutation closes and reopens the active vault.
+ * @param {(transition: { isStale: () => boolean, setTargetPath: (nextPath: string | null | undefined) => void }) => Promise<void>} executeMutation Mutation body.
+ */
+async function runWithVaultTransitionGuard(deps, targetPreviewPath, willSwitchVault, executeMutation) {
+    const { onBeforeVaultChange, onRunVaultTransition, state } = deps;
+    if (typeof onRunVaultTransition === "function") {
+        await onRunVaultTransition(targetPreviewPath, executeMutation, { willSwitchVault });
+        return;
+    }
+    if (typeof onBeforeVaultChange === "function") {
+        await onBeforeVaultChange();
+    }
+    if (state.disposed || !state.transport) {
+        return;
+    }
+    await executeMutation({
+        isStale: () => Boolean(state.disposed),
+        setTargetPath() {},
+    });
 }

@@ -1017,7 +1017,10 @@ async function startLoopbackBackend() {
     return {
         baseUrl: `http://127.0.0.1:${address.port}`,
         async close() {
-            await new Promise((resolve) => server.close(resolve));
+            await new Promise((resolve) => {
+                server.close(resolve);
+                server.closeAllConnections?.();
+            });
         },
     };
 }

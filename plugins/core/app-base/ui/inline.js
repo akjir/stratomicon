@@ -211,6 +211,9 @@ function createLinkChipNode(documentObject, span, entityLookup, onNavigateLink, 
     if (blockId !== null) {
         linkElement.dataset.linkBlockId = blockId;
     }
+    if (typeof span.label === "string" && span.label.length > 0) {
+        linkElement.dataset.linkCustomLabel = "1";
+    }
 
     linkElement.textContent = resolveLinkDisplayText(span, entityLookup);
     linkElement.title = blockId !== null ? `${targetId}:${blockId}` : targetId;
@@ -336,7 +339,7 @@ function readSelectionObject(documentObject, globalObject) {
  * @param {Map<string, { id: string, titlePlain: string }> | null} entityLookup Indexed document lookup map.
  * @returns {string}
  */
-function resolveLinkDisplayText(span, entityLookup) {
+export function resolveLinkDisplayText(span, entityLookup) {
     const targetId = span.targetId ?? "";
     const blockId = span.blockId ?? null;
     const resolvedTarget =

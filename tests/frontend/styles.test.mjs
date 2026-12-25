@@ -1018,7 +1018,7 @@ test("App Shell and Core plugin stylesheets enforce clean CSS ownership boundari
     );
 });
 
-test("Tile Shell and app-base stylesheets define fractal stage, window shell, drop-preview, and internal tabbar selectors", () => {
+test("Tile Shell and app-base stylesheets define tiling stage, window shell, drop-preview, and internal tabbar selectors", () => {
     const shellStyles = readShellStylesheet();
     const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
 
@@ -1272,5 +1272,119 @@ test("shell styles split into ordered frontend/styles/*.css files, fix dialog ho
     assert.ok(
         shellStyles.includes("@media (prefers-reduced-motion: reduce)"),
         "shell CSS must honor prefers-reduced-motion: reduce"
+    );
+});
+
+test("Tile Shell CSS enforces stacking isolation, layout paint containment, header truncation, and toast bounds", () => {
+    const shellStyles = readShellStylesheet();
+
+    const tileWindowBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.tile-window\s*\{([^}]*)\}/,
+        ".tile-window"
+    );
+    assert.ok(
+        tileWindowBody.includes("contain: layout paint;"),
+        ".tile-window must declare contain: layout paint"
+    );
+    const tileWindowFocusBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.tile-window:focus\s*\{([^}]*)\}/,
+        ".tile-window:focus"
+    );
+    assert.ok(
+        tileWindowFocusBody.includes("outline: none;"),
+        ".tile-window:focus must suppress default focus outline"
+    );
+
+    const tileStageBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.tile-stage\s*\{([^}]*)\}/,
+        ".tile-stage"
+    );
+    assert.ok(
+        tileStageBody.includes("isolation: isolate;") && tileStageBody.includes("z-index: 0;"),
+        ".tile-stage must establish an isolated base stacking context"
+    );
+
+    const windowBodyRule = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.tile-window-body\s*\{([^}]*)\}/,
+        ".tile-window-body"
+    );
+    assert.ok(
+        windowBodyRule.includes("isolation: isolate;") && windowBodyRule.includes("z-index: 1;"),
+        ".tile-window-body must isolate interior layers below window header chrome"
+    );
+
+    const surfaceBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.tile-window-surface\s*\{([^}]*)\}/,
+        ".tile-window-surface"
+    );
+    assert.ok(
+        surfaceBody.includes("position: relative;") &&
+            surfaceBody.includes("isolation: isolate;") &&
+            surfaceBody.includes("z-index: 0;"),
+        ".tile-window-surface must create an isolated z-index: 0 stacking context"
+    );
+
+    const drawerBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.tile-drawer\s*\{([^}]*)\}/,
+        ".tile-drawer"
+    );
+    assert.ok(
+        drawerBody.includes("position: relative;") &&
+            drawerBody.includes("isolation: isolate;") &&
+            drawerBody.includes("z-index: 0;"),
+        "docked .tile-drawer must create an isolated z-index: 0 stacking context"
+    );
+
+    const overlayLeftBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.tile-window\[data-drawer-mode="overlay"\]\s+\.tile-drawer-left\s*\{([^}]*)\}/,
+        "overlay left drawer"
+    );
+    assert.ok(
+        overlayLeftBody.includes("z-index: 10;"),
+        "overlay drawer must stay at z-index: 10 above .tile-drawer-scrim (9)"
+    );
+
+    const pluginActionsBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.tile-window-plugin-actions\s*\{([^}]*)\}/,
+        ".tile-window-plugin-actions"
+    );
+    assert.ok(
+        pluginActionsBody.includes("min-width: 0;") &&
+            pluginActionsBody.includes("max-width: 40%;") &&
+            pluginActionsBody.includes("overflow: hidden;") &&
+            pluginActionsBody.includes("flex-shrink: 1;"),
+        ".tile-window-plugin-actions must bound plugin header actions cleanly"
+    );
+
+    const badgeBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.tile-window-header-badge\s*\{([^}]*)\}/,
+        ".tile-window-header-badge"
+    );
+    assert.ok(
+        badgeBody.includes("white-space: nowrap;") &&
+            badgeBody.includes("max-width: 140px;") &&
+            badgeBody.includes("overflow: hidden;") &&
+            badgeBody.includes("text-overflow: ellipsis;"),
+        ".tile-window-header-badge must ellipsize overlong badge labels"
+    );
+
+    const toastBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.tile-toast\s*\{([^}]*)\}/,
+        ".tile-toast"
+    );
+    assert.ok(
+        toastBody.includes("max-width: min(440px, calc(100vw - 32px));") &&
+            toastBody.includes("overflow-wrap: anywhere;"),
+        ".tile-toast must constrain toast width and wrap long messages safely"
     );
 });

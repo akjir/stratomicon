@@ -735,7 +735,7 @@ impl CoreApi {
 
     /// Updates `.stratomicon/sync/baseline.json` so subsequent sync cycles reflect the resolved decision.
     fn update_baseline_after_resolution(
-        &self,
+        &mut self,
         report: &SyncConflictReport,
         strategy: SyncConflictResolutionStrategy,
         outcome: &ResolvedMutationOutcome,
@@ -813,9 +813,18 @@ impl CoreApi {
         }
 
         if dirty {
-            store
-                .save_baseline_state(&baseline)
+            let gc_warning = self
+                .sync_store()?
+                .save_baseline_state_reporting_gc_warning(&baseline)
                 .map_err(SyncError::into_core_error)?;
+            if let Some(warning) = gc_warning {
+                self.record_sync_log(
+                    LogLevel::Warn,
+                    "sync.store.blob_gc_skipped",
+                    Some(&warning),
+                    &BTreeMap::new(),
+                );
+            }
         }
         Ok(())
     }
@@ -882,7 +891,7 @@ fn verify_conflict_occ(
         (None, None) => Ok(()),
         (expected, Some(live)) => Err(CoreError::RevisionConflict {
             current_revision: Some(live.as_str().to_owned()),
-            expected_revision: expected.map(Revision::into_string).unwrap_or_default(),
+            expected_revision: expected.map_or_default(Revision::into_string),
             target: local_path.to_owned(),
         }),
         (Some(expected), None) => Err(CoreError::RevisionConflict {

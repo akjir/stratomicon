@@ -79,10 +79,10 @@ enum PreparedEntityPatch {
 struct PersistedEntityPatch {
     affected_block_id: Option<String>,
     affected_field_name: Option<String>,
-    output_source: String,
     previous_revision: String,
     reconciled: FileNode,
     relative_path: RelativeNomPath,
+    revision: String,
     stat: FileStatSignature,
     validation: ValidationReport,
 }
@@ -204,10 +204,10 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     Ok(PersistedStage::committed(PersistedEntityPatch {
                         affected_block_id,
                         affected_field_name,
-                        output_source,
                         previous_revision,
                         reconciled,
                         relative_path,
+                        revision: resulting_revision.clone(),
                         stat,
                         validation,
                     })
@@ -215,13 +215,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             },
             |_files, index, rulesets, persisted| {
-                let revision = Revision::from_bytes(persisted.output_source.as_bytes());
-                let write_result = index.upsert_entity(
+                let write_result = index.upsert_entity_with_validation(
                     &persisted.relative_path,
                     &persisted.reconciled,
                     rulesets,
                     persisted.stat,
-                    revision.as_str(),
+                    persisted.revision.as_str(),
+                    Some(&persisted.validation),
                 );
                 let entity_directive = persisted.reconciled.entity.directive.clone();
                 let title = persisted.relative_path.title().to_owned();
@@ -445,7 +445,6 @@ fn build_mutation_result_from_persisted(
     change_group_id: Option<String>,
     index_status: crate::index_health::IndexHealthStatus,
 ) -> EntityMutationResult {
-    let revision = Revision::from_bytes(persisted.output_source.as_bytes()).into_string();
     let affected_block = persisted.affected_block_id.as_deref().and_then(|block_id| {
         persisted
             .reconciled
@@ -481,7 +480,7 @@ fn build_mutation_result_from_persisted(
         operation: operation.to_owned(),
         previous_revision: persisted.previous_revision,
         relative_path: persisted.relative_path.as_str().to_owned(),
-        revision,
+        revision: persisted.revision,
         validation: persisted.validation,
     }
 }

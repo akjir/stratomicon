@@ -4,8 +4,9 @@
 //! Unpacked plugin directory hashing, bounded file reads, and unified [`PluginPackageSource`] backend.
 
 use std::fs::{self, DirEntry, File};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -48,8 +49,8 @@ impl PluginPackageFormat {
 /// Unified read-only package backend powering both unpacked directories and `.nomp` archives.
 #[derive(Clone, Debug)]
 pub(crate) enum PluginPackageSource {
-    /// Read-only `.nomp` ZIP archive backend.
-    Archive(NompArchive),
+    /// Shared read-only `.nomp` ZIP archive backend cloned in `O(1)` via [`Arc`].
+    Archive(Arc<NompArchive>),
     /// Canonicalized read-only unpacked directory backend.
     Directory(PathBuf),
     /// In-memory synthetic plugin with no backing files.
@@ -69,13 +70,30 @@ impl PluginPackageSource {
         package_sha256: Option<&str>,
         max_bytes: usize,
     ) -> Result<String, PluginError> {
+        self.compute_asset_etag_and_size(raw_relative_path, package_sha256, max_bytes)
+            .map(|(etag, _)| etag)
+    }
+
+    /// Computes both a lightweight quoted HTTP `ETag` validator and exact byte size for
+    /// `raw_relative_path` without reading or decompressing the asset body (`0` disk I/O for
+    /// `.nomp`, one `stat` for folders).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the path is invalid, escapes containment, is missing, or exceeds `max_bytes`.
+    pub(crate) fn compute_asset_etag_and_size(
+        &self,
+        raw_relative_path: &str,
+        package_sha256: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<(String, u64), PluginError> {
         let mut hasher = Sha256::new();
         hasher.update(b"stratomicon-plugin-asset-etag-v1\0");
         if let Some(digest) = package_sha256 {
             hasher.update(digest.as_bytes());
         }
         hasher.update(b"\0");
-        match self {
+        let total_size = match self {
             Self::Archive(archive) => {
                 let (crc32, uncompressed_size) =
                     archive.entry_validator_parts(raw_relative_path, max_bytes)?;
@@ -84,6 +102,7 @@ impl PluginPackageSource {
                 hasher.update(b"\0");
                 hasher.update(&crc32.to_le_bytes());
                 hasher.update(&uncompressed_size.to_le_bytes());
+                u64::from(uncompressed_size)
             }
             Self::Directory(canonical_root) => {
                 let target = resolve_contained_directory_file(canonical_root, raw_relative_path)?;
@@ -109,12 +128,13 @@ impl PluginPackageSource {
                 hasher.update(b"\0");
                 hasher.update(&mtime_ns.to_le_bytes());
                 hasher.update(&size_u64.to_le_bytes());
+                size_u64
             }
             Self::Inline => return Err(PluginError::AssetNotFound),
-        }
+        };
         let digest = hasher.finalize();
         let prefix = digest.get(..16).unwrap_or(&digest);
-        Ok(format!("\"{}\"", encode_hex_lower(prefix)))
+        Ok((format!("\"{}\"", encode_hex_lower(prefix)), total_size))
     }
 
     /// Computes the canonical SHA-256 hex digest for directory and `.nomp` archive packages.
@@ -171,6 +191,43 @@ impl PluginPackageSource {
             Self::Directory(canonical_root) => {
                 let target = resolve_contained_directory_file(canonical_root, raw_relative_path)?;
                 read_bounded_directory_file(&target, max_bytes)
+            }
+            Self::Inline => Err(PluginError::AssetNotFound),
+        }
+    }
+
+    /// Reads at most `length` bytes starting at byte offset `start` from a contained file,
+    /// seeking directly on unpacked directories and slicing verified entries in `.nomp` archives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the path is invalid, escapes containment, is missing, or exceeds `max_bytes`.
+    pub(crate) fn read_file_range(
+        &self,
+        raw_relative_path: &str,
+        start: u64,
+        length: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, PluginError> {
+        match self {
+            Self::Archive(archive) => {
+                let bytes = archive.read_entry(raw_relative_path, max_bytes)?;
+                let Ok(begin) = usize::try_from(start) else {
+                    return Ok(Vec::new());
+                };
+                if begin >= bytes.len() || length == 0 {
+                    return Ok(Vec::new());
+                }
+                let end = begin.saturating_add(length).min(bytes.len());
+                if begin == 0 && end == bytes.len() {
+                    Ok(bytes)
+                } else {
+                    Ok(bytes[begin..end].to_vec())
+                }
+            }
+            Self::Directory(canonical_root) => {
+                let target = resolve_contained_directory_file(canonical_root, raw_relative_path)?;
+                read_bounded_directory_file_range(&target, start, length, max_bytes)
             }
             Self::Inline => Err(PluginError::AssetNotFound),
         }
@@ -342,6 +399,52 @@ fn read_bounded_directory_file_into(
     Ok(())
 }
 
+/// Seeks and reads at most `length` bytes starting at `start` from a validated non-symlink
+/// directory file whose total size does not exceed `max_bytes`.
+fn read_bounded_directory_file_range(
+    path: &Path,
+    start: u64,
+    length: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PluginError> {
+    let link_metadata = fs::symlink_metadata(path)?;
+    if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    let declared_length = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
+    if declared_length > max_bytes {
+        return Err(PluginError::AssetTooLarge {
+            length: declared_length,
+            max_length: max_bytes,
+        });
+    }
+
+    let mut file = File::open(path)?;
+    let open_metadata = file.metadata()?;
+    if !open_metadata.is_file() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    let file_len = open_metadata.len();
+    let open_length = usize::try_from(file_len).unwrap_or(usize::MAX);
+    if open_length > max_bytes {
+        return Err(PluginError::AssetTooLarge {
+            length: open_length,
+            max_length: max_bytes,
+        });
+    }
+    if length == 0 || start >= file_len {
+        return Ok(Vec::new());
+    }
+
+    let remaining = usize::try_from(file_len.saturating_sub(start)).unwrap_or(max_bytes);
+    let to_read = length.min(remaining).min(max_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut output = Vec::with_capacity(to_read);
+    let limit = u64::try_from(to_read).unwrap_or(u64::MAX);
+    file.take(limit).read_to_end(&mut output)?;
+    Ok(output)
+}
+
 /// Resolves `raw_relative_path` under `canonical_root`, walking every segment with `symlink_metadata`
 /// to reject internal/escaping symlinks, hidden segments, excluded top dirs, `.nomp` files, and non-files.
 fn resolve_contained_directory_file(
@@ -416,5 +519,50 @@ mod tests {
             PLUGIN_PACKAGE_MIME_TYPE,
             "application/vnd.stratomicon.plugin+zip"
         );
+    }
+
+    #[test]
+    fn directory_package_source_supports_metadata_etag_size_and_partial_range_reads() {
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-plugin-dir-range-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("ui")).expect("create ui dir");
+        fs::write(root.join("ui").join("sample.js"), b"0123456789abcdef").expect("write asset");
+        let canonical = fs::canonicalize(&root).expect("canonical root");
+        let source = PluginPackageSource::Directory(canonical);
+
+        let (etag, size) = source
+            .compute_asset_etag_and_size("ui/sample.js", Some("pkg-digest"), 1024)
+            .expect("etag and size");
+        assert_eq!(size, 16);
+        assert_eq!(
+            etag,
+            source
+                .compute_asset_etag("ui/sample.js", Some("pkg-digest"), 1024)
+                .expect("etag")
+        );
+
+        assert_eq!(
+            source
+                .read_file_range("ui/sample.js", 4, 6, 1024)
+                .expect("middle range"),
+            b"456789"
+        );
+        assert_eq!(
+            source
+                .read_file_range("ui/sample.js", 12, 100, 1024)
+                .expect("tail range"),
+            b"cdef"
+        );
+        assert_eq!(
+            source
+                .read_file_range("ui/sample.js", 16, 4, 1024)
+                .expect("past EOF range"),
+            b""
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

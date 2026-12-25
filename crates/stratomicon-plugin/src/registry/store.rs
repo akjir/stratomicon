@@ -17,8 +17,8 @@ use crate::registry::assets;
 use crate::registry::discovery;
 use crate::registry::dispatch;
 use crate::registry::types::{
-    ActiveCoreVaultSeed, ActivePluginRuleset, PluginDescriptor, PreparedWasmInvocation,
-    RegisteredPlugin, ResolvedPluginAsset, StagedExternalPlugins,
+    ActiveCoreVaultSeed, ActivePluginRuleset, ExternalPluginLoadReport, PluginDescriptor,
+    PreparedWasmInvocation, RegisteredPlugin, ResolvedPluginAsset, StagedExternalPlugins,
 };
 use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
 use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
@@ -313,6 +313,21 @@ impl PluginRegistry {
         discovery::load_plugins_from_dir(&mut self.plugins, directory, PluginOrigin::External, &[])
     }
 
+    /// Scans a vault's external plugins directory while isolating per-candidate errors so a single
+    /// malformed `plugin.nom` or corrupt `.nomp` is reported in [`ExternalPluginLoadReport::skipped`]
+    /// and skipped instead of aborting vault startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] only when reading the plugins directory itself fails or exceeds
+    /// the directory scan ceiling.
+    pub fn load_external_plugins_dir_resilient(
+        &mut self,
+        directory: &Path,
+    ) -> Result<ExternalPluginLoadReport, PluginError> {
+        discovery::load_external_plugins_dir_resilient(&mut self.plugins, directory)
+    }
+
     /// Returns all currently active plugins declaring a file handler for `extension`, sorted in
     /// deterministic precedence order (`priority` descending, `Core` before `External`, `plugin_id` ascending).
     #[must_use]
@@ -381,6 +396,20 @@ impl PluginRegistry {
         directory: &Path,
     ) -> Result<StagedExternalPlugins, PluginError> {
         discovery::prepare_external_plugins_reload(&self.plugins, directory)
+    }
+
+    /// Reads all `STRAT-RULESET 0.5.0` `.nom` files declared by active [`PluginOrigin::Core`] plugins.
+    ///
+    /// Returns results in deterministic ascending `(plugin_id, path)` order and strictly excludes
+    /// disabled and external plugins so Core rulesets remain recoverable when an external ruleset fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when reading or decoding a declared Core ruleset file fails.
+    pub fn read_active_core_plugin_rulesets(
+        &self,
+    ) -> Result<Vec<ActivePluginRuleset>, PluginError> {
+        assets::read_active_core_plugin_rulesets(&self.plugins, &self.policy)
     }
 
     /// Reads all starter vault seed `.nom` files declared by active [`PluginOrigin::Core`] plugins (`STRAT-PLUGIN-019`).
@@ -715,5 +744,27 @@ impl PluginRegistry {
     #[must_use]
     pub fn sync_rules_for(&self, relative_path: &str) -> ResolvedSyncRules {
         dispatch::sync_rules_for(&self.plugins, &self.policy, relative_path)
+    }
+
+    /// Verifies without cloning that `plugin_id` remains active, permitted to execute `command`,
+    /// and matches `expected_package_sha256` from preparation time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the plugin is disabled, missing, command/WASM policy changed,
+    /// or the loaded package SHA-256 changed since preparation.
+    pub fn verify_command_executable(
+        &self,
+        plugin_id: &str,
+        command: &str,
+        expected_package_sha256: Option<&str>,
+    ) -> Result<(), PluginError> {
+        dispatch::verify_command_executable(
+            &self.plugins,
+            &self.policy,
+            plugin_id,
+            command,
+            expected_package_sha256,
+        )
     }
 }

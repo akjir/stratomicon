@@ -18,7 +18,7 @@ use crate::query_engine::{
     QueryResultItem, QueryTarget, VaultQuery,
 };
 
-use super::schema::{encode_offset_cursor, wrap_sqlite_error};
+use super::schema::{encode_offset_cursor, wrap_sqlite_error, ReadSnapshotGuard};
 
 /// Maximum entity IDs queried per batched `IN (...)` statement when attaching entity fields.
 const ENTITY_FIELDS_CHUNK_SIZE: usize = 200;
@@ -64,6 +64,7 @@ pub(super) fn execute_vault_query_on_connection(
     let validated = validate_query(query)?;
     let compiled = compile_query(&validated, registry)?;
 
+    let snapshot = ReadSnapshotGuard::begin(connection)?;
     let (items, has_more_from_probe) = match compiled.target {
         QueryTarget::Entities => execute_entity_rows(connection, &compiled)?,
         QueryTarget::Blocks => execute_block_rows(connection, &compiled)?,
@@ -74,6 +75,7 @@ pub(super) fn execute_vault_query_on_connection(
     } else {
         execute_total_count(connection, &compiled)?
     };
+    snapshot.finish()?;
 
     let end_offset = compiled.offset.saturating_add(items.len());
     let has_more = end_offset < total_count;
@@ -474,7 +476,8 @@ mod tests {
     use crate::runtime::RelativeNomPath;
     use crate::storage::index::extract::prepare_entity_rows;
     use crate::storage::index::schema::{
-        InsertStatements, INDEX_CONNECTION_PRAGMAS_SQL, INDEX_SCHEMA_SQL,
+        InsertStatements, INDEX_CONNECTION_PRAGMAS_SQL, INDEX_SECONDARY_INDEXES_SQL,
+        INDEX_TABLES_SQL,
     };
 
     use super::*;
@@ -584,10 +587,17 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
 
     fn seed_1500_entity_index(registry: &CompiledRegistry) -> Connection {
         let mut connection = Connection::open_in_memory().expect("open memory sqlite");
+        super::super::schema::register_unicode_lower_function(&connection)
+            .expect("register unicode_lower");
         connection
             .execute_batch(INDEX_CONNECTION_PRAGMAS_SQL)
             .expect("pragmas");
-        connection.execute_batch(INDEX_SCHEMA_SQL).expect("schema");
+        connection
+            .execute_batch(INDEX_TABLES_SQL)
+            .expect("tables schema");
+        connection
+            .execute_batch(INDEX_SECONDARY_INDEXES_SQL)
+            .expect("secondary indexes schema");
 
         let transaction = connection.transaction().expect("begin tx");
         {
@@ -1321,7 +1331,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
             IndexHealthStatus::Current,
         )
         .expect("out of range");
-        assert!(past_end.items.is_empty());
+        assert_eq!(past_end.items, Vec::new());
         assert_eq!(past_end.total_count, 24);
         assert!(!past_end.has_more);
 
@@ -1344,7 +1354,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
             IndexHealthStatus::Current,
         )
         .expect("empty");
-        assert!(empty.items.is_empty());
+        assert_eq!(empty.items, Vec::new());
         assert_eq!(empty.total_count, 0);
         assert!(!empty.has_more);
     }

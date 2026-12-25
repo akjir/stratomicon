@@ -1,0 +1,258 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 780" width="1200" height="780" role="img" aria-labelledby="title desc">
+  <title id="title">Stratomicon Workspace Crate DAG and Dual-Transport Core</title>
+  <desc id="desc">Visual map of Stratomicon's seven-crate unidirectional Rust dependency DAG (0 circular SCCs), showing how stratomicon-library, stratomicon-plugin, stratomicon-ruleset, stratomicon-core, and stratomicon-protocol serve stratomicon-app (Tauri v2 GUI), stratomicon-server HTTP/SSE, and stateless MCP 2026-07-28 AI agents over one shared entity-blind CoreApi and CoreBridge.</desc>
+  <defs>
+    <style>
+      .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
+      .panel { fill: #161b22; stroke: #2a3442; stroke-width: 1.2; }
+      .card-lib { fill: rgba(70, 190, 138, 0.11); stroke: #46be8a; stroke-width: 1.5; }
+      .card-plug { fill: rgba(227, 170, 79, 0.12); stroke: #e3aa4f; stroke-width: 1.5; }
+      .card-core { fill: rgba(94, 159, 248, 0.13); stroke: #5e9ff8; stroke-width: 1.8; }
+      .card-proto { fill: #151d28; stroke: #5e9ff8; stroke-width: 1.4; }
+      .card-app { fill: rgba(94, 159, 248, 0.11); stroke: #5e9ff8; stroke-width: 1.4; }
+      .card-http { fill: rgba(70, 190, 138, 0.11); stroke: #46be8a; stroke-width: 1.4; }
+      .card-mcp { fill: rgba(181, 137, 255, 0.13); stroke: #b589ff; stroke-width: 1.5; }
+      .sub-card { fill: #12171f; stroke: #2c3747; stroke-width: 1.2; }
+      .pill-rank { fill: #1c232d; stroke: #3a4759; stroke-width: 1; }
+      .pipe-blue { stroke: #5e9ff8; stroke-width: 2; fill: none; }
+      .pipe-green { stroke: #46be8a; stroke-width: 2; fill: none; }
+      .pipe-amber { stroke: #e3aa4f; stroke-width: 2; fill: none; }
+      .pipe-purple { stroke: #b589ff; stroke-width: 2; fill: none; }
+      .title-lg { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 18px; font-weight: 700; fill: #e8edf4; }
+      .title-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 14px; font-weight: 700; fill: #e8edf4; }
+      .title-sm { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12.5px; font-weight: 700; fill: #e8edf4; }
+      .label-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11.5px; font-weight: 600; fill: #d8e1ec; }
+      .label-muted { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11px; fill: #93a1b5; }
+      .mono { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #cfe2ff; }
+      .mono-green { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #9be7c4; }
+      .mono-amber { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #f4d08c; }
+      .mono-purple { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #decbff; }
+      .mono-muted { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #93a1b5; }
+    </style>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#5e9ff8" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#46be8a" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e3aa4f" />
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b589ff" />
+    </marker>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="764" rx="12" class="bg-canvas" />
+
+  <!-- Title & Legend -->
+  <text x="28" y="38" class="title-lg">Stratomicon Workspace Crate DAG and Dual-Transport Core</text>
+  <text x="28" y="57" class="label-muted">Strict unidirectional dependency graph (0 circular SCCs): one entity-blind CoreApi powers Desktop/Android GUI, local HTTP/SSE, and MCP AI agents.</text>
+
+  <g transform="translate(28, 70)">
+    <rect x="0" y="0" width="14" height="14" rx="3" class="card-lib" />
+    <text x="20" y="11" class="label-muted">Pure std-only / HTTP surface</text>
+
+    <rect x="208" y="0" width="14" height="14" rx="3" class="card-plug" />
+    <text x="228" y="11" class="label-muted">Plugin runtime &amp; WASM</text>
+
+    <rect x="394" y="0" width="14" height="14" rx="3" class="card-core" />
+    <text x="414" y="11" class="label-muted">Core engine, Protocol &amp; Tauri App</text>
+
+    <rect x="642" y="0" width="14" height="14" rx="3" class="card-mcp" />
+    <text x="662" y="11" class="label-muted">Stateless MCP 2026-07-28 (AI agents)</text>
+  </g>
+
+  <!-- ================= RANK HEADERS ================= -->
+  <rect x="28" y="96" width="178" height="22" rx="4" class="pill-rank" />
+  <text x="117" y="111" text-anchor="middle" class="mono-muted">RANK 0: FOUNDATION</text>
+
+  <rect x="234" y="96" width="206" height="22" rx="4" class="pill-rank" />
+  <text x="337" y="111" text-anchor="middle" class="mono-muted">RANK 1: PARALLEL ENGINES</text>
+
+  <rect x="468" y="96" width="224" height="22" rx="4" class="pill-rank" />
+  <text x="580" y="111" text-anchor="middle" class="mono-muted">RANK 2: ENTITY-BLIND CORE</text>
+
+  <rect x="720" y="96" width="178" height="22" rx="4" class="pill-rank" />
+  <text x="809" y="111" text-anchor="middle" class="mono-muted">RANK 3: WIRE &amp; BRIDGE</text>
+
+  <rect x="926" y="96" width="246" height="22" rx="4" class="pill-rank" />
+  <text x="1049" y="111" text-anchor="middle" class="mono-muted">RANK 4 / 5: CLIENTS &amp; HOSTS</text>
+
+  <!-- ================= RANK 0: stratomicon-library ================= -->
+  <rect x="28" y="126" width="178" height="390" rx="8" class="card-lib" />
+  <text x="40" y="150" class="title-sm">stratomicon-library</text>
+  <text x="40" y="167" class="mono-green">std-only (0 ext deps)</text>
+  <line x1="40" y1="178" x2="194" y2="178" stroke="#2c5345" />
+
+  <text x="40" y="200" class="label-md">Shared Primitives:</text>
+  <text x="40" y="220" class="label-muted">• nom_base (Layer 1 AST)</text>
+  <text x="40" y="238" class="label-muted">• nom_id (10-char Base62)</text>
+  <text x="40" y="256" class="label-muted">• semver (SemVer 2.0.0)</text>
+  <text x="40" y="274" class="label-muted">• sha256 + pkg hash v1</text>
+  <text x="40" y="292" class="label-muted">• constant-time equality</text>
+  <text x="40" y="310" class="label-muted">• http (ETag / Range)</text>
+  <text x="40" y="328" class="label-muted">• time/ (UTC ISO-8601)</text>
+  <text x="40" y="346" class="label-muted">• base64 / path / uri</text>
+  <text x="40" y="364" class="label-muted">• identifier &amp; tag rules</text>
+
+  <rect x="40" y="458" width="154" height="44" rx="5" class="sub-card" />
+  <text x="50" y="476" class="mono-green">Zero disk / network I/O</text>
+  <text x="50" y="492" class="mono-muted">Zero domain entities</text>
+
+  <!-- Rank 0 -> Rank 1 Arrows -->
+  <path d="M 206 234 L 220 234 L 220 226 L 232 226" class="pipe-green" marker-end="url(#arrow-green)" />
+  <path d="M 206 390 L 220 390 L 220 426 L 232 426" class="pipe-green" marker-end="url(#arrow-green)" />
+
+  <!-- ================= RANK 1A: stratomicon-plugin ================= -->
+  <rect x="234" y="126" width="206" height="202" rx="8" class="card-plug" />
+  <text x="246" y="149" class="title-sm">stratomicon-plugin</text>
+  <text x="246" y="166" class="mono-amber">STRAT-PLUGIN 0.4.0-draft</text>
+  <line x1="246" y1="176" x2="428" y2="176" stroke="#5a4926" />
+  <text x="246" y="196" class="label-muted">• plugin.nom + dir / .nomp</text>
+  <text x="246" y="213" class="label-muted">• CorePluginWhitelist SHA</text>
+  <text x="246" y="230" class="label-muted">• Risk &amp; trust policies</text>
+  <text x="246" y="247" class="label-muted">• 4-stage file routing</text>
+  <text x="246" y="264" class="label-muted">• DeclarativeView parser</text>
+  <text x="246" y="281" class="label-muted">• wasmi ABI v2 + LRU cache</text>
+  <text x="246" y="314" class="mono-amber">No core / SQLite / axum / UI</text>
+
+  <!-- ================= RANK 1B: stratomicon-ruleset ================= -->
+  <rect x="234" y="344" width="206" height="172" rx="8" class="card-lib" />
+  <text x="246" y="367" class="title-sm">stratomicon-ruleset</text>
+  <text x="246" y="384" class="mono-green">STRAT-RULESET 0.5.0</text>
+  <line x1="246" y1="394" x2="428" y2="394" stroke="#2c5345" />
+  <text x="246" y="414" class="label-muted">• 13 regex-free O(L) types</text>
+  <text x="246" y="431" class="label-muted">• Namespace isolation</text>
+  <text x="246" y="448" class="label-muted">• compile() &amp; check_ruleset</text>
+  <text x="246" y="465" class="label-muted">• CompiledRegistry (imm.)</text>
+  <text x="246" y="482" class="label-muted">• Read-only Layer 2 validate</text>
+  <text x="246" y="504" class="mono-green">Library-only / Zero I/O</text>
+
+  <!-- Rank 1 -> Rank 2 Arrows -->
+  <path d="M 440 226 L 454 226 L 454 256 L 466 256" class="pipe-amber" marker-end="url(#arrow-amber)" />
+  <path d="M 440 426 L 454 426 L 454 384 L 466 384" class="pipe-green" marker-end="url(#arrow-green)" />
+
+  <!-- ================= RANK 2: stratomicon-core ================= -->
+  <rect x="468" y="126" width="224" height="390" rx="8" class="card-core" />
+  <text x="480" y="150" class="title-sm">stratomicon-core</text>
+  <text x="480" y="167" class="mono">Passive CoreApi + ReadHandle</text>
+  <line x1="480" y1="178" x2="680" y2="178" stroke="#2c4461" />
+
+  <text x="480" y="198" class="label-md">Authoritative Subsystems:</text>
+  <text x="480" y="218" class="label-muted">• api/ thin public facade</text>
+  <text x="480" y="236" class="label-muted">• 5-stage MutationCoordinator</text>
+  <text x="480" y="254" class="label-muted">• FileStore (atomic disk I/O)</text>
+  <text x="480" y="272" class="label-muted">• IndexService (SQLite v6)</text>
+  <text x="480" y="290" class="label-muted">• query_engine/ (VaultQuery)</text>
+  <text x="480" y="308" class="label-muted">• HistoryStore (local blobs)</text>
+  <text x="480" y="326" class="label-muted">• SyncEngine + WebDavRemote</text>
+  <text x="480" y="344" class="label-muted">• ConfigService (config.nom)</text>
+  <text x="480" y="362" class="label-muted">• workspace_state.json store</text>
+  <text x="480" y="380" class="label-muted">• EventBus + LogStore (7d)</text>
+  <text x="480" y="398" class="label-muted">• Single-vault vault_epoch</text>
+
+  <rect x="480" y="458" width="200" height="44" rx="5" class="sub-card" />
+  <text x="490" y="476" class="mono">100% Entity-Blind Engine</text>
+  <text x="490" y="492" class="mono-muted">No axum / Tauri / hardcoded UI</text>
+
+  <!-- Rank 2 -> Rank 3 Arrow -->
+  <line x1="692" y1="320" x2="718" y2="320" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- ================= RANK 3: stratomicon-protocol ================= -->
+  <rect x="720" y="126" width="178" height="390" rx="8" class="card-proto" />
+  <text x="732" y="150" class="title-sm">stratomicon-protocol</text>
+  <text x="732" y="167" class="mono">Wire DTOs + CoreBridge</text>
+  <line x1="732" y1="178" x2="886" y2="178" stroke="#2c4461" />
+
+  <text x="732" y="198" class="label-md">Parity &amp; Concurrency:</text>
+  <text x="732" y="218" class="label-muted">• Entity-blind JSON DTOs</text>
+  <text x="732" y="236" class="label-muted">• api-contract.json (1:1)</text>
+  <text x="732" y="254" class="label-muted">• 144 commands / 186 errs</text>
+  <text x="732" y="272" class="label-muted">• Single-writer CoreApi</text>
+  <text x="732" y="290" class="label-muted">• Parallel WAL readers</text>
+  <text x="732" y="308" class="label-muted">• Off-lock WASM &amp; index</text>
+  <text x="732" y="326" class="label-muted">• Lock wait/hold metrics</text>
+  <text x="732" y="344" class="label-muted">• MutationSource tagging</text>
+
+  <rect x="732" y="458" width="154" height="44" rx="5" class="sub-card" />
+  <text x="742" y="476" class="mono">No axum / Tauri / I/O</text>
+  <text x="742" y="492" class="mono-muted">App + Server parity</text>
+
+  <!-- Rank 3 -> Rank 4/5 Arrows -->
+  <path d="M 898 200 L 912 200 L 912 192 L 924 192" class="pipe-blue" marker-end="url(#arrow-blue)" />
+  <path d="M 898 320 L 924 320" class="pipe-green" marker-end="url(#arrow-green)" />
+  <path d="M 898 440 L 912 440 L 912 454 L 924 454" class="pipe-purple" marker-end="url(#arrow-purple)" />
+
+  <!-- ================= RANK 4/5: THREE CONSUMERS ================= -->
+  <!-- Consumer A: stratomicon-app -->
+  <rect x="926" y="126" width="246" height="132" rx="8" class="card-app" />
+  <text x="938" y="149" class="title-sm">stratomicon-app (Tauri v2)</text>
+  <text x="938" y="166" class="mono">Windows, Linux, Android</text>
+  <text x="938" y="186" class="label-muted">• Direct Tauri IPC (0 UI port)</text>
+  <text x="938" y="203" class="label-muted">• stratomicon://core-event push</text>
+  <text x="938" y="220" class="label-muted">• stratomicon-plugin:// assets</text>
+  <text x="938" y="237" class="label-muted">• Desktop system_fs + emb. server</text>
+
+  <!-- Consumer B: stratomicon-server HTTP/SSE -->
+  <rect x="926" y="270" width="246" height="114" rx="8" class="card-http" />
+  <text x="938" y="293" class="title-sm">stratomicon-server (HTTP/SSE)</text>
+  <text x="938" y="310" class="mono-green">axum loopback (127.0.0.1:3847)</text>
+  <text x="938" y="330" class="label-muted">• REST /api/* + Range / 304</text>
+  <text x="938" y="347" class="label-muted">• SSE /api/events + --frontend-dir</text>
+  <text x="938" y="364" class="label-muted">• Host/Origin/Bearer; no systemFs</text>
+
+  <!-- Consumer C: stratomicon-server MCP -->
+  <rect x="926" y="396" width="246" height="120" rx="8" class="card-mcp" />
+  <text x="938" y="419" class="title-sm">stratomicon-server (MCP)</text>
+  <text x="938" y="436" class="mono-purple">Stateless MCP 2026-07-28</text>
+  <text x="938" y="456" class="label-muted">• POST /mcp or --stdio JSON-RPC</text>
+  <text x="938" y="473" class="label-muted">• 42 tools + stratomicon:// URIs</text>
+  <text x="938" y="490" class="label-muted">• Blocks config/plugin/WS writes</text>
+
+  <!-- ================= BOTTOM PANEL: TRANSPORT & CONCURRENCY ================= -->
+  <rect x="28" y="540" width="1144" height="214" rx="10" class="panel" />
+  <text x="44" y="566" class="title-md">How GUI, Local HTTP/SSE, and MCP Share One Core Without Drift or Lock Starvation</text>
+
+  <!-- Bottom Left: Frontend Transport Abstraction -->
+  <rect x="44" y="582" width="550" height="156" rx="7" class="sub-card" />
+  <text x="58" y="604" class="title-sm">1. Unified Frontend Transport (frontend/transport*.js)</text>
+  <rect x="58" y="618" width="144" height="44" rx="5" class="card-app" />
+  <text x="130" y="637" text-anchor="middle" class="label-md">Tile App Shell</text>
+  <text x="130" y="652" text-anchor="middle" class="mono">Scoped Sandboxes</text>
+
+  <line x1="202" y1="640" x2="226" y2="640" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <rect x="230" y="618" width="150" height="44" rx="5" class="card-proto" />
+  <text x="305" y="637" text-anchor="middle" class="label-md">transport.js</text>
+  <text x="305" y="652" text-anchor="middle" class="mono">SHARED_RPC_SPECS</text>
+
+  <path d="M 380 632 L 404 624" class="pipe-blue" marker-end="url(#arrow-blue)" />
+  <path d="M 380 648 L 404 656" class="pipe-green" marker-end="url(#arrow-green)" />
+
+  <rect x="408" y="606" width="172" height="28" rx="4" class="card-app" />
+  <text x="494" y="624" text-anchor="middle" class="mono">Tauri IPC (App binary)</text>
+
+  <rect x="408" y="642" width="172" height="28" rx="4" class="card-http" />
+  <text x="494" y="660" text-anchor="middle" class="mono-green">axum HTTP/SSE (Server)</text>
+
+  <text x="58" y="694" class="label-muted">• Zero UI code ever touches window.__TAURI__ or fetch() outside transport*.js.</text>
+  <text x="58" y="712" class="label-muted">• scripts/check-rules.py verifies 1:1 parity across api-contract.json, Bridge, IPC, HTTP, MCP.</text>
+  <text x="58" y="728" class="mono-muted">• Embedded server locks remote vault switching (409 vault_switch_locked_by_app).</text>
+
+  <!-- Bottom Right: Concurrency Model -->
+  <rect x="608" y="582" width="548" height="156" rx="7" class="sub-card" />
+  <text x="622" y="604" class="title-sm">2. CoreBridge Concurrency: Single Writer + Parallel WAL Readers</text>
+
+  <rect x="622" y="618" width="254" height="52" rx="5" class="card-plug" />
+  <text x="634" y="638" class="label-md">Mutations: mutate_core()</text>
+  <text x="634" y="656" class="mono-amber">Arc&lt;Mutex&lt;CoreApi&gt;&gt; -&gt; 5-Stage</text>
+
+  <rect x="888" y="618" width="254" height="52" rx="5" class="card-lib" />
+  <text x="900" y="638" class="label-md">Queries: read_parallel()</text>
+  <text x="900" y="656" class="mono-green">CoreReadHandle -&gt; WAL ReadPool</text>
+
+  <text x="622" y="694" class="label-muted">• Search, backlinks, VaultQuery, and MCP reads run concurrently without writer lock waits.</text>
+  <text x="622" y="712" class="label-muted">• WASM, WebDAV sync, staging rebuilds, and Range reads execute off-lock.</text>
+  <text x="622" y="728" class="mono-muted">• Windows-safe drain gate closes pooled WAL readers cleanly on vault close or rebuild.</text>
+</svg>

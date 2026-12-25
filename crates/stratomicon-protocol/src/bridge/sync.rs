@@ -5,8 +5,8 @@
 //! and conflict inspection/resolution methods on [`CoreBridge`].
 
 use stratomicon_core::{
-    ConfigureWebDavSyncRequest, CoreApi, ResolveSyncConflictRequest, SyncError,
-    TestWebDavConnectionRequest,
+    ConfigureWebDavSyncRequest, CoreApi, CoreError, ResolveSyncConflictRequest, SyncCoreAccess,
+    SyncEngine, SyncError, TestWebDavConnectionRequest,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -130,14 +130,65 @@ impl CoreBridge {
     }
 
     /// Executes one full synchronization cycle against the configured `WebDAV` remote for the
-    /// active vault, emitting lifecycle events and returning a [`SyncCycleSummaryDto`].
+    /// active vault off the core writer lock, emitting lifecycle events and returning a
+    /// [`SyncCycleSummaryDto`].
     ///
     /// # Errors
     ///
     /// Returns [`CoreBridgeError`] when no vault is open, sync is unconfigured or already running,
-    /// remote authentication or transport fails, or CAS publish retries are exhausted.
+    /// the vault closes/switches mid-sync, remote authentication or transport fails, or CAS publish
+    /// retries are exhausted.
     pub fn trigger_sync(&self) -> Result<SyncCycleSummaryDto, CoreBridgeError> {
-        self.mutate_core("trigger_sync", CoreApi::trigger_sync)
-            .map(SyncCycleSummaryDto::from)
+        let prepared =
+            self.mutate_core("trigger_sync.prepare", |api| api.prepare_sync_run("manual"))?;
+        let engine = SyncEngine::new();
+        let mut access = BridgeSyncAccess {
+            bridge: self,
+            vault_epoch: prepared.vault_epoch(),
+        };
+        match engine.sync_once_with_access(&mut access, prepared.remote()) {
+            Ok(summary) => {
+                self.mutate_core("trigger_sync.finish", |api| {
+                    api.commit_sync_run_success(&prepared, &summary)
+                })?;
+                Ok(SyncCycleSummaryDto::from(summary))
+            }
+            Err(sync_error) => {
+                let core_error = SyncError::into_core_error(sync_error);
+                let _ = self.mutate_core("trigger_sync.fail", |api| {
+                    api.commit_sync_run_failure(&prepared, &core_error);
+                    Ok(())
+                });
+                Err(CoreBridgeError::Core(core_error))
+            }
+        }
+    }
+}
+
+/// Short-lived [`CoreBridge`] lock adapter executing each [`CoreApi`] step with vault-epoch checks
+/// while keeping `Mutex<CoreApi>` unlocked across all `WebDAV` network I/O and local file reads.
+struct BridgeSyncAccess<'a> {
+    bridge: &'a CoreBridge,
+    vault_epoch: u64,
+}
+
+impl SyncCoreAccess for BridgeSyncAccess<'_> {
+    fn with_core<T>(
+        &mut self,
+        operation: impl FnOnce(&mut CoreApi) -> Result<T, SyncError>,
+    ) -> Result<T, SyncError> {
+        let mut outcome = None;
+        let bridge_result = self.bridge.mutate_core("trigger_sync.step", |api| {
+            if api.vault_epoch() != self.vault_epoch {
+                return Err(CoreError::StaleVaultEpoch);
+            }
+            outcome = Some(operation(api));
+            Ok(())
+        });
+        match bridge_result {
+            Ok(()) => outcome.unwrap_or_else(|| Err(SyncError::Core(CoreError::StaleVaultEpoch))),
+            Err(CoreBridgeError::Core(core_error)) => Err(SyncError::Core(core_error)),
+            Err(CoreBridgeError::StateUnavailable) => Err(SyncError::Core(CoreError::VaultNotOpen)),
+        }
     }
 }

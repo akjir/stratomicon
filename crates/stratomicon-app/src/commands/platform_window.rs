@@ -43,12 +43,13 @@ pub(crate) fn apply_window_frame_mode(app_handle: &AppHandle, frame_mode: &str) 
     }
 }
 
-/// Reads the canonical desktop window frame mode directly from `section "app"` without cloning config.
+/// Reads the canonical desktop window frame mode directly from `section "app"` without cloning
+/// config and updates the lock-free atomic cache on [`AppState`].
 pub(crate) fn configured_window_frame_mode(state: &AppState) -> &'static str {
     #[cfg(not(target_os = "android"))]
     {
         let app_scope = ConfigScope::Module("app".to_owned());
-        match state
+        let mode = match state
             .core()
             .get_config_option(&app_scope, "window_frame")
             .ok()
@@ -56,11 +57,13 @@ pub(crate) fn configured_window_frame_mode(state: &AppState) -> &'static str {
         {
             Some(ConfigValue::String(raw)) if raw.trim().eq_ignore_ascii_case("native") => "native",
             _ => "custom",
-        }
+        };
+        state.set_cached_window_frame_mode(mode);
+        mode
     }
     #[cfg(target_os = "android")]
     {
-        let _ = state;
+        state.set_cached_window_frame_mode("native");
         "native"
     }
 }
@@ -347,13 +350,13 @@ pub(crate) async fn write_clipboard_text(
     Ok(())
 }
 
-/// Builds a [`WindowStateDto`] from a raw desktop [`tauri::Window`] handle.
+/// Builds a [`WindowStateDto`] from a raw desktop [`tauri::Window`] handle without locking `CoreApi`.
 #[cfg(not(target_os = "android"))]
 pub(crate) fn build_window_state_for_window(
     window: &tauri::Window,
     state: &AppState,
 ) -> WindowStateDto {
-    let frame_mode = configured_window_frame_mode(state).to_owned();
+    let frame_mode = state.cached_window_frame_mode().to_owned();
     let decorated = window
         .is_decorated()
         .unwrap_or_else(|_| frame_mode == "native");
@@ -372,11 +375,12 @@ pub(crate) fn build_window_state_for_window(
     }
 }
 
-/// Builds a [`WindowStateDto`] reflecting live desktop window decorations and maximize state.
+/// Builds a [`WindowStateDto`] reflecting live desktop window decorations and maximize state
+/// without acquiring the `CoreApi` mutex on the OS UI thread.
 fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDto {
     #[cfg(not(target_os = "android"))]
     {
-        let frame_mode = configured_window_frame_mode(state).to_owned();
+        let frame_mode = state.cached_window_frame_mode().to_owned();
         let decorated = window
             .is_decorated()
             .unwrap_or_else(|_| frame_mode == "native");
@@ -620,5 +624,40 @@ mod tests {
             .lines
             .iter()
             .all(|line| !line.text.contains("transport.open_file_suppressed")));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn cached_window_frame_mode_updates_atomically_and_reads_without_locking_core_api() {
+        let state = AppState::new(RuntimeMode::LocalVault);
+        assert_eq!(state.cached_window_frame_mode(), "custom");
+
+        let app_scope = ConfigScopeDto {
+            kind: "module".to_owned(),
+            name: "app".to_owned(),
+        };
+        let _ = state
+            .core()
+            .set_config_option(
+                app_scope.clone(),
+                "window_frame",
+                &JsonValue::String("native".into()),
+            )
+            .expect("set native window_frame");
+        assert_eq!(configured_window_frame_mode(&state), "native");
+
+        // Must return cached mode lock-free while CoreApi mutex is actively held.
+        let held_guard = state.core().lock_core().expect("hold CoreApi mutex");
+        assert_eq!(state.cached_window_frame_mode(), "native");
+        drop(held_guard);
+
+        let _ = state
+            .core()
+            .remove_config_option(app_scope, "window_frame")
+            .expect("reset window_frame");
+        assert_eq!(configured_window_frame_mode(&state), "custom");
+        let held_again = state.core().lock_core().expect("re-lock CoreApi mutex");
+        assert_eq!(state.cached_window_frame_mode(), "custom");
+        drop(held_again);
     }
 }

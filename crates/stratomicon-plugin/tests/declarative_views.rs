@@ -515,7 +515,7 @@ ruleset 7rLsTsk001 2026-12-23T00:00:00Z {
         assert_eq!(descriptor.risk_level, RiskLevel::Low);
         assert_eq!(descriptor.views.len(), 2);
         assert_eq!(descriptor.declarative_views.len(), 2);
-        assert!(descriptor.declarative_view_diagnostics.is_empty());
+        assert_eq!(descriptor.declarative_view_diagnostics, Vec::new());
         // Sorted deterministically by ascending `(order, id)`: board (order 10) before table (order 20).
         assert_eq!(descriptor.declarative_views[0].id, "tasks-board");
         assert_eq!(descriptor.declarative_views[1].id, "tasks-table");

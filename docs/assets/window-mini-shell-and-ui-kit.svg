@@ -1,0 +1,235 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" role="img" aria-labelledby="title desc">
+  <title id="title">Inside a Tile Window: Mini-Shell Anatomy, STRAT-UI Tokens, context.ui, and Z-Index Tiers</title>
+  <desc id="desc">Detailed architectural view inside one isolated Tile WindowShell showing hover-reveal and touch-bar headers, container-responsive Left, Right, and Bottom drawers, the Archetype 5 Canonical Framed Block Card, STRAT-UI Dark and Light figure-ground tokens, the eight frozen context.ui namespaces, and deterministic UI_Z_INDEX stacking tiers.</desc>
+  <defs>
+    <style>
+      .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
+      .panel { fill: #161b22; stroke: #2a3442; stroke-width: 1.2; }
+      .win-shell { fill: #11161e; stroke: #5e9ff8; stroke-width: 1.8; }
+      .sensor-bar { fill: rgba(94, 159, 248, 0.14); stroke: #5e9ff8; stroke-width: 1.1; stroke-dasharray: 4 3; }
+      .win-hdr { fill: #19202a; stroke: #2c3747; stroke-width: 1.1; }
+      .drawer-box { fill: #151b23; stroke: #303d4f; stroke-width: 1.1; }
+      .surface-box { fill: #0f1318; stroke: #2a3442; stroke-width: 1.1; }
+      .framed-outer { fill: #161b22; stroke: #3a4a60; stroke-width: 1.4; }
+      .framed-body { fill: #1c232d; stroke: none; }
+      .sub-card { fill: #12171f; stroke: #2c3747; stroke-width: 1.2; }
+      .ns-tile { fill: #121822; stroke: #34445a; stroke-width: 1.1; }
+      .ns-tile-core { fill: rgba(94, 159, 248, 0.10); stroke: #4b74ab; stroke-width: 1.1; }
+      .z-top { fill: rgba(228, 104, 104, 0.16); stroke: #e46868; stroke-width: 1.2; }
+      .z-modal { fill: rgba(227, 170, 79, 0.15); stroke: #e3aa4f; stroke-width: 1.2; }
+      .z-ext { fill: rgba(181, 137, 255, 0.15); stroke: #b589ff; stroke-width: 1.2; }
+      .z-ws { fill: rgba(94, 159, 248, 0.14); stroke: #5e9ff8; stroke-width: 1.2; }
+      .z-local { fill: rgba(70, 190, 138, 0.13); stroke: #46be8a; stroke-width: 1.2; }
+      .title-lg { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 18px; font-weight: 700; fill: #e8edf4; }
+      .title-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e8edf4; }
+      .title-sm { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12px; font-weight: 700; fill: #e8edf4; }
+      .label-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11.2px; font-weight: 600; fill: #d8e1ec; }
+      .label-dark { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11px; font-weight: 700; fill: #161e2a; }
+      .label-dark-muted { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 10px; fill: #5a677a; }
+      .label-muted { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 10.6px; fill: #93a1b5; }
+      .mono { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #cfe2ff; }
+      .mono-green { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #9be7c4; }
+      .mono-amber { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #f4d08c; }
+      .mono-purple { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #decbff; }
+      .mono-red { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #f49b9b; }
+    </style>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="744" rx="12" class="bg-canvas" />
+
+  <!-- Header -->
+  <text x="28" y="38" class="title-lg">Inside a Tile Window: Mini-Shell Anatomy, STRAT-UI Tokens, context.ui, and Z-Index Tiers</text>
+  <text x="28" y="57" class="label-muted">Every Tile Window (Core or Sandboxed External iframe) shares one container-responsive mini-shell, Tier 2 theme tokens, and frozen context.ui.</text>
+
+  <!-- ================= LEFT COLUMN: ZOOMED WINDOWSHELL ANATOMY ================= -->
+  <rect x="28" y="76" width="614" height="656" rx="8" class="win-shell" />
+  <text x="44" y="100" class="title-md">1. WindowShell Mini-Shell (isolation: isolate; contain: layout paint)</text>
+
+  <!-- 14px Hover Sensor -->
+  <rect x="44" y="112" width="582" height="24" rx="4" class="sensor-bar" />
+  <text x="335" y="128" text-anchor="middle" class="mono">14px Top Hover Sensor (Auto) -&gt; reveals 31px header | Touch/Android: 40px touch-bar</text>
+
+  <!-- Window Header -->
+  <rect x="44" y="140" width="582" height="32" rx="5" class="win-hdr" />
+  <text x="56" y="160" class="label-md">⋮⋮  Window Title  ●</text>
+  <rect x="190" y="147" width="64" height="18" rx="9" fill="rgba(94, 159, 248, 0.22)" stroke="#5e9ff8" />
+  <text x="222" y="160" text-anchor="middle" class="mono">Badge</text>
+  <text x="614" y="160" text-anchor="end" class="mono">[L] [R] [B]  [□] [⋮] [×]</text>
+
+  <text x="44" y="188" class="label-muted">Header compacts at &lt;= 459px (hides grip/max/B) and &lt;= 319px (folds inline controls into ⋮ overflow).</text>
+
+  <!-- Window Body Container -->
+  <rect x="44" y="200" width="582" height="384" rx="6" class="panel" />
+  <text x="56" y="218" class="mono">@container tile-window-body (adapts to this tile's own width, never viewport width)</text>
+
+  <!-- Left Drawer -->
+  <rect x="56" y="228" width="118" height="268" rx="5" class="drawer-box" />
+  <text x="66" y="248" class="title-sm">Left Drawer</text>
+  <text x="66" y="264" class="mono">opt-in</text>
+  <text x="66" y="284" class="label-muted">160..360px</text>
+  <text x="66" y="300" class="label-muted">resizable</text>
+  <text x="66" y="326" class="label-muted">e.g. Files,</text>
+  <text x="66" y="342" class="label-muted">Search, or</text>
+  <text x="66" y="358" class="label-muted">Log Filter</text>
+  <rect x="64" y="454" width="102" height="32" rx="4" class="sub-card" />
+  <text x="115" y="474" text-anchor="middle" class="mono">registerDrawer</text>
+
+  <!-- Central Surface -->
+  <rect x="182" y="228" width="310" height="268" rx="5" class="surface-box" />
+  <text x="194" y="247" class="title-sm">Central Plugin Surface (--workspace-bg)</text>
+
+  <!-- .skit-toolbar -->
+  <rect x="194" y="256" width="286" height="28" rx="4" class="win-hdr" />
+  <text x="204" y="274" class="mono">.skit-toolbar (createToolbar + createButton)</text>
+
+  <!-- Archetype 5 Canonical Framed Block Card -->
+  <rect x="194" y="294" width="286" height="146" rx="6" class="framed-outer" />
+  <!-- Flush header -->
+  <text x="204" y="313" class="label-md">Archetype 5: Framed Block Card</text>
+  <rect x="394" y="300" width="44" height="17" rx="4" class="framed-body" stroke="#3a4a60" />
+  <text x="416" y="312" text-anchor="middle" class="mono">code</text>
+  <text x="470" y="313" text-anchor="end" class="mono">⎘ ✎</text>
+  <line x1="194" y1="322" x2="480" y2="322" stroke="#2a3442" />
+  <!-- Surface-alt body -->
+  <rect x="195" y="323" width="284" height="84" class="framed-body" />
+  <text x="206" y="342" class="mono-green">nom.onRegisterCardChrome("framed")</text>
+  <text x="206" y="360" class="label-muted">• Single outer .block-card-framed border</text>
+  <text x="206" y="376" class="label-muted">• Flush --surface header &amp; footer</text>
+  <text x="206" y="392" class="label-muted">• --surface-alt body/chip; 0 double borders</text>
+  <!-- Flush footer -->
+  <line x1="194" y1="407" x2="480" y2="407" stroke="#2a3442" />
+  <text x="204" y="427" class="label-muted">Footer caption (optional) | 13px action icons</text>
+
+  <text x="194" y="460" class="mono-purple">Custom UI: createStyleScope("&lt;plugin_id&gt;")</text>
+  <text x="194" y="478" class="label-muted">Core &amp; external iframes render full .skit-* widgets</text>
+
+  <!-- Right Drawer -->
+  <rect x="500" y="228" width="114" height="268" rx="5" class="drawer-box" />
+  <text x="510" y="248" class="title-sm">Right Drawer</text>
+  <text x="510" y="264" class="mono">opt-in</text>
+  <text x="510" y="284" class="label-muted">160..360px</text>
+  <text x="510" y="300" class="label-muted">resizable</text>
+  <text x="510" y="326" class="label-muted">e.g. Backlinks,</text>
+  <text x="510" y="342" class="label-muted">Outgoing, or</text>
+  <text x="510" y="358" class="label-muted">Outline</text>
+
+  <!-- Bottom Drawer -->
+  <rect x="56" y="504" width="558" height="68" rx="5" class="drawer-box" />
+  <text x="68" y="524" class="title-sm">Bottom Drawer (opt-in, default height 160px)</text>
+  <text x="68" y="543" class="label-muted">e.g. app-log Event detail inspector. Zero drawers registered -&gt; zero drawer header buttons shown.</text>
+  <text x="68" y="560" class="mono">External iframes mirror L/R/B drawers inside the frame coordinated via plugin-bridge/1.</text>
+
+  <!-- Responsive Breakpoint Strip -->
+  <rect x="44" y="596" width="582" height="122" rx="6" class="sub-card" />
+  <text x="58" y="618" class="title-sm">Per-Window Drawer Breakpoints (Local Scrim Never Blocks Sibling Tiles)</text>
+
+  <rect x="58" y="630" width="176" height="74" rx="5" class="z-ws" />
+  <text x="146" y="650" text-anchor="middle" class="label-md">&gt;= 760px (Wide)</text>
+  <text x="146" y="668" text-anchor="middle" class="mono">L + R dock inline</text>
+  <text x="146" y="686" text-anchor="middle" class="label-muted">Center &gt;= 250px</text>
+
+  <rect x="247" y="630" width="176" height="74" rx="5" class="z-local" />
+  <text x="335" y="650" text-anchor="middle" class="label-md">520..759px (Medium)</text>
+  <text x="335" y="668" text-anchor="middle" class="mono-green">1 side docked inline</text>
+  <text x="335" y="686" text-anchor="middle" class="label-muted">Opposite auto-closes</text>
+
+  <rect x="436" y="630" width="176" height="74" rx="5" class="z-ext" />
+  <text x="524" y="650" text-anchor="middle" class="label-md">&lt; 520px (Narrow)</text>
+  <text x="524" y="668" text-anchor="middle" class="mono-purple">Window-only overlay</text>
+  <text x="524" y="686" text-anchor="middle" class="label-muted">Local .tile-drawer-scrim</text>
+
+  <!-- ================= RIGHT COLUMN: TOKENS, context.ui, Z-INDEX ================= -->
+  <!-- Card 1: STRAT-UI Tokens -->
+  <rect x="660" y="76" width="512" height="202" rx="8" class="panel" />
+  <text x="676" y="100" class="title-md">2. STRAT-UI Theme Tokens &amp; Figure-Ground Inversion</text>
+
+  <!-- Dark Polarity Swatch Box -->
+  <rect x="676" y="114" width="234" height="122" rx="6" fill="#0f1318" stroke="#2a3442" stroke-width="1.3" />
+  <text x="688" y="134" class="title-sm">Dark Mode (Default)</text>
+  <rect x="688" y="144" width="16" height="14" rx="3" fill="#0f1318" stroke="#3a4a60" />
+  <text x="710" y="155" class="mono">--workspace-bg #0f1318</text>
+  <rect x="688" y="164" width="16" height="14" rx="3" fill="#161b22" stroke="#3a4a60" />
+  <text x="710" y="175" class="mono">--chrome-bg    #161b22</text>
+  <rect x="688" y="184" width="16" height="14" rx="3" fill="#1c232d" stroke="#3a4a60" />
+  <text x="710" y="195" class="mono">--surface-alt  #1c232d</text>
+  <rect x="688" y="204" width="16" height="14" rx="3" fill="#5e9ff8" />
+  <text x="710" y="215" class="mono">--accent       #5e9ff8</text>
+
+  <!-- Light Polarity Swatch Box -->
+  <rect x="922" y="114" width="234" height="122" rx="6" fill="#f1f4f8" stroke="#c3cedd" stroke-width="1.3" />
+  <text x="934" y="134" class="label-dark">Light Mode (Inverted)</text>
+  <rect x="934" y="144" width="16" height="14" rx="3" fill="#ffffff" stroke="#b6c2d4" />
+  <text x="956" y="155" class="label-dark-muted">--workspace-bg #ffffff</text>
+  <rect x="934" y="164" width="16" height="14" rx="3" fill="#f1f4f8" stroke="#b6c2d4" />
+  <text x="956" y="175" class="label-dark-muted">--chrome-bg    #f1f4f8</text>
+  <rect x="934" y="184" width="16" height="14" rx="3" fill="#f7f9fc" stroke="#b6c2d4" />
+  <text x="956" y="195" class="label-dark-muted">--surface-alt  #f7f9fc</text>
+  <rect x="934" y="204" width="16" height="14" rx="3" fill="#2260c4" />
+  <text x="956" y="215" class="label-dark-muted">--accent       #2260c4</text>
+
+  <text x="676" y="260" class="label-muted">Rule: Plugins use Tier 2 CSS vars or readThemeSnapshot(); zero hardcoded UI hex colors.</text>
+
+  <!-- Card 2: context.ui 8 Namespaces -->
+  <rect x="660" y="294" width="512" height="222" rx="8" class="panel" />
+  <text x="676" y="318" class="title-md">3. Frozen context.ui v1.0.0 (6 Core+External | 2 Core/Handlers)</text>
+
+  <!-- Row 1 -->
+  <rect x="676" y="332" width="234" height="36" rx="5" class="ns-tile" />
+  <text x="688" y="348" class="mono">components</text>
+  <text x="688" y="362" class="label-muted">16 .skit-* widgets &amp; framed cards</text>
+
+  <rect x="922" y="332" width="234" height="36" rx="5" class="ns-tile" />
+  <text x="934" y="348" class="mono">theme</text>
+  <text x="934" y="362" class="label-muted">UI_TOKENS, UI_Z_INDEX, scopes</text>
+
+  <!-- Row 2 -->
+  <rect x="676" y="376" width="234" height="36" rx="5" class="ns-tile" />
+  <text x="688" y="392" class="mono-green">dom</text>
+  <text x="688" y="406" class="label-muted">Safe builders &amp; SVG (0 innerHTML)</text>
+
+  <rect x="922" y="376" width="234" height="36" rx="5" class="ns-tile" />
+  <text x="934" y="392" class="mono-green">overlays</text>
+  <text x="934" y="406" class="label-muted">confirm, prompt, modal, popover</text>
+
+  <!-- Row 3 -->
+  <rect x="676" y="420" width="234" height="36" rx="5" class="ns-tile" />
+  <text x="688" y="436" class="mono-purple">selection</text>
+  <text x="688" y="450" class="label-muted">Shift/Ctrl range, marquee, cursor</text>
+
+  <rect x="922" y="420" width="234" height="36" rx="5" class="ns-tile" />
+  <text x="934" y="436" class="mono-purple">shortcuts</text>
+  <text x="934" y="450" class="label-muted">Window &amp; modal-safe keybinds</text>
+
+  <!-- Row 4 (Core + Handlers) -->
+  <rect x="676" y="464" width="234" height="36" rx="5" class="ns-tile-core" />
+  <text x="688" y="480" class="mono-amber">pointerDrag (Core / Handlers)</text>
+  <text x="688" y="494" class="label-muted">Ghost pill, auto-scroll, copy mode</text>
+
+  <rect x="922" y="464" width="234" height="36" rx="5" class="ns-tile-core" />
+  <text x="934" y="480" class="mono-amber">splitWorkspace (Core / Handlers)</text>
+  <text x="934" y="494" class="label-muted">Domain-agnostic in-window tabs</text>
+
+  <!-- Card 3: Deterministic Z-Index Tiers -->
+  <rect x="660" y="532" width="512" height="200" rx="8" class="panel" />
+  <text x="676" y="556" class="title-md">4. Deterministic Z-Index Stacking Tiers (UI_Z_INDEX)</text>
+
+  <rect x="676" y="568" width="480" height="26" rx="4" class="z-top" />
+  <text x="688" y="585" class="mono-red">1300  priorityTop</text>
+  <text x="1144" y="585" text-anchor="end" class="label-muted">Undo toasts, Context menus, Drag ghost</text>
+
+  <rect x="676" y="600" width="480" height="26" rx="4" class="z-modal" />
+  <text x="688" y="617" class="mono-amber">1220  hostModal</text>
+  <text x="1144" y="617" text-anchor="end" class="label-muted">Settings, Vault switcher, Fast Switcher</text>
+
+  <rect x="676" y="632" width="480" height="26" rx="4" class="z-ext" />
+  <text x="688" y="649" class="mono-purple">&lt;=1200 extensionOverlay</text>
+  <text x="1144" y="649" text-anchor="end" class="label-muted">Plugin modals &amp; popovers ceiling</text>
+
+  <rect x="676" y="664" width="480" height="26" rx="4" class="z-ws" />
+  <text x="688" y="681" class="mono">  20  workspace</text>
+  <text x="1144" y="681" text-anchor="end" class="label-muted">Window headers, Split gutters, Local scrim</text>
+
+  <rect x="676" y="696" width="480" height="26" rx="4" class="z-local" />
+  <text x="688" y="713" class="mono-green">   1  local</text>
+  <text x="1144" y="713" text-anchor="end" class="label-muted">Window interior content &amp; drawers</text>
+</svg>

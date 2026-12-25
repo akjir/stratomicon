@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use stratomicon_core::{
     CoreApi, CoreError, CoreReadHandle, CoreReadSession, EventCallback, EventSubscriptionId,
-    LogFilterGate, LogLevel, MutationSource, RuntimeMode,
+    LogFilterGate, LogLevel, McpEnabledGate, MutationSource, RuntimeMode,
 };
 
 use crate::telemetry::{
@@ -33,6 +33,7 @@ use crate::telemetry::{
 pub struct CoreBridge {
     core: Arc<Mutex<CoreApi>>,
     log_filter_gate: Arc<OnceLock<LogFilterGate>>,
+    mcp_enabled_gate: Arc<OnceLock<McpEnabledGate>>,
     read_handle: Arc<OnceLock<CoreReadHandle>>,
     source: MutationSource,
     telemetry: Arc<LockTelemetryRecorder>,
@@ -44,14 +45,18 @@ impl CoreBridge {
     pub fn new(mode: RuntimeMode, source: MutationSource) -> Self {
         let api = CoreApi::new(mode);
         let log_filter_gate = api.log_filter_gate();
+        let mcp_enabled_gate = api.mcp_enabled_gate();
         let read_handle = api.read_handle();
         let read_cell = Arc::new(OnceLock::new());
         let _ = read_cell.set(read_handle);
         let gate_cell = Arc::new(OnceLock::new());
         let _ = gate_cell.set(log_filter_gate);
+        let mcp_cell = Arc::new(OnceLock::new());
+        let _ = mcp_cell.set(mcp_enabled_gate);
         Self {
             core: Arc::new(Mutex::new(api)),
             log_filter_gate: gate_cell,
+            mcp_enabled_gate: mcp_cell,
             read_handle: read_cell,
             source,
             telemetry: Arc::new(LockTelemetryRecorder::new()),
@@ -65,6 +70,7 @@ impl CoreBridge {
         Self {
             core,
             log_filter_gate: Arc::new(OnceLock::new()),
+            mcp_enabled_gate: Arc::new(OnceLock::new()),
             read_handle: Arc::new(OnceLock::new()),
             source,
             telemetry: Arc::new(LockTelemetryRecorder::new()),
@@ -84,6 +90,7 @@ impl CoreBridge {
         Self {
             core,
             log_filter_gate: gate_cell,
+            mcp_enabled_gate: Arc::new(OnceLock::new()),
             read_handle: Arc::new(OnceLock::new()),
             source,
             telemetry: Arc::new(LockTelemetryRecorder::new()),
@@ -100,13 +107,19 @@ impl CoreBridge {
             .core
             .lock()
             .map_err(|_| CoreBridgeError::StateUnavailable)?;
-        if self.log_filter_gate.get().is_none() {
-            let _ = self.log_filter_gate.set(guard.log_filter_gate());
-        }
-        if self.read_handle.get().is_none() {
-            let _ = self.read_handle.set(guard.read_handle());
-        }
+        self.populate_cached_handles(&guard);
         Ok(guard)
+    }
+
+    /// Returns true when `server.mcp_enabled` is currently enabled, reading the shared atomic gate
+    /// without blocking on [`CoreApi`].
+    #[must_use]
+    pub fn is_mcp_enabled(&self) -> bool {
+        if self.core.is_poisoned() {
+            return false;
+        }
+        self.mcp_enabled_gate()
+            .is_none_or(McpEnabledGate::is_enabled)
     }
 
     /// Returns a point-in-time snapshot of [`CoreBridge`] mutex wait/hold telemetry without locking [`CoreApi`].
@@ -163,6 +176,7 @@ impl CoreBridge {
         Self {
             core: Arc::clone(&self.core),
             log_filter_gate: Arc::clone(&self.log_filter_gate),
+            mcp_enabled_gate: Arc::clone(&self.mcp_enabled_gate),
             read_handle: Arc::clone(&self.read_handle),
             source,
             telemetry: Arc::clone(&self.telemetry),
@@ -176,10 +190,33 @@ impl CoreBridge {
             return Some(gate);
         }
         if let Ok(core) = self.core.try_lock() {
-            let _ = self.log_filter_gate.set(core.log_filter_gate());
-            let _ = self.read_handle.set(core.read_handle());
+            self.populate_cached_handles(&core);
         }
         self.log_filter_gate.get()
+    }
+
+    /// Returns the lazily cached lock-free [`McpEnabledGate`] via a non-blocking probe.
+    fn mcp_enabled_gate(&self) -> Option<&McpEnabledGate> {
+        if let Some(gate) = self.mcp_enabled_gate.get() {
+            return Some(gate);
+        }
+        if let Ok(core) = self.core.try_lock() {
+            self.populate_cached_handles(&core);
+        }
+        self.mcp_enabled_gate.get()
+    }
+
+    /// Populates all lock-free sidecar handles from an already-locked [`CoreApi`].
+    fn populate_cached_handles(&self, core: &CoreApi) {
+        if self.log_filter_gate.get().is_none() {
+            let _ = self.log_filter_gate.set(core.log_filter_gate());
+        }
+        if self.mcp_enabled_gate.get().is_none() {
+            let _ = self.mcp_enabled_gate.set(core.mcp_enabled_gate());
+        }
+        if self.read_handle.get().is_none() {
+            let _ = self.read_handle.set(core.read_handle());
+        }
     }
 
     /// Returns the lazily cached [`CoreReadHandle`] via a non-blocking probe when uninitialized.
@@ -188,8 +225,7 @@ impl CoreBridge {
             return Some(handle);
         }
         if let Ok(core) = self.core.try_lock() {
-            let _ = self.log_filter_gate.set(core.log_filter_gate());
-            let _ = self.read_handle.set(core.read_handle());
+            self.populate_cached_handles(&core);
         }
         self.read_handle.get()
     }
@@ -424,6 +460,36 @@ mod tests {
 
         let reset_snapshot = bridge.reset_lock_telemetry();
         assert_eq!(reset_snapshot.overall.count, 0);
-        assert!(reset_snapshot.operations.is_empty());
+        assert_eq!(reset_snapshot.operations, Vec::new());
+    }
+
+    #[test]
+    fn core_bridge_is_mcp_enabled_reads_atomic_gate_off_lock_and_tracks_config_changes() {
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let shared_mcp_bridge = bridge.with_source(MutationSource::Mcp);
+        assert!(bridge.is_mcp_enabled());
+        assert!(shared_mcp_bridge.is_mcp_enabled());
+
+        let scope = crate::ConfigScopeDto {
+            kind: "module".to_owned(),
+            name: "server".to_owned(),
+        };
+        let _ = bridge
+            .set_config_option(scope.clone(), "mcp_enabled", &serde_json::json!(false))
+            .expect("disable mcp_enabled");
+
+        // Must read the updated atomic gate without locking CoreApi.
+        let held_guard = bridge.lock_core().expect("hold CoreApi mutex");
+        assert!(!bridge.is_mcp_enabled());
+        assert!(!shared_mcp_bridge.is_mcp_enabled());
+        drop(held_guard);
+
+        let _ = bridge
+            .remove_config_option(scope, "mcp_enabled")
+            .expect("reset mcp_enabled to default true");
+        let held_again = bridge.lock_core().expect("hold CoreApi mutex again");
+        assert!(bridge.is_mcp_enabled());
+        assert!(shared_mcp_bridge.is_mcp_enabled());
+        drop(held_again);
     }
 }

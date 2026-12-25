@@ -116,11 +116,19 @@ export async function setEditMode(runtime, controllers, nextEditMode, paneId) {
         return;
     }
     if (!nextEditMode) {
+        const capturedGeneration = state.vaultGeneration;
         controllers.save.clearAutoSaveTimer(pane.paneId);
         controllers.save.clearRawValidationTimer(pane.paneId);
         controllers.inline.clearPendingInlineBlur(pane.paneId);
         autocomplete.close();
         if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
+            return;
+        }
+        if (
+            runtime.disposed ||
+            state.vaultGeneration !== capturedGeneration ||
+            (runtime.windows && runtime.windows.get(pane.paneId) !== pane)
+        ) {
             return;
         }
         pane.inlineTarget = null;
@@ -171,7 +179,15 @@ export async function setRawMode(runtime, controllers, nextRawMode, paneId) {
     controllers.inline.clearPendingInlineBlur(pane.paneId);
     autocomplete.close();
 
+    const capturedGeneration = state.vaultGeneration;
     if (pane.editMode && !(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
+        return;
+    }
+    if (
+        runtime.disposed ||
+        state.vaultGeneration !== capturedGeneration ||
+        (runtime.windows && runtime.windows.get(pane.paneId) !== pane)
+    ) {
         return;
     }
     if (

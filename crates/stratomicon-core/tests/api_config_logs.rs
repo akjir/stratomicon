@@ -453,7 +453,7 @@ fn core_api_verified_core_load_logs_unwhitelisted_rejections() {
         .configure_core_plugins_dir_verified(&core_plugins_dir, &whitelist, &[])
         .expect("verified load must succeed");
     assert_eq!(report.loaded_ids, vec!["pdf".to_owned()]);
-    assert!(!report.rejected.is_empty());
+    assert_ne!(report.rejected, Vec::new());
 
     let snapshot = core.get_log_snapshot();
     assert!(snapshot

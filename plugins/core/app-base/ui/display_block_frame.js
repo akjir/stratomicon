@@ -18,6 +18,8 @@ import {
 import { renderGenericBlockView } from "./schema_form_view.js";
 import { createFormattingToolbar, formatBlockTypeLabel } from "./views.js";
 
+const EMPTY_DIAGNOSTICS = Object.freeze([]);
+
 /**
  * @typedef {import("./workspace_model.js").AppBaseDisplayCallbacks} AppBaseDisplayCallbacks
  * @typedef {import("./workspace_model.js").AppBaseInlineTarget} AppBaseInlineTarget
@@ -33,8 +35,10 @@ import { createFormattingToolbar, formatBlockTypeLabel } from "./views.js";
  *   blockIndex: number,
  *   callbacks: AppBaseDisplayCallbacks,
  *   detail: EntityDetail,
+ *   diagnosticsByBlockId?: Map<string, Array<ValidationDiagnostic>> | null,
  *   documentObject: Document,
  *   editingTarget: AppBaseInlineTarget | null,
+ *   entities?: Array<EntitySummary> | null,
  *   entityLookup: Map<string, EntitySummary>,
  *   getCurrentTheme: () => string,
  *   headingNumberMap: Map<string, string | null>,
@@ -55,8 +59,10 @@ export async function mountDisplayBlockCard(parameters) {
         blockIndex,
         callbacks,
         detail,
+        diagnosticsByBlockId = null,
         documentObject,
         editingTarget,
+        entities = null,
         entityLookup,
         getCurrentTheme,
         headingNumberMap,
@@ -116,11 +122,13 @@ export async function mountDisplayBlockCard(parameters) {
     }
 
     const blockRule = findBlockRule(viewState.activeSchema, activeEntity.directive, block.directive);
-    const blockDiagnostics = filterBlockDiagnostics(
-        detail.validation?.diagnostics ?? [],
-        activeEntity.id,
-        block.id
-    );
+    const blockDiagnostics =
+        diagnosticsByBlockId instanceof Map
+            ? (diagnosticsByBlockId.get(block.id) ?? EMPTY_DIAGNOSTICS)
+            : filterBlockDiagnostics(detail.validation?.diagnostics ?? [], activeEntity.id, block.id);
+    const resolvedEntities = Array.isArray(entities)
+        ? entities
+        : Array.from(entityLookup.values());
     /** @type {NomHandlerViewContext} */
     const blockNomContext = {
         activeSchema: viewState.activeSchema ?? null,
@@ -129,8 +137,8 @@ export async function mountDisplayBlockCard(parameters) {
         blockRule,
         createIcon: viewState.createIcon ?? null,
         detail,
-        diagnostics: blockDiagnostics,
-        entities: Array.from(entityLookup.values()),
+        diagnostics: /** @type {Array<ValidationDiagnostic>} */ (blockDiagnostics),
+        entities: resolvedEntities,
         entityLookup,
         file: activeFile,
         focusHint: isBlockEditing ? editingTarget?.focusHint ?? null : null,

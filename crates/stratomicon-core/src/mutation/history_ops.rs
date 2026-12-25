@@ -39,7 +39,6 @@ enum RestoredContentKind {
     /// Valid Layer 1 + Layer 2 `.nom` entity restored verbatim and re-indexed.
     NomValid {
         file: Box<FileNode>,
-        previous_id_at_path: Option<String>,
         raw_source: String,
         relative_nom: RelativeNomPath,
     },
@@ -258,10 +257,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 } = persisted;
                 match content {
                     RestoredContentKind::NomValid {
-                        file,
-                        previous_id_at_path,
-                        relative_nom,
-                        ..
+                        file, relative_nom, ..
                     } => {
                         let entity_id = file.entity.id.clone();
                         let meta = RestoredEntityEventMeta {
@@ -271,20 +267,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             modified: file.entity.modified.to_string(),
                             title: relative_nom.title().to_owned(),
                         };
-                        let write_result = (|| -> Result<(), CoreError> {
-                            if let Some(previous_id) = previous_id_at_path {
-                                if previous_id != entity_id {
-                                    index.delete_entity(&previous_id)?;
-                                }
-                            }
-                            index.upsert_entity(
-                                &relative_nom,
-                                &file,
-                                rulesets,
-                                stat,
-                                &restored_revision,
-                            )
-                        })();
+                        let write_result = index.upsert_entity(
+                            &relative_nom,
+                            &file,
+                            rulesets,
+                            stat,
+                            &restored_revision,
+                        );
                         let event_output = RestoredEventOutput {
                             entity_event: Some(meta),
                             existed_before,
@@ -509,24 +498,22 @@ fn prepare_restored_content(
     }
     let raw_source =
         String::from_utf8(snapshot_bytes).map_err(|_| CoreError::HistorySnapshotCorrupt)?;
-    let previous_id_at_path = match index.find_entity_id_by_path(relative_nom.as_str()) {
-        Ok(id) => id,
-        Err(CoreError::IndexDegraded) => None,
-        Err(error) => return Err(error),
-    };
-    match validate_layer1_for_path(index, Some(&relative_nom), &raw_source)? {
-        Ok(file) => {
-            let _ = enforce_structured_ruleset_validation(&file, rulesets)?;
-            Ok(RestoredContentKind::NomValid {
-                file: Box::new(file),
-                previous_id_at_path,
-                raw_source,
-                relative_nom,
-            })
-        }
-        Err(_) => Ok(RestoredContentKind::NomInvalid {
+    if let Ok(file) = validate_layer1_for_path(index, Some(&relative_nom), &raw_source)? {
+        let _ = enforce_structured_ruleset_validation(&file, rulesets)?;
+        Ok(RestoredContentKind::NomValid {
+            file: Box::new(file),
+            raw_source,
+            relative_nom,
+        })
+    } else {
+        let previous_id_at_path = match index.find_entity_id_by_path(relative_nom.as_str()) {
+            Ok(id) => id,
+            Err(CoreError::IndexDegraded) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(RestoredContentKind::NomInvalid {
             previous_id_at_path,
             raw_source,
-        }),
+        })
     }
 }

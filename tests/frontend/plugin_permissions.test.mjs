@@ -11,7 +11,14 @@ import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
 import { mountPluginHostView } from "../../frontend/file_views.js";
-import { createScopedPluginTransport } from "../../frontend/plugin_sandbox.js";
+import {
+    createScopedPluginTransport,
+    dispatchScopedPluginCall,
+} from "../../frontend/plugin_sandbox.js";
+import { createPluginBridgeRpcDispatcher } from "../../frontend/plugin_iframe_rpc.js";
+import { PLUGIN_BRIDGE_PROTOCOL } from "../../frontend/plugin_sandbox_bootstrap.js";
+import { createPluginLogApi } from "../../frontend/shell_dom.js";
+import { createScopedPluginConfigApi } from "../../frontend/plugin_sandbox.js";
 import { createHttpTransport, createTauriTransport } from "../../frontend/transport.js";
 import { TransportError } from "../../frontend/transport_normalizers.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
@@ -664,4 +671,226 @@ test("createScopedPluginTransport strips subscribeExternalFileDrop and rejects t
                 error.transportKind === adapter.kind
         );
     }
+});
+
+test("openFileExternally and file.openExternally require os:launch for external plugins plus interactive authorization and user activation over RPC", async () => {
+    const launchedPaths = [];
+    const fileCallbackCalls = [];
+    const rawTransport = {
+        kind: "tauri",
+        async openFileExternally(relativePath) {
+            launchedPaths.push(relativePath);
+            return null;
+        },
+        async pluginLogEvent() {
+            return { recorded: true };
+        },
+        resolvePluginAssetUrl: () => null,
+    };
+
+    // Core plugin with file:read only remains allowed to open files externally.
+    const corePlugin = {
+        approvedHostPermissions: [],
+        id: "app-base",
+        origin: "core",
+        permissions: ["file:read"],
+    };
+    const coreScoped = createScopedPluginTransport(rawTransport, corePlugin);
+    await coreScoped.openFileExternally("docs/guide.pdf");
+    await coreScoped.call("open_file_externally", { relativePath: "docs/readme.pdf" });
+    assert.deepEqual(launchedPaths, ["docs/guide.pdf", "docs/readme.pdf"]);
+
+    // External plugin lacking os:launch, or with undeclared/unapproved os:launch, is denied.
+    const blockedExternalDescriptors = [
+        { approvedHostPermissions: [], id: "ext-a", origin: "external", permissions: ["file:read"] },
+        {
+            approvedHostPermissions: [],
+            id: "ext-b",
+            origin: "external",
+            permissions: ["file:read", "os:launch"],
+        },
+        {
+            approvedHostPermissions: ["os:launch"],
+            id: "ext-c",
+            origin: "external",
+            permissions: ["file:read"],
+        },
+        {
+            approvedHostPermissions: ["os:launch"],
+            id: "ext-d",
+            origin: "external",
+            permissions: ["os:launch"],
+        },
+    ];
+    for (const descriptor of blockedExternalDescriptors) {
+        const scoped = createScopedPluginTransport(rawTransport, descriptor);
+        await assert.rejects(
+            () => scoped.openFileExternally("docs/secret.pdf"),
+            (error) => error instanceof TransportError && error.code === "permission_denied",
+            `${descriptor.id} openFileExternally must be denied`
+        );
+        await assert.rejects(
+            () => scoped.call("open_file_externally", { relativePath: "docs/secret.pdf" }),
+            (error) => error instanceof TransportError && error.code === "permission_denied",
+            `${descriptor.id} call(open_file_externally) must be denied`
+        );
+        await assert.rejects(
+            () =>
+                dispatchScopedPluginCall(
+                    { openFileExternally: async () => null },
+                    "open_file_externally",
+                    { relativePath: "docs/secret.pdf" },
+                    "tauri",
+                    descriptor
+                ),
+            (error) => error instanceof TransportError && error.code === "permission_denied",
+            `${descriptor.id} direct dispatchScopedPluginCall must be denied`
+        );
+    }
+
+    // External plugin with BOTH file:read AND declared+approved os:launch succeeds on scoped transport.
+    const approvedExternal = {
+        approvedHostPermissions: ["os:launch"],
+        id: "ext-approved",
+        origin: "external",
+        permissions: ["file:read", "os:launch"],
+    };
+    const approvedScoped = createScopedPluginTransport(rawTransport, approvedExternal);
+    await approvedScoped.openFileExternally("docs/allowed.pdf");
+    await approvedScoped.call("open_file_externally", { relativePath: "docs/allowed-call.pdf" });
+    assert.deepEqual(launchedPaths, [
+        "docs/guide.pdf",
+        "docs/readme.pdf",
+        "docs/allowed.pdf",
+        "docs/allowed-call.pdf",
+    ]);
+
+    // Over plugin-bridge/1 RPC, both transport.openFileExternally and file.openExternally also
+    // enforce interactive authorization + active navigator.userActivation.
+    let interactiveAuthorized = false;
+    const mockGlobal = { navigator: { userActivation: { isActive: false } } };
+    const rpcDispatcher = createPluginBridgeRpcDispatcher({
+        fileCallbacks: {
+            onOpenExternally() {
+                fileCallbackCalls.push("opened");
+            },
+        },
+        globalObject: mockGlobal,
+        isAlive: () => true,
+        isAuthorizedInteractive: () => interactiveAuthorized,
+        plugin: approvedExternal,
+        scopedConfig: createScopedPluginConfigApi(approvedScoped, approvedExternal),
+        scopedLog: createPluginLogApi(approvedScoped, approvedExternal.id),
+        scopedTransport: approvedScoped,
+    });
+
+    // Unauthorized interactively -> rejected.
+    const unauthTransport = await rpcDispatcher.handleRequest({
+        id: 1,
+        method: "transport.openFileExternally",
+        params: { relativePath: "docs/a.pdf" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(unauthTransport.ok, false);
+    assert.equal(unauthTransport.error.code, "permission_denied");
+
+    const unauthCall = await rpcDispatcher.handleRequest({
+        id: 2,
+        method: "transport.call",
+        params: { args: { relativePath: "docs/a.pdf" }, command: "open_file_externally" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(unauthCall.ok, false);
+    assert.equal(unauthCall.error.code, "permission_denied");
+
+    const unauthFile = await rpcDispatcher.handleRequest({
+        id: 3,
+        method: "file.openExternally",
+        params: {},
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(unauthFile.ok, false);
+    assert.equal(unauthFile.error.code, "permission_denied");
+
+    // Authorized interactively, but userActivation.isActive === false -> still rejected.
+    interactiveAuthorized = true;
+    const noActivationTransport = await rpcDispatcher.handleRequest({
+        id: 4,
+        method: "transport.openFileExternally",
+        params: { relativePath: "docs/a.pdf" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(noActivationTransport.ok, false);
+    assert.equal(noActivationTransport.error.code, "permission_denied");
+
+    const noActivationFile = await rpcDispatcher.handleRequest({
+        id: 5,
+        method: "file.openExternally",
+        params: {},
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(noActivationFile.ok, false);
+    assert.equal(noActivationFile.error.code, "permission_denied");
+
+    // Authorized interactively AND userActivation.isActive === true -> succeeds!
+    mockGlobal.navigator.userActivation.isActive = true;
+    const okTransport = await rpcDispatcher.handleRequest({
+        id: 6,
+        method: "transport.openFileExternally",
+        params: { relativePath: "docs/rpc-ok.pdf" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(okTransport.ok, true);
+    const okFile = await rpcDispatcher.handleRequest({
+        id: 7,
+        method: "file.openExternally",
+        params: {},
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(okFile.ok, true);
+    assert.equal(launchedPaths.at(-1), "docs/rpc-ok.pdf");
+    assert.equal(fileCallbackCalls.length, 1);
+
+    // Unapproved external plugin calling file.openExternally over RPC must also be denied even with activation.
+    const unapprovedFilePlugin = {
+        approvedHostPermissions: [],
+        id: "ext-no-launch",
+        origin: "external",
+        permissions: ["file:read"],
+    };
+    const unapprovedScoped = createScopedPluginTransport(rawTransport, unapprovedFilePlugin);
+    const unapprovedDispatcher = createPluginBridgeRpcDispatcher({
+        fileCallbacks: {
+            onOpenExternally() {
+                fileCallbackCalls.push("should-not-run");
+            },
+        },
+        globalObject: mockGlobal,
+        isAlive: () => true,
+        isAuthorizedInteractive: () => true,
+        plugin: unapprovedFilePlugin,
+        scopedConfig: createScopedPluginConfigApi(unapprovedScoped, unapprovedFilePlugin),
+        scopedLog: createPluginLogApi(unapprovedScoped, unapprovedFilePlugin.id),
+        scopedTransport: unapprovedScoped,
+    });
+    const deniedFileRes = await unapprovedDispatcher.handleRequest({
+        id: 8,
+        method: "file.openExternally",
+        params: {},
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(deniedFileRes.ok, false);
+    assert.equal(deniedFileRes.error.code, "permission_denied");
+    assert.equal(fileCallbackCalls.length, 1);
+
+    rpcDispatcher.dispose();
+    unapprovedDispatcher.dispose();
 });

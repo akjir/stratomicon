@@ -49,6 +49,11 @@ export function renderBoardLayout(documentObject, viewSpec, items, callbacks) {
     const columns = groupItemsForBoard(items, groupField, viewSpec.groupOrder ?? []);
     const fieldActions = collectSetFieldActions(viewSpec);
     const displayColumns = Array.isArray(viewSpec.columns) ? viewSpec.columns : [];
+    const primaryColumn =
+        displayColumns.find((col) => col.field === "title") ?? displayColumns[0] ?? null;
+    const detailColumns = displayColumns.filter(
+        (col) => col !== primaryColumn && col.field !== groupField
+    );
 
     for (const columnGroup of columns) {
         const section = documentObject.createElement("section");
@@ -76,7 +81,14 @@ export function renderBoardLayout(documentObject, viewSpec, items, callbacks) {
         } else {
             for (const item of columnGroup.items) {
                 cardsContainer.appendChild(
-                    buildBoardCard(documentObject, item, displayColumns, groupField, fieldActions, callbacks)
+                    buildBoardCard(
+                        documentObject,
+                        item,
+                        primaryColumn,
+                        detailColumns,
+                        fieldActions,
+                        callbacks
+                    )
                 );
             }
         }
@@ -250,19 +262,15 @@ export function renderTableLayout(documentObject, viewSpec, items, callbacks) {
  * Builds one board card displaying item title, metadata fields, and optional OCC field buttons.
  * @param {Document} documentObject DOM document factory.
  * @param {QueryResultItem} item Query hit item.
- * @param {Array<DeclarativeViewColumnSpec>} columns Declared view columns.
- * @param {string} groupField Grouping field name.
+ * @param {DeclarativeViewColumnSpec | null} primaryColumn Pre-resolved primary title column.
+ * @param {Array<DeclarativeViewColumnSpec>} detailColumns Pre-resolved detail metadata columns.
  * @param {Array<DeclarativeViewActionSpec>} fieldActions Allowlisted `set_entity_field` actions.
  * @param {DeclarativeLayoutCallbacks} callbacks Interaction callbacks.
  * @returns {HTMLElement}
  */
-function buildBoardCard(documentObject, item, columns, groupField, fieldActions, callbacks) {
+function buildBoardCard(documentObject, item, primaryColumn, detailColumns, fieldActions, callbacks) {
     const target = extractHitNavigationTarget(item);
-    const primaryColumn = columns.find((col) => col.field === "title") ?? columns[0] ?? null;
     const titleText = resolvePrimaryTitleText(item, primaryColumn);
-    const detailColumns = columns.filter(
-        (col) => col !== primaryColumn && col.field !== groupField
-    );
 
     const card = STRATOMICON_UI.components.createCard(documentObject, {
         className: "dview-board-card",

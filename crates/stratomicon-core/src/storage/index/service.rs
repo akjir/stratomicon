@@ -15,7 +15,7 @@ use std::sync::Arc;
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
 use stratomicon_library::{generate_unique_entity_id, is_valid_entity_id};
-use stratomicon_ruleset::CompiledRegistry;
+use stratomicon_ruleset::{CompiledRegistry, ValidationReport};
 
 use crate::error::CoreError;
 use crate::fs_util::{read_regular_file_bounded_utf8, FileStatSignature};
@@ -431,13 +431,6 @@ impl IndexService {
         &mut self.health
     }
 
-    /// Transitions the tracker to [`IndexHealthStatus::Current`] and removes the recovery ledger.
-    pub(crate) fn mark_current(&mut self) -> Option<IndexHealthSnapshot> {
-        let changed = self.health.mark_current();
-        self.sync_read_pool_state();
-        changed
-    }
-
     /// Transitions the tracker to [`IndexHealthStatus::Degraded`] with a sanitized diagnostic error.
     pub(crate) fn mark_degraded(&mut self, sanitized_error: String) -> Option<IndexHealthSnapshot> {
         let changed = self.health.mark_degraded(sanitized_error);
@@ -524,18 +517,26 @@ impl IndexService {
         }
     }
 
-    /// Atomically replaces the live `SQLite` database with a finalized staging file and reopens it,
-    /// draining all pooled/active parallel read handles first so Windows never encounters
-    /// `ERROR_SHARING_VIOLATION` and restoring any valid backup on failure.
+    /// Atomically replaces the live `SQLite` database with a finalized staging file, reopens it,
+    /// executes `on_swapped` (such as post-swap catch-up sync), and marks index health `Current`
+    /// while holding the [`IndexReadPool`] drain guard so parallel readers only wake once catch-up
+    /// sync and `Current` health are published.
+    ///
+    /// Drains all pooled/active parallel read handles before replacing the database file so Windows
+    /// never encounters `ERROR_SHARING_VIOLATION`, restoring any valid backup on failure.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::StaleVaultEpoch`], [`CoreError::Io`], or [`CoreError::IndexFailure`].
-    pub(crate) fn swap_built_staging_index(
+    pub(crate) fn swap_built_staging_index_and_finalize<T, F>(
         &mut self,
         database_path: &Path,
         staging_path: &Path,
-    ) -> Result<(), CoreError> {
+        on_swapped: F,
+    ) -> Result<(T, Option<IndexHealthSnapshot>), CoreError>
+    where
+        F: FnOnce(&mut Self) -> Result<T, CoreError>,
+    {
         if self.database_path != database_path {
             return Err(CoreError::StaleVaultEpoch);
         }
@@ -585,8 +586,17 @@ impl IndexService {
             Ok(opened) => {
                 self.index = Some(opened);
                 cleanup_sqlite_files(&backup_path);
-                drain_guard.finish(true, self.health.snapshot());
-                Ok(())
+                match on_swapped(self) {
+                    Ok(value) => {
+                        let health_change = self.health.mark_current();
+                        drain_guard.finish(true, self.health.snapshot());
+                        Ok((value, health_change))
+                    }
+                    Err(error) => {
+                        drain_guard.finish(self.index.is_some(), self.health.snapshot());
+                        Err(error)
+                    }
+                }
             }
             Err(open_error) => {
                 cleanup_sqlite_files(database_path);
@@ -653,8 +663,32 @@ impl IndexService {
         stat: FileStatSignature,
         revision: &str,
     ) -> Result<(), CoreError> {
-        self.require_index_mut()?
-            .upsert_entity(relative_path, file, registry, stat, revision)
+        self.upsert_entity_with_validation(relative_path, file, registry, stat, revision, None)
+    }
+
+    /// Inserts or replaces a single entity atomically, reusing an already-computed Layer 2
+    /// [`ValidationReport`] when supplied by the mutation pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    pub(crate) fn upsert_entity_with_validation(
+        &mut self,
+        relative_path: &RelativeNomPath,
+        file: &FileNode,
+        registry: &CompiledRegistry,
+        stat: FileStatSignature,
+        revision: &str,
+        validation: Option<&ValidationReport>,
+    ) -> Result<(), CoreError> {
+        self.require_index_mut()?.upsert_entity_with_validation(
+            relative_path,
+            file,
+            registry,
+            stat,
+            revision,
+            validation,
+        )
     }
 
     /// Installs a deterministic fault-injection mode for unit tests in `stratomicon-core`.
@@ -768,7 +802,13 @@ impl IndexService {
             read_pool,
             vault_root: vault_root.to_path_buf(),
         };
-        if let Ok(repaired_paths) = service.repair_dirty_entries(registry) {
+        let case_b_outcome = service
+            .repair_dirty_entries(registry)
+            .and_then(|repaired_paths| {
+                let _ = service.sync_from_vault_directory(vault_root, registry)?;
+                Ok(repaired_paths)
+            });
+        if let Ok(repaired_paths) = case_b_outcome {
             let _ = service.health.mark_current();
             service.sync_read_pool_state();
             let snapshot = service.health.snapshot();
@@ -873,17 +913,21 @@ impl IndexService {
         )
         .build_staging()
         .and_then(|mut built| {
-            self.swap_built_staging_index(built.database_path(), built.staging_path())?;
-            built.mark_committed();
-            Ok(())
+            let database_path = built.database_path().to_path_buf();
+            let staging_path = built.staging_path().to_path_buf();
+            let ((), current_snapshot) =
+                self.swap_built_staging_index_and_finalize(&database_path, &staging_path, |_| {
+                    built.mark_committed();
+                    Ok(())
+                })?;
+            Ok(current_snapshot)
         });
 
         match staging_result {
-            Ok(()) => {
-                if let Some(current_snapshot) = self.health.mark_current() {
-                    on_transition(&current_snapshot);
+            Ok(current_snapshot) => {
+                if let Some(snapshot) = current_snapshot {
+                    on_transition(&snapshot);
                 }
-                self.sync_read_pool_state();
                 let stats = self.get_stats()?;
                 Ok(IndexRepairReport {
                     action: IndexRepairAction::FullRebuild,
@@ -993,13 +1037,6 @@ impl IndexService {
                 index.delete_entity(&existing_id)?;
             }
             return Ok(());
-        }
-
-        // Remove any previous entity row occupying this path with a different ID before upsert.
-        if let Some(existing_id) = index.find_entity_id_by_path(relative_path.as_str())? {
-            if existing_id != file.entity.id {
-                index.delete_entity(&existing_id)?;
-            }
         }
 
         let revision = Revision::from_bytes(raw_nom.as_bytes());

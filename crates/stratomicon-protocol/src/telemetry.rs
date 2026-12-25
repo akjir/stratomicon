@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(cleared.overall.count, 0);
         assert_eq!(cleared.parallel_reads.count, 0);
         assert_eq!(cleared.writer_locked_reads.count, 0);
-        assert!(cleared.operations.is_empty());
+        assert_eq!(cleared.operations, Vec::new());
     }
 
     #[test]

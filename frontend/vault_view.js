@@ -34,7 +34,7 @@ export { createStratomiconBrandLogo, extractParentPath, formatVaultShortName };
 
 /**
  * Creates the Vault Switcher and Manage Vaults controller bound to App Shell skeleton elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, contextMenu: ContextMenuController, documentObject: Document, elements: Record<string, any>, globalObject: StratomiconGlobalObject, onBeforeVaultChange?: () => Promise<void> | void, onCopyText?: (text: string) => Promise<boolean>, onLanguageChange: (languageCode: string) => void, onNotify: (message: string, tone?: string) => void, onOpenVault: (rawPath: string | null, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, onVaultActivated: (snapshot: VaultSnapshot, statusMessage?: string) => Promise<VaultSnapshot | void>, platformCapabilities?: PlatformCapabilities | null }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, contextMenu: ContextMenuController, documentObject: Document, elements: Record<string, any>, globalObject: StratomiconGlobalObject, onBeforeVaultChange?: () => Promise<void> | void, onCopyText?: (text: string) => Promise<boolean>, onLanguageChange: (languageCode: string) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onOpenVault: (rawPath: string | null, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, onRunVaultTransition?: <T>(pendingTargetPath: string | null, executeMutation: (transition: { isStale: () => boolean, setTargetPath: (nextPath: string | null | undefined) => void }) => Promise<T>, transitionOptions?: { willSwitchVault?: boolean }) => Promise<T | null>, onVaultActivated: (snapshot: VaultSnapshot, statusMessage?: string) => Promise<VaultSnapshot | void>, platformCapabilities?: PlatformCapabilities | null }} options Controller dependencies.
  * @returns {ShellVaultController}
  */
 export function createVaultViewController(options) {
@@ -47,8 +47,10 @@ export function createVaultViewController(options) {
         onBeforeVaultChange,
         onCopyText,
         onLanguageChange,
+        onModalStateChange = null,
         onNotify,
         onOpenVault,
+        onRunVaultTransition,
         onVaultActivated,
     } = options;
 
@@ -108,6 +110,7 @@ export function createVaultViewController(options) {
         if (elements.vaultModal) {
             elements.vaultModal.hidden = true;
         }
+        onModalStateChange?.();
     };
 
     const renderSidebar = () =>
@@ -168,6 +171,7 @@ export function createVaultViewController(options) {
         findActiveVault,
         onBeforeVaultChange,
         onOpenVault,
+        onRunVaultTransition,
         onVaultActivated,
         showOverviewView,
         state,
@@ -224,6 +228,7 @@ export function createVaultViewController(options) {
         if (elements.vaultModal) {
             elements.vaultModal.hidden = false;
         }
+        onModalStateChange?.();
         void refreshVaults();
     };
 
@@ -350,16 +355,18 @@ function bindVaultViewListeners(context) {
         }
     });
     addListener(documentObject, "keydown", (event) => {
-        if (event.key !== "Escape" || contextMenu.isOpen()) {
+        if (event.defaultPrevented || event.key !== "Escape" || contextMenu.isOpen()) {
             return;
         }
         if (state.popoverOpen) {
             event.preventDefault();
+            event.stopImmediatePropagation?.();
             closeQuickSwitcher();
             return;
         }
         if (elements.vaultModal && !elements.vaultModal.hidden) {
             event.preventDefault();
+            event.stopImmediatePropagation?.();
             if (state.modalView !== "overview") {
                 showOverviewView();
             } else {

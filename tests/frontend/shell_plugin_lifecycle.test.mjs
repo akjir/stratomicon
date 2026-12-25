@@ -16,6 +16,7 @@ import {
     getTrackedLazyPluginIds,
 } from "../../frontend/lazy_plugin_runtime.js";
 import { mountNomPluginElement, resolveBlockHandler } from "../../frontend/nom_plugin_views.js";
+import { createShellPluginManager } from "../../frontend/shell_plugins.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks, MockElement } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
@@ -1906,4 +1907,302 @@ test("reconcileUiPlugins serializes overlapping calls, skips side-effects for re
     } finally {
         app.dispose();
     }
+});
+
+test("shell_plugins isolates throwing overlay/contextMenu teardown, freezes pluginContext.plugin, skips empty styles, protects loading lock, serializes loadUiPlugins, and disposes stale external lazy mounts", async () => {
+    disposeAllLazyPluginRuntimes();
+    const doc = createMockDocumentFromIndexHtml();
+    const closedContextMenus = [];
+    const unloadedWindowPlugins = [];
+    const resolvedStylePaths = [];
+    const serializeOrder = [];
+    let revokedCapability = false;
+    let capturedCorePluginObj = null;
+
+    const state = {
+        activeVaultEpoch: 1,
+        disposed: false,
+        externalPluginSessionGeneration: 0,
+        loadedPlugins: new Map(),
+        loadingPlugins: new Set(),
+        pluginDescriptors: new Map(),
+        pluginSessionGeneration: 0,
+        ribbonActions: [],
+        ribbonBottomActions: [],
+        theme: "dark",
+        topBarItems: [],
+        transport: {
+            kind: "tauri",
+            resolvePluginAssetUrl(pluginId, assetPath) {
+                resolvedStylePaths.push({ assetPath, pluginId });
+                return `mock-plugin://${pluginId}/${assetPath}`;
+            },
+        },
+        vaultSnapshot: null,
+    };
+
+    let resolveFirstLoad;
+    let resolveSerializedA;
+    let loadAttemptCount = 0;
+    const manager = createShellPluginManager({
+        closeWindowById: async () => false,
+        contextMenu: {
+            close() {},
+            closeForOwner(ownerId) {
+                closedContextMenus.push(ownerId);
+                throw new Error("contextMenu teardown boom");
+            },
+            containsNode: () => false,
+            dispose() {},
+            isOpen: () => false,
+            open() {},
+        },
+        documentObject: doc,
+        elements: {},
+        emit() {},
+        ensureDefaultWindowOpen() {},
+        focusWindowById: () => false,
+        getFocusedPluginId: () => null,
+        globalObject: { addEventListener() {}, removeEventListener() {} },
+        async importPluginModule(url) {
+            if (url.includes("empty-style")) {
+                return {
+                    activate(ctx) {
+                        capturedCorePluginObj = ctx.plugin;
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url.includes("lock-race")) {
+                loadAttemptCount += 1;
+                if (loadAttemptCount === 1) {
+                    await new Promise((resolve) => {
+                        resolveFirstLoad = resolve;
+                    });
+                    return { activate: () => ({ dispose() {} }) };
+                }
+                return { activate: () => ({ dispose() {} }) };
+            }
+            if (url.includes("serial-a")) {
+                serializeOrder.push("start:serial-a");
+                await new Promise((resolve) => {
+                    resolveSerializedA = resolve;
+                });
+                serializeOrder.push("end:serial-a");
+                return { activate: () => ({ dispose() {} }) };
+            }
+            if (url.includes("serial-b")) {
+                serializeOrder.push("start:serial-b");
+                return { activate: () => ({ dispose() {} }) };
+            }
+            return { activate: () => ({ dispose() {} }) };
+        },
+        notify() {},
+        on: () => () => {},
+        openEntity: () => false,
+        openVaultPath: async () => null,
+        overlayController: {
+            closeForOwner() {
+                throw new Error("overlay teardown boom");
+            },
+            dispose() {},
+            isModalOpen: () => false,
+            isPopoverOpen: () => false,
+            showConfirm: async () => false,
+            showDialog: () => ({ close() {} }),
+            showPopover: () => ({ close() {} }),
+            showPrompt: async () => null,
+        },
+        reconcileShellView() {},
+        renderRibbon() {},
+        renderTopBar() {},
+        setTheme() {},
+        settingsController: {
+            closeSettings() {},
+            dispose() {},
+            getActiveSectionPluginId: () => null,
+            openSettings() {},
+            refreshFileHandlers: async () => [],
+            refreshPluginsList: async () => [],
+            refreshServerStatus: async () => {},
+            registerPluginSection: () => () => {},
+            setExternalPluginsPath() {},
+            setFileHandlers() {},
+            setPluginPolicy() {},
+            setPlugins() {},
+            setTheme() {},
+            setTransport() {},
+            setWindowState() {},
+        },
+        spawnWindowByType: () => null,
+        state,
+        toggleTheme() {},
+        triggerRebuildIndex: async () => null,
+        vaultController: {
+            closeQuickSwitcher() {},
+            closeVaultManager() {},
+            dispose() {},
+            openQuickSwitcher() {},
+            openVaultManager() {},
+            refreshVaults: async () => null,
+            setCoreVersion() {},
+            setFolderPickerAvailable() {},
+            setLanguage() {},
+            setTransport() {},
+            setVaultPath() {},
+        },
+        workspaceStore: {
+            getActiveWorkspace: () => ({ focusedWindowId: null }),
+            getAllWindows: () => [],
+            getWindow: () => null,
+            getWindowType: () => null,
+            unloadPluginWindows(pluginId) {
+                unloadedWindowPlugins.push(pluginId);
+                return 1;
+            },
+        },
+    });
+
+    // 1. Empty ui.styles "" must NOT resolve asset URL or append <link>; pluginContext.plugin must be frozen clone.
+    const emptyStylePlugin = {
+        active: true,
+        enabled: true,
+        id: "empty-style",
+        name: "Empty style",
+        origin: "core",
+        permissions: ["config:read"],
+        required: false,
+        riskLevel: "low",
+        status: "active",
+        ui: { entry: "ui/empty-style.js", styles: "", tagName: null },
+        uiSlots: [{ id: "empty-slot", region: "top_bar", title: "Empty" }],
+        wasmMode: "none",
+    };
+    await manager.loadUiPlugins([emptyStylePlugin]);
+    assert.equal(
+        resolvedStylePaths.some((entry) => entry.assetPath === ""),
+        false,
+        "empty ui.styles must not call resolvePluginAssetUrl"
+    );
+    assert.ok(capturedCorePluginObj);
+    assert.equal(Object.isFrozen(capturedCorePluginObj), true, "pluginContext.plugin must be frozen");
+    assert.equal(
+        Object.isFrozen(capturedCorePluginObj.permissions),
+        true,
+        "pluginContext.plugin.permissions must be frozen"
+    );
+    assert.notEqual(capturedCorePluginObj, emptyStylePlugin, "pluginContext.plugin must be a clone");
+    assert.throws(() => {
+        capturedCorePluginObj.permissions.push("file:write");
+    });
+    assert.deepEqual(emptyStylePlugin.permissions, ["config:read"]);
+
+    // 2. Throwing overlayController.closeForOwner AND contextMenu.closeForOwner must NEVER abort unload cleanup.
+    const styleLink = doc.createElement("link");
+    doc.head.appendChild(styleLink);
+    const revoker = () => {
+        revokedCapability = true;
+    };
+    revoker.isRevocation = true;
+    state.loadedPlugins.set("throwing-unload", {
+        abortController: new AbortController(),
+        dispose: null,
+        origin: "core",
+        registrationDisposers: new Set([revoker]),
+        styleLink,
+    });
+    assert.doesNotThrow(() => manager.unloadPluginById("throwing-unload"));
+    assert.deepEqual(closedContextMenus, ["throwing-unload"]);
+    assert.equal(revokedCapability, true, "capability revocation must run even when overlay/menu close throws");
+    assert.ok(unloadedWindowPlugins.includes("throwing-unload"), "windows must unload even when overlay/menu close throws");
+    assert.equal(styleLink.parentNode, null, "stylesheet must detach even when overlay/menu close throws");
+
+    // 3. Stale loadSingleUiPlugin finally after unloadAllPlugins must NOT delete newer load's loadingPlugins lock.
+    const lockRacePlugin = {
+        active: true,
+        enabled: true,
+        id: "lock-race",
+        name: "Lock race",
+        origin: "core",
+        permissions: [],
+        required: false,
+        riskLevel: "low",
+        status: "active",
+        ui: { entry: "ui/lock-race.js", styles: null, tagName: null },
+        uiSlots: [{ id: "lr-slot", region: "top_bar", title: "LR" }],
+        wasmMode: "none",
+    };
+    const firstLoadPromise = manager.loadUiPlugins([lockRacePlugin]);
+    await flushMicrotasks();
+    assert.equal(state.loadingPlugins.has("lock-race"), true);
+
+    manager.unloadAllPlugins();
+    state.loadingPlugins.add("lock-race");
+    resolveFirstLoad();
+    await firstLoadPromise;
+    assert.equal(
+        state.loadingPlugins.has("lock-race"),
+        true,
+        "stale loadSingleUiPlugin finally must not clear a newer load's lock in state.loadingPlugins"
+    );
+    state.loadingPlugins.clear();
+
+    // 4. loadUiPlugins serializes through activeReconcilePromise against overlapping reconcileUiPlugins.
+    const serialA = {
+        ...lockRacePlugin,
+        id: "serial-a",
+        ui: { entry: "ui/serial-a.js", styles: null, tagName: null },
+    };
+    const serialB = {
+        ...lockRacePlugin,
+        id: "serial-b",
+        ui: { entry: "ui/serial-b.js", styles: null, tagName: null },
+    };
+    const loadAPromise = manager.loadUiPlugins([serialA]);
+    await flushMicrotasks();
+    const reconcileBPromise = manager.reconcileUiPlugins([serialA, serialB]);
+    await flushMicrotasks();
+    assert.deepEqual(
+        serializeOrder,
+        ["start:serial-a"],
+        "overlapping reconcileUiPlugins must wait for active loadUiPlugins pass to finish"
+    );
+    resolveSerializedA();
+    await Promise.all([loadAPromise, reconcileBPromise]);
+    assert.deepEqual(serializeOrder, ["start:serial-a", "end:serial-a", "start:serial-b"]);
+
+    // 5. reconcileUiPlugins disposes active external lazy iframe mounts when hostPermissions change.
+    const extLazyPlugin = {
+        active: true,
+        approvedHostPermissions: ["system_fs:read"],
+        blockHandlers: [{ appliesTo: ["*"], directive: "lazy_ext", priority: 100, tagName: "lazy-ext-blk" }],
+        enabled: true,
+        id: "lazy-ext-perm",
+        name: "Lazy ext perm",
+        origin: "external",
+        packageSha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        permissions: ["system_fs:read"],
+        required: false,
+        riskLevel: "high",
+        status: "active",
+        ui: { entry: "ui/lazy-ext.js", styles: null, tagName: null },
+        uiSlots: [],
+        wasmMode: "none",
+    };
+    const extMatch = resolveBlockHandler([extLazyPlugin], "document", "lazy_ext");
+    const lazyContainer = doc.createElement("div");
+    await mountNomPluginElement(lazyContainer, extMatch, {}, {
+        fetchAssetText: async () => "export function registerNomComponents() {}",
+        transport: state.transport,
+    });
+    assert.ok(lazyContainer.querySelector("iframe"));
+    await manager.reconcileUiPlugins([{ ...extLazyPlugin, approvedHostPermissions: [] }]);
+    assert.equal(
+        lazyContainer.querySelector("iframe"),
+        null,
+        "reconcileUiPlugins must dispose external lazy iframe mounts when approvedHostPermissions change"
+    );
+
+    manager.unloadAllPlugins();
+    disposeAllLazyPluginRuntimes();
 });

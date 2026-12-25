@@ -120,18 +120,15 @@ fn validate_raw_approved_permissions_field(field: &FieldNode) -> Result<(), Core
 
 /// Validates direct fields inside a standard Core scalar Top-Level Block on raw save.
 fn validate_raw_core_scalar_block(tier: ConfigTier, block: &BlockNode) -> Result<(), CoreError> {
-    let allow_insecure_local_http = if block.directive == "sync" {
-        block.children.iter().any(|member| {
+    let allow_insecure_local_http = block.directive == "sync"
+        && block.children.iter().any(|member| {
             matches!(
                 member,
                 BlockMember::Field(field)
                     if field.name == "webdav_allow_insecure_local_http"
                         && matches!(parse_field_to_config_value(field), Some(ConfigValue::Bool(true)))
             )
-        })
-    } else {
-        false
-    };
+        });
 
     for member in &block.children {
         let BlockMember::Field(field) = member else {

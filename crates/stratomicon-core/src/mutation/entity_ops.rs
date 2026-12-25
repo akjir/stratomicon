@@ -33,8 +33,9 @@ use crate::storage::index::IndexService;
 use super::coordinator::MutationCoordinator;
 use super::helpers::{
     assemble_entity_detail, assemble_entity_detail_degraded,
-    assemble_entity_detail_with_validation, collect_ruleset_authoring_errors,
-    enforce_structured_ruleset_validation, validate_layer1_for_path,
+    assemble_entity_detail_degraded_with_revision, assemble_entity_detail_with_validation,
+    collect_ruleset_authoring_errors, enforce_structured_ruleset_validation,
+    validate_layer1_for_path,
 };
 use super::patch_ops::PatchExecutionOptions;
 use super::types::{
@@ -55,6 +56,7 @@ struct PersistedCreateEntity {
     output_source: String,
     reconciled: FileNode,
     relative_path: RelativeNomPath,
+    revision: String,
     stat: FileStatSignature,
     validation: ValidationReport,
 }
@@ -80,6 +82,7 @@ struct PersistedSaveEntity {
     output_source: String,
     reconciled: FileNode,
     relative_path: RelativeNomPath,
+    revision: String,
     stat: FileStatSignature,
     validation: ValidationReport,
 }
@@ -103,6 +106,7 @@ struct PersistedSaveRawNom {
     final_file: FileNode,
     output_source: String,
     relative_path: RelativeNomPath,
+    revision: String,
     stat: FileStatSignature,
 }
 
@@ -137,6 +141,7 @@ struct PersistedSaveRawNomFile {
     outcome: PreparedRawNomFileOutcome,
     previous_id_at_path: Option<String>,
     relative_path: RelativeNomPath,
+    revision: String,
     stat: FileStatSignature,
 }
 
@@ -269,29 +274,35 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     files.prepare_create_target_for_write(prepared.relative_path.as_str())?;
                 let stat =
                     files.write_nom_atomically_new(&absolute_path, &prepared.output_source)?;
+                let revision =
+                    Revision::from_bytes(prepared.output_source.as_bytes()).into_string();
                 Ok(PersistedStage::committed(PersistedCreateEntity {
                     output_source: prepared.output_source,
                     reconciled: prepared.reconciled,
                     relative_path: prepared.relative_path,
+                    revision,
                     stat,
                     validation: prepared.validation,
                 }))
             },
             |_files, index, rulesets, persisted| {
-                let revision = Revision::from_bytes(persisted.output_source.as_bytes());
-                let write_result = index.upsert_entity(
+                let write_result = index.upsert_entity_with_validation(
                     &persisted.relative_path,
                     &persisted.reconciled,
                     rulesets,
                     persisted.stat,
-                    revision.as_str(),
+                    persisted.revision.as_str(),
+                    Some(&persisted.validation),
                 );
                 finish_committed_entity_detail(
                     index,
-                    &persisted.relative_path,
-                    persisted.output_source,
-                    persisted.reconciled,
-                    persisted.validation,
+                    CommittedEntitySnapshot {
+                        file: persisted.reconciled,
+                        raw_nom: persisted.output_source,
+                        relative_path: &persisted.relative_path,
+                        revision: persisted.revision,
+                        validation: persisted.validation,
+                    },
                     write_result,
                 )
             },
@@ -593,12 +604,16 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     let write_result =
                         index.update_entity_path(&entity_id_owned, &target_relative, stat);
                     let validation = validate(&file, rulesets);
+                    let revision = Revision::from_bytes(raw_nom.as_bytes()).into_string();
                     match finish_committed_entity_detail(
                         index,
-                        &target_relative,
-                        raw_nom,
-                        file,
-                        validation,
+                        CommittedEntitySnapshot {
+                            file,
+                            raw_nom,
+                            relative_path: &target_relative,
+                            revision,
+                            validation,
+                        },
                         write_result,
                     ) {
                         Stage4Outcome::Synced(detail) => Stage4Outcome::Synced(MovedEntityOutput {
@@ -783,6 +798,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         output_source,
                         reconciled,
                         relative_path,
+                        revision: resulting_revision.clone(),
                         stat,
                         validation,
                     })
@@ -790,20 +806,23 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             },
             |_files, index, rulesets, persisted| {
-                let revision = Revision::from_bytes(persisted.output_source.as_bytes());
-                let write_result = index.upsert_entity(
+                let write_result = index.upsert_entity_with_validation(
                     &persisted.relative_path,
                     &persisted.reconciled,
                     rulesets,
                     persisted.stat,
-                    revision.as_str(),
+                    persisted.revision.as_str(),
+                    Some(&persisted.validation),
                 );
                 finish_committed_entity_detail(
                     index,
-                    &persisted.relative_path,
-                    persisted.output_source,
-                    persisted.reconciled,
-                    persisted.validation,
+                    CommittedEntitySnapshot {
+                        file: persisted.reconciled,
+                        raw_nom: persisted.output_source,
+                        relative_path: &persisted.relative_path,
+                        revision: persisted.revision,
+                        validation: persisted.validation,
+                    },
                     write_result,
                 )
             },
@@ -960,27 +979,31 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         final_file,
                         output_source,
                         relative_path,
+                        revision: resulting_revision.clone(),
                         stat,
                     })
                     .with_resulting_revision(Some(resulting_revision)))
                 }
             },
             |_files, index, rulesets, persisted| {
-                let revision = Revision::from_bytes(persisted.output_source.as_bytes());
-                let write_result = index.upsert_entity(
+                let validation = validate(&persisted.final_file, rulesets);
+                let write_result = index.upsert_entity_with_validation(
                     &persisted.relative_path,
                     &persisted.final_file,
                     rulesets,
                     persisted.stat,
-                    revision.as_str(),
+                    persisted.revision.as_str(),
+                    Some(&validation),
                 );
-                let validation = validate(&persisted.final_file, rulesets);
                 finish_committed_entity_detail(
                     index,
-                    &persisted.relative_path,
-                    persisted.output_source,
-                    persisted.final_file,
-                    validation,
+                    CommittedEntitySnapshot {
+                        file: persisted.final_file,
+                        raw_nom: persisted.output_source,
+                        relative_path: &persisted.relative_path,
+                        revision: persisted.revision,
+                        validation,
+                    },
                     write_result,
                 )
             },
@@ -1167,6 +1190,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         outcome,
                         previous_id_at_path,
                         relative_path,
+                        revision: resulting_revision.clone(),
                         stat,
                     })
                     .with_resulting_revision(Some(resulting_revision)))
@@ -1177,28 +1201,24 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     final_file,
                     output_source,
                 } => {
-                    let revision = Revision::from_bytes(output_source.as_bytes());
-                    let write_result = (|| -> Result<(), CoreError> {
-                        if let Some(previous_id) = persisted.previous_id_at_path {
-                            if previous_id != final_file.entity.id {
-                                index.delete_entity(&previous_id)?;
-                            }
-                        }
-                        index.upsert_entity(
-                            &persisted.relative_path,
-                            &final_file,
-                            rulesets,
-                            persisted.stat,
-                            revision.as_str(),
-                        )
-                    })();
                     let validation = validate(&final_file, rulesets);
+                    let write_result = index.upsert_entity_with_validation(
+                        &persisted.relative_path,
+                        &final_file,
+                        rulesets,
+                        persisted.stat,
+                        persisted.revision.as_str(),
+                        Some(&validation),
+                    );
                     match finish_committed_entity_detail(
                         index,
-                        &persisted.relative_path,
-                        output_source,
-                        final_file,
-                        validation,
+                        CommittedEntitySnapshot {
+                            file: final_file,
+                            raw_nom: output_source,
+                            relative_path: &persisted.relative_path,
+                            revision: persisted.revision,
+                            validation,
+                        },
                         write_result,
                     ) {
                         Stage4Outcome::Synced(detail) => {
@@ -1221,7 +1241,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     diagnostic,
                     raw_source,
                 } => {
-                    let revision = Revision::from_bytes(raw_source.as_bytes()).into_string();
+                    let revision = persisted.revision;
                     let index_result = (|| -> Result<IndexStats, CoreError> {
                         if let Some(previous_id) = persisted.previous_id_at_path {
                             index.delete_entity(&previous_id)?;
@@ -1311,17 +1331,30 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
     }
 }
 
+/// Committed entity payload assembled into [`EntityDetail`] during Stage 4.
+struct CommittedEntitySnapshot<'a> {
+    file: FileNode,
+    raw_nom: String,
+    relative_path: &'a RelativeNomPath,
+    revision: String,
+    validation: ValidationReport,
+}
+
 /// Assembles [`EntityDetail`] after a committed Stage 3 disk write, returning
 /// [`Stage4Outcome::CommittedWithIndexError`] rather than failing the write if Stage 4 `SQLite`
 /// indexing or link/stats queries fail.
 fn finish_committed_entity_detail(
     index: &IndexService,
-    relative_path: &RelativeNomPath,
-    raw_nom: String,
-    file: FileNode,
-    validation: ValidationReport,
+    snapshot: CommittedEntitySnapshot<'_>,
     stage4_write_result: Result<(), CoreError>,
 ) -> Stage4Outcome<EntityDetail> {
+    let CommittedEntitySnapshot {
+        file,
+        raw_nom,
+        relative_path,
+        revision,
+        validation,
+    } = snapshot;
     let query_result = stage4_write_result.and_then(|()| {
         let backlinks = index.get_backlinks(&file.entity.id)?;
         let outgoing_links = index.get_outgoing_links(&file.entity.id)?;
@@ -1332,7 +1365,6 @@ fn finish_committed_entity_detail(
         Ok((backlinks, outgoing_links, stats)) => {
             let index_status = stats.index_status;
             let ruleset_errors = collect_ruleset_authoring_errors(&file);
-            let revision = Revision::from_bytes(raw_nom.as_bytes()).into_string();
             Stage4Outcome::Synced(EntityDetail {
                 backlinks,
                 file,
@@ -1349,9 +1381,10 @@ fn finish_committed_entity_detail(
         }
         Err(error) => Stage4Outcome::CommittedWithIndexError {
             error,
-            output: assemble_entity_detail_degraded(
+            output: assemble_entity_detail_degraded_with_revision(
                 relative_path,
                 raw_nom,
+                revision,
                 file,
                 validation,
                 IndexHealthStatus::Dirty,

@@ -9,6 +9,7 @@ import {
     disposeUnregisteredLazyModule,
     registerLazyPluginModule,
     registerLazyPluginMount,
+    serializePluginHostPermissionsKey,
 } from "./lazy_plugin_runtime.js";
 import { mountSandboxedPluginIframe } from "./plugin_iframe_host.js";
 import {
@@ -67,6 +68,7 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         });
     }
 
+    const globalObject = hostOptions.globalObject ?? globalThis;
     const importModule = hostOptions.importModule ?? defaultDynamicImport;
     const stylesUrl =
         typeof match.plugin.ui?.styles === "string" && match.plugin.ui.styles.length > 0
@@ -119,13 +121,8 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         const activeElement = mountedElement;
         mountedElement = null;
         try {
-            if (activeElement !== null && typeof activeElement.disconnectedCallback === "function") {
-                activeElement.disconnectedCallback();
-            }
+            detachAndDisconnectElement(activeElement, container, globalObject, tagName);
         } finally {
-            if (activeElement !== null && activeElement.parentNode === container) {
-                container.removeChild(activeElement);
-            }
             releaseStyle();
         }
     };
@@ -134,14 +131,16 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
     try {
         loadedModule = await importModule(entryUrl);
     } catch {
+        disposed = true;
         mountAbortController.abort();
         releaseStyle();
         return null;
     }
 
     if (isStale()) {
+        disposed = true;
         mountAbortController.abort();
-        disposeUnregisteredLazyModule(loadedModule);
+        disposeUnregisteredLazyModule(loadedModule, match.plugin.id);
         releaseStyle();
         return null;
     }
@@ -150,7 +149,11 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
     unregisterMount = registerLazyPluginMount(
         match.plugin.id,
         dispose,
-        match.plugin.origin ?? "external"
+        match.plugin.origin ?? "external",
+        {
+            hostPermissionsKey: serializePluginHostPermissionsKey(match.plugin),
+            packageSha256: match.plugin.packageSha256 ?? null,
+        }
     );
 
     /** @type {NomPluginHostElement} */
@@ -158,7 +161,7 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
     /** @type {Omit<NomPluginContext, "nom">} */
     let baseContext;
     try {
-        ensureCustomElementsRegistered(loadedModule, hostOptions.globalObject ?? globalThis, tagName);
+        ensureCustomElementsRegistered(loadedModule, globalObject, tagName);
 
         element = /** @type {NomPluginHostElement} */ (documentObject.createElement(tagName));
         element.className = "nom-plugin-mounted-element";
@@ -186,10 +189,18 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
             }
             const sanitizedNext = applySanitizer(nextNomContext);
             if (typeof mountedElement.updateNomContext === "function") {
-                mountedElement.updateNomContext(Object.freeze({ ...sanitizedNext }));
+                try {
+                    mountedElement.updateNomContext(Object.freeze({ ...sanitizedNext }));
+                } catch {
+                    // Isolate custom element update errors so host re-renders remain stable.
+                }
                 return;
             }
-            applyNomContextToElement(mountedElement, baseContext, sanitizedNext);
+            try {
+                applyNomContextToElement(mountedElement, baseContext, sanitizedNext);
+            } catch {
+                // Isolate custom element context updates so host re-renders remain stable.
+            }
         },
     };
 }
@@ -207,24 +218,7 @@ export function resolveBlockHandler(plugins, entityDirective, blockDirective) {
     if (typeof blockDirective !== "string" || blockDirective.length === 0) {
         return null;
     }
-    /** @type {Array<{ explicit: boolean, handler: BlockHandlerSpec, plugin: PluginDescriptor }>} */
-    const candidates = [];
-    for (const plugin of plugins) {
-        if (!hasMountableUiEntry(plugin) || !Array.isArray(plugin.blockHandlers)) {
-            continue;
-        }
-        collectMatchingBlockHandlers(plugin, entityDirective, blockDirective, candidates);
-    }
-    if (candidates.length === 0) {
-        return null;
-    }
-    candidates.sort(compareBlockCandidates);
-    const best = candidates[0];
-    return {
-        handler: best.handler,
-        matchedWildcard: !best.explicit,
-        plugin: best.plugin,
-    };
+    return findBestBlockHandler(plugins, entityDirective, blockDirective, true);
 }
 
 /**
@@ -238,23 +232,7 @@ export function resolveEntityHandler(plugins, entityDirective) {
     if (typeof entityDirective !== "string" || entityDirective.length === 0) {
         return null;
     }
-    /** @type {Array<{ handler: EntityHandlerSpec, plugin: PluginDescriptor }>} */
-    const candidates = [];
-    for (const plugin of plugins) {
-        if (!hasMountableUiEntry(plugin) || !Array.isArray(plugin.entityHandlers)) {
-            continue;
-        }
-        collectMatchingEntityHandlers(plugin, entityDirective, candidates);
-    }
-    if (candidates.length === 0) {
-        return null;
-    }
-    candidates.sort(compareEntityCandidates);
-    const best = candidates[0];
-    return {
-        handler: best.handler,
-        plugin: best.plugin,
-    };
+    return findBestEntityHandler(plugins, entityDirective, true);
 }
 
 /**
@@ -269,24 +247,7 @@ export function resolveInactiveBlockHandler(plugins, entityDirective, blockDirec
     if (typeof blockDirective !== "string" || blockDirective.length === 0) {
         return null;
     }
-    /** @type {Array<{ explicit: boolean, handler: BlockHandlerSpec, plugin: PluginDescriptor }>} */
-    const candidates = [];
-    for (const plugin of plugins) {
-        if (!plugin || isPluginActive(plugin) || !Array.isArray(plugin.blockHandlers)) {
-            continue;
-        }
-        collectMatchingBlockHandlers(plugin, entityDirective, blockDirective, candidates);
-    }
-    if (candidates.length === 0) {
-        return null;
-    }
-    candidates.sort(compareBlockCandidates);
-    const best = candidates[0];
-    return {
-        handler: best.handler,
-        matchedWildcard: !best.explicit,
-        plugin: best.plugin,
-    };
+    return findBestBlockHandler(plugins, entityDirective, blockDirective, false);
 }
 
 /**
@@ -300,23 +261,7 @@ export function resolveInactiveEntityHandler(plugins, entityDirective) {
     if (typeof entityDirective !== "string" || entityDirective.length === 0) {
         return null;
     }
-    /** @type {Array<{ handler: EntityHandlerSpec, plugin: PluginDescriptor }>} */
-    const candidates = [];
-    for (const plugin of plugins) {
-        if (!plugin || isPluginActive(plugin) || !Array.isArray(plugin.entityHandlers)) {
-            continue;
-        }
-        collectMatchingEntityHandlers(plugin, entityDirective, candidates);
-    }
-    if (candidates.length === 0) {
-        return null;
-    }
-    candidates.sort(compareEntityCandidates);
-    const best = candidates[0];
-    return {
-        handler: best.handler,
-        plugin: best.plugin,
-    };
+    return findBestEntityHandler(plugins, entityDirective, false);
 }
 
 /**
@@ -348,7 +293,7 @@ function buildBasePluginContext(match, transport, signal) {
     const scopedTransport = createScopedPluginTransport(transport, match.plugin);
     return {
         config: createScopedPluginConfigApi(scopedTransport, match.plugin),
-        handler: Object.freeze({ ...match.handler }),
+        handler: freezeHandlerSpec(match.handler),
         log: createPluginLogApi(scopedTransport, match.plugin.id),
         pluginId: match.plugin.id,
         resolveAssetUrl(assetPath) {
@@ -366,42 +311,6 @@ function buildBasePluginContext(match, transport, signal) {
         transport: scopedTransport,
         ui: STRATOMICON_UI,
     };
-}
-
-/**
- * Appends matching `blockHandlers` from one active plugin into `candidates`.
- * @param {PluginDescriptor} plugin Active plugin descriptor.
- * @param {string} entityDirective Enclosing root `<entity_directive>`.
- * @param {string} blockDirective Target Top-Level `<block_directive>`.
- * @param {Array<{ explicit: boolean, handler: BlockHandlerSpec, plugin: PluginDescriptor }>} candidates Output candidate list.
- */
-function collectMatchingBlockHandlers(plugin, entityDirective, blockDirective, candidates) {
-    for (const handler of plugin.blockHandlers) {
-        if (!handler || handler.directive !== blockDirective) {
-            continue;
-        }
-        const targets = Array.isArray(handler.appliesTo) ? handler.appliesTo : [];
-        const hasExplicit = targets.includes(entityDirective);
-        const hasWildcard = targets.includes("*");
-        if (!hasExplicit && !hasWildcard) {
-            continue;
-        }
-        candidates.push({ explicit: hasExplicit, handler, plugin });
-    }
-}
-
-/**
- * Appends matching `entityHandlers` from one active plugin into `candidates`.
- * @param {PluginDescriptor} plugin Active plugin descriptor.
- * @param {string} entityDirective Target root `<entity_directive>`.
- * @param {Array<{ handler: EntityHandlerSpec, plugin: PluginDescriptor }>} candidates Output candidate list.
- */
-function collectMatchingEntityHandlers(plugin, entityDirective, candidates) {
-    for (const handler of plugin.entityHandlers) {
-        if (handler && handler.directive === entityDirective) {
-            candidates.push({ handler, plugin });
-        }
-    }
 }
 
 /**
@@ -464,6 +373,36 @@ function defaultDynamicImport(moduleUrl) {
 }
 
 /**
+ * Detaches `activeElement` from `container` and invokes `disconnectedCallback()` only when the
+ * browser Custom Elements runtime did not already fire it natively on detach.
+ * @param {NomPluginHostElement | null} activeElement Mounted custom element instance.
+ * @param {HTMLElement} container Host mount container.
+ * @param {StratomiconGlobalObject} globalObject Target window or test global scope.
+ * @param {string} tagName Registered custom element tag name.
+ */
+function detachAndDisconnectElement(activeElement, container, globalObject, tagName) {
+    if (activeElement === null) {
+        return;
+    }
+    const wasConnected = Boolean(activeElement.isConnected);
+    const isNativeConnectedCustomElement =
+        wasConnected &&
+        typeof globalObject?.HTMLElement === "function" &&
+        activeElement instanceof globalObject.HTMLElement &&
+        Boolean(globalObject?.customElements?.get?.(tagName));
+    if (activeElement.parentNode === container) {
+        container.removeChild(activeElement);
+    }
+    if (!isNativeConnectedCustomElement && typeof activeElement.disconnectedCallback === "function") {
+        try {
+            activeElement.disconnectedCallback();
+        } catch {
+            // Isolate custom element teardown errors so remaining cleanup completes cleanly.
+        }
+    }
+}
+
+/**
  * Invokes an optional `registerNomComponents(globalObject)` hook when the custom element tag is not
  * yet defined in the target `globalObject.customElements` registry.
  * @param {unknown} loadedModule Dynamically imported plugin UI module.
@@ -485,15 +424,108 @@ function ensureCustomElementsRegistered(loadedModule, globalObject, tagName) {
 }
 
 /**
+ * Single-pass `O(P * H)` `STRAT-PLUGIN-019` resolver for active or inactive `block_handler`s.
+ * @param {Iterable<PluginDescriptor>} plugins Candidate plugin descriptors.
+ * @param {string} entityDirective Enclosing root `<entity_directive>`.
+ * @param {string} blockDirective Target Top-Level `<block_directive>`.
+ * @param {boolean} activeOnly True to match active mountable plugins, false for inactive plugins.
+ * @returns {ResolvedNomBlockHandlerMatch | null}
+ */
+function findBestBlockHandler(plugins, entityDirective, blockDirective, activeOnly) {
+    /** @type {{ explicit: boolean, handler: BlockHandlerSpec, plugin: PluginDescriptor } | null} */
+    let best = null;
+    for (const plugin of plugins) {
+        const eligible = activeOnly
+            ? hasMountableUiEntry(plugin)
+            : Boolean(plugin && !isPluginActive(plugin));
+        if (!eligible || !Array.isArray(plugin.blockHandlers)) {
+            continue;
+        }
+        for (const handler of plugin.blockHandlers) {
+            if (!handler || handler.directive !== blockDirective) {
+                continue;
+            }
+            const targets = Array.isArray(handler.appliesTo) ? handler.appliesTo : [];
+            const hasExplicit = targets.includes(entityDirective);
+            if (!hasExplicit && !targets.includes("*")) {
+                continue;
+            }
+            const candidate = { explicit: hasExplicit, handler, plugin };
+            if (best === null || compareBlockCandidates(candidate, best) < 0) {
+                best = candidate;
+            }
+        }
+    }
+    if (best === null) {
+        return null;
+    }
+    return {
+        handler: best.handler,
+        matchedWildcard: !best.explicit,
+        plugin: best.plugin,
+    };
+}
+
+/**
+ * Single-pass `O(P * H)` `STRAT-PLUGIN-019` resolver for active or inactive `entity_handler`s.
+ * @param {Iterable<PluginDescriptor>} plugins Candidate plugin descriptors.
+ * @param {string} entityDirective Target root `<entity_directive>`.
+ * @param {boolean} activeOnly True to match active mountable plugins, false for inactive plugins.
+ * @returns {ResolvedNomEntityHandlerMatch | null}
+ */
+function findBestEntityHandler(plugins, entityDirective, activeOnly) {
+    /** @type {{ handler: EntityHandlerSpec, plugin: PluginDescriptor } | null} */
+    let best = null;
+    for (const plugin of plugins) {
+        const eligible = activeOnly
+            ? hasMountableUiEntry(plugin)
+            : Boolean(plugin && !isPluginActive(plugin));
+        if (!eligible || !Array.isArray(plugin.entityHandlers)) {
+            continue;
+        }
+        for (const handler of plugin.entityHandlers) {
+            if (!handler || handler.directive !== entityDirective) {
+                continue;
+            }
+            const candidate = { handler, plugin };
+            if (best === null || compareEntityCandidates(candidate, best) < 0) {
+                best = candidate;
+            }
+        }
+    }
+    if (best === null) {
+        return null;
+    }
+    return {
+        handler: best.handler,
+        plugin: best.plugin,
+    };
+}
+
+/**
+ * Clones and freezes a `.nom` handler specification including nested `appliesTo` lists.
+ * @param {EntityHandlerSpec | BlockHandlerSpec} handler Source handler specification.
+ * @returns {Readonly<EntityHandlerSpec | BlockHandlerSpec>}
+ */
+function freezeHandlerSpec(handler) {
+    if ("appliesTo" in handler) {
+        return Object.freeze({
+            ...handler,
+            appliesTo: Object.freeze(Array.isArray(handler.appliesTo) ? [...handler.appliesTo] : []),
+        });
+    }
+    return Object.freeze({ ...handler });
+}
+
+/**
  * Returns true when `plugin` is active and declares a mountable UI module entrypoint.
  * @param {PluginDescriptor | null | undefined} plugin Candidate plugin descriptor.
  * @returns {boolean}
  */
 function hasMountableUiEntry(plugin) {
     return Boolean(
-        plugin &&
-            plugin.active &&
-            typeof plugin.ui?.entry === "string" &&
+        isPluginActive(plugin) &&
+            typeof plugin?.ui?.entry === "string" &&
             plugin.ui.entry.length > 0
     );
 }
@@ -531,18 +563,20 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
     }
 
     const sanitizedInitial = applySanitizer(nomContext);
+    let currentNomContext = sanitizedInitial;
     const nomCallbacks = {
-        onCancelInline: sanitizedInitial?.onCancelInline,
-        onCommitInline: sanitizedInitial?.onCommitInline,
-        onDirtyChange: sanitizedInitial?.onDirtyChange,
-        onInputBlock: sanitizedInitial?.onInputBlock,
-        onInputFile: sanitizedInitial?.onInputFile,
-        onMutateBlock: sanitizedInitial?.onMutateBlock,
-        onMutateFile: sanitizedInitial?.onMutateFile,
-        onNavigateEntity: sanitizedInitial?.onNavigateEntity,
-        onRegisterCardChrome: sanitizedInitial?.onRegisterCardChrome,
-        onRegisterCommitMode: sanitizedInitial?.onRegisterCommitMode,
-        onStartEdit: sanitizedInitial?.onStartEdit,
+        onCancelInline: () => currentNomContext?.onCancelInline?.(),
+        onCommitInline: () => currentNomContext?.onCommitInline?.(),
+        onDirtyChange: () => currentNomContext?.onDirtyChange?.(),
+        onInputBlock: (updatedBlock) => currentNomContext?.onInputBlock?.(updatedBlock),
+        onInputFile: (updatedFile) => currentNomContext?.onInputFile?.(updatedFile),
+        onMutateBlock: (updatedBlock) => currentNomContext?.onMutateBlock?.(updatedBlock),
+        onMutateFile: (updatedFile) => currentNomContext?.onMutateFile?.(updatedFile),
+        onNavigateEntity: (entityId, blockPath) =>
+            currentNomContext?.onNavigateEntity?.(entityId, blockPath),
+        onRegisterCardChrome: (chrome) => currentNomContext?.onRegisterCardChrome?.(chrome),
+        onRegisterCommitMode: (mode) => currentNomContext?.onRegisterCommitMode?.(mode),
+        onStartEdit: (focusHint) => currentNomContext?.onStartEdit?.(focusHint),
     };
     const isBlockHandler = "appliesTo" in match.handler;
     let unregisterMount = () => {};
@@ -552,7 +586,7 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
         entrySource: hostOptions.entrySource,
         fetchAssetText: hostOptions.fetchAssetText,
         globalObject: hostOptions.globalObject ?? globalThis,
-        handler: { ...match.handler },
+        handler: freezeHandlerSpec(match.handler),
         handshakeTimeoutMs: hostOptions.handshakeTimeoutMs,
         isAlive: () => !disposed,
         isCurrentEpoch: hostOptions.isCurrentEpoch,
@@ -581,12 +615,16 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
         disposed = true;
         unregisterMount();
         unregisterMount = () => {};
-        handle.dispose();
+        handle.dispose({ immediate: true });
     };
     unregisterMount = registerLazyPluginMount(
         match.plugin.id,
         dispose,
-        match.plugin.origin ?? "external"
+        match.plugin.origin ?? "external",
+        {
+            hostPermissionsKey: serializePluginHostPermissionsKey(match.plugin),
+            packageSha256: match.plugin.packageSha256 ?? null,
+        }
     );
 
     return {
@@ -599,7 +637,17 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
             if (isStale()) {
                 return;
             }
-            handle.sendNomUpdate(applySanitizer(nextNomContext));
+            const sanitizedNext = applySanitizer(nextNomContext);
+            const mergedContext = /** @type {Record<string, any>} */ ({
+                ...(currentNomContext ?? {}),
+            });
+            for (const [key, value] of Object.entries(sanitizedNext ?? {})) {
+                if (value !== undefined) {
+                    mergedContext[key] = value;
+                }
+            }
+            currentNomContext = /** @type {NomHandlerViewContext} */ (mergedContext);
+            handle.sendNomUpdate(sanitizedNext);
         },
     };
 }

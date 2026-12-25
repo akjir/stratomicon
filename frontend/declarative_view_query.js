@@ -358,7 +358,8 @@ function buildFieldQueryFilter(filterSpec) {
 }
 
 /**
- * Collects deduplicated custom `.nom` field names required by columns and `groupBy`.
+ * Collects deduplicated custom `.nom` field names required by columns, `groupBy`, and
+ * `set_entity_field` actions.
  * @param {DeclarativeViewSpec} viewSpec Validated declarative view spec.
  * @returns {Array<string>}
  */
@@ -366,18 +367,23 @@ function collectProjectedFields(viewSpec) {
     const seen = new Set();
     /** @type {Array<string>} */
     const projected = [];
-    const columns = Array.isArray(viewSpec?.columns) ? viewSpec.columns : [];
-    for (const column of columns) {
-        const name = typeof column?.field === "string" ? column.field : "";
+    const addProjectedField = (rawField) => {
+        const name = typeof rawField === "string" ? rawField : "";
         if (name.length > 0 && !BUILTIN_VIEW_FIELDS.has(name) && !seen.has(name)) {
             seen.add(name);
             projected.push(name);
         }
+    };
+    const columns = Array.isArray(viewSpec?.columns) ? viewSpec.columns : [];
+    for (const column of columns) {
+        addProjectedField(column?.field);
     }
-    const groupBy = typeof viewSpec?.groupBy === "string" ? viewSpec.groupBy : "";
-    if (groupBy.length > 0 && !BUILTIN_VIEW_FIELDS.has(groupBy) && !seen.has(groupBy)) {
-        seen.add(groupBy);
-        projected.push(groupBy);
+    addProjectedField(viewSpec?.groupBy);
+    const actions = Array.isArray(viewSpec?.actions) ? viewSpec.actions : [];
+    for (const action of actions) {
+        if (action?.kind === "set_entity_field") {
+            addProjectedField(action.field);
+        }
     }
     return projected;
 }

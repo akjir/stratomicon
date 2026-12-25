@@ -6,12 +6,14 @@
  * dirty drafts after IPC round-trips), active link refresh, and debounced reactive sync for `app-base`.
  */
 
+import { renderValidationBanner } from "./display_header_view.js";
 import {
     getPanesForDocument,
     reconcileDocumentDirtyFromPanes,
 } from "./document_pane_sync.js";
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile, extractTitleFromRelativePath } from "./editor_model.js";
+import { resolveLinkDisplayText } from "./inline.js";
 import { recordEntityRevision } from "./save_queue.js";
 import { formatErrorMessage } from "./workspace_helpers.js";
 
@@ -140,11 +142,17 @@ export async function refreshActiveEntityLinks(runtime, controllers) {
             controllers.save.refreshStatsBar();
             const targetPanes = doc !== null ? getPanesForDocument(runtime, doc) : [pane];
             for (const targetPane of targetPanes) {
-                if (!targetPane.rawMode && targetPane.inlineTarget === null) {
-                    controllers.renderer.renderActiveWorkspace(targetPane.paneId);
-                } else {
-                    controllers.explorer.syncRightPanelViews();
+                if (!targetPane.rawMode && targetPane.viewport?.displayValidationBanner) {
+                    renderValidationBanner(
+                        runtime.documentObject,
+                        targetPane.viewport.displayValidationBanner,
+                        updatedDetail
+                    );
                 }
+                if (!targetPane.rawMode) {
+                    syncRenderedLinkChipsInPane(targetPane, state.entityLookup);
+                }
+                controllers.explorer.syncRightPanelViews(targetPane.paneId);
             }
         } catch {
             // Preserve active view state if background reference refresh fails transiently.
@@ -296,6 +304,9 @@ export async function reloadActiveVaultFileFromDisk(runtime, controllers, reload
  * @param {{ fullCatalogResync?: boolean, refreshActiveEntity?: boolean, refreshActiveFile?: boolean, refreshActiveLinks?: boolean }} [syncOptions] Coalesced refresh flags.
  */
 export function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
+    if (runtime.disposed) {
+        return;
+    }
     const { state } = runtime;
     const requestedFullResync = Boolean(syncOptions.fullCatalogResync);
     const requestedEntity = Boolean(syncOptions.refreshActiveEntity);
@@ -313,6 +324,9 @@ export function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
     }
     state.reactiveRefreshTimerId = setTimeout(() => {
         state.reactiveRefreshTimerId = null;
+        if (runtime.disposed) {
+            return;
+        }
         const shouldFullCatalogResync = state.pendingFullCatalogResync;
         const shouldRefreshEntity = state.pendingActiveEntityRefresh;
         const shouldRefreshFile = state.pendingActiveFileRefresh;
@@ -799,4 +813,33 @@ function preserveDirtyDraftAsReloadConflict(
         type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
         vaultGeneration: capturedGeneration,
     });
+}
+
+function syncRenderedLinkChipsInPane(pane, entityLookup) {
+    if (!(entityLookup instanceof Map)) {
+        return;
+    }
+    const containers = [pane.viewport?.displayBlocks, pane.viewport?.displayHeader];
+    for (const container of containers) {
+        if (!container || typeof container.querySelectorAll !== "function") {
+            continue;
+        }
+        const chips = container.querySelectorAll(".nom-link");
+        for (const chip of chips) {
+            const targetId = chip.dataset?.linkTargetId ?? null;
+            if (!targetId) {
+                continue;
+            }
+            const resolved = entityLookup.get(targetId) ?? null;
+            chip.className = resolved !== null ? "nom-link" : "nom-link nom-link-broken";
+            if (chip.dataset?.linkCustomLabel === "1") {
+                continue;
+            }
+            const blockId = chip.dataset?.linkBlockId ?? null;
+            chip.textContent = resolveLinkDisplayText(
+                { blockId, label: null, targetId },
+                entityLookup
+            );
+        }
+    }
 }

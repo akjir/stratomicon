@@ -7,8 +7,10 @@
 
 import { TransportError } from "./transport_errors.js";
 
-/** @type {Map<string, (scoped: Record<string, any>, parameters: Record<string, any>, transportKind: string) => Promise<unknown>>} */
-const SCOPED_PLUGIN_CALL_HANDLERS = new Map([
+/** @typedef {(scoped: Record<string, any>, parameters: Record<string, any>, transportKind: string, plugin: { approvedHostPermissions?: Array<string>, id?: string, origin?: string, permissions?: Array<string> } | null) => Promise<unknown>} ScopedPluginCallHandler */
+/** @type {Map<string, ScopedPluginCallHandler>} */
+const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
+    /** @type {Array<[string, ScopedPluginCallHandler]>} */ ([
     [
         "get_active_schema",
         (scoped, _parameters, transportKind) =>
@@ -55,13 +57,33 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map([
     ],
     [
         "open_file_externally",
-        (scoped, parameters, transportKind) =>
-            invokeOptionalScoped(
+        (scoped, parameters, transportKind, plugin) => {
+            if (plugin !== null && plugin?.origin !== "core") {
+                const declared = Array.isArray(plugin.permissions) ? plugin.permissions : [];
+                const approved = Array.isArray(plugin.approvedHostPermissions)
+                    ? plugin.approvedHostPermissions
+                    : [];
+                if (
+                    !declared.includes("file:read") ||
+                    !declared.includes("os:launch") ||
+                    !approved.includes("os:launch")
+                ) {
+                    return Promise.reject(
+                        new TransportError(
+                            "permission_denied",
+                            `Plugin ${String(plugin.id ?? "")} requires file:read and declared+approved os:launch to open files externally.`,
+                            transportKind
+                        )
+                    );
+                }
+            }
+            return invokeOptionalScoped(
                 scoped,
                 "openFileExternally",
                 [parameters.relativePath],
                 transportKind
-            ),
+            );
+        },
     ],
     [
         "open_vault_file",
@@ -206,7 +228,8 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map([
                 parameters.expectedRevision
             ),
     ],
-]);
+    ])
+);
 
 /**
  * Dispatches generic `context.transport.call(command, args)` strictly through the plugin-scoped proxy.
@@ -214,16 +237,23 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map([
  * @param {string} command Canonical command name.
  * @param {Record<string, any>} argumentsObject Command argument bag.
  * @param {string} transportKind Origin transport identifier.
+ * @param {{ approvedHostPermissions?: Array<string>, id?: string, origin?: string, permissions?: Array<string> } | null} [plugin] Optional verified plugin descriptor.
  * @returns {Promise<unknown>}
  */
-export function dispatchScopedPluginCall(scoped, command, argumentsObject, transportKind) {
+export function dispatchScopedPluginCall(
+    scoped,
+    command,
+    argumentsObject,
+    transportKind,
+    plugin = null
+) {
     const handler = SCOPED_PLUGIN_CALL_HANDLERS.get(command);
     if (handler === undefined) {
         return rejectUnsupportedCommand(transportKind);
     }
     const parameters =
         typeof argumentsObject === "object" && argumentsObject !== null ? argumentsObject : {};
-    return handler(scoped, parameters, transportKind);
+    return handler(scoped, parameters, transportKind, plugin);
 }
 
 /**

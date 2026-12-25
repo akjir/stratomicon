@@ -19,9 +19,12 @@ use crate::error::ServerError;
 use crate::mcp::protocol::build_complete_result;
 use crate::state::ServerState;
 
+/// Default page size applied when MCP `list_entities` omits `limit` (matches `query_vault`).
+const DEFAULT_MCP_LIST_ENTITIES_LIMIT: usize = 50;
+
 /// Arguments for `cancel_change_group`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct CancelChangeGroupArguments {
     change_group_id: String,
     #[serde(default)]
@@ -30,14 +33,14 @@ struct CancelChangeGroupArguments {
 
 /// Arguments for `get_change_group` and `finish_change_group`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ChangeGroupIdArguments {
     change_group_id: String,
 }
 
 /// Arguments for `delete_entity`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct DeleteEntityArguments {
     entity_id: String,
     #[serde(default)]
@@ -46,28 +49,21 @@ struct DeleteEntityArguments {
 
 /// Arguments for `get_entity`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct EntityIdArguments {
     entity_id: String,
 }
 
-/// Arguments for `get_sync_conflict`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SyncConflictIdArguments {
-    conflict_id: String,
-}
-
 /// Arguments for `get_history_snapshot`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct HistoryEntryIdArguments {
     entry_id: String,
 }
 
 /// Arguments for `invoke_plugin_command`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct InvokePluginArguments {
     command: String,
     payload: Option<JsonValue>,
@@ -76,7 +72,7 @@ struct InvokePluginArguments {
 
 /// Arguments for `move_entity`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct MoveEntityArguments {
     entity_id: String,
     #[serde(default)]
@@ -86,7 +82,7 @@ struct MoveEntityArguments {
 
 /// Arguments for `move_vault_file`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct MoveVaultFileArguments {
     #[serde(default)]
     expected_revision: Option<String>,
@@ -96,7 +92,7 @@ struct MoveVaultFileArguments {
 
 /// Arguments for `open_vault`.
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct OpenVaultArguments {
     raw_path: Option<String>,
     seed_if_empty: Option<bool>,
@@ -104,7 +100,7 @@ struct OpenVaultArguments {
 
 /// Arguments for `open_vault_file`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct OpenVaultFileArguments {
     mime_type: Option<String>,
     relative_path: String,
@@ -112,14 +108,14 @@ struct OpenVaultFileArguments {
 
 /// Arguments for tools accepting a single `relativePath`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RelativePathArguments {
     relative_path: String,
 }
 
 /// Arguments for `rename_folder`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RenameFolderArguments {
     new_name: String,
     old_relative_path: String,
@@ -127,7 +123,7 @@ struct RenameFolderArguments {
 
 /// Arguments for `repair_index`.
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RepairIndexArguments {
     #[serde(default)]
     force_rebuild: bool,
@@ -135,7 +131,7 @@ struct RepairIndexArguments {
 
 /// Arguments for `save_entity`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct SaveEntityArguments {
     #[serde(default)]
     change_group_id: Option<String>,
@@ -145,7 +141,7 @@ struct SaveEntityArguments {
 
 /// Arguments for `save_raw_nom`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct SaveRawNomArguments {
     entity_id: String,
     expected_revision: String,
@@ -154,11 +150,18 @@ struct SaveRawNomArguments {
 
 /// Arguments for `save_raw_text_file`.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct SaveRawTextArguments {
     content: String,
     expected_revision: String,
     relative_path: String,
+}
+
+/// Arguments for `get_sync_conflict`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SyncConflictIdArguments {
+    conflict_id: String,
 }
 
 /// Executes `append_block`.
@@ -166,8 +169,19 @@ pub(super) fn execute_append_block(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
+    ensure_allowed_object_keys(
+        &arguments,
+        &[
+            "block",
+            "changeGroupId",
+            "dryRun",
+            "entityId",
+            "expectedRevision",
+        ],
+    )?;
+    ensure_optional_nested_keys(&arguments, "block", &["children", "directive", "id"])?;
     let request: AppendBlockRequestDto = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().append_block(request)?)
+    to_compact_json_value(state.core().append_block(request)?)
 }
 
 /// Executes `begin_change_group`.
@@ -175,8 +189,11 @@ pub(super) fn execute_begin_change_group(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let request: BeginChangeGroupRequestDto = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().begin_change_group(request)?)
+    let request: BeginChangeGroupRequestDto = decode_tool_arguments_strict(
+        arguments,
+        &["description", "dryRun", "origin", "plannedCount", "title"],
+    )?;
+    to_compact_json_value(state.core().begin_change_group(request)?)
 }
 
 /// Executes `cancel_change_group`.
@@ -185,7 +202,7 @@ pub(super) fn execute_cancel_change_group(
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
     let parsed: CancelChangeGroupArguments = decode_tool_arguments(arguments)?;
-    to_json_value(
+    to_compact_json_value(
         state
             .core()
             .cancel_change_group(&parsed.change_group_id, parsed.reason.as_deref())?,
@@ -197,7 +214,10 @@ pub(super) fn execute_create_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let request: CreateEntityRequestDto = decode_tool_arguments(arguments)?;
+    let request: CreateEntityRequestDto = decode_tool_arguments_strict(
+        arguments,
+        &["blocks", "directive", "fields", "relativePath", "title"],
+    )?;
     let detail = state.core().create_entity(request)?;
     to_json_value(detail)
 }
@@ -217,8 +237,17 @@ pub(super) fn execute_delete_block(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let request: DeleteBlockRequestDto = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().delete_block(request)?)
+    let request: DeleteBlockRequestDto = decode_tool_arguments_strict(
+        arguments,
+        &[
+            "blockId",
+            "changeGroupId",
+            "dryRun",
+            "entityId",
+            "expectedRevision",
+        ],
+    )?;
+    to_compact_json_value(state.core().delete_block(request)?)
 }
 
 /// Executes `delete_entity`.
@@ -239,34 +268,7 @@ pub(super) fn execute_finish_change_group(
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
     let parsed: ChangeGroupIdArguments = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().finish_change_group(&parsed.change_group_id)?)
-}
-
-/// Executes `get_history_snapshot`.
-pub(super) fn execute_get_history_snapshot(
-    state: &ServerState,
-    arguments: JsonValue,
-) -> Result<JsonValue, ServerError> {
-    let parsed: HistoryEntryIdArguments = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().get_history_snapshot(&parsed.entry_id)?)
-}
-
-/// Executes `list_document_history`.
-pub(super) fn execute_list_document_history(
-    state: &ServerState,
-    arguments: JsonValue,
-) -> Result<JsonValue, ServerError> {
-    let request: ListDocumentHistoryRequestDto = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().list_document_history(request)?)
-}
-
-/// Executes `restore_document_version`.
-pub(super) fn execute_restore_version(
-    state: &ServerState,
-    arguments: JsonValue,
-) -> Result<JsonValue, ServerError> {
-    let request: RestoreDocumentVersionRequestDto = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().restore_document_version(request)?)
+    to_compact_json_value(state.core().finish_change_group(&parsed.change_group_id)?)
 }
 
 /// Executes `get_active_schema`.
@@ -275,7 +277,7 @@ pub(super) fn execute_get_active_schema(
     arguments: &JsonValue,
 ) -> Result<JsonValue, ServerError> {
     ensure_empty_arguments(arguments)?;
-    to_json_value(state.core().get_active_schema()?)
+    to_compact_json_value(state.core().get_active_schema()?)
 }
 
 /// Executes `get_change_group`.
@@ -284,16 +286,20 @@ pub(super) fn execute_get_change_group(
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
     let parsed: ChangeGroupIdArguments = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().get_change_group(&parsed.change_group_id)?)
+    to_compact_json_value(state.core().get_change_group(&parsed.change_group_id)?)
 }
 
-/// Executes `get_config`.
+/// Executes `get_config`, omitting redundant `rawNom` (available via `stratomicon://config`).
 pub(super) fn execute_get_config(
     state: &ServerState,
     arguments: &JsonValue,
 ) -> Result<JsonValue, ServerError> {
     ensure_empty_arguments(arguments)?;
-    to_json_value(state.core().get_config()?)
+    let mut value = to_json_value(state.core().get_config()?)?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("rawNom");
+    }
+    Ok(value)
 }
 
 /// Executes `get_entity`.
@@ -304,6 +310,23 @@ pub(super) fn execute_get_entity(
     let parsed: EntityIdArguments = decode_tool_arguments(arguments)?;
     let detail = state.core().get_entity(&parsed.entity_id)?;
     to_json_value(detail)
+}
+
+/// Executes `get_history_snapshot`, omitting redundant `bytesBase64` when `isUtf8` is true.
+pub(super) fn execute_get_history_snapshot(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: HistoryEntryIdArguments = decode_tool_arguments(arguments)?;
+    let snapshot = state.core().get_history_snapshot(&parsed.entry_id)?;
+    let is_utf8 = snapshot.is_utf8;
+    let mut value = to_json_value(snapshot)?;
+    if is_utf8 {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("bytesBase64");
+        }
+    }
+    Ok(value)
 }
 
 /// Executes `get_index_health`.
@@ -356,8 +379,20 @@ pub(super) fn execute_insert_block_after(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
+    ensure_allowed_object_keys(
+        &arguments,
+        &[
+            "afterBlockId",
+            "block",
+            "changeGroupId",
+            "dryRun",
+            "entityId",
+            "expectedRevision",
+        ],
+    )?;
+    ensure_optional_nested_keys(&arguments, "block", &["children", "directive", "id"])?;
     let request: InsertBlockAfterRequestDto = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().insert_block_after(request)?)
+    to_compact_json_value(state.core().insert_block_after(request)?)
 }
 
 /// Executes `invoke_plugin_command`, enforcing JSON-object `payload` and object `structuredContent`.
@@ -370,21 +405,13 @@ pub(super) fn execute_invoke_plugin_command(
         .and_then(|object| object.get("payload"))
         .is_some_and(JsonValue::is_null);
     if has_explicit_null_payload {
-        return Err(ServerError::BadRequest {
-            code: "invalid_tool_arguments",
-            message: "Tool arguments do not match the declared input schema.",
-        });
+        return Err(invalid_tool_arguments_error());
     }
     let parsed: InvokePluginArguments = decode_tool_arguments(arguments)?;
     let payload = match parsed.payload {
         None => JsonValue::Object(JsonMap::new()),
         Some(value @ JsonValue::Object(_)) => value,
-        Some(_) => {
-            return Err(ServerError::BadRequest {
-                code: "invalid_tool_arguments",
-                message: "Tool arguments do not match the declared input schema.",
-            });
-        }
+        Some(_) => return Err(invalid_tool_arguments_error()),
     };
     let raw_output =
         state
@@ -393,17 +420,43 @@ pub(super) fn execute_invoke_plugin_command(
     Ok(normalize_plugin_command_output(raw_output))
 }
 
-/// Executes `list_entities`, clamping `limit` to `1..=MAX_SEARCH_RESULTS` and returning
-/// backward-compatible `entities` alongside pagination metadata.
+/// Executes `list_document_history`.
+pub(super) fn execute_list_document_history(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: ListDocumentHistoryRequestDto = decode_tool_arguments_strict(
+        arguments,
+        &["changeGroupId", "entityId", "limit", "relativePath"],
+    )?;
+    to_json_value(state.core().list_document_history(request)?)
+}
+
+/// Executes `list_entities`, clamping `limit` to `1..=MAX_SEARCH_RESULTS` (default `50`) and
+/// returning backward-compatible `entities` alongside pagination metadata.
 pub(super) fn execute_list_entities(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let mut filter: EntityFilterDto = decode_tool_arguments(arguments)?;
+    let mut filter: EntityFilterDto = decode_tool_arguments_strict(
+        arguments,
+        &[
+            "blockDirective",
+            "blockFieldName",
+            "blockFieldValue",
+            "cursor",
+            "directive",
+            "entityFieldName",
+            "entityFieldValue",
+            "limit",
+            "offset",
+            "searchQuery",
+        ],
+    )?;
     filter.limit = Some(
         filter
             .limit
-            .unwrap_or(MAX_SEARCH_RESULTS)
+            .unwrap_or(DEFAULT_MCP_LIST_ENTITIES_LIMIT)
             .clamp(1, MAX_SEARCH_RESULTS),
     );
     let page = state.core().list_entities_page(filter)?;
@@ -428,18 +481,6 @@ pub(super) fn execute_list_folders(
     Ok(json!({ "folders": folders }))
 }
 
-/// Executes `list_sync_conflicts` (read-only listing).
-pub(super) fn execute_list_sync_conflicts(
-    state: &ServerState,
-    arguments: &JsonValue,
-) -> Result<JsonValue, ServerError> {
-    ensure_empty_arguments(arguments)?;
-    let conflicts = state.core().list_sync_conflicts()?;
-    let mut payload = JsonMap::with_capacity(1);
-    payload.insert("conflicts".to_owned(), to_json_value(conflicts)?);
-    Ok(JsonValue::Object(payload))
-}
-
 /// Executes `list_plugins`.
 pub(super) fn execute_list_plugins(
     state: &ServerState,
@@ -452,13 +493,28 @@ pub(super) fn execute_list_plugins(
     Ok(JsonValue::Object(payload))
 }
 
+/// Executes `list_sync_conflicts` (read-only listing).
+pub(super) fn execute_list_sync_conflicts(
+    state: &ServerState,
+    arguments: &JsonValue,
+) -> Result<JsonValue, ServerError> {
+    ensure_empty_arguments(arguments)?;
+    let conflicts = state.core().list_sync_conflicts()?;
+    let mut payload = JsonMap::with_capacity(1);
+    payload.insert("conflicts".to_owned(), to_json_value(conflicts)?);
+    Ok(JsonValue::Object(payload))
+}
+
 /// Executes `list_vault_files`, returning full compatibility mode when no pagination or folder
 /// filter parameters are supplied, or a paginated slice with continuation metadata otherwise.
 pub(super) fn execute_list_vault_files(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let filter: VaultFileFilterDto = decode_tool_arguments(arguments)?;
+    let filter: VaultFileFilterDto = decode_tool_arguments_strict(
+        arguments,
+        &["cursor", "folderPrefix", "limit", "offset", "recursive"],
+    )?;
     let has_pagination_or_scope = filter.limit.is_some()
         || filter.offset.is_some()
         || filter.cursor.is_some()
@@ -493,8 +549,19 @@ pub(super) fn execute_move_block(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let request: MoveBlockRequestDto = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().move_block(request)?)
+    let request: MoveBlockRequestDto = decode_tool_arguments_strict(
+        arguments,
+        &[
+            "afterBlockId",
+            "blockId",
+            "changeGroupId",
+            "dryRun",
+            "entityId",
+            "expectedRevision",
+            "targetPosition",
+        ],
+    )?;
+    to_compact_json_value(state.core().move_block(request)?)
 }
 
 /// Executes `move_entity`.
@@ -525,7 +592,7 @@ pub(super) fn execute_move_vault_file(
     to_json_value(moved)
 }
 
-/// Executes `open_vault`.
+/// Executes `open_vault`, returning a compact summary without unbounded file/entity arrays.
 pub(super) fn execute_open_vault(
     state: &ServerState,
     arguments: JsonValue,
@@ -535,7 +602,20 @@ pub(super) fn execute_open_vault(
         parsed.raw_path.as_deref(),
         parsed.seed_if_empty.unwrap_or(true),
     )?;
-    to_json_value(snapshot)
+    let mut payload = JsonMap::with_capacity(6);
+    payload.insert(
+        "vaultPath".to_owned(),
+        JsonValue::String(snapshot.vault_path),
+    );
+    payload.insert("stats".to_owned(), to_json_value(snapshot.stats)?);
+    payload.insert(
+        "indexHealth".to_owned(),
+        to_json_value(snapshot.index_health)?,
+    );
+    payload.insert("entityCount".to_owned(), json!(snapshot.entities.len()));
+    payload.insert("fileCount".to_owned(), json!(snapshot.files.len()));
+    payload.insert("folderCount".to_owned(), json!(snapshot.folders.len()));
+    Ok(JsonValue::Object(payload))
 }
 
 /// Executes `open_vault_file`.
@@ -555,6 +635,16 @@ pub(super) fn execute_query_vault(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
+    ensure_allowed_object_keys(
+        &arguments,
+        &["filter", "pagination", "selectFields", "sort", "target"],
+    )?;
+    ensure_optional_nested_keys(&arguments, "pagination", &["cursor", "limit", "offset"])?;
+    ensure_optional_array_object_keys(
+        &arguments,
+        "sort",
+        &["blockDirective", "by", "direction", "field"],
+    )?;
     let query: VaultQueryDto = decode_tool_arguments(arguments)?;
     to_json_value(state.core().query_vault(query)?)
 }
@@ -573,8 +663,17 @@ pub(super) fn execute_remove_entity_field(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let request: RemoveEntityFieldRequestDto = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().remove_entity_field(request)?)
+    let request: RemoveEntityFieldRequestDto = decode_tool_arguments_strict(
+        arguments,
+        &[
+            "changeGroupId",
+            "dryRun",
+            "entityId",
+            "expectedRevision",
+            "field",
+        ],
+    )?;
+    to_compact_json_value(state.core().remove_entity_field(request)?)
 }
 
 /// Executes `rename_folder`.
@@ -596,6 +695,16 @@ pub(super) fn execute_repair_index(
 ) -> Result<JsonValue, ServerError> {
     let parsed: RepairIndexArguments = decode_tool_arguments(arguments)?;
     to_json_value(state.core().repair_index(parsed.force_rebuild)?)
+}
+
+/// Executes `restore_document_version`.
+pub(super) fn execute_restore_version(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: RestoreDocumentVersionRequestDto =
+        decode_tool_arguments_strict(arguments, &["entryId", "expectedRevision"])?;
+    to_json_value(state.core().restore_document_version(request)?)
 }
 
 /// Executes `save_entity`.
@@ -645,8 +754,18 @@ pub(super) fn execute_set_entity_field(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let request: SetEntityFieldRequestDto = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().set_entity_field(request)?)
+    let request: SetEntityFieldRequestDto = decode_tool_arguments_strict(
+        arguments,
+        &[
+            "changeGroupId",
+            "dryRun",
+            "entityId",
+            "expectedRevision",
+            "field",
+            "value",
+        ],
+    )?;
+    to_compact_json_value(state.core().set_entity_field(request)?)
 }
 
 /// Executes `update_block`.
@@ -654,8 +773,24 @@ pub(super) fn execute_update_block(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
+    ensure_allowed_object_keys(
+        &arguments,
+        &[
+            "blockId",
+            "changeGroupId",
+            "changes",
+            "dryRun",
+            "entityId",
+            "expectedRevision",
+        ],
+    )?;
+    ensure_optional_nested_keys(
+        &arguments,
+        "changes",
+        &["children", "directive", "removeFields", "setFields"],
+    )?;
     let request: UpdateBlockRequestDto = decode_tool_arguments(arguments)?;
-    to_json_value(state.core().update_block(request)?)
+    to_compact_json_value(state.core().update_block(request)?)
 }
 
 /// Wraps a sanitized [`ServerError`] into an MCP `2026-07-28` `CallToolResult` with `isError: true`.
@@ -687,12 +822,15 @@ pub(super) fn tool_error(error: &ServerError) -> JsonValue {
     build_complete_result(fields)
 }
 
-/// Wraps an owned structured JSON payload into an MCP `2026-07-28` `CallToolResult` without DOM cloning.
-pub(super) fn tool_success(structured: JsonValue) -> JsonValue {
-    let serialized = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_owned());
+/// Wraps an owned structured JSON payload into an MCP `2026-07-28` `CallToolResult` with a concise
+/// one-line text summary in `content[0].text` (avoiding payload duplication).
+pub(super) fn tool_success(tool_name: &str, structured: JsonValue) -> JsonValue {
     let mut text_block = JsonMap::with_capacity(2);
     text_block.insert("type".to_owned(), JsonValue::String("text".to_owned()));
-    text_block.insert("text".to_owned(), JsonValue::String(serialized));
+    text_block.insert(
+        "text".to_owned(),
+        JsonValue::String(format!("Completed {tool_name}.")),
+    );
 
     let mut fields = JsonMap::with_capacity(5);
     fields.insert(
@@ -704,12 +842,63 @@ pub(super) fn tool_success(structured: JsonValue) -> JsonValue {
     build_complete_result(fields)
 }
 
+/// Recursively strips redundant `null` values (preserving explicit `"currentRevision": null`)
+/// and empty `[]` arrays from object entries in compact MCP structured payloads.
+fn compact_mcp_json(value: &mut JsonValue) {
+    match value {
+        JsonValue::Object(map) => {
+            map.retain(|key, entry| {
+                if key == "currentRevision" {
+                    return true;
+                }
+                match entry {
+                    JsonValue::Null => false,
+                    JsonValue::Array(items) => !items.is_empty(),
+                    _ => true,
+                }
+            });
+            for entry in map.values_mut() {
+                compact_mcp_json(entry);
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                compact_mcp_json(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Deserializes tool arguments into `T`, returning a sanitized [`ServerError`] on schema mismatch.
 fn decode_tool_arguments<T: DeserializeOwned>(arguments: JsonValue) -> Result<T, ServerError> {
-    serde_json::from_value(arguments).map_err(|_| ServerError::BadRequest {
-        code: "invalid_tool_arguments",
-        message: "Tool arguments do not match the declared input schema.",
-    })
+    serde_json::from_value(arguments).map_err(|_| invalid_tool_arguments_error())
+}
+
+/// Validates top-level keys against `allowed_keys` before deserializing shared protocol DTOs.
+fn decode_tool_arguments_strict<T: DeserializeOwned>(
+    arguments: JsonValue,
+    allowed_keys: &[&str],
+) -> Result<T, ServerError> {
+    ensure_allowed_object_keys(&arguments, allowed_keys)?;
+    decode_tool_arguments(arguments)
+}
+
+/// Rejects any top-level JSON object key absent from `allowed_keys`.
+fn ensure_allowed_object_keys(
+    arguments: &JsonValue,
+    allowed_keys: &[&str],
+) -> Result<(), ServerError> {
+    let Some(object) = arguments.as_object() else {
+        return Err(invalid_tool_arguments_error());
+    };
+    if object
+        .keys()
+        .any(|key| !allowed_keys.contains(&key.as_str()))
+    {
+        return Err(invalid_tool_arguments_error());
+    }
+    Ok(())
 }
 
 /// Enforces `additionalProperties: false` for zero-parameter tools.
@@ -717,10 +906,54 @@ fn ensure_empty_arguments(arguments: &JsonValue) -> Result<(), ServerError> {
     if arguments.as_object().is_some_and(JsonMap::is_empty) {
         return Ok(());
     }
-    Err(ServerError::BadRequest {
+    Err(invalid_tool_arguments_error())
+}
+
+/// Validates keys of each object element inside an optional array property.
+fn ensure_optional_array_object_keys(
+    arguments: &JsonValue,
+    array_key: &str,
+    allowed_keys: &[&str],
+) -> Result<(), ServerError> {
+    let Some(items) = arguments
+        .as_object()
+        .and_then(|object| object.get(array_key))
+        .and_then(JsonValue::as_array)
+    else {
+        return Ok(());
+    };
+    for item in items {
+        if item.is_object() {
+            ensure_allowed_object_keys(item, allowed_keys)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates keys of an optional nested JSON object property when present.
+fn ensure_optional_nested_keys(
+    arguments: &JsonValue,
+    nested_key: &str,
+    allowed_keys: &[&str],
+) -> Result<(), ServerError> {
+    let Some(nested) = arguments
+        .as_object()
+        .and_then(|object| object.get(nested_key))
+    else {
+        return Ok(());
+    };
+    if nested.is_object() {
+        ensure_allowed_object_keys(nested, allowed_keys)?;
+    }
+    Ok(())
+}
+
+/// Constructs the canonical sanitized error for MCP tool argument schema violations.
+const fn invalid_tool_arguments_error() -> ServerError {
+    ServerError::BadRequest {
         code: "invalid_tool_arguments",
         message: "Tool arguments do not match the declared input schema.",
-    })
+    }
 }
 
 /// Ensures `invoke_plugin_command` output is always a JSON object for `CallToolResult.structuredContent`.
@@ -731,6 +964,13 @@ fn normalize_plugin_command_output(output: JsonValue) -> JsonValue {
     }
 }
 
+/// Serializes any DTO into a compact MCP `serde_json::Value` omitting `null` and empty `[]` fields.
+fn to_compact_json_value<T: serde::Serialize>(value: T) -> Result<JsonValue, ServerError> {
+    let mut encoded = to_json_value(value)?;
+    compact_mcp_json(&mut encoded);
+    Ok(encoded)
+}
+
 /// Serializes any DTO into a `serde_json::Value`.
 fn to_json_value<T: serde::Serialize>(value: T) -> Result<JsonValue, ServerError> {
     serde_json::to_value(value).map_err(|_| ServerError::StateUnavailable)
@@ -739,6 +979,34 @@ fn to_json_value<T: serde::Serialize>(value: T) -> Result<JsonValue, ServerError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_mcp_json_strips_nulls_and_empty_arrays_while_preserving_current_revision_null() {
+        let mut payload = json!({
+            "code": "revision_conflict",
+            "currentRevision": null,
+            "affectedBlock": null,
+            "diagnostics": [],
+            "nested": {
+                "description": null,
+                "enumValues": [],
+                "kept": "value",
+                "items": [{ "empty": [], "missing": null, "ok": true }]
+            }
+        });
+        compact_mcp_json(&mut payload);
+        assert_eq!(
+            payload,
+            json!({
+                "code": "revision_conflict",
+                "currentRevision": null,
+                "nested": {
+                    "kept": "value",
+                    "items": [{ "ok": true }]
+                }
+            })
+        );
+    }
 
     #[test]
     fn normalize_plugin_command_output_guarantees_json_object_structured_content() {

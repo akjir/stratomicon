@@ -13,8 +13,8 @@ use stratomicon_plugin::{
 };
 
 use crate::config::{
-    ConfigDocument, ConfigScope, ConfigSnapshot, ConfigStore, ConfigValue, NomFormatOptions,
-    StoredPluginPolicy,
+    ConfigDocument, ConfigScope, ConfigSnapshot, ConfigStore, ConfigValue, McpEnabledGate,
+    NomFormatOptions, StoredPluginPolicy,
 };
 use crate::error::CoreError;
 use crate::events::CoreEvent;
@@ -238,6 +238,12 @@ impl ConfigService {
             ));
         }
         entries
+    }
+
+    /// Returns a cloned lock-free [`McpEnabledGate`] tracking `server.mcp_enabled`.
+    #[must_use]
+    pub(crate) fn mcp_enabled_gate(&self) -> McpEnabledGate {
+        self.store.mcp_enabled_gate()
     }
 
     /// Persists resolved plugin policies to `config.nom` and emits [`CoreEvent::ConfigChanged`].

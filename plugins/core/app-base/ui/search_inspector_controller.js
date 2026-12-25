@@ -17,6 +17,7 @@ import {
     renderEntityList,
     renderOutgoingLinks,
     renderQuickSwitcherList,
+    syncBlockOutlineHighlight,
 } from "./views.js";
 import { syncSearchDirectiveFilters } from "./workspace_dom.js";
 import {
@@ -697,14 +698,8 @@ function toggleOutlineBlockHighlight(runtime, pane, blockId) {
     }
 
     const outlineList = pane.drawers.outline?.listNode ?? null;
-    if (outlineList && typeof outlineList.querySelectorAll === "function") {
-        const expectedSuffix = nextBlockId !== null ? `:${nextBlockId}` : null;
-        for (const item of outlineList.querySelectorAll(".outline-item")) {
-            const idNode = item.querySelector?.(".outline-item-id") ?? null;
-            const isActive = expectedSuffix !== null && idNode?.textContent === expectedSuffix;
-            item.classList?.toggle("outline-item-active", isActive);
-            item.setAttribute?.("aria-pressed", String(isActive));
-        }
+    if (outlineList) {
+        syncBlockOutlineHighlight(outlineList, nextBlockId);
     }
 
     if (nextBlockId !== null) {

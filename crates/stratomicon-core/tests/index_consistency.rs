@@ -40,7 +40,7 @@ fn open_test_vault(
     let snapshot = core.open_vault(vault_str, true)?;
     assert_eq!(snapshot.index_health.status, IndexHealthStatus::Current);
     assert!(!snapshot.index_health.recovery_required);
-    assert!(snapshot.index_health.dirty_paths.is_empty());
+    assert_eq!(snapshot.index_health.dirty_paths, Vec::<String>::new());
     assert!(snapshot.index_health.last_error.is_none());
     clear_events(&captured);
     Ok((vault_dir, core, captured))
@@ -55,8 +55,7 @@ fn clear_events(captured: &Arc<Mutex<Vec<CoreEventEnvelope>>>) {
 fn take_events(captured: &Arc<Mutex<Vec<CoreEventEnvelope>>>) -> Vec<CoreEvent> {
     captured
         .lock()
-        .map(|mut list| list.drain(..).map(|envelope| envelope.event).collect())
-        .unwrap_or_default()
+        .map_or_default(|mut list| list.drain(..).map(|envelope| envelope.event).collect())
 }
 
 fn sqlite_path(vault_dir: &Path) -> PathBuf {
@@ -199,7 +198,7 @@ fn stage4_failure_on_save_and_create_preserves_disk_commit_and_repairs_single_fi
     assert_eq!(report.action, IndexRepairAction::SingleFileRepair);
     assert_eq!(report.health.status, IndexHealthStatus::Current);
     assert!(!report.health.recovery_required);
-    assert!(report.health.dirty_paths.is_empty());
+    assert_eq!(report.health.dirty_paths, Vec::<String>::new());
     assert!(report.health.last_error.is_none());
     assert_eq!(
         report.repaired_paths,

@@ -319,9 +319,16 @@ export function normalizePluginDescriptor(payload, transportKind) {
         enabled,
         entityHandlers: Array.isArray(record.entityHandlers) ? record.entityHandlers : [],
         executionModel: trustProfile.executionModel,
-        hostPermissionsDeclared: Boolean(record.hostPermissionsDeclared),
+        hostPermissionsDeclared: Array.isArray(record.hostPermissionsDeclared)
+            ? record.hostPermissionsDeclared.filter((entry) => typeof entry === "string")
+            : [],
+        id: String(record.id),
         isolationLevel: trustProfile.isolationLevel,
+        name: String(record.name),
+        origin: String(record.origin),
         required: Boolean(record.required),
+        riskLevel: String(record.riskLevel),
+        status: String(record.status),
         trustRequirement: trustProfile.trustRequirement,
         uiSlots: Array.isArray(record.uiSlots)
             ? record.uiSlots.map((slot) => normalizeUiSlotSpec(slot)).filter(Boolean)

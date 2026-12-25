@@ -11,6 +11,9 @@ import {
     renderBinaryUnsupportedView,
     renderRawTextFileView,
 } from "../../frontend/file_views.js";
+import {
+    disposeAllLazyPluginRuntimes,
+} from "../../frontend/lazy_plugin_runtime.js";
 import { renderPluginsOverview } from "../../frontend/plugins_view.js";
 import { createShellSettingsController } from "../../frontend/settings_view.js";
 import {
@@ -1573,4 +1576,261 @@ test("plugins overview separates auditability from technical isolation and label
     assert.equal(coreCard.querySelector('[data-role="isolation-hint"]'), null);
     assert.ok(coreCard.textContent.includes("Core integrated"));
     assert.ok(coreCard.textContent.includes("None (Built-in core)"));
+});
+
+test("mountPluginHostView preserves foreign container children on dispose/stale failure, avoids double disconnect, and preserves live shared runtimes", async () => {
+    disposeAllLazyPluginRuntimes();
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const foreignSibling = doc.createElement("div");
+    foreignSibling.textContent = "Replacement content";
+
+    const originalRemoveChild = container.removeChild.bind(container);
+    container.removeChild = (child) => {
+        const wasConnected = child.isConnected;
+        const removed = originalRemoveChild(child);
+        if (wasConnected && typeof child.disconnectedCallback === "function") {
+            child.disconnectedCallback();
+        }
+        return removed;
+    };
+
+    let disconnectCalls = 0;
+    let runtimeDisposeCalls = 0;
+    const CustomViewer = class extends container.constructor {
+        setPluginContext() {}
+
+        disconnectedCallback() {
+            disconnectCalls += 1;
+        }
+    };
+    doc.registerCustomElement("native-file-viewer", CustomViewer);
+
+    const sharedModule = {
+        disposePluginRuntime() {
+            runtimeDisposeCalls += 1;
+        },
+    };
+    const transport = {
+        kind: "tauri",
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+    const openedFile = {
+        fileName: "doc.pdf",
+        handler: { extensions: [".pdf"], mimeTypes: ["application/pdf"], mode: "view", priority: 100 },
+        hasWasm: false,
+        kind: "plugin_handled",
+        pluginId: "native-pdf",
+        relativePath: "doc.pdf",
+        sizeBytes: 128,
+        uiEntry: "ui/pdf.js",
+        uiStyles: "ui/pdf.css",
+        uiTagName: "native-file-viewer",
+        wasmEnabled: false,
+    };
+    const corePlugin = {
+        active: true,
+        enabled: true,
+        fileHandlers: [openedFile.handler],
+        id: "native-pdf",
+        origin: "core",
+        permissions: ["file:read"],
+    };
+    const globalObject = {
+        HTMLElement: container.constructor,
+        customElements: doc.customElements,
+    };
+
+    const liveHandle = await mountPluginHostView(container, openedFile, {
+        globalObject,
+        importModule: async () => sharedModule,
+        plugin: corePlugin,
+        transport,
+    });
+
+    // Stale mount in second container must NOT dispose shared live runtime and must NOT wipe foreign sibling.
+    let resolveStaleImport;
+    let staleEpochCurrent = true;
+    const container2 = doc.createElement("div");
+    const staleMountPromise = mountPluginHostView(container2, openedFile, {
+        globalObject,
+        importModule: () =>
+            new Promise((resolve) => {
+                resolveStaleImport = resolve;
+            }),
+        isCurrentEpoch: () => staleEpochCurrent,
+        plugin: corePlugin,
+        transport,
+    });
+    staleEpochCurrent = false;
+    container2.replaceChildren(foreignSibling);
+    resolveStaleImport(sharedModule);
+    const staleHandle = await staleMountPromise;
+    assert.equal(runtimeDisposeCalls, 0, "stale file view mount must not dispose live shared runtime");
+    staleHandle.dispose();
+    assert.equal(
+        container2.childNodes[0],
+        foreignSibling,
+        "disposing a stale file view handle must not wipe replacement container content"
+    );
+
+    // Replace container content before liveHandle.dispose() -> must preserve foreign content and avoid double disconnect.
+    liveHandle.dispose();
+    assert.equal(
+        disconnectCalls,
+        1,
+        "natively connected file viewer Custom Element must only disconnect once"
+    );
+
+    // Mount again, replace container with foreign child, then dispose -> foreign child survives.
+    const handle3 = await mountPluginHostView(container, openedFile, {
+        globalObject,
+        importModule: async () => sharedModule,
+        plugin: corePlugin,
+        transport,
+    });
+    container.replaceChildren(foreignSibling);
+    handle3.dispose();
+    assert.equal(
+        container.childNodes[0],
+        foreignSibling,
+        "dispose() must only remove its own activeElement when still a child of container"
+    );
+
+    disposeAllLazyPluginRuntimes();
+});
+
+test("renderBinaryUnsupportedView and renderRawTextFileView null-guard missing callbacks without throwing", () => {
+    const doc = createMockDocument();
+    const binaryContainer = doc.createElement("div");
+    renderBinaryUnsupportedView(
+        binaryContainer,
+        {
+            detectedType: "Binary data",
+            fileName: "blob.bin",
+            relativePath: "blob.bin",
+            sizeBytes: 32,
+        },
+        null
+    );
+    assert.doesNotThrow(() => {
+        binaryContainer.querySelector('[data-action="open-externally"]').click();
+    });
+
+    const rawContainer = doc.createElement("div");
+    const editor = renderRawTextFileView(
+        rawContainer,
+        {
+            content: "hello",
+            fileName: "note.txt",
+            relativePath: "note.txt",
+            sizeBytes: 5,
+        },
+        undefined
+    );
+    assert.doesNotThrow(() => {
+        rawContainer.querySelector("button").click();
+        editor.textarea.value = "world";
+        editor.textarea.dispatchEvent({ type: "input" });
+        editor.textarea.dispatchEvent({ type: "blur" });
+    });
+});
+
+test("StratomiconPdfViewer restores trimmed preview on visibilitychange, cleans up listeners, and keeps Open externally working while trimmed", async () => {
+    const doc = createMockDocument();
+    doc.registerCustomElement("stratomicon-pdf-viewer", StratomiconPdfViewer);
+    doc.visibilityState = "visible";
+
+    const originalCreateObjectURL = globalThis.URL?.createObjectURL;
+    const originalRevokeObjectURL = globalThis.URL?.revokeObjectURL;
+    const createdBlobUrls = [];
+    const revokedBlobUrls = [];
+    let blobSequence = 0;
+    let readCount = 0;
+    let openExternalShouldReject = true;
+
+    globalThis.URL.createObjectURL = () => {
+        blobSequence += 1;
+        const url = `blob:stratomicon-pdf-restore-${blobSequence}`;
+        createdBlobUrls.push(url);
+        return url;
+    };
+    globalThis.URL.revokeObjectURL = (url) => {
+        revokedBlobUrls.push(url);
+    };
+
+    try {
+        const viewer = doc.createElement("stratomicon-pdf-viewer");
+        doc.body.appendChild(viewer);
+        viewer.setPluginContext({
+            file: { fileName: "manual.pdf", relativePath: "docs/manual.pdf", sizeBytes: 256 },
+            hasWasm: false,
+            pluginId: "pdf",
+            transport: {
+                call(command) {
+                    if (command === "read_vault_file_base64") {
+                        readCount += 1;
+                        return Promise.resolve({
+                            bytesBase64: Buffer.from("%PDF-1.7\n").toString("base64"),
+                        });
+                    }
+                    if (command === "open_file_externally") {
+                        return openExternalShouldReject
+                            ? Promise.reject(new Error("Opener failed while trimmed"))
+                            : Promise.resolve(null);
+                    }
+                    return Promise.resolve(null);
+                },
+            },
+            wasmEnabled: false,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(readCount, 1);
+        assert.equal(viewer.querySelector("iframe")?.getAttribute("src"), "blob:stratomicon-pdf-restore-1");
+        assert.equal(doc.listenerCount(), 0, "untrimmed viewer must not hold visibilitychange listener");
+
+        // Trim while hidden -> blanks iframe, revokes Blob URL, and registers visibilitychange restore listener.
+        doc.visibilityState = "hidden";
+        trimPdfPluginMemory();
+        assert.equal(viewer.querySelector("iframe"), null, "trim must detach blanked iframe from viewport");
+        assert.deepEqual(revokedBlobUrls, ["blob:stratomicon-pdf-restore-1"]);
+        assert.equal(doc.listenerCount(), 1, "trimmed viewer must attach visibilitychange restore listener");
+
+        // Clicking Open externally while trimmed still reports error inline despite incremented generation.
+        viewer.querySelector(".pdf-viewer-open-external").click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const alertBanner = viewer.querySelector('[role="alert"]');
+        assert.equal(alertBanner?.hidden, false, "Open externally error must display even after trim");
+        assert.ok(alertBanner?.textContent.includes("Opener failed while trimmed"));
+
+        // Returning to visible automatically re-renders the PDF iframe and detaches the visibilitychange listener.
+        doc.visibilityState = "visible";
+        doc.dispatchEvent({ type: "visibilitychange" });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(readCount, 2, "becoming visible must re-fetch and restore trimmed PDF preview");
+        assert.equal(
+            viewer.querySelector("iframe")?.getAttribute("src"),
+            "blob:stratomicon-pdf-restore-2",
+            "restored PDF iframe must load a fresh Blob URL"
+        );
+        assert.equal(
+            doc.listenerCount(),
+            0,
+            "visibilitychange listener must be removed once no trimmed viewers remain"
+        );
+
+        // Disposing while trimmed removes the visibilitychange listener without leaking.
+        doc.visibilityState = "hidden";
+        trimPdfPluginMemory();
+        assert.equal(doc.listenerCount(), 1);
+        viewer.disconnectedCallback();
+        assert.equal(doc.listenerCount(), 0, "disposing trimmed viewer must clean up visibilitychange listener");
+    } finally {
+        disposePdfPluginRuntime();
+        globalThis.URL.createObjectURL = originalCreateObjectURL;
+        globalThis.URL.revokeObjectURL = originalRevokeObjectURL;
+    }
 });

@@ -25,7 +25,6 @@ const BIDI_CONTROL_CHARACTERS = new Set([
 const FORBIDDEN_VAULT_FILE_CHARACTERS = new Set(["/", "\\", ":", "*", "?", "\"", "<", ">", "|"]);
 const MAX_VAULT_FILE_STEM_BYTES = 200;
 const PATH_SEPARATOR_PATTERN = /\\+/g;
-const TEXT_ENCODER = new TextEncoder();
 const TRIM_SLASH_PATTERN = /^\/+|\/+$/g;
 const WINDOWS_RESERVED_DEVICE_NAMES = new Set([
     "AUX",
@@ -130,6 +129,46 @@ export function collectAncestorFolders(relativePath) {
 }
 
 /**
+ * Computes one-based cursor line/column and total line count in a single pass over `text`.
+ * @param {string} text Source text.
+ * @param {number} rawOffset Caret offset.
+ * @returns {{ column: number, line: number, lineCount: number }}
+ */
+export function computeCursorAndLineCount(text, rawOffset) {
+    const source = typeof text === "string" ? text : "";
+    const offset = Number.isFinite(rawOffset)
+        ? Math.max(0, Math.min(source.length, Math.floor(rawOffset)))
+        : 0;
+    let line = 1;
+    let lastNewlineIndex = -1;
+    let searchFrom = 0;
+    while (searchFrom < offset) {
+        const newlineIndex = source.indexOf("\n", searchFrom);
+        if (newlineIndex === -1 || newlineIndex >= offset) {
+            break;
+        }
+        line += 1;
+        lastNewlineIndex = newlineIndex;
+        searchFrom = newlineIndex + 1;
+    }
+    let lineCount = line;
+    let tailSearch = offset;
+    while (tailSearch < source.length) {
+        const newlineIndex = source.indexOf("\n", tailSearch);
+        if (newlineIndex === -1) {
+            break;
+        }
+        lineCount += 1;
+        tailSearch = newlineIndex + 1;
+    }
+    return {
+        column: offset - lastNewlineIndex,
+        line,
+        lineCount,
+    };
+}
+
+/**
  * Computes one-based line and column indices for a cursor offset inside `text`.
  * @param {string} text Source text.
  * @param {number} rawOffset Caret offset.
@@ -155,6 +194,41 @@ export function computeCursorLineColumn(text, rawOffset) {
         column: offset - lastNewlineIndex,
         line,
     };
+}
+
+/**
+ * Computes the exact UTF-8 byte length of `text` without allocating a `Uint8Array`, matching
+ * `TextEncoder` for ASCII, BMP, valid surrogate pairs (`4` bytes), and lone surrogates (`3` bytes).
+ * @param {string} text Input string.
+ * @returns {number}
+ */
+export function computeUtf8ByteLength(text) {
+    if (typeof text !== "string" || text.length === 0) {
+        return 0;
+    }
+    let bytes = 0;
+    const length = text.length;
+    for (let index = 0; index < length; index += 1) {
+        const code = text.charCodeAt(index);
+        if (code <= 0x7f) {
+            bytes += 1;
+        } else if (code <= 0x7ff) {
+            bytes += 2;
+        } else if (code >= 0xd800 && code <= 0xdbff) {
+            if (index + 1 < length) {
+                const next = text.charCodeAt(index + 1);
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    bytes += 4;
+                    index += 1;
+                    continue;
+                }
+            }
+            bytes += 3;
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
 }
 
 /**
@@ -250,7 +324,7 @@ export function focusAndSelectText(targetElement) {
  * @returns {string}
  */
 export function formatByteCount(text) {
-    const bytes = TEXT_ENCODER.encode(text).length;
+    const bytes = computeUtf8ByteLength(text);
     if (bytes >= 1024) {
         return `${(bytes / 1024).toFixed(1)} KiB`;
     }
@@ -592,7 +666,7 @@ function validateVaultPathSegment(rawSegment, label, invalidCharactersMessage) {
     if (isWindowsReservedDeviceName(trimmed)) {
         return { message: `${label} uses a reserved system name.`, trimmed, valid: false };
     }
-    if (TEXT_ENCODER.encode(trimmed).length > MAX_VAULT_FILE_STEM_BYTES) {
+    if (computeUtf8ByteLength(trimmed) > MAX_VAULT_FILE_STEM_BYTES) {
         return { message: `${label} is too long.`, trimmed, valid: false };
     }
     return { message: null, trimmed, valid: true };

@@ -66,6 +66,55 @@ impl CoreBridge {
         })
     }
 
+    /// Resolves vault file metadata off-lock for `HEAD` requests with zero body reads, supporting
+    /// `304 Not Modified`, `206 Partial Content`, and `416 Range Not Satisfiable`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, the path is unsafe or missing, or `stat` fails.
+    pub fn head_vault_file_conditional(
+        &self,
+        relative_path: &str,
+        if_none_match: Option<&str>,
+        range_header: Option<&str>,
+    ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
+        let handle = self.read_parallel(
+            "resolve_vault_file_handle",
+            |read| read.resolve_vault_file_handle(relative_path),
+            |core| core.resolve_vault_file_handle(relative_path),
+        )?;
+        let (etag, total_size) = handle.stat_etag()?;
+        if if_none_match_matches(if_none_match, &etag) {
+            return Ok(ConditionalBinaryResponse::NotModified { etag });
+        }
+
+        if let Some(raw_range) = range_header {
+            let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
+            match parse_single_byte_range(raw_range, total_size, max_chunk) {
+                ByteRangeResult::Ignore => {}
+                ByteRangeResult::Unsatisfiable => {
+                    return Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size });
+                }
+                ByteRangeResult::Satisfied { end, start } => {
+                    return Ok(ConditionalBinaryResponse::PartialHead {
+                        content_type: handle.content_type(),
+                        end,
+                        etag,
+                        start,
+                        total_size,
+                    });
+                }
+            }
+        }
+
+        Ok(ConditionalBinaryResponse::Head {
+            content_type: handle.content_type(),
+            etag,
+            supports_ranges: true,
+            total_size,
+        })
+    }
+
     /// Lists local file handling preferences for all known non-`.nom` extensions.
     ///
     /// # Errors

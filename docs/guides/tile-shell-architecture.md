@@ -1,10 +1,10 @@
-# Stratomicon Fractal Tile Shell: Visual Architecture Guide
+# Stratomicon Tile Shell: Visual Architecture Guide
 
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
-This guide explains Stratomicon's **Fractal Tile App Shell** visually from top to bottom so both non-experts and plugin developers can trace how workspaces, tiling splits, per-window drawers, mobile layouts, and plugin isolation fit together.
+This guide explains Stratomicon's **Tile App Shell** visually from top to bottom so both non-experts and plugin developers can trace how workspaces, tiling splits, per-window drawers, mobile layouts, and plugin isolation fit together.
 
-For normative contracts, see [UI Framework `0.2.0-draft`](../specs/strat-ui-framework-spec-0.2.0-draft.md), [STRAT-PLUGIN `0.4.0-draft`](../specs/strat-plugin-spec-0.4.0-draft.md), [UI Design Language `0.1.0-draft`](../specs/strat-ui-design-spec-0.1.0-draft.md), and [`ADR-0002`](../decisions/0002-fractal-tile-shell-and-plugin-window-isolation.md).
+For normative contracts, see [UI Framework `0.2.0-draft`](../specs/strat-ui-framework-spec-0.2.0-draft.md), [STRAT-PLUGIN `0.4.0-draft`](../specs/strat-plugin-spec-0.4.0-draft.md), [UI Design Language `0.1.0-draft`](../specs/strat-ui-design-spec-0.1.0-draft.md), and [`ADR-0002`](../decisions/0002-tile-shell-and-plugin-window-isolation.md). For an exact function-by-function reference of all Shell and Plugin APIs, see [Shell and Plugin API Reference](shell-and-plugin-api-reference.md).
 
 ## 1. The Big Picture: Three Outer Regions and Per-Window Mini-Shells
 
@@ -14,7 +14,7 @@ Instead of locking you into one main editor surrounded by global sidebars, Strat
 - **Region B (Top Bar):** Holds Workspaces `1..5` (expandable via `+` up to `9`), the **Active Window Fast Switcher** pill (`Ctrl+P` / `Ctrl+Tab`), Tiled vs Maximized mode toggle, Auto vs Pinned window header toggle, right-side plugin status pills (sync conflicts, vault stats), `?` shortcuts, theme toggle, and desktop OS window buttons.
 - **Region C (Tiling Stage):** Arranges any combination of plugin windows side by side (for example, a `.nom` document workspace next to a Kanban task board and a live diagnostic log viewer). There is no global bottom status bar: temporary feedback appears as bottom-right floating **Undo toasts**.
 
-![Stratomicon Fractal Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
+![Stratomicon Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
 
 ## 2. Single-Window vs Multi-Window Plugins
 
@@ -37,28 +37,15 @@ flowchart TD
 - **Why multi-window is useful:** You can tile two **Workspace (`app-base`)** windows side by side to compare or edit two notes at once (or edit the same `.nom` note in two views synced live through `DocumentStore`), or place two **Task board** windows side by side.
 - **Why single-window is useful:** Utility tools like **Diagnostic logs (`app-log`)** represent one global live stream. Enforcing `window_mode single` prevents accidental duplicate consoles while letting you move that single window to any workspace (`1..9`).
 
-## 3. How Fractal Tiling & 6-Zone Drag-and-Drop Work
+## 3. How Window Tiling & 6-Zone Drag-and-Drop Work
 
 Every workspace (`1..9`) stores a **Binary Space Partitioning (BSP) tree**:
 - Each **Split node** divides a rectangle horizontally (`row`) or vertically (`column`) at a draggable `ratio` (`0.15..0.85`).
 - Each **Leaf node** holds **exactly one window** (no Shell-level window tab stacks). Individual plugins such as `app-base` remain completely free to draw their own internal document tabs inside their central surface.
 
-Dragging any window by its **header grip** (or holding `Alt+Drag` anywhere inside the window) reveals six live drop zones:
+Dragging any window by its **header grip** (or holding `Alt+Drag` anywhere inside the window) reveals six live drop zones plus the `16px` outer stage perimeter dock:
 
-```text
-  [ Top Bar Workspace Pills:  1   2   3   4   5  +  ]  <-- Zone 6: Drop here to move window to WS N
-
-  +-------------------------------------------------+
-  |                 TOP 24% (Split above)           |  <-- Zone 1: Split target tile vertically (above)
-  +-----------+-------------------------+-----------+
-  |           |                         |           |
-  | LEFT 24%  |      CENTER 24%..76%    | RIGHT 24% |  <-- Zone 2 (Left) / Zone 3 (Right) split
-  |  (Split   |       SWAP WINDOWS      |  (Split   |  <-- Zone 4 (Center): Swap dragged & target tiles
-  |   left)   |                         |   right)  |
-  +-----------+-------------------------+-----------+
-  |                BOTTOM 24% (Split below)         |  <-- Zone 5: Split target tile vertically (below)
-  +-------------------------------------------------+
-```
+![Tile 6-zone drag-and-drop, window cardinality, and entity-blind routing](../assets/tile-interactions-and-window-modes.svg)
 
 Drag the thin **split gutter** between any two tiles to resize them, or double-click a gutter (or click **Balance** / `Alt+B`) to reset splits evenly to `50/50`.
 
@@ -78,7 +65,9 @@ Stratomicon prevents this completely using **Zero-Reparent Flat DOM Projection**
 
 ## 5. Inside Each Window: Container-Responsive Mini-Shell
 
-Every window is self-contained (`isolation: isolate`) and adapts to **its own tile width** using CSS Container Queries (not the whole browser width!):
+Every window is self-contained (`isolation: isolate; contain: layout paint;`) so plugin CSS and `position: fixed` elements cannot escape a tile or paint over Shell chrome, and adapts to **its own tile width** using CSS Container Queries (not the whole browser width!). When narrow-tile overlay drawers or Shell modals open, occluded surfaces are marked `inert` so keyboard focus stays trapped cleanly inside the active layer:
+
+![Inside a Tile Window: mini-shell anatomy, STRAT-UI tokens, context.ui, and z-index tiers](../assets/window-mini-shell-and-ui-kit.svg)
 
 ```mermaid
 flowchart LR
@@ -126,7 +115,7 @@ From a plugin's viewpoint, **no plugin ever touches Shell DOM, `fetch()`, or Tau
 ```mermaid
 sequenceDiagram
     participant Board as Task board (task-tracker)
-    participant Shell as Fractal Tile App Shell
+    participant Shell as Tile App Shell
     participant Notes as Any plugin with capability "nom_entity_host" (e.g. app-base)
 
     Board->>Shell: shell.openEntity("4wElC0mE1a", "blk01")

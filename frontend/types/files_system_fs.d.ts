@@ -161,7 +161,14 @@ interface SystemCompressOptions {
     jobId?: string;
 }
 
-/** Permission-gated desktop host filesystem API exposed at `pluginContext.systemFs`. */
+/**
+ * Permission-gated desktop host filesystem API exposed at `pluginContext.systemFs`.
+ *
+ * Optional methods are present strictly when the corresponding host permission is declared,
+ * hash-approved, and supported by the active desktop transport (identical feature detection in
+ * Core and sandboxed External iframes). `cancelJob` is bound whenever any of `system_fs:read`,
+ * `system_fs:write`, or `system_fs:trash` is declared and approved.
+ */
 interface SystemFsHostApi {
     cancelJob?: (jobId: string) => Promise<boolean>;
     compressEntries?: (

@@ -560,3 +560,156 @@ test("validateDraftNomFile rejects invalid NOM Base 1.0.0 bare argument tokens",
     };
     assert.deepEqual(validateDraftNomFile(validDraft), { errors: [], valid: true });
 });
+
+test("nomFilesEqual and cloneNomFile use structural comparison and structuredClone without JSON.stringify", () => {
+    const left = {
+        deleted: [],
+        entity: {
+            blocks: [
+                makeBlock("text", "tXt1", [
+                    { arguments: [{ kind: "quoted", value: "Hello" }], kind: "field", name: "body" },
+                ]),
+            ],
+            directive: "document",
+            fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+            id: WELCOME_ENTITY_ID,
+            optionalUnused: undefined,
+        },
+        nomVersion: "1.0.0",
+    };
+    const reorderedRight = {
+        nomVersion: "1.0.0",
+        entity: {
+            id: WELCOME_ENTITY_ID,
+            fields: [{ name: "doc_spec", arguments: [{ value: "0.1.0", kind: "bare" }] }],
+            directive: "document",
+            blocks: [
+                {
+                    modified: null,
+                    id: "tXt1",
+                    directive: "text",
+                    children: [
+                        { name: "body", kind: "field", arguments: [{ value: "Hello", kind: "quoted" }] },
+                    ],
+                },
+            ],
+        },
+        deleted: [],
+    };
+    const differentRight = {
+        ...reorderedRight,
+        entity: {
+            ...reorderedRight.entity,
+            blocks: [
+                makeBlock("text", "tXt1", [
+                    { arguments: [{ kind: "quoted", value: "Changed" }], kind: "field", name: "body" },
+                ]),
+            ],
+        },
+    };
+
+    const originalStringify = JSON.stringify;
+    let stringifyCalls = 0;
+    JSON.stringify = (...args) => {
+        stringifyCalls += 1;
+        return originalStringify(...args);
+    };
+    try {
+        assert.equal(
+            nomFilesEqual(left, reorderedRight),
+            true,
+            "structural AST equality must ignore object key insertion order and undefined properties"
+        );
+        assert.equal(nomFilesEqual(left, differentRight), false);
+        assert.equal(
+            nomFilesEqual({ a: undefined }, { a: null }),
+            false,
+            "undefined property must not equal explicit null"
+        );
+        const cloned = cloneNomFile(left);
+        assert.equal(nomFilesEqual(left, cloned), true);
+        cloned.entity.blocks[0].children[0].arguments[0].value = "Mutated";
+        assert.equal(left.entity.blocks[0].children[0].arguments[0].value, "Hello");
+    } finally {
+        JSON.stringify = originalStringify;
+    }
+    assert.equal(
+        stringifyCalls,
+        0,
+        "nomFilesEqual and cloneNomFile must not invoke JSON.stringify"
+    );
+});
+
+test("filterLinkCandidates returns exact top-8 entity and block rankings using hoisted Intl.Collator", () => {
+    const collator = new Intl.Collator();
+    const entities = Array.from({ length: 400 }, (_, index) => {
+        const padded = String(index).padStart(3, "0");
+        const isExactPrefix = index % 50 === 0;
+        const isMidMatch = index % 7 === 0;
+        const titlePlain = isExactPrefix
+            ? `Alpha ${String(400 - index).padStart(3, "0")}`
+            : isMidMatch
+              ? `Note about alpha ${padded}`
+              : `Unrelated ${padded}`;
+        return {
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: `1eNt${padded}Abc`,
+            relativePath: index % 11 === 0 ? `alpha/folder-${padded}.nom` : `misc/file-${padded}.nom`,
+            titlePlain,
+        };
+    });
+    const blocks = Array.from({ length: 60 }, (_, index) =>
+        makeBlock(index % 4 === 0 ? "callout" : "text", `bLk${String(60 - index).padStart(3, "0")}`, [])
+    );
+
+    const originalLocaleCompare = String.prototype.localeCompare;
+    let localeCompareCalls = 0;
+    String.prototype.localeCompare = function (...args) {
+        localeCompareCalls += 1;
+        return originalLocaleCompare.apply(this, args);
+    };
+
+    let entityResults;
+    let blockResults;
+    try {
+        entityResults = filterLinkCandidates(
+            entities,
+            blocks,
+            WELCOME_ENTITY_ID,
+            { blockQuery: null, entityQuery: "alpha", isBlockLookup: false },
+            8
+        );
+        blockResults = filterLinkCandidates(
+            entities,
+            blocks,
+            WELCOME_ENTITY_ID,
+            { blockQuery: "blk", entityQuery: WELCOME_ENTITY_ID, isBlockLookup: true },
+            8
+        );
+    } finally {
+        String.prototype.localeCompare = originalLocaleCompare;
+    }
+
+    assert.equal(
+        localeCompareCalls,
+        0,
+        "filterLinkCandidates must use a hoisted Intl.Collator instead of per-comparison localeCompare"
+    );
+    assert.equal(entityResults.length, 8);
+    // All 8 exact title-prefix entries (index 0, 50, ..., 350 -> Alpha 400 .. Alpha 050) must win in collator order.
+    const expectedTitles = [50, 100, 150, 200, 250, 300, 350, 400]
+        .map((n) => `Alpha ${String(n).padStart(3, "0")}`)
+        .sort((left, right) => collator.compare(left, right));
+    assert.deepEqual(
+        entityResults.map((entry) => entry.label),
+        expectedTitles
+    );
+
+    assert.equal(blockResults.length, 8);
+    assert.deepEqual(
+        blockResults.map((entry) => entry.blockId),
+        ["bLk001", "bLk002", "bLk003", "bLk004", "bLk005", "bLk006", "bLk007", "bLk008"]
+    );
+});

@@ -245,12 +245,12 @@ fn get_string_argument<'a>(
         .filter(|value| !value.is_empty())
 }
 
-/// Formats a serializable value as an `application/json` MCP resource entry.
+/// Formats a serializable value as a compact `application/json` MCP resource entry.
 fn ok_json_resource<T: serde::Serialize>(
     uri: &str,
     value: &T,
 ) -> Result<Vec<JsonValue>, McpRpcError> {
-    let text = serde_json::to_string_pretty(value)
+    let text = serde_json::to_string(value)
         .map_err(|_| McpRpcError::new(JSONRPC_INTERNAL_ERROR, "Resource serialization failed."))?;
     Ok(vec![json!({
         "uri": uri,

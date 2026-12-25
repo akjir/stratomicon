@@ -141,7 +141,7 @@ mod tests {
                 ..EntityFilter::default()
             })
             .expect("out-of-range offset must succeed cleanly");
-        assert!(past_end.items.is_empty());
+        assert_eq!(past_end.items, Vec::new());
         assert_eq!(past_end.total_count, 12);
         assert!(!past_end.has_more);
 

@@ -11,7 +11,7 @@
 //! All reads reject symlinks and special files and enforce bounded limits. All writes use atomic
 //! sibling temporary files via [`crate::fs_util`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -376,14 +376,16 @@ impl HistoryStore {
             resulting_revision: input.resulting_revision,
         };
         entries.push(entry.clone());
-        prune_entries_deterministic(&mut entries, policy, now);
+        let evicted_count = prune_entries_deterministic(&mut entries, policy, now);
 
         if entries.is_empty() {
             let _ = self.remove_all_storage_files()?;
             return Ok(None);
         }
         self.save_manifest(&entries, next_sequence)?;
-        let _ = self.prune_orphan_blobs(&entries)?;
+        if evicted_count > 0 {
+            let _ = self.prune_orphan_blobs(&entries)?;
+        }
         Ok(Some(entry))
     }
 
@@ -633,15 +635,18 @@ fn format_entry_id(timestamp: NomUtcTimestamp, sequence: u64) -> String {
     )
 }
 
-/// Applies deterministic retention pruning in three ordered passes:
+/// Applies deterministic retention pruning in three ordered passes, returning the total number
+/// of evicted entries:
 /// 1. `max_age_days` (drop entries strictly older than `now - max_age_days * 86400s`),
 /// 2. `max_entries_per_document` (drop oldest entries per entity/path group),
-/// 3. `max_total_bytes` (drop globally oldest entries until unique blob bytes `<= max_total_bytes`).
+/// 3. `max_total_bytes` (drop globally oldest entries in a single `O(N)` pass until unique blob
+///    bytes `<= max_total_bytes`).
 fn prune_entries_deterministic(
     entries: &mut Vec<HistoryEntryMeta>,
     policy: &HistoryRetentionPolicy,
     now: NomUtcTimestamp,
-) {
+) -> usize {
+    let initial_len = entries.len();
     // Keep entries sorted oldest-first so index 0 is always the oldest entry.
     entries.sort_unstable_by(|left, right| {
         left.captured_at
@@ -673,10 +678,34 @@ fn prune_entries_deterministic(
         keep
     });
 
-    // Pass 3: global vault unique-blob byte budget (evict oldest entries first).
-    while !entries.is_empty() && compute_unique_blob_bytes(entries) > policy.max_total_bytes {
-        entries.remove(0);
+    // Pass 3: global vault unique-blob byte budget in one O(N) refcount pass + single drain.
+    let mut ref_counts: HashMap<&str, (usize, u64)> = HashMap::with_capacity(entries.len());
+    let mut total_unique_bytes: u64 = 0;
+    for entry in entries.iter() {
+        let slot = ref_counts
+            .entry(entry.previous_revision.as_str())
+            .or_insert_with(|| {
+                total_unique_bytes = total_unique_bytes.saturating_add(entry.byte_size);
+                (0, entry.byte_size)
+            });
+        slot.0 = slot.0.saturating_add(1);
     }
+    let mut evict_count: usize = 0;
+    while evict_count < entries.len() && total_unique_bytes > policy.max_total_bytes {
+        if let Some(slot) = ref_counts.get_mut(entries[evict_count].previous_revision.as_str()) {
+            slot.0 = slot.0.saturating_sub(1);
+            if slot.0 == 0 {
+                total_unique_bytes = total_unique_bytes.saturating_sub(slot.1);
+            }
+        }
+        evict_count = evict_count.saturating_add(1);
+    }
+    drop(ref_counts);
+    if evict_count > 0 {
+        entries.drain(0..evict_count);
+    }
+
+    initial_len.saturating_sub(entries.len())
 }
 
 #[cfg(test)]
@@ -819,6 +848,86 @@ mod tests {
             store.get_snapshot(&old_entry.entry_id),
             Err(CoreError::HistoryEntryNotFound)
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linear_pass3_budget_pruning_respects_shared_blob_refcounts() {
+        let dir = unique_temp_dir("pass3-refcount-budget");
+        let mut store = HistoryStore::new(&dir);
+        let shared = b"1234567890"; // 10 bytes
+        let unique_a = b"aaaaaaaaaa"; // 10 bytes
+        let unique_b = b"bbbbbbbbbb"; // 10 bytes
+                                      // Budget allows 20 unique bytes (2 distinct blobs), NOT 30.
+        let policy = HistoryRetentionPolicy {
+            enabled: true,
+            excluded_paths: Vec::new(),
+            max_age_days: 30,
+            max_entries_per_document: 50,
+            max_total_bytes: 20,
+        };
+        let t1 = "2026-12-01T10:00:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("t1");
+        let t2 = "2026-12-01T10:01:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("t2");
+        let t3 = "2026-12-01T10:02:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("t3");
+        let t4 = "2026-12-01T10:03:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("t4");
+
+        // Order: [e1(shared), e2(unique_a), e3(shared), e4(unique_b)]
+        // Total unique = 30 bytes > 20.
+        // Evicting e1(shared) leaves e3 still referencing `shared` (still 30 bytes!).
+        // Evicting e2(unique_a) drops `unique_a` refcount to 0 -> unique bytes drops to 20 <= 20!
+        // Surviving entries MUST be [e3(shared), e4(unique_b)].
+        let _ = store
+            .record_snapshot_at(make_input("a.nom", Some("ent0000001"), shared), &policy, t1)
+            .expect("r1");
+        let e2 = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), unique_a),
+                &policy,
+                t2,
+            )
+            .expect("r2")
+            .expect("e2");
+        let e3 = store
+            .record_snapshot_at(make_input("a.nom", Some("ent0000001"), shared), &policy, t3)
+            .expect("r3")
+            .expect("e3");
+        let e4 = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), unique_b),
+                &policy,
+                t4,
+            )
+            .expect("r4")
+            .expect("e4");
+
+        let (listed, total, _) = store.list_entries(None, None, None, 10).expect("list");
+        assert_eq!(
+            total, 2,
+            "must evict e1 and e2 until unique blob bytes <= 20"
+        );
+        let ids: Vec<&str> = listed.iter().map(|m| m.entry_id.as_str()).collect();
+        assert_eq!(ids, vec![e4.entry_id.as_str(), e3.entry_id.as_str()]);
+        assert!(
+            !store
+                .blob_path(extract_revision_hex(&e2.previous_revision).expect("hex"))
+                .exists(),
+            "evicted unique_a blob must be deleted"
+        );
+        assert!(
+            store
+                .blob_path(extract_revision_hex(&e3.previous_revision).expect("hex"))
+                .exists(),
+            "shared blob still referenced by e3 must survive"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

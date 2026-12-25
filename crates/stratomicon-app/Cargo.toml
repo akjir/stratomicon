@@ -2,6 +2,7 @@
 name = "stratomicon-app"
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 [lib]
@@ -31,7 +32,7 @@ tauri-plugin-opener = "2"
 flate2.workspace = true
 notify = "8"
 stratomicon-server.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 trash = "5"
 
 [dev-dependencies]

@@ -163,6 +163,13 @@ pub trait WasmEngine: Send + Sync {
 pub enum WasmFileInput {
     /// In-memory immutable byte slice (useful for tests and pre-loaded inputs).
     Bytes(Arc<[u8]>),
+    /// Verified regular non-symlink file strictly contained within a canonical root directory.
+    ContainedFile {
+        /// Canonical root directory that must contain `path` at open time.
+        canonical_root: PathBuf,
+        /// Target regular non-symlink file path under `canonical_root`.
+        path: PathBuf,
+    },
     /// Verified regular non-symlink file on disk opened read-only per invocation.
     File(PathBuf),
     /// No file is bound to this invocation (`file_size()` returns `-1`).

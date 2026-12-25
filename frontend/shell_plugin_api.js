@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Per-plugin frozen Fractal Tile App Shell capability API builder
+ * Per-plugin frozen Tile App Shell capability API builder
  * (`shell`, `shell.fileViews`, `shell.nomViews`).
  */
 
@@ -28,6 +28,8 @@ import {
     createTopBarStatusItemRegistrar,
     createWindowTypeRegistrar,
 } from "./shell_plugin_registrars.js";
+
+const MAX_WINDOWS_PER_EXTERNAL_PLUGIN = 8;
 
 /**
  * Builds the frozen per-plugin `context.shell` API surface with revocation, Core privilege gates,
@@ -73,14 +75,20 @@ export function createShellApiForPlugin(
     const pluginId = plugin.id;
     const isCore = plugin.origin === "core";
     const ownedSettingsSectionIds = new Set();
-    const { isAlive, isAuthorizedInteractive, requireCoreShellAction, trackDisposer } =
-        createCapabilityGuards(
-            plugin,
-            registrationDisposers,
-            signal,
-            getFocusedPluginId,
-            isPluginSettingsTabActive
-        );
+    const {
+        isAlive,
+        isAuthorizedInteractive,
+        isSettingsTabActive,
+        requireCoreShellAction,
+        trackDisposer,
+    } = createCapabilityGuards(
+        plugin,
+        registrationDisposers,
+        signal,
+        getFocusedPluginId,
+        isModalOpen,
+        isPluginSettingsTabActive
+    );
 
     const registerRibbonAction = createRibbonActionRegistrar(context, plugin);
     const registerTopBarStatusItem = createTopBarStatusItemRegistrar(context, pluginId);
@@ -88,7 +96,10 @@ export function createShellApiForPlugin(
 
     return Object.freeze({
         closeSettings() {
-            if (isAuthorizedInteractive()) {
+            if (!isAlive()) {
+                return;
+            }
+            if (isCore || isSettingsTabActive()) {
                 settingsController.closeSettings();
             }
         },
@@ -130,6 +141,9 @@ export function createShellApiForPlugin(
             if (!isAlive() || typeof windowId !== "string") {
                 return false;
             }
+            if (!isCore && !isAuthorizedInteractive()) {
+                return false;
+            }
             const record = workspaceStore.getWindow(windowId);
             if (!record || (!isCore && record.pluginId !== pluginId)) {
                 return false;
@@ -137,6 +151,9 @@ export function createShellApiForPlugin(
             return focusWindowById(windowId);
         },
         getFocusedWindowId() {
+            if (!isAlive()) {
+                return null;
+            }
             const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
             if (focusedId === null || isCore) {
                 return focusedId;
@@ -145,33 +162,63 @@ export function createShellApiForPlugin(
             return record?.pluginId === pluginId ? focusedId : null;
         },
         getOpenWindows() {
+            if (!isAlive()) {
+                return Object.freeze([]);
+            }
             const all = workspaceStore.getAllWindows();
             const visible = isCore ? all : all.filter((entry) => entry.pluginId === pluginId);
-            return visible.map((entry) =>
-                Object.freeze({
-                    dirty: entry.dirty,
-                    icon: entry.icon,
-                    pluginId: entry.pluginId,
-                    title: entry.title,
-                    typeId: entry.typeId,
-                    windowId: entry.windowId,
-                    workspaceId: entry.workspaceId,
-                })
+            return Object.freeze(
+                visible.map((entry) =>
+                    Object.freeze({
+                        dirty: entry.dirty,
+                        icon: entry.icon,
+                        pluginId: entry.pluginId,
+                        title: entry.title,
+                        typeId: entry.typeId,
+                        windowId: entry.windowId,
+                        workspaceId: entry.workspaceId,
+                    })
+                )
             );
         },
         getPlatformCapabilities: () =>
             state.platformCapabilities ? { ...state.platformCapabilities } : null,
         getTheme: () => state.theme,
         getVaultEpoch: () => state.activeVaultEpoch,
-        getVaultSnapshot: () => state.vaultSnapshot,
+        getVaultSnapshot() {
+            if (!isAlive()) {
+                return null;
+            }
+            if (
+                !isCore &&
+                (!Array.isArray(plugin.permissions) || !plugin.permissions.includes("file:read"))
+            ) {
+                return null;
+            }
+            return state.vaultSnapshot ? Object.freeze({ ...state.vaultSnapshot }) : null;
+        },
         isContextMenuOpen: () => contextMenu.isOpen(),
         isModalOpen: () => (typeof isModalOpen === "function" ? Boolean(isModalOpen()) : false),
         isNodeInContextMenu: (node) => contextMenu.containsNode(node),
         nomViews: buildNomViewsApi(context, plugin, isAlive, isAuthorizedInteractive),
         notify(message, tone = "info", undoHandler = null) {
-            if (isAuthorizedInteractive()) {
-                notify(message, tone, undoHandler);
+            if (!isAuthorizedInteractive()) {
+                return;
             }
+            const safeUndoHandler =
+                typeof undoHandler === "function"
+                    ? () => {
+                          if (!isAlive()) {
+                              return;
+                          }
+                          try {
+                              undoHandler();
+                          } catch {
+                              // Isolate plugin undo handler errors from the host toast click handler.
+                          }
+                      }
+                    : null;
+            notify(message, tone, safeUndoHandler);
         },
         on(eventName, handler) {
             return isAlive() ? trackDisposer(on(eventName, handler)) : () => {};
@@ -252,7 +299,7 @@ export function createShellApiForPlugin(
         },
         showContextMenu(clientX, clientY, items) {
             if (isAuthorizedInteractive()) {
-                contextMenu.open(clientX, clientY, items);
+                contextMenu.open(clientX, clientY, items, pluginId);
             }
         },
         showDialog(spec) {
@@ -277,11 +324,32 @@ export function createShellApiForPlugin(
             if (!isAlive() || typeof typeId !== "string") {
                 return null;
             }
+            if (!isCore && !isAuthorizedInteractive()) {
+                return null;
+            }
             const typeSpec = workspaceStore.getWindowType(typeId);
             if (!typeSpec || (!isCore && typeSpec.pluginId !== pluginId)) {
                 return null;
             }
-            const record = spawnWindowByType(typeId, spawnOptions);
+            if (isCore) {
+                const record = spawnWindowByType(typeId, spawnOptions);
+                return record ? record.windowId : null;
+            }
+            const allWindows = workspaceStore.getAllWindows();
+            const isFocusingExistingSingleton =
+                typeSpec.singleton && allWindows.some((entry) => entry.typeId === typeId);
+            const existingOwnedCount = allWindows.filter(
+                (entry) => entry.pluginId === pluginId
+            ).length;
+            if (!isFocusingExistingSingleton && existingOwnedCount >= MAX_WINDOWS_PER_EXTERNAL_PLUGIN) {
+                return null;
+            }
+            const sanitizedOptions = sanitizeExternalSpawnOptions(
+                spawnOptions,
+                pluginId,
+                workspaceStore
+            );
+            const record = spawnWindowByType(typeId, sanitizedOptions);
             return record ? record.windowId : null;
         },
         toggleTheme() {
@@ -336,8 +404,18 @@ function buildFileViewsApi(plugin, context, isAlive, isAuthorizedInteractive) {
                 vaultEpoch: capturedEpoch,
             });
         },
-        renderBinaryUnsupportedView,
-        renderRawTextFileView,
+        renderBinaryUnsupportedView(container, openedFile, callbacks) {
+            if (!isAlive() || !isGenuineHostContainer(container, documentObject)) {
+                return;
+            }
+            renderBinaryUnsupportedView(container, openedFile, callbacks);
+        },
+        renderRawTextFileView(container, openedFile, callbacks) {
+            if (!isAlive() || !isGenuineHostContainer(container, documentObject)) {
+                return null;
+            }
+            return renderRawTextFileView(container, openedFile, callbacks);
+        },
     };
     if (isCore) {
         fileViewsApi.setAlwaysOpenExternally = async (extension, enabled) => {
@@ -347,8 +425,12 @@ function buildFileViewsApi(plugin, context, isAlive, isAuthorizedInteractive) {
             if (!state.transport || typeof state.transport.setFileHandler !== "function") {
                 throw new Error("File handling preferences are unavailable.");
             }
+            const epochBefore = state.activeVaultEpoch;
             const nextHandler = enabled ? "external" : "auto";
             const updatedHandlers = await state.transport.setFileHandler(extension, nextHandler);
+            if (!isAlive() || state.disposed || state.activeVaultEpoch !== epochBefore) {
+                return [];
+            }
             settingsController.setFileHandlers(updatedHandlers);
             emit("file-handlers:changed", { handlers: updatedHandlers });
             return updatedHandlers;
@@ -421,29 +503,42 @@ function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractiv
             return mountResolvedMatch(container, match, nomContext, mountOptions);
         },
         resolveBlockHandler(entityDirective, blockDirective) {
+            if (!isAlive()) {
+                return null;
+            }
             const match = resolveBlockHandler(getActivePlugins(), entityDirective, blockDirective);
             if (match === null) {
                 return null;
             }
             return Object.freeze({
-                handler: Object.freeze({ ...match.handler }),
+                handler: /** @type {Readonly<BlockHandlerSpec>} */ (
+                    freezeNomHandlerSpec(match.handler)
+                ),
                 matchedWildcard: match.matchedWildcard,
                 origin: match.plugin.origin,
                 pluginId: match.plugin.id,
             });
         },
         resolveEntityHandler(entityDirective) {
+            if (!isAlive()) {
+                return null;
+            }
             const match = resolveEntityHandler(getActivePlugins(), entityDirective);
             if (match === null) {
                 return null;
             }
             return Object.freeze({
-                handler: Object.freeze({ ...match.handler }),
+                handler: /** @type {Readonly<EntityHandlerSpec>} */ (
+                    freezeNomHandlerSpec(match.handler)
+                ),
                 origin: match.plugin.origin,
                 pluginId: match.plugin.id,
             });
         },
         resolveInactiveBlockHandler(entityDirective, blockDirective) {
+            if (!isAlive()) {
+                return null;
+            }
             const match = resolveInactiveBlockHandler(
                 getActivePlugins(),
                 entityDirective,
@@ -453,7 +548,7 @@ function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractiv
                 return null;
             }
             return Object.freeze({
-                handler: Object.freeze({ ...match.handler }),
+                handler: freezeNomHandlerSpec(match.handler),
                 matchedWildcard: match.matchedWildcard,
                 origin: match.plugin.origin,
                 pluginId: match.plugin.id,
@@ -462,12 +557,15 @@ function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractiv
             });
         },
         resolveInactiveEntityHandler(entityDirective) {
+            if (!isAlive()) {
+                return null;
+            }
             const match = resolveInactiveEntityHandler(getActivePlugins(), entityDirective);
             if (match === null) {
                 return null;
             }
             return Object.freeze({
-                handler: Object.freeze({ ...match.handler }),
+                handler: freezeNomHandlerSpec(match.handler),
                 origin: match.plugin.origin,
                 pluginId: match.plugin.id,
                 pluginName: match.plugin.name || match.plugin.id,
@@ -480,18 +578,17 @@ function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractiv
 function buildVerifiedOpenedFileSnapshot(openedFile, targetDescriptor) {
     const rawHandler = openedFile?.handler;
     const isHandlerObject = Boolean(rawHandler && typeof rawHandler === "object");
-    const rawExtensions = isHandlerObject ? rawHandler.extensions : null;
-    const rawMimeTypes = isHandlerObject ? rawHandler.mimeTypes : null;
-    const rawMode = isHandlerObject ? rawHandler.mode : null;
-    const rawPriority = isHandlerObject ? rawHandler.priority : null;
-    const handler = isHandlerObject
-        ? Object.freeze({
-              extensions: Array.isArray(rawExtensions) ? [...rawExtensions] : [],
-              mimeTypes: Array.isArray(rawMimeTypes) ? [...rawMimeTypes] : [],
-              mode: String(rawMode ?? "view"),
-              priority: Number.isFinite(rawPriority) ? rawPriority : 100,
-          })
-        : targetDescriptor.fileHandlers[0];
+    const sourceHandler = isHandlerObject ? rawHandler : targetDescriptor.fileHandlers[0];
+    const handler = Object.freeze({
+        extensions: Object.freeze(
+            Array.isArray(sourceHandler?.extensions) ? [...sourceHandler.extensions] : []
+        ),
+        mimeTypes: Object.freeze(
+            Array.isArray(sourceHandler?.mimeTypes) ? [...sourceHandler.mimeTypes] : []
+        ),
+        mode: String(sourceHandler?.mode ?? "view"),
+        priority: Number.isFinite(sourceHandler?.priority) ? sourceHandler.priority : 100,
+    });
     const rawFileName = openedFile?.fileName;
     const rawRelativePath = openedFile?.relativePath;
     const rawSizeBytes = openedFile?.sizeBytes;
@@ -501,22 +598,27 @@ function buildVerifiedOpenedFileSnapshot(openedFile, targetDescriptor) {
             (typeof targetDescriptor.wasmMode === "string" && targetDescriptor.wasmMode !== "none")
     );
     const wasmEnabled = Boolean(targetDescriptor.wasmEnabled);
-    return Object.freeze({
-        fileName: typeof rawFileName === "string" ? rawFileName : "",
-        handler,
-        hasWasm,
-        kind: "plugin_handled",
-        pluginId: targetDescriptor.id,
-        relativePath: typeof rawRelativePath === "string" ? rawRelativePath : "",
-        sizeBytes: Number.isFinite(rawSizeBytes) ? rawSizeBytes : 0,
-        syncRules: rawSyncRules,
-        uiEntry: typeof targetDescriptor.ui?.entry === "string" ? targetDescriptor.ui.entry : null,
-        uiStyles:
-            typeof targetDescriptor.ui?.styles === "string" ? targetDescriptor.ui.styles : null,
-        uiTagName:
-            typeof targetDescriptor.ui?.tagName === "string" ? targetDescriptor.ui.tagName : null,
-        wasmEnabled,
-    });
+    return /** @type {Readonly<OpenedPluginHandledFile>} */ (
+        Object.freeze({
+            fileName: typeof rawFileName === "string" ? rawFileName : "",
+            handler,
+            hasWasm,
+            kind: "plugin_handled",
+            pluginId: targetDescriptor.id,
+            relativePath: typeof rawRelativePath === "string" ? rawRelativePath : "",
+            sizeBytes: Number.isFinite(rawSizeBytes) ? rawSizeBytes : 0,
+            syncRules: rawSyncRules,
+            uiEntry:
+                typeof targetDescriptor.ui?.entry === "string" ? targetDescriptor.ui.entry : null,
+            uiStyles:
+                typeof targetDescriptor.ui?.styles === "string" ? targetDescriptor.ui.styles : null,
+            uiTagName:
+                typeof targetDescriptor.ui?.tagName === "string"
+                    ? targetDescriptor.ui.tagName
+                    : null,
+            wasmEnabled,
+        })
+    );
 }
 
 function createCapabilityGuards(
@@ -524,6 +626,7 @@ function createCapabilityGuards(
     registrationDisposers,
     signal,
     getFocusedPluginId,
+    isModalOpen,
     isPluginSettingsTabActive
 ) {
     const pluginId = plugin.id;
@@ -536,12 +639,22 @@ function createCapabilityGuards(
     registrationDisposers.add(revokeCapability);
 
     const isAlive = () => !revoked && !signal?.aborted;
-    const isAuthorizedInteractive = () =>
-        isAlive() &&
-        (isCore ||
-            getFocusedPluginId() === pluginId ||
-            (typeof isPluginSettingsTabActive === "function" &&
-                isPluginSettingsTabActive(pluginId)));
+    const isSettingsTabActive = () =>
+        typeof isPluginSettingsTabActive === "function" &&
+        Boolean(isPluginSettingsTabActive(pluginId));
+    const isAnyModalOpen = () => typeof isModalOpen === "function" && Boolean(isModalOpen());
+    const isAuthorizedInteractive = () => {
+        if (!isAlive()) {
+            return false;
+        }
+        if (isCore || isSettingsTabActive()) {
+            return true;
+        }
+        if (isAnyModalOpen()) {
+            return false;
+        }
+        return getFocusedPluginId() === pluginId;
+    };
     const requireCoreShellAction = (actionName) => {
         if (!isAlive() || !isCore) {
             throw new Error(
@@ -565,7 +678,23 @@ function createCapabilityGuards(
         registrationDisposers.add(wrapped);
         return wrapped;
     };
-    return { isAlive, isAuthorizedInteractive, requireCoreShellAction, trackDisposer };
+    return {
+        isAlive,
+        isAuthorizedInteractive,
+        isSettingsTabActive,
+        requireCoreShellAction,
+        trackDisposer,
+    };
+}
+
+function freezeNomHandlerSpec(handler) {
+    if ("appliesTo" in handler) {
+        return Object.freeze({
+            ...handler,
+            appliesTo: Object.freeze(Array.isArray(handler.appliesTo) ? [...handler.appliesTo] : []),
+        });
+    }
+    return Object.freeze({ ...handler });
 }
 
 function isGenuineHostContainer(container, documentObject) {
@@ -584,6 +713,33 @@ function isGenuineHostContainer(container, documentObject) {
         return false;
     }
     return true;
+}
+
+function sanitizeExternalSpawnOptions(spawnOptions, pluginId, workspaceStore) {
+    if (!spawnOptions || typeof spawnOptions !== "object") {
+        return {};
+    }
+    /** @type {Record<string, unknown>} */
+    const sanitized = {};
+    if (typeof spawnOptions.axis === "string") {
+        sanitized.axis = spawnOptions.axis;
+    }
+    if (spawnOptions.drawerState && typeof spawnOptions.drawerState === "object") {
+        sanitized.drawerState = { ...spawnOptions.drawerState };
+    }
+    if (typeof spawnOptions.placement === "string") {
+        sanitized.placement = spawnOptions.placement;
+    }
+    if (typeof spawnOptions.targetWindowId === "string") {
+        const targetRecord = workspaceStore.getWindow(spawnOptions.targetWindowId);
+        if (targetRecord && targetRecord.pluginId === pluginId) {
+            sanitized.targetWindowId = spawnOptions.targetWindowId;
+        }
+    }
+    if (typeof spawnOptions.title === "string") {
+        sanitized.title = spawnOptions.title;
+    }
+    return sanitized;
 }
 
 function stripCorePrivilegedNomCallbacks(nomContext) {

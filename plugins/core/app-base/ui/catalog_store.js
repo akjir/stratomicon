@@ -14,6 +14,7 @@ import { buildVaultFileTree } from "./file_tree_model.js";
 import { invalidateSearchCache } from "./search_inspector_controller.js";
 import {
     collectAncestorFolders,
+    computeUtf8ByteLength,
     extractVaultFileName,
     isPathInsideFolder,
     normalizeVaultRelativePath,
@@ -38,7 +39,23 @@ import {
  * }} CatalogDeltaOutcome
  */
 
-const TEXT_ENCODER = new TextEncoder();
+/**
+ * @typedef {{
+ *   entitiesLength: number,
+ *   entitiesRef: Array<EntitySummary> | null,
+ *   entityIndexById: Map<string, number>,
+ *   folderSet: Set<string>,
+ *   foldersLength: number,
+ *   foldersRef: Array<string> | null,
+ *   vaultFileIndexByEntityId: Map<string, number>,
+ *   vaultFileIndexByPath: Map<string, number>,
+ *   vaultFilesLength: number,
+ *   vaultFilesRef: Array<VaultFileEntry> | null,
+ * }} CatalogDerivedIndexes
+ */
+
+/** @type {WeakMap<AppBaseState, CatalogDerivedIndexes>} */
+const CATALOG_DERIVED_CACHE = new WeakMap();
 
 /**
  * Applies a committed `EntityDetail` mutation (create, structured save, or valid raw save) to
@@ -106,8 +123,7 @@ export function applyEntityDetailCatalogDelta(state, detail) {
     if (typeof detail.revision === "string" && detail.revision.length > 0) {
         state.entityRevisions.set(entityId, detail.revision);
     }
-    const sizeBytes =
-        typeof detail.rawNom === "string" ? TEXT_ENCODER.encode(detail.rawNom).length : 0;
+    const sizeBytes = typeof detail.rawNom === "string" ? computeUtf8ByteLength(detail.rawNom) : 0;
     upsertNomVaultFileEntry(state, {
         entityDirective: directive,
         entityId,
@@ -324,7 +340,7 @@ export function applyEntityMovedCatalogDelta(state, payload) {
         state.entityRevisions.set(entityId, detail.revision);
     }
     const sizeBytes =
-        typeof detail?.rawNom === "string" ? TEXT_ENCODER.encode(detail.rawNom).length : 0;
+        typeof detail?.rawNom === "string" ? computeUtf8ByteLength(detail.rawNom) : 0;
     upsertNomVaultFileEntry(
         state,
         {
@@ -487,6 +503,9 @@ export function applyFolderDeletedCatalogDelta(state, relativePath) {
         (folderPath) => !isPathInsideFolder(folderPath, normalized)
     );
     let changed = state.vaultFolders.length !== beforeFolderCount;
+    if (changed) {
+        syncFolderCache(state);
+    }
     let templateAffected = false;
 
     /** @type {Array<string>} */
@@ -509,6 +528,7 @@ export function applyFolderDeletedCatalogDelta(state, relativePath) {
     }
     if (deletedEntityIds.length > 0) {
         state.allEntities = remainingEntities;
+        rebuildEntityIndexMap(acquireCatalogDerivedCache(state), state.allEntities);
     }
 
     /** @type {Array<string>} */
@@ -525,6 +545,7 @@ export function applyFolderDeletedCatalogDelta(state, relativePath) {
     }
     if (deletedFilePaths.length > 0) {
         state.vaultFiles = remainingFiles;
+        rebuildVaultFileIndexMaps(acquireCatalogDerivedCache(state), state.vaultFiles);
     }
 
     for (const collapsedPath of [...state.collapsedFolders]) {
@@ -571,6 +592,7 @@ export function applyFolderRenamedCatalogDelta(
     let templateAffected = false;
     if (Array.isArray(explicitFolders)) {
         state.vaultFolders = normalizeFolderArray(explicitFolders);
+        syncFolderCache(state);
         changed = true;
     } else {
         const nextFolderSet = new Set();
@@ -593,6 +615,7 @@ export function applyFolderRenamedCatalogDelta(
             nextFolders.some((entry, index) => entry !== state.vaultFolders[index])
         ) {
             state.vaultFolders = nextFolders;
+            syncFolderCache(state, nextFolderSet);
             changed = true;
         }
     }
@@ -620,6 +643,7 @@ export function applyFolderRenamedCatalogDelta(
         changed = true;
     }
 
+    let vaultFilesRenamed = false;
     for (let index = 0; index < state.vaultFiles.length; index += 1) {
         const entry = state.vaultFiles[index];
         const currentPath = normalizeVaultRelativePath(entry?.relativePath);
@@ -632,7 +656,11 @@ export function applyFolderRenamedCatalogDelta(
             fileName: extractVaultFileName(rewritten),
             relativePath: rewritten,
         };
+        vaultFilesRenamed = true;
         changed = true;
+    }
+    if (vaultFilesRenamed) {
+        rebuildVaultFileIndexMaps(acquireCatalogDerivedCache(state), state.vaultFiles);
     }
 
     return {
@@ -677,13 +705,21 @@ export function applyInvalidNomCatalogDelta(state, relativePath, sizeBytes = 0) 
         sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : 0,
     };
     let fileChanged = false;
+    const cache = acquireCatalogDerivedCache(state);
     if (existingFileIndex === -1) {
+        const nextIndex = state.vaultFiles.length;
         state.vaultFiles.push(nextEntry);
+        cache.vaultFileIndexByPath.set(normalizedPath, nextIndex);
+        cache.vaultFilesLength = state.vaultFiles.length;
         fileChanged = true;
     } else {
         const previous = state.vaultFiles[existingFileIndex];
         fileChanged = !previous.isNom || previous.entityId !== null;
+        if (typeof previous.entityId === "string" && previous.entityId.length > 0) {
+            cache.vaultFileIndexByEntityId.delete(previous.entityId);
+        }
         state.vaultFiles[existingFileIndex] = { ...previous, ...nextEntry };
+        cache.vaultFileIndexByPath.set(normalizedPath, existingFileIndex);
     }
 
     const structureChanged = removedEntity || foldersChanged || fileChanged;
@@ -742,6 +778,7 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
         };
     }
 
+    const nextIndex = state.vaultFiles.length;
     state.vaultFiles.push({
         entityDirective: null,
         entityId: null,
@@ -750,6 +787,9 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
         relativePath: normalizedPath,
         sizeBytes: 0,
     });
+    const cache = acquireCatalogDerivedCache(state);
+    cache.vaultFileIndexByPath.set(normalizedPath, nextIndex);
+    cache.vaultFilesLength = state.vaultFiles.length;
     return {
         changed: true,
         structureChanged: true,
@@ -802,17 +842,34 @@ export function applyVaultFileMovedCatalogDelta(
                 : (baseEntry?.sizeBytes ?? 0),
     };
 
+    const cache = acquireCatalogDerivedCache(state);
     if (oldIndex !== -1 && targetIndex === -1) {
         state.vaultFiles[oldIndex] = nextEntry;
+        cache.vaultFileIndexByPath.delete(normalizedOld);
+        cache.vaultFileIndexByPath.set(normalizedNew, oldIndex);
+        if (typeof nextEntry.entityId === "string" && nextEntry.entityId.length > 0) {
+            cache.vaultFileIndexByEntityId.set(nextEntry.entityId, oldIndex);
+        }
     } else {
         if (oldIndex !== -1) {
             state.vaultFiles.splice(oldIndex, 1);
+            rebuildVaultFileIndexMaps(cache, state.vaultFiles);
         }
         const refreshedTargetIndex = findVaultFileIndexByPath(state, normalizedNew);
         if (refreshedTargetIndex !== -1) {
             state.vaultFiles[refreshedTargetIndex] = nextEntry;
+            cache.vaultFileIndexByPath.set(normalizedNew, refreshedTargetIndex);
+            if (typeof nextEntry.entityId === "string" && nextEntry.entityId.length > 0) {
+                cache.vaultFileIndexByEntityId.set(nextEntry.entityId, refreshedTargetIndex);
+            }
         } else {
+            const nextIndex = state.vaultFiles.length;
             state.vaultFiles.push(nextEntry);
+            cache.vaultFileIndexByPath.set(normalizedNew, nextIndex);
+            if (typeof nextEntry.entityId === "string" && nextEntry.entityId.length > 0) {
+                cache.vaultFileIndexByEntityId.set(nextEntry.entityId, nextIndex);
+            }
+            cache.vaultFilesLength = state.vaultFiles.length;
         }
     }
 
@@ -829,8 +886,9 @@ export function applyVaultFileMovedCatalogDelta(
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CatalogDeltaOutcome} delta Delta outcome returned by an `apply*CatalogDelta` function.
+ * @param {{ skipTabPush?: boolean } | null} [options] Optional commit behavior overrides.
  */
-export function commitCatalogDeltaUi(runtime, controllers, delta) {
+export function commitCatalogDeltaUi(runtime, controllers, delta, options = null) {
     const { documentObject, state } = runtime;
     if (!delta || !delta.changed) {
         return;
@@ -855,7 +913,9 @@ export function commitCatalogDeltaUi(runtime, controllers, delta) {
             }
         }
         controllers.explorer?.renderFileTree?.();
-        controllers.navigation?.pushTabsToShell?.();
+        if (!options?.skipTabPush) {
+            controllers.navigation?.pushTabsToShell?.();
+        }
     }
     if (state.quickSwitcherOpen) {
         controllers.explorer?.updateQuickSwitcherList?.();
@@ -863,13 +923,14 @@ export function commitCatalogDeltaUi(runtime, controllers, delta) {
 }
 
 /**
- * Rebuilds `entityLookup` and `entityPathLookup` maps from `state.allEntities`.
+ * Rebuilds `entityLookup`, `entityPathLookup`, and derived `O(1)` catalog index caches from `state`.
  * @param {AppBaseState} state Shared workspace state.
  */
 export function syncCatalogIndexes(state) {
     const idLookup = new Map();
     const pathLookup = new Map();
-    for (const summary of state.allEntities ?? []) {
+    const entities = Array.isArray(state.allEntities) ? state.allEntities : [];
+    for (const summary of entities) {
         if (!summary || typeof summary.id !== "string") {
             continue;
         }
@@ -881,6 +942,36 @@ export function syncCatalogIndexes(state) {
     }
     state.entityLookup = idLookup;
     state.entityPathLookup = pathLookup;
+
+    const cache = acquireCatalogDerivedCache(state);
+    rebuildEntityIndexMap(cache, entities);
+    rebuildVaultFileIndexMaps(cache, Array.isArray(state.vaultFiles) ? state.vaultFiles : []);
+    syncFolderCache(state);
+}
+
+/**
+ * Returns or creates the `WeakMap`-backed derived index cache for `state`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @returns {CatalogDerivedIndexes}
+ */
+function acquireCatalogDerivedCache(state) {
+    let cache = CATALOG_DERIVED_CACHE.get(state);
+    if (!cache) {
+        cache = {
+            entitiesLength: -1,
+            entitiesRef: null,
+            entityIndexById: new Map(),
+            folderSet: new Set(),
+            foldersLength: -1,
+            foldersRef: null,
+            vaultFileIndexByEntityId: new Map(),
+            vaultFileIndexByPath: new Map(),
+            vaultFilesLength: -1,
+            vaultFilesRef: null,
+        };
+        CATALOG_DERIVED_CACHE.set(state, cache);
+    }
+    return cache;
 }
 
 /**
@@ -893,6 +984,32 @@ function createNoOpOutcome() {
         structureChanged: false,
         templateAffected: false,
     };
+}
+
+/**
+ * Ensures every ancestor folder of `relativePath` exists in `state.vaultFolders`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string} relativePath Normalized vault-relative file path.
+ * @returns {boolean}
+ */
+function ensureAncestorFoldersInCatalog(state, relativePath) {
+    const ancestors = collectAncestorFolders(relativePath);
+    if (ancestors.length === 0) {
+        return false;
+    }
+    const existing = getCatalogFolderSet(state);
+    let added = false;
+    for (const ancestor of ancestors) {
+        if (!existing.has(ancestor)) {
+            existing.add(ancestor);
+            added = true;
+        }
+    }
+    if (added) {
+        state.vaultFolders = [...existing].sort();
+        syncFolderCache(state, existing);
+    }
+    return added;
 }
 
 /**
@@ -921,43 +1038,74 @@ function ensureCatalogMaps(state) {
 }
 
 /**
- * Ensures every ancestor folder of `relativePath` exists in `state.vaultFolders`.
- * @param {AppBaseState} state Shared workspace state.
- * @param {string} relativePath Normalized vault-relative file path.
- * @returns {boolean}
- */
-function ensureAncestorFoldersInCatalog(state, relativePath) {
-    const ancestors = collectAncestorFolders(relativePath);
-    if (ancestors.length === 0) {
-        return false;
-    }
-    const existing = new Set(state.vaultFolders);
-    let added = false;
-    for (const ancestor of ancestors) {
-        if (!existing.has(ancestor)) {
-            existing.add(ancestor);
-            added = true;
-        }
-    }
-    if (added) {
-        state.vaultFolders = [...existing].sort();
-    }
-    return added;
-}
-
-/**
- * Finds the array index of a `VaultFileEntry` matching `normalizedPath` in `state.vaultFiles`.
+ * Finds the array index of a `VaultFileEntry` matching `normalizedPath` in `state.vaultFiles` in `O(1)` time.
  * @param {AppBaseState} state Shared workspace state.
  * @param {string} normalizedPath Normalized vault-relative file path.
  * @returns {number}
  */
 function findVaultFileIndexByPath(state, normalizedPath) {
-    for (let index = 0; index < state.vaultFiles.length; index += 1) {
-        if (normalizeVaultRelativePath(state.vaultFiles[index]?.relativePath) === normalizedPath) {
-            return index;
+    const cache = getVaultFileIndexes(state);
+    const cachedIndex = cache.vaultFileIndexByPath.get(normalizedPath);
+    if (
+        cachedIndex !== undefined &&
+        normalizeVaultRelativePath(state.vaultFiles[cachedIndex]?.relativePath) === normalizedPath
+    ) {
+        return cachedIndex;
+    }
+    if (cachedIndex !== undefined) {
+        rebuildVaultFileIndexMaps(cache, state.vaultFiles);
+        const refreshedIndex = cache.vaultFileIndexByPath.get(normalizedPath);
+        if (
+            refreshedIndex !== undefined &&
+            normalizeVaultRelativePath(state.vaultFiles[refreshedIndex]?.relativePath) ===
+                normalizedPath
+        ) {
+            return refreshedIndex;
         }
     }
     return -1;
+}
+
+/**
+ * Returns the cached `Set<string>` mirroring `state.vaultFolders`, rebuilding if externally replaced.
+ * @param {AppBaseState} state Shared workspace state.
+ * @returns {Set<string>}
+ */
+function getCatalogFolderSet(state) {
+    const cache = acquireCatalogDerivedCache(state);
+    if (cache.foldersRef !== state.vaultFolders || cache.foldersLength !== state.vaultFolders.length) {
+        syncFolderCache(state);
+    }
+    return cache.folderSet;
+}
+
+/**
+ * Returns the cached `entityId -> array index` map mirroring `state.allEntities`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @returns {CatalogDerivedIndexes}
+ */
+function getEntityIndexById(state) {
+    const cache = acquireCatalogDerivedCache(state);
+    if (cache.entitiesRef !== state.allEntities || cache.entitiesLength !== state.allEntities.length) {
+        rebuildEntityIndexMap(cache, state.allEntities);
+    }
+    return cache;
+}
+
+/**
+ * Returns the cached `vaultFiles` index maps mirroring `state.vaultFiles`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @returns {CatalogDerivedIndexes}
+ */
+function getVaultFileIndexes(state) {
+    const cache = acquireCatalogDerivedCache(state);
+    if (
+        cache.vaultFilesRef !== state.vaultFiles ||
+        cache.vaultFilesLength !== state.vaultFiles.length
+    ) {
+        rebuildVaultFileIndexMaps(cache, state.vaultFiles);
+    }
+    return cache;
 }
 
 /**
@@ -967,7 +1115,7 @@ function findVaultFileIndexByPath(state, normalizedPath) {
  * @returns {boolean}
  */
 function insertFolderChainIntoCatalog(state, folderPath) {
-    const existing = new Set(state.vaultFolders);
+    const existing = getCatalogFolderSet(state);
     let added = false;
     const segments = folderPath.split("/");
     let current = "";
@@ -980,6 +1128,7 @@ function insertFolderChainIntoCatalog(state, folderPath) {
     }
     if (added) {
         state.vaultFolders = [...existing].sort();
+        syncFolderCache(state, existing);
     }
     return added;
 }
@@ -1001,6 +1150,45 @@ function normalizeFolderArray(rawFolders) {
 }
 
 /**
+ * Rebuilds the `entityId -> index` cache from `entities`.
+ * @param {CatalogDerivedIndexes} cache Target derived cache record.
+ * @param {Array<EntitySummary>} entities Current entity summary list.
+ */
+function rebuildEntityIndexMap(cache, entities) {
+    cache.entityIndexById.clear();
+    for (let index = 0; index < entities.length; index += 1) {
+        const entityId = entities[index]?.id;
+        if (typeof entityId === "string" && entityId.length > 0) {
+            cache.entityIndexById.set(entityId, index);
+        }
+    }
+    cache.entitiesRef = entities;
+    cache.entitiesLength = entities.length;
+}
+
+/**
+ * Rebuilds the `vaultFiles` path and entityId index caches from `vaultFiles`.
+ * @param {CatalogDerivedIndexes} cache Target derived cache record.
+ * @param {Array<VaultFileEntry>} vaultFiles Current vault file entry list.
+ */
+function rebuildVaultFileIndexMaps(cache, vaultFiles) {
+    cache.vaultFileIndexByPath.clear();
+    cache.vaultFileIndexByEntityId.clear();
+    for (let index = 0; index < vaultFiles.length; index += 1) {
+        const entry = vaultFiles[index];
+        const normalizedPath = normalizeVaultRelativePath(entry?.relativePath);
+        if (normalizedPath.length > 0) {
+            cache.vaultFileIndexByPath.set(normalizedPath, index);
+        }
+        if (typeof entry?.entityId === "string" && entry.entityId.length > 0) {
+            cache.vaultFileIndexByEntityId.set(entry.entityId, index);
+        }
+    }
+    cache.vaultFilesRef = vaultFiles;
+    cache.vaultFilesLength = vaultFiles.length;
+}
+
+/**
  * Removes an entity summary from `allEntities`, `entityLookup`, and `entityPathLookup`.
  * @param {AppBaseState} state Shared workspace state.
  * @param {string} entityId Target entity ID.
@@ -1016,9 +1204,21 @@ function removeEntitySummaryRecord(state, entityId) {
     if (state.entityPathLookup.get(normalizedPath)?.id === entityId) {
         state.entityPathLookup.delete(normalizedPath);
     }
-    const index = state.allEntities.findIndex((entry) => entry.id === entityId);
+    const cache = getEntityIndexById(state);
+    let index = cache.entityIndexById.get(entityId) ?? -1;
+    if (index === -1 || state.allEntities[index]?.id !== entityId) {
+        index = state.allEntities.findIndex((entry) => entry.id === entityId);
+    }
     if (index !== -1) {
         state.allEntities.splice(index, 1);
+        cache.entityIndexById.delete(entityId);
+        for (let shiftIndex = index; shiftIndex < state.allEntities.length; shiftIndex += 1) {
+            const shiftedId = state.allEntities[shiftIndex]?.id;
+            if (typeof shiftedId === "string" && shiftedId.length > 0) {
+                cache.entityIndexById.set(shiftedId, shiftIndex);
+            }
+        }
+        cache.entitiesLength = state.allEntities.length;
     }
     return true;
 }
@@ -1037,6 +1237,7 @@ function removeInvalidNomPlaceholder(state, normalizedPath) {
     const entry = state.vaultFiles[index];
     if (entry?.isNom && !entry.entityId) {
         state.vaultFiles.splice(index, 1);
+        rebuildVaultFileIndexMaps(acquireCatalogDerivedCache(state), state.vaultFiles);
         return true;
     }
     return false;
@@ -1066,11 +1267,28 @@ function removeVaultFileEntriesForEntityOrPath(state, entityId, normalizedPath) 
         }
         return true;
     });
-    return state.vaultFiles.length !== before;
+    const removed = state.vaultFiles.length !== before;
+    if (removed) {
+        rebuildVaultFileIndexMaps(acquireCatalogDerivedCache(state), state.vaultFiles);
+    }
+    return removed;
 }
 
 /**
- * Upserts an `EntitySummary` in `allEntities`, `entityLookup`, and `entityPathLookup`.
+ * Synchronizes the cached `folderSet` snapshot with `state.vaultFolders`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {Set<string> | null} [precomputedSet] Optional ready set matching `state.vaultFolders`.
+ */
+function syncFolderCache(state, precomputedSet = null) {
+    const cache = acquireCatalogDerivedCache(state);
+    const folders = Array.isArray(state.vaultFolders) ? state.vaultFolders : [];
+    cache.folderSet = precomputedSet ?? new Set(folders);
+    cache.foldersRef = folders;
+    cache.foldersLength = folders.length;
+}
+
+/**
+ * Upserts an `EntitySummary` in `allEntities`, `entityLookup`, and `entityPathLookup` in `O(1)` time.
  * @param {AppBaseState} state Shared workspace state.
  * @param {EntitySummary} summary Updated entity summary.
  * @param {string | null} previousPath Prior normalized path if renamed or moved.
@@ -1081,38 +1299,69 @@ function upsertEntitySummaryRecord(state, summary, previousPath) {
             state.entityPathLookup.delete(previousPath);
         }
     }
-    const existingIndex = state.allEntities.findIndex((entry) => entry.id === summary.id);
+    const cache = getEntityIndexById(state);
+    let existingIndex = cache.entityIndexById.get(summary.id) ?? -1;
+    if (existingIndex !== -1 && state.allEntities[existingIndex]?.id !== summary.id) {
+        rebuildEntityIndexMap(cache, state.allEntities);
+        existingIndex = cache.entityIndexById.get(summary.id) ?? -1;
+    }
     if (existingIndex !== -1) {
         state.allEntities[existingIndex] = summary;
     } else {
+        const nextIndex = state.allEntities.length;
         state.allEntities.push(summary);
+        cache.entityIndexById.set(summary.id, nextIndex);
+        cache.entitiesLength = state.allEntities.length;
     }
     state.entityLookup.set(summary.id, summary);
     state.entityPathLookup.set(summary.relativePath, summary);
 }
 
 /**
- * Upserts a valid `.nom` entry in `state.vaultFiles`, replacing any prior path entry for the same entity.
+ * Upserts a valid `.nom` entry in `state.vaultFiles`, replacing any prior path entry for the same entity in `O(1)` time.
  * @param {AppBaseState} state Shared workspace state.
  * @param {VaultFileEntry} nextEntry Updated `.nom` file entry.
  * @param {string | null} previousPath Prior relative path when moved.
  */
 function upsertNomVaultFileEntry(state, nextEntry, previousPath) {
-    const existingIndex = state.vaultFiles.findIndex(
-        (entry) =>
-            entry?.entityId === nextEntry.entityId ||
-            normalizeVaultRelativePath(entry?.relativePath) === nextEntry.relativePath ||
-            (previousPath !== null &&
-                normalizeVaultRelativePath(entry?.relativePath) === previousPath)
-    );
+    const cache = getVaultFileIndexes(state);
+    let existingIndex = -1;
+    if (typeof nextEntry.entityId === "string" && nextEntry.entityId.length > 0) {
+        const byEntity = cache.vaultFileIndexByEntityId.get(nextEntry.entityId);
+        if (byEntity !== undefined && state.vaultFiles[byEntity]?.entityId === nextEntry.entityId) {
+            existingIndex = byEntity;
+        }
+    }
+    if (existingIndex === -1) {
+        existingIndex = findVaultFileIndexByPath(state, nextEntry.relativePath);
+    }
+    if (existingIndex === -1 && previousPath !== null) {
+        existingIndex = findVaultFileIndexByPath(state, previousPath);
+    }
     if (existingIndex !== -1) {
         const previous = state.vaultFiles[existingIndex];
+        const previousNormalizedPath = normalizeVaultRelativePath(previous?.relativePath);
+        if (previousNormalizedPath.length > 0 && previousNormalizedPath !== nextEntry.relativePath) {
+            if (cache.vaultFileIndexByPath.get(previousNormalizedPath) === existingIndex) {
+                cache.vaultFileIndexByPath.delete(previousNormalizedPath);
+            }
+        }
         state.vaultFiles[existingIndex] = {
             ...previous,
             ...nextEntry,
             sizeBytes: nextEntry.sizeBytes > 0 ? nextEntry.sizeBytes : (previous?.sizeBytes ?? 0),
         };
+        cache.vaultFileIndexByPath.set(nextEntry.relativePath, existingIndex);
+        if (typeof nextEntry.entityId === "string" && nextEntry.entityId.length > 0) {
+            cache.vaultFileIndexByEntityId.set(nextEntry.entityId, existingIndex);
+        }
         return;
     }
+    const nextIndex = state.vaultFiles.length;
     state.vaultFiles.push(nextEntry);
+    cache.vaultFileIndexByPath.set(nextEntry.relativePath, nextIndex);
+    if (typeof nextEntry.entityId === "string" && nextEntry.entityId.length > 0) {
+        cache.vaultFileIndexByEntityId.set(nextEntry.entityId, nextIndex);
+    }
+    cache.vaultFilesLength = state.vaultFiles.length;
 }

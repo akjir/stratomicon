@@ -149,9 +149,12 @@ export function buildSandboxFrameCsp(scriptSha256Base64) {
         "style-src 'unsafe-inline' blob:",
         "img-src data: blob:",
         "font-src data:",
+        "media-src 'none'",
         "connect-src 'none'",
         "object-src 'none'",
         "frame-src 'none'",
+        "child-src 'none'",
+        "worker-src 'none'",
         "base-uri 'none'",
         "form-action 'none'",
     ].join("; ");
@@ -282,7 +285,47 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
     const STATE_SAVE_DEBOUNCE_MS = 150;
     const FOCUS_DEDUP_WINDOW_MS = 50;
     const MAX_ERROR_CHARS = 512;
+    const MAX_PENDING_RPC_REQUESTS = 128;
     const INTERACTIVE_MODAL_RPC_METHODS = new Set(["shell.showConfirm", "shell.showPrompt"]);
+    const SANDBOX_UI_TOKENS = Object.freeze({
+        accent: "--accent",
+        accentSoft: "--accent-soft",
+        bg: "--bg",
+        border: "--border",
+        borderSubtle: "--border-subtle",
+        chromeBg: "--chrome-bg",
+        danger: "--danger",
+        dangerSoft: "--danger-soft",
+        fontMono: "--font-mono",
+        fontSans: "--font-sans",
+        onAccent: "--on-accent",
+        onDanger: "--on-danger",
+        radius: "--radius",
+        radiusSm: "--radius-sm",
+        selectChevron: "--select-chevron",
+        shadowPopover: "--shadow-popover",
+        success: "--success",
+        successSoft: "--success-soft",
+        surface: "--surface",
+        surfaceAlt: "--surface-alt",
+        surfaceHover: "--surface-hover",
+        template: "--template",
+        templateSoft: "--template-soft",
+        text: "--text",
+        textMuted: "--text-muted",
+        warn: "--warn",
+        warnSoft: "--warn-soft",
+        workspaceBg: "--workspace-bg",
+    });
+    /** @type {Set<string>} */
+    const ALLOWED_TOKEN_VARS = new Set(Object.values(SANDBOX_UI_TOKENS));
+    const UI_Z_INDEX = Object.freeze({
+        extensionOverlay: 1200,
+        hostModal: 1220,
+        local: 1,
+        priorityTop: 1300,
+        workspace: 20,
+    });
 
     const extractNonce = () => {
         const rawHash = String(windowObject?.location?.hash ?? "");
@@ -330,6 +373,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
     let nextRequestId = 1;
     let activeTheme = "dark";
     let activeVaultEpoch = 0;
+    let activeRestoreWorkspaceState = true;
+    let activeCssVars = Object.freeze({});
     let activeTokens = Object.freeze({});
     let activeSurface = "background";
     let activeSlotId = null;
@@ -341,6 +386,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
     let activeNomBaseContext = null;
     let activeWindowController = null;
     let stateSaveTimerId = null;
+    let stateDirty = false;
     let lastFocusNotifyMs = -Infinity;
     let lastFocusNotifyType = "";
     const lifecycleController = new AbortController();
@@ -369,15 +415,19 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         if (disposed || activePort === null) {
             return;
         }
+        const isFatal = Boolean(fatal);
         try {
             activePort.postMessage({
-                fatal: Boolean(fatal),
+                fatal: isFatal,
                 message: sanitizeErrorMessage(rawError),
                 protocol: PROTOCOL,
                 type: "plugin:error",
             });
         } catch {
             // Ignore closed port errors while reporting failures.
+        }
+        if (isFatal) {
+            performUnmount({ flushState: false, sendUnmounted: false });
         }
     };
 
@@ -411,17 +461,22 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         if (rootElement?.style) {
             rootElement.style.colorScheme = activeTheme;
         }
-        const nextTokens = {};
+        const nextCssVars = {};
         const tokenMap =
             snapshot.tokens && typeof snapshot.tokens === "object" ? snapshot.tokens : {};
         for (const [cssVar, cssValue] of Object.entries(tokenMap)) {
             if (typeof cssVar === "string" && cssVar.startsWith("--") && typeof cssValue === "string") {
-                nextTokens[cssVar] = cssValue;
+                nextCssVars[cssVar] = cssValue;
                 if (typeof rootElement?.style?.setProperty === "function") {
                     rootElement.style.setProperty(cssVar, cssValue);
                 }
             }
         }
+        const nextTokens = {};
+        for (const [tokenKey, cssVar] of Object.entries(SANDBOX_UI_TOKENS)) {
+            nextTokens[tokenKey] = Object.hasOwn(nextCssVars, cssVar) ? nextCssVars[cssVar] : "";
+        }
+        activeCssVars = Object.freeze(nextCssVars);
         activeTokens = Object.freeze(nextTokens);
     };
 
@@ -429,6 +484,13 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         if (disposed || activePort === null) {
             return Promise.reject(
                 Object.assign(new Error("Plugin sandbox is disposed."), { code: "plugin_unloaded" })
+            );
+        }
+        if (pendingRequests.size >= MAX_PENDING_RPC_REQUESTS) {
+            return Promise.reject(
+                Object.assign(new Error("Plugin exceeded maximum pending RPC requests."), {
+                    code: "too_many_requests",
+                })
             );
         }
         const requestId = nextRequestId;
@@ -472,19 +534,136 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         });
     };
 
-    const buildSafeUiKit = () => {
+    const flushDirtyStateProviders = () => {
+        if (stateSaveTimerId !== null) {
+            clearTimeout(stateSaveTimerId);
+            stateSaveTimerId = null;
+        }
+        stateDirty = false;
+        if (
+            disposed ||
+            !activeRestoreWorkspaceState ||
+            activePort === null ||
+            stateProviders.length === 0
+        ) {
+            return;
+        }
+        const epochAtCapture = activeVaultEpoch;
+        for (const provider of [...stateProviders]) {
+            try {
+                const data = provider.capture();
+                if (data !== undefined) {
+                    void sendRpcRequest("state.save", {
+                        data,
+                        expectedVaultEpoch: epochAtCapture,
+                        version:
+                            Number.isSafeInteger(provider.version) && provider.version >= 1
+                                ? provider.version
+                                : 1,
+                    }).catch(() => {});
+                }
+            } catch {
+                // Isolate capture failures.
+            }
+        }
+    };
+
+    const buildSafeUiKit = (defaultShell) => {
         const ALLOWED_INPUT_TYPES = new Set(["email", "number", "search", "text", "url"]);
         const BLOCKED_ATTR_NAMES = new Set([
             "action",
+            "class",
+            "data",
             "formaction",
             "href",
+            "is",
             "ping",
             "poster",
             "src",
             "srcdoc",
+            "srcset",
             "style",
             "xlink:href",
+            "xml:base",
+            "xmlns",
         ]);
+        const BLOCKED_TAG_NAMES = new Set([
+            "applet",
+            "base",
+            "embed",
+            "iframe",
+            "link",
+            "math",
+            "meta",
+            "noscript",
+            "object",
+            "script",
+            "style",
+            "svg",
+            "template",
+        ]);
+        const CONTENT_EDITABLE_SELECTOR =
+            '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
+        const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+        const EDITABLE_TAG_NAMES = new Set(["INPUT", "SELECT", "TEXTAREA"]);
+        const ICON_SIZE_CLASSES = Object.freeze({
+            md: "",
+            sm: "skit-icon-sm",
+            xs: "skit-icon-xs",
+        });
+        const KEY_DISPLAY_LABELS = Object.freeze({
+            ArrowDown: "↓",
+            ArrowLeft: "←",
+            ArrowRight: "→",
+            ArrowUp: "↑",
+            Backspace: "Backspace",
+            Delete: "Delete",
+            Enter: "↵",
+            Escape: "Escape",
+            PageDown: "Page Down",
+            PageUp: "Page Up",
+            Space: "Space",
+            Tab: "Tab",
+            arrowdown: "↓",
+            arrowleft: "←",
+            arrowright: "→",
+            arrowup: "↑",
+            backspace: "Backspace",
+            delete: "Delete",
+            enter: "↵",
+            escape: "Escape",
+            pagedown: "Page Down",
+            pageup: "Page Up",
+            plus: "+",
+            space: "Space",
+            tab: "Tab",
+        });
+        const MAX_SVG_ATTR_LENGTH = 128;
+        const PLUGIN_CLASS_PART_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+        const PLUGIN_PREFIX_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+        const POPOVER_ESTIMATED_HEIGHT_PX = 210;
+        const POPOVER_ESTIMATED_WIDTH_PX = 220;
+        const POPOVER_GAP_PX = 6;
+        const POPOVER_MARGIN_PX = 8;
+        const SAFE_SVG_FILL_PATTERN =
+            /^(?:none|currentcolor|transparent|#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})|[a-z]{2,32}|var\(--[a-z0-9_-]{1,64}\)|(?:rgb|rgba|hsl|hsla)\([0-9a-z.,%/\s+-]{1,64}\))$/i;
+        const SAFE_SVG_SHAPE_TAGS = new Set([
+            "circle",
+            "ellipse",
+            "g",
+            "line",
+            "path",
+            "polygon",
+            "polyline",
+            "rect",
+        ]);
+        const SAFE_SVG_STROKE_WIDTH_PATTERN = /^\d+(?:\.\d+)?(?:px|em|rem|%)?$/i;
+        const SVG_DISALLOWED_CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+        const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+        const SVG_URL_FUNCTION_PATTERN = /url\s*\(/i;
+        const SVG_VIEWBOX_PATTERN =
+            /^-?\d+(?:\.\d+)?(?:\s+|,\s*)-?\d+(?:\.\d+)?(?:\s+|,\s*)\d+(?:\.\d+)?(?:\s+|,\s*)\d+(?:\.\d+)?$/;
+        const VALID_ATTR_NAME_PATTERN = /^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/;
         const BADGE_TONES = Object.freeze({
             accent: "skit-badge-accent",
             danger: "skit-badge-danger",
@@ -519,36 +698,15 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             surface: "skit-surface-base",
             workspace: "skit-surface-workspace",
         });
-        const SANDBOX_UI_TOKENS = Object.freeze({
-            accent: "--accent",
-            accentSoft: "--accent-soft",
-            bg: "--bg",
-            border: "--border",
-            borderSubtle: "--border-subtle",
-            chromeBg: "--chrome-bg",
-            danger: "--danger",
-            dangerSoft: "--danger-soft",
-            fontMono: "--font-mono",
-            fontSans: "--font-sans",
-            onAccent: "--on-accent",
-            onDanger: "--on-danger",
-            radius: "--radius",
-            radiusSm: "--radius-sm",
-            selectChevron: "--select-chevron",
-            shadowPopover: "--shadow-popover",
-            success: "--success",
-            successSoft: "--success-soft",
-            surface: "--surface",
-            surfaceAlt: "--surface-alt",
-            surfaceHover: "--surface-hover",
-            template: "--template",
-            templateSoft: "--template-soft",
-            text: "--text",
-            textMuted: "--text-muted",
-            warn: "--warn",
-            warnSoft: "--warn-soft",
-            workspaceBg: "--workspace-bg",
-        });
+
+        const clampNumber = (value, minimum, maximum) => {
+            const safeMin = Number.isFinite(minimum) ? minimum : 0;
+            const safeMax = Number.isFinite(maximum) ? Math.max(safeMin, maximum) : safeMin;
+            if (!Number.isFinite(value)) {
+                return safeMin;
+            }
+            return Math.max(safeMin, Math.min(safeMax, value));
+        };
 
         const composeClasses = (...inputs) => {
             const unique = new Set();
@@ -580,28 +738,85 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         const lookupClass = (table, key, fallback) =>
             typeof key === "string" && Object.hasOwn(table, key) ? table[key] : fallback;
 
-        const isBlockedAttr = (name) =>
-            name.length === 0 ||
-            /\s/.test(name) ||
-            name.startsWith("on") ||
-            BLOCKED_ATTR_NAMES.has(name) ||
-            name === "__proto__" ||
-            name === "constructor" ||
-            name === "prototype";
+        const isBlockedAttr = (trimmedName) => {
+            if (trimmedName.length === 0 || !VALID_ATTR_NAME_PATTERN.test(trimmedName)) {
+                return true;
+            }
+            const lower = trimmedName.toLowerCase();
+            return (
+                lower.startsWith("on") ||
+                BLOCKED_ATTR_NAMES.has(lower) ||
+                lower === "__proto__" ||
+                lower === "constructor" ||
+                lower === "prototype"
+            );
+        };
 
-        const applySafeAttrs = (element, attrs) => {
+        const filterStringAttrs = (attrs, requiredAttrs = null) => {
+            let reservedNames = null;
+            if (requiredAttrs && typeof requiredAttrs === "object") {
+                reservedNames = new Set();
+                for (const key of Object.keys(requiredAttrs)) {
+                    reservedNames.add(key.trim().toLowerCase());
+                }
+            }
+            const filtered = Object.create(null);
+            if (!attrs || typeof attrs !== "object") {
+                return filtered;
+            }
+            for (const key of Object.keys(attrs)) {
+                if (!Object.hasOwn(attrs, key)) {
+                    continue;
+                }
+                const value = attrs[key];
+                if (typeof value !== "string") {
+                    continue;
+                }
+                const normalized = key.trim().toLowerCase();
+                if (
+                    normalized === "__proto__" ||
+                    normalized === "constructor" ||
+                    normalized === "prototype"
+                ) {
+                    continue;
+                }
+                if (reservedNames !== null && reservedNames.has(normalized)) {
+                    continue;
+                }
+                filtered[key] = value;
+            }
+            return filtered;
+        };
+
+        const applySafeAttrs = (element, attrs, attrOptions = {}) => {
             if (!attrs || typeof attrs !== "object") {
                 return;
             }
+            const blockTypeAttr = attrOptions.blockTypeAttr === true;
+            const rejectSvgUrlValues = attrOptions.rejectSvgUrlValues === true;
             for (const key of Object.keys(attrs)) {
+                if (!Object.hasOwn(attrs, key)) {
+                    continue;
+                }
                 const value = attrs[key];
                 if (typeof value !== "string") {
                     continue;
                 }
                 const trimmed = key.trim();
-                if (!isBlockedAttr(trimmed.toLowerCase())) {
-                    element.setAttribute(trimmed, value);
+                if (isBlockedAttr(trimmed)) {
+                    continue;
                 }
+                if (blockTypeAttr && trimmed.toLowerCase() === "type") {
+                    continue;
+                }
+                if (
+                    rejectSvgUrlValues &&
+                    (SVG_URL_FUNCTION_PATTERN.test(value) ||
+                        SVG_DISALLOWED_CONTROL_PATTERN.test(value))
+                ) {
+                    continue;
+                }
+                element.setAttribute(trimmed, value);
             }
         };
 
@@ -674,13 +889,19 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         };
 
         const createSafeElement = (doc, tagName, opts = {}) => {
+            const normalizedTagName =
+                typeof tagName === "string" ? tagName.trim().toLowerCase() : "";
+            if (normalizedTagName.length === 0 || BLOCKED_TAG_NAMES.has(normalizedTagName)) {
+                throw new RangeError(`Disallowed HTML element tag: ${String(tagName)}`);
+            }
             const safe = opts ?? {};
-            const element = doc.createElement(tagName);
+            const element = doc.createElement(normalizedTagName);
             const cls = composeClasses(safe.className);
             if (cls.length > 0) {
                 element.className = cls;
             }
-            if (typeof safe.type === "string" && safe.type.length > 0) {
+            const hasExplicitType = typeof safe.type === "string" && safe.type.length > 0;
+            if (hasExplicitType) {
                 element.type = safe.type;
             }
             if (typeof safe.textContent === "string") {
@@ -701,11 +922,122 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             if (safe.disabled === true) {
                 element.disabled = true;
             }
-            applySafeAttrs(element, safe.attrs);
+            applySafeAttrs(element, safe.attrs, { blockTypeAttr: hasExplicitType });
             if (safe.children !== undefined && safe.children !== null) {
                 appendSafeChildren(doc, element, safe.children);
             }
             return element;
+        };
+
+        const createKbdBadge = (docOrLabel, maybeLabel) => {
+            const hasDoc =
+                docOrLabel &&
+                typeof docOrLabel === "object" &&
+                typeof docOrLabel.createElement === "function";
+            const doc = hasDoc ? docOrLabel : documentObject;
+            const keyLabel = hasDoc ? maybeLabel : docOrLabel;
+            return createSafeElement(doc, "kbd", {
+                className: "skit-kbd",
+                textContent: String(keyLabel ?? ""),
+            });
+        };
+
+        const isSafeSvgFill = (raw) =>
+            typeof raw === "string" &&
+            raw.length <= MAX_SVG_ATTR_LENGTH &&
+            !CONTROL_CHAR_PATTERN.test(raw) &&
+            SAFE_SVG_FILL_PATTERN.test(raw.trim());
+
+        const isSafeSvgStrokeWidth = (raw) =>
+            typeof raw === "string" &&
+            raw.length <= MAX_SVG_ATTR_LENGTH &&
+            !CONTROL_CHAR_PATTERN.test(raw) &&
+            SAFE_SVG_STROKE_WIDTH_PATTERN.test(raw.trim());
+
+        const isValidSvgViewBox = (raw) =>
+            typeof raw === "string" &&
+            raw.length <= MAX_SVG_ATTR_LENGTH &&
+            !CONTROL_CHAR_PATTERN.test(raw) &&
+            SVG_VIEWBOX_PATTERN.test(raw.trim());
+
+        const createSvgIcon = (doc, shapes, svgOpts = {}) => {
+            const safeOptions = svgOpts ?? {};
+            const createSvgNode =
+                typeof doc.createElementNS === "function"
+                    ? (tag) => doc.createElementNS(SVG_NAMESPACE, tag)
+                    : (tag) => doc.createElement(tag);
+            const svg = createSvgNode("svg");
+            const sizeClass = lookupClass(ICON_SIZE_CLASSES, safeOptions.size, "");
+            svg.setAttribute("class", composeClasses("skit-icon", sizeClass, safeOptions.className));
+            svg.setAttribute(
+                "viewBox",
+                isValidSvgViewBox(safeOptions.viewBox) ? safeOptions.viewBox.trim() : "0 0 24 24"
+            );
+            svg.setAttribute("aria-hidden", "true");
+            if (isSafeSvgFill(safeOptions.fill)) {
+                svg.setAttribute("fill", safeOptions.fill.trim());
+            }
+            if (isSafeSvgStrokeWidth(safeOptions.strokeWidth)) {
+                svg.setAttribute("stroke-width", safeOptions.strokeWidth.trim());
+            }
+            const safeShapes = Array.isArray(shapes) ? shapes : [];
+            for (const descriptor of safeShapes) {
+                if (!Array.isArray(descriptor)) {
+                    continue;
+                }
+                const [shapeTag, attributes] = descriptor;
+                if (typeof shapeTag !== "string" || !SAFE_SVG_SHAPE_TAGS.has(shapeTag)) {
+                    continue;
+                }
+                const node = createSvgNode(shapeTag);
+                applySafeAttrs(node, attributes, { rejectSvgUrlValues: true });
+                svg.appendChild(node);
+            }
+            return svg;
+        };
+
+        const isEditableTarget = (target) => {
+            if (!target || typeof target !== "object") {
+                return false;
+            }
+            if (target.isContentEditable === true || target.parentElement?.isContentEditable === true) {
+                return true;
+            }
+            const closestEditable =
+                typeof target.closest === "function"
+                    ? target.closest(CONTENT_EDITABLE_SELECTOR)
+                    : typeof target.parentElement?.closest === "function"
+                      ? target.parentElement.closest(CONTENT_EDITABLE_SELECTOR)
+                      : null;
+            if (closestEditable !== null && closestEditable !== undefined) {
+                return true;
+            }
+            const tagName = typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
+            return EDITABLE_TAG_NAMES.has(tagName);
+        };
+
+        const readBoundingRect = (element) => {
+            if (!element || typeof element.getBoundingClientRect !== "function") {
+                return null;
+            }
+            const rect = element.getBoundingClientRect();
+            if (
+                !rect ||
+                !Number.isFinite(rect.left) ||
+                !Number.isFinite(rect.top) ||
+                !Number.isFinite(rect.right) ||
+                !Number.isFinite(rect.bottom)
+            ) {
+                return null;
+            }
+            return {
+                bottom: rect.bottom,
+                height: Number.isFinite(rect.height) ? rect.height : rect.bottom - rect.top,
+                left: rect.left,
+                right: rect.right,
+                top: rect.top,
+                width: Number.isFinite(rect.width) ? rect.width : rect.right - rect.left,
+            };
         };
 
         const resolveDocAndOptions = (firstArg, secondArg) => {
@@ -720,20 +1052,32 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         };
 
         const el = (tagName, attrs = {}, children = []) => {
-            const node = documentObject.createElement(tagName);
+            const normalizedTagName =
+                typeof tagName === "string" ? tagName.trim().toLowerCase() : "";
+            if (normalizedTagName.length === 0 || BLOCKED_TAG_NAMES.has(normalizedTagName)) {
+                throw new RangeError(`Disallowed HTML element tag: ${String(tagName)}`);
+            }
+            const node = documentObject.createElement(normalizedTagName);
             if (attrs && typeof attrs === "object") {
-                for (const [key, value] of Object.entries(attrs)) {
+                for (const key of Object.keys(attrs)) {
+                    if (!Object.hasOwn(attrs, key)) {
+                        continue;
+                    }
+                    const value = attrs[key];
                     if (value === undefined || value === null || value === false) {
                         continue;
                     }
                     if (key === "className") {
-                        node.className = String(value);
+                        node.className = composeClasses(String(value));
                     } else if (key === "text") {
                         node.textContent = String(value);
                     } else if (key.startsWith("on") && typeof value === "function") {
                         node.addEventListener(key.slice(2).toLowerCase(), value);
-                    } else if (!isBlockedAttr(key.trim().toLowerCase())) {
-                        node.setAttribute(key, value === true ? "" : String(value));
+                    } else {
+                        const trimmed = key.trim();
+                        if (!isBlockedAttr(trimmed)) {
+                            node.setAttribute(trimmed, value === true ? "" : String(value));
+                        }
                     }
                 }
             }
@@ -748,7 +1092,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         };
 
         const dom = Object.freeze({
+            SVG_NAMESPACE,
             appendChildren: appendSafeChildren,
+            clampNumber,
             clearChildren,
             composeClasses,
             createElement: (docOrTag, tagOrOpts, maybeOpts) => {
@@ -757,7 +1103,11 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 }
                 return createSafeElement(docOrTag, tagOrOpts, maybeOpts);
             },
+            createKbdBadge,
+            createSvgIcon,
             el,
+            isEditableTarget,
+            readBoundingRect,
             replaceChildrenSafe,
             text: (value) => documentObject.createTextNode(String(value ?? "")),
         });
@@ -768,7 +1118,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 const toneClass = lookupClass(BADGE_TONES, opts.tone, "");
                 const shapeClass = opts.mono ? "skit-chip" : "skit-badge";
                 return createSafeElement(doc, "span", {
-                    attrs: opts.attrs,
+                    attrs: filterStringAttrs(opts.attrs),
                     className: composeClasses(
                         shapeClass,
                         toneClass,
@@ -782,10 +1132,13 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             createBanner(docOrOpts, maybeOpts) {
                 const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
                 const toneClass = lookupClass(BANNER_TONES, opts.tone, "skit-banner-info");
+                const requiredAttrs = {
+                    role: opts.tone === "danger" ? "alert" : "status",
+                };
                 const root = createSafeElement(doc, "div", {
                     attrs: {
-                        role: opts.tone === "danger" ? "alert" : "status",
-                        ...opts.attrs,
+                        ...filterStringAttrs(opts.attrs, requiredAttrs),
+                        ...requiredAttrs,
                     },
                     className: composeClasses("skit-banner", toneClass, opts.className),
                 });
@@ -831,7 +1184,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     extraAttrs["aria-label"] = opts.ariaLabel;
                 }
                 const button = createSafeElement(doc, "button", {
-                    attrs: { ...extraAttrs, ...opts.attrs },
+                    attrs: { ...filterStringAttrs(opts.attrs, extraAttrs), ...extraAttrs },
                     className: composeClasses("skit-btn", variantClass, sizeClass, opts.className),
                     disabled: Boolean(opts.disabled),
                     title: opts.title,
@@ -864,7 +1217,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     stateAttrs["data-selected"] = String(opts.selected);
                 }
                 const root = createSafeElement(doc, "div", {
-                    attrs: { ...stateAttrs, ...opts.attrs },
+                    attrs: { ...filterStringAttrs(opts.attrs, stateAttrs), ...stateAttrs },
                     className: composeClasses(
                         "skit-card",
                         paddingClass,
@@ -890,7 +1243,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             createEmptyState(docOrOpts, maybeOpts) {
                 const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
                 const root = createSafeElement(doc, "div", {
-                    attrs: opts.attrs,
+                    attrs: filterStringAttrs(opts.attrs),
                     className: composeClasses("skit-empty-state", opts.className),
                 });
                 if (opts.icon && typeof opts.icon === "object" && "nodeType" in opts.icon) {
@@ -926,7 +1279,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             createField(docOrOpts, maybeOpts) {
                 const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
                 const root = createSafeElement(doc, "div", {
-                    attrs: opts.attrs,
+                    attrs: filterStringAttrs(opts.attrs),
                     className: composeClasses("skit-field", opts.className),
                 });
                 const labelNode = createSafeElement(doc, "label", {
@@ -991,7 +1344,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
                 const embedded = Boolean(opts.embeddedInBlockCard);
                 const root = createSafeElement(doc, "div", {
-                    attrs: opts.attrs,
+                    attrs: filterStringAttrs(opts.attrs),
                     className: composeClasses(
                         embedded ? "skit-framed-embedded" : "skit-framed",
                         opts.className
@@ -1056,7 +1409,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     attrs["aria-pressed"] = String(opts.pressed);
                 }
                 const button = createSafeElement(doc, "button", {
-                    attrs: { ...attrs, ...opts.attrs },
+                    attrs: { ...filterStringAttrs(opts.attrs, attrs), ...attrs },
                     className: composeClasses(
                         "skit-icon-btn",
                         opts.size === "sm" ? "skit-icon-btn-sm" : "",
@@ -1086,7 +1439,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     attrs["aria-label"] = opts.ariaLabel;
                 }
                 const input = createSafeElement(doc, "input", {
-                    attrs: { ...attrs, ...opts.attrs },
+                    attrs: { ...filterStringAttrs(opts.attrs, attrs), ...attrs },
                     className: composeClasses(
                         "skit-input",
                         opts.mono ? "skit-mono" : "",
@@ -1123,8 +1476,11 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     "data-selected": String(Boolean(opts.selected)),
                     role: "option",
                 };
+                if (opts.disabled) {
+                    attrs["aria-disabled"] = "true";
+                }
                 const row = createSafeElement(doc, "div", {
-                    attrs: { ...attrs, ...opts.attrs },
+                    attrs: { ...filterStringAttrs(opts.attrs, attrs), ...attrs },
                     className: composeClasses(
                         "skit-list-row",
                         opts.disabled ? "skit-list-row-disabled" : "",
@@ -1170,7 +1526,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             createSection(docOrOpts, maybeOpts) {
                 const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
                 const root = createSafeElement(doc, "section", {
-                    attrs: opts.attrs,
+                    attrs: filterStringAttrs(opts.attrs),
                     className: composeClasses("skit-section", opts.className),
                 });
                 const headerNode = createSafeElement(doc, "div", {
@@ -1218,7 +1574,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     attrs["aria-label"] = opts.ariaLabel;
                 }
                 const select = createSafeElement(doc, "select", {
-                    attrs: { ...attrs, ...opts.attrs },
+                    attrs: { ...filterStringAttrs(opts.attrs, attrs), ...attrs },
                     className: composeClasses(
                         "skit-select",
                         opts.invalid ? "skit-input-invalid" : "",
@@ -1263,7 +1619,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     "skit-surface-workspace"
                 );
                 return createSafeElement(doc, "div", {
-                    attrs: opts.attrs,
+                    attrs: filterStringAttrs(opts.attrs),
                     children: opts.children,
                     className: composeClasses("skit-surface", planeClass, opts.className),
                 });
@@ -1278,7 +1634,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     attrs.rows = String(opts.rows);
                 }
                 const textarea = createSafeElement(doc, "textarea", {
-                    attrs: { ...attrs, ...opts.attrs },
+                    attrs: { ...filterStringAttrs(opts.attrs, attrs), ...attrs },
                     className: composeClasses(
                         "skit-textarea",
                         opts.mono ? "skit-mono" : "",
@@ -1308,7 +1664,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
                 let checked = Boolean(opts.checked);
                 const root = createSafeElement(doc, "div", {
-                    attrs: opts.attrs,
+                    attrs: filterStringAttrs(opts.attrs),
                     className: composeClasses("skit-toggle-row", opts.className),
                 });
                 if (
@@ -1385,8 +1741,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             },
             createToolbar(docOrOpts, maybeOpts) {
                 const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+                const requiredAttrs = { role: "toolbar" };
                 const root = createSafeElement(doc, "div", {
-                    attrs: { role: "toolbar", ...opts.attrs },
+                    attrs: { ...filterStringAttrs(opts.attrs, requiredAttrs), ...requiredAttrs },
                     className: composeClasses("skit-toolbar", opts.className),
                 });
                 if (opts.left !== undefined && opts.left !== null) {
@@ -1413,26 +1770,1292 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 return root;
             },
         });
+        const resolveAllowedTokenVar = (tokenKeyOrVar) => {
+            if (typeof tokenKeyOrVar !== "string" || tokenKeyOrVar.length === 0) {
+                return null;
+            }
+            if (Object.hasOwn(SANDBOX_UI_TOKENS, tokenKeyOrVar)) {
+                return SANDBOX_UI_TOKENS[tokenKeyOrVar];
+            }
+            if (ALLOWED_TOKEN_VARS.has(tokenKeyOrVar)) {
+                return tokenKeyOrVar;
+            }
+            return null;
+        };
+
+        const createStyleScope = (rawPrefix) => {
+            const prefix = typeof rawPrefix === "string" ? rawPrefix.trim().toLowerCase() : "";
+            if (!PLUGIN_PREFIX_PATTERN.test(prefix)) {
+                throw new RangeError(
+                    "Style scope prefix must match [a-z][a-z0-9-]{0,31} (lowercase ASCII letters, digits, hyphens)."
+                );
+            }
+            const formatClass = (rawPart) => {
+                const part = typeof rawPart === "string" ? rawPart.trim().toLowerCase() : "";
+                return PLUGIN_CLASS_PART_PATTERN.test(part) ? `${prefix}-${part}` : "";
+            };
+            const className = (...parts) => {
+                const resolved = [];
+                for (const rawPart of parts) {
+                    const token = formatClass(rawPart);
+                    if (token.length > 0 && !resolved.includes(token)) {
+                        resolved.push(token);
+                    }
+                }
+                return resolved.join(" ");
+            };
+            return Object.freeze({
+                className,
+                extend(element, ...parts) {
+                    if (!element || !element.classList) {
+                        return element;
+                    }
+                    for (const rawPart of parts) {
+                        const token = formatClass(rawPart);
+                        if (token.length > 0) {
+                            element.classList.add(token);
+                        }
+                    }
+                    return element;
+                },
+                prefix,
+                varName(rawSuffix) {
+                    const suffix =
+                        typeof rawSuffix === "string" ? rawSuffix.trim().toLowerCase() : "";
+                    if (!PLUGIN_CLASS_PART_PATTERN.test(suffix)) {
+                        throw new RangeError(
+                            "CSS custom property suffix must match [a-z0-9][a-z0-9_-]{0,63}."
+                        );
+                    }
+                    return `--${prefix}-${suffix}`;
+                },
+            });
+        };
+
         const theme = Object.freeze({
             UI_TOKENS: SANDBOX_UI_TOKENS,
+            UI_Z_INDEX,
+            createStyleScope,
             getActiveTheme: () => activeTheme,
             readThemeSnapshot: () => Object.freeze({ theme: activeTheme, tokens: activeTokens }),
             readToken: (firstArg, secondArg) => {
                 const keyOrVar = typeof firstArg === "string" ? firstArg : secondArg;
-                if (typeof keyOrVar !== "string" || keyOrVar.length === 0) {
+                const cssVar = resolveAllowedTokenVar(keyOrVar);
+                if (cssVar === null) {
                     return "";
                 }
-                const cssVar = Object.hasOwn(SANDBOX_UI_TOKENS, keyOrVar)
-                    ? SANDBOX_UI_TOKENS[keyOrVar]
-                    : keyOrVar;
-                return Object.hasOwn(activeTokens, cssVar) ? activeTokens[cssVar] : "";
+                return Object.hasOwn(activeCssVars, cssVar) ? activeCssVars[cssVar] : "";
+            },
+            tokenVar: (tokenKeyOrVar) => {
+                const cssVar = resolveAllowedTokenVar(tokenKeyOrVar);
+                if (cssVar === null) {
+                    throw new RangeError(`Unknown STRAT-UI Tier 2 token: ${String(tokenKeyOrVar)}`);
+                }
+                return `var(${cssVar})`;
             },
         });
+
+        const resolveCursorIndex = (selectionState, visibleIds) => {
+            if (selectionState.cursorId !== null) {
+                const cursorIndex = visibleIds.indexOf(selectionState.cursorId);
+                if (cursorIndex >= 0) {
+                    return cursorIndex;
+                }
+            }
+            if (selectionState.selectedIds.size > 0) {
+                return visibleIds.findIndex((id) => selectionState.selectedIds.has(id));
+            }
+            return -1;
+        };
+
+        const rectsIntersect = (first, second) => {
+            if (!first || !second) {
+                return false;
+            }
+            const hasPositiveArea =
+                first.right > first.left &&
+                first.bottom > first.top &&
+                second.right > second.left &&
+                second.bottom > second.top;
+            if (!hasPositiveArea) {
+                return false;
+            }
+            return (
+                first.left < second.right &&
+                first.right > second.left &&
+                first.top < second.bottom &&
+                first.bottom > second.top
+            );
+        };
+
+        const clearSelection = (selectionState, clearOptions = {}) => {
+            const safeOptions = clearOptions ?? {};
+            selectionState.selectedIds.clear();
+            selectionState.anchorId = null;
+            if (!safeOptions.keepCursor) {
+                selectionState.cursorId = null;
+            }
+        };
+
+        const selectSingle = (selectionState, id) => {
+            selectionState.selectedIds.clear();
+            selectionState.selectedIds.add(id);
+            selectionState.anchorId = id;
+            selectionState.cursorId = id;
+        };
+
+        const selectRange = (selectionState, visibleIds, targetId, additive) => {
+            const targetIndex = visibleIds.indexOf(targetId);
+            if (targetIndex < 0) {
+                return;
+            }
+            const anchorIndex =
+                selectionState.anchorId !== null ? visibleIds.indexOf(selectionState.anchorId) : -1;
+            const startAnchor = anchorIndex >= 0 ? anchorIndex : targetIndex;
+            const from = Math.min(startAnchor, targetIndex);
+            const to = Math.max(startAnchor, targetIndex);
+            if (!additive) {
+                selectionState.selectedIds.clear();
+            }
+            for (let index = from; index <= to; index += 1) {
+                selectionState.selectedIds.add(visibleIds[index]);
+            }
+            selectionState.anchorId = visibleIds[startAnchor];
+            selectionState.cursorId = targetId;
+        };
+
+        const selection = Object.freeze({
+            clearSelection,
+            computeNormalizedRect(startX, startY, currentX, currentY) {
+                const safeStartX = Number.isFinite(startX) ? startX : 0;
+                const safeStartY = Number.isFinite(startY) ? startY : 0;
+                const safeCurrentX = Number.isFinite(currentX) ? currentX : 0;
+                const safeCurrentY = Number.isFinite(currentY) ? currentY : 0;
+                const left = Math.min(safeStartX, safeCurrentX);
+                const right = Math.max(safeStartX, safeCurrentX);
+                const top = Math.min(safeStartY, safeCurrentY);
+                const bottom = Math.max(safeStartY, safeCurrentY);
+                return {
+                    bottom,
+                    height: bottom - top,
+                    left,
+                    right,
+                    top,
+                    width: right - left,
+                };
+            },
+            createSelectionState: () => ({
+                anchorId: null,
+                cursorId: null,
+                selectedIds: new Set(),
+            }),
+            getSelectedIds(selectionState, visibleIds = null) {
+                if (selectionState.selectedIds.size === 0) {
+                    return [];
+                }
+                if (!Array.isArray(visibleIds)) {
+                    return Array.from(selectionState.selectedIds);
+                }
+                const ordered = [];
+                for (const id of visibleIds) {
+                    if (selectionState.selectedIds.has(id)) {
+                        ordered.push(id);
+                    }
+                }
+                return ordered;
+            },
+            moveCursor(selectionState, visibleIds, delta, moveOptions = {}) {
+                if (typeof delta !== "number" || !Number.isFinite(delta)) {
+                    return selectionState.cursorId;
+                }
+                if (visibleIds.length === 0) {
+                    clearSelection(selectionState);
+                    return null;
+                }
+                const safeOptions = moveOptions ?? {};
+                const step = Math.trunc(delta);
+                const currentIndex = resolveCursorIndex(selectionState, visibleIds);
+                const rawTarget =
+                    currentIndex < 0 ? (step >= 0 ? 0 : visibleIds.length - 1) : currentIndex + step;
+                const targetIndex = Math.max(0, Math.min(visibleIds.length - 1, rawTarget));
+                const targetId = visibleIds[targetIndex];
+                if (safeOptions.extend) {
+                    if (selectionState.anchorId === null && currentIndex >= 0) {
+                        selectionState.anchorId = visibleIds[currentIndex];
+                    }
+                    selectRange(selectionState, visibleIds, targetId, false);
+                    return targetId;
+                }
+                if (safeOptions.preserveSelection) {
+                    selectionState.cursorId = targetId;
+                    if (selectionState.anchorId === null) {
+                        selectionState.anchorId = targetId;
+                    }
+                    return targetId;
+                }
+                selectSingle(selectionState, targetId);
+                return targetId;
+            },
+            reconcileSelection(selectionState, visibleIds) {
+                if (
+                    selectionState.selectedIds.size === 0 &&
+                    selectionState.cursorId === null &&
+                    selectionState.anchorId === null
+                ) {
+                    return;
+                }
+                const present = new Set(visibleIds);
+                for (const id of selectionState.selectedIds) {
+                    if (!present.has(id)) {
+                        selectionState.selectedIds.delete(id);
+                    }
+                }
+                if (selectionState.cursorId !== null && !present.has(selectionState.cursorId)) {
+                    const remainingSelected = visibleIds.find((id) =>
+                        selectionState.selectedIds.has(id)
+                    );
+                    selectionState.cursorId = remainingSelected ?? visibleIds[0] ?? null;
+                }
+                if (selectionState.anchorId !== null && !present.has(selectionState.anchorId)) {
+                    selectionState.anchorId = selectionState.cursorId;
+                }
+            },
+            selectAll(selectionState, visibleIds) {
+                selectionState.selectedIds.clear();
+                for (const id of visibleIds) {
+                    selectionState.selectedIds.add(id);
+                }
+                if (visibleIds.length === 0) {
+                    selectionState.anchorId = null;
+                    selectionState.cursorId = null;
+                    return;
+                }
+                if (
+                    selectionState.anchorId === null ||
+                    !selectionState.selectedIds.has(selectionState.anchorId)
+                ) {
+                    selectionState.anchorId = visibleIds[0];
+                }
+                if (
+                    selectionState.cursorId === null ||
+                    !selectionState.selectedIds.has(selectionState.cursorId)
+                ) {
+                    selectionState.cursorId = visibleIds[visibleIds.length - 1];
+                }
+            },
+            selectByMarqueeRect(selectionState, itemRects, marqueeRect, marqueeOptions = {}) {
+                const isBooleanOption = typeof marqueeOptions === "boolean";
+                const additive = isBooleanOption
+                    ? marqueeOptions
+                    : Boolean(marqueeOptions?.additive);
+                const baseSelectedIds =
+                    !isBooleanOption && marqueeOptions?.baseSelectedIds
+                        ? marqueeOptions.baseSelectedIds
+                        : null;
+                if (!additive) {
+                    selectionState.selectedIds.clear();
+                } else if (
+                    baseSelectedIds !== null &&
+                    baseSelectedIds !== selectionState.selectedIds
+                ) {
+                    selectionState.selectedIds.clear();
+                    for (const id of baseSelectedIds) {
+                        selectionState.selectedIds.add(id);
+                    }
+                }
+                let firstHit = null;
+                let lastHit = null;
+                for (const item of itemRects) {
+                    if (!rectsIntersect(item.rect, marqueeRect)) {
+                        continue;
+                    }
+                    selectionState.selectedIds.add(item.id);
+                    if (firstHit === null) {
+                        firstHit = item.id;
+                    }
+                    lastHit = item.id;
+                }
+                if (!additive) {
+                    selectionState.anchorId = firstHit;
+                    selectionState.cursorId = lastHit;
+                    return;
+                }
+                if (lastHit !== null) {
+                    selectionState.cursorId = lastHit;
+                    if (selectionState.anchorId === null) {
+                        selectionState.anchorId = firstHit;
+                    }
+                }
+            },
+            selectRange,
+            selectSingle,
+            toggleItem(selectionState, id) {
+                if (selectionState.selectedIds.has(id)) {
+                    selectionState.selectedIds.delete(id);
+                } else {
+                    selectionState.selectedIds.add(id);
+                }
+                selectionState.cursorId = id;
+                selectionState.anchorId = id;
+            },
+        });
+
+        const formatShortcutKey = (keyName) => {
+            if (typeof keyName !== "string") {
+                return "";
+            }
+            if (Object.hasOwn(KEY_DISPLAY_LABELS, keyName)) {
+                return KEY_DISPLAY_LABELS[keyName];
+            }
+            const lower = keyName.toLowerCase();
+            if (Object.hasOwn(KEY_DISPLAY_LABELS, lower)) {
+                return KEY_DISPLAY_LABELS[lower];
+            }
+            if (keyName.length === 1 || /^f\d{1,2}$/i.test(keyName)) {
+                return keyName.toUpperCase();
+            }
+            return keyName;
+        };
+
+        const parseCombo = (combo) => {
+            const raw = String(combo ?? "");
+            if (raw === " ") {
+                return { alt: false, ctrl: false, displayKey: "Space", key: "space", shift: false };
+            }
+            const trimmed = raw.trim();
+            if (trimmed.length === 0) {
+                return { alt: false, ctrl: false, displayKey: "", key: "", shift: false };
+            }
+            if (trimmed === "+") {
+                return { alt: false, ctrl: false, displayKey: "+", key: "+", shift: false };
+            }
+            const parts = raw.split("+");
+            let key = "";
+            let displayKey = "";
+            let prefixParts = parts;
+            if (
+                parts.length >= 2 &&
+                parts[parts.length - 1].trim() === "" &&
+                parts[parts.length - 2].trim() === ""
+            ) {
+                key = "+";
+                displayKey = "+";
+                prefixParts = parts.slice(0, -2);
+            } else if (parts[parts.length - 1] === " ") {
+                key = "space";
+                displayKey = "Space";
+                prefixParts = parts.slice(0, -1);
+            }
+            let alt = false;
+            let ctrl = false;
+            let shift = false;
+            for (const part of prefixParts) {
+                const clean = part.trim();
+                const lower = clean.toLowerCase();
+                if (lower.length === 0) {
+                    continue;
+                }
+                if (lower === "ctrl" || lower === "cmd" || lower === "mod") {
+                    ctrl = true;
+                } else if (lower === "alt") {
+                    alt = true;
+                } else if (lower === "shift") {
+                    shift = true;
+                } else if (lower === "plus") {
+                    key = "+";
+                    displayKey = "+";
+                } else {
+                    key = lower;
+                    displayKey = clean;
+                }
+            }
+            return { alt, ctrl, displayKey, key, shift };
+        };
+
+        const formatComboTokens = (spec) => {
+            const tokens = [];
+            if (spec.ctrl) {
+                tokens.push("Ctrl");
+            }
+            if (spec.alt) {
+                tokens.push("Alt");
+            }
+            if (spec.shift) {
+                tokens.push("Shift");
+            }
+            tokens.push(formatShortcutKey(spec.displayKey));
+            const interleaved = [];
+            for (let index = 0; index < tokens.length; index += 1) {
+                if (index > 0) {
+                    interleaved.push("+");
+                }
+                interleaved.push(tokens[index]);
+            }
+            return interleaved;
+        };
+
+        const normalizeEventKey = (rawKey) => {
+            if (typeof rawKey !== "string" || rawKey.length === 0) {
+                return "";
+            }
+            if (rawKey === " ") {
+                return "space";
+            }
+            const lower = rawKey.toLowerCase();
+            return lower === "spacebar" ? "space" : lower;
+        };
+
+        const matchesShortcutSpec = (event, spec) => {
+            if (spec.key.length === 0) {
+                return false;
+            }
+            const ctrlPressed = Boolean(event.ctrlKey || event.metaKey);
+            const rawKey = typeof event.key === "string" ? event.key : "";
+            const ignoreLayoutShift =
+                !spec.shift &&
+                spec.key.length === 1 &&
+                spec.key.toLowerCase() === spec.key.toUpperCase() &&
+                rawKey === spec.key;
+            if (
+                ctrlPressed !== spec.ctrl ||
+                Boolean(event.altKey) !== spec.alt ||
+                (!ignoreLayoutShift && Boolean(event.shiftKey) !== spec.shift)
+            ) {
+                return false;
+            }
+            if (spec.key === "space") {
+                return rawKey === " " || rawKey.toLowerCase() === "spacebar";
+            }
+            return rawKey.toLowerCase() === spec.key;
+        };
+
+        const buildShortcutSections = (bindings) => {
+            const safeBindings = Array.isArray(bindings) ? bindings : [];
+            const grouped = new Map();
+            for (const binding of safeBindings) {
+                if (
+                    !binding ||
+                    typeof binding.section !== "string" ||
+                    typeof binding.description !== "string"
+                ) {
+                    continue;
+                }
+                const sectionTitle = binding.section.trim();
+                const description = binding.description.trim();
+                if (sectionTitle.length === 0 || description.length === 0) {
+                    continue;
+                }
+                const spec = parseCombo(binding.combo);
+                if (spec.key.length === 0) {
+                    continue;
+                }
+                let items = grouped.get(sectionTitle);
+                if (!items) {
+                    items = [];
+                    grouped.set(sectionTitle, items);
+                }
+                const item = { description, keys: formatComboTokens(spec) };
+                if (typeof binding.note === "string" && binding.note.trim().length > 0) {
+                    item.note = binding.note.trim();
+                }
+                items.push(item);
+            }
+            const sections = [];
+            for (const [title, items] of grouped.entries()) {
+                sections.push({ items, title });
+            }
+            return sections;
+        };
+
+        const shortcuts = Object.freeze({
+            buildShortcutSections,
+            createShortcutManager(managerOptions) {
+                const safeOptions = managerOptions ?? { bindings: [] };
+                const sourceBindings = Array.isArray(safeOptions.bindings)
+                    ? [...safeOptions.bindings]
+                    : [];
+                const isActive =
+                    typeof safeOptions.isActive === "function" ? safeOptions.isActive : () => true;
+                const isSuspended =
+                    typeof safeOptions.isSuspended === "function"
+                        ? safeOptions.isSuspended
+                        : () => false;
+                const bindingsByKey = new Map();
+                for (const binding of sourceBindings) {
+                    if (!binding || typeof binding.action !== "function") {
+                        continue;
+                    }
+                    const spec = parseCombo(binding.combo);
+                    if (spec.key.length === 0) {
+                        continue;
+                    }
+                    let bucket = bindingsByKey.get(spec.key);
+                    if (!bucket) {
+                        bucket = [];
+                        bindingsByKey.set(spec.key, bucket);
+                    }
+                    bucket.push({
+                        allowInInput: Boolean(binding.allowInInput),
+                        binding,
+                        spec,
+                    });
+                }
+                const handleKeyDown = (event) => {
+                    if (
+                        !event ||
+                        event.isComposing ||
+                        event.key === "Process" ||
+                        event.defaultPrevented ||
+                        !isActive() ||
+                        isSuspended()
+                    ) {
+                        return false;
+                    }
+                    const bucket = bindingsByKey.get(normalizeEventKey(event.key));
+                    if (!bucket) {
+                        return false;
+                    }
+                    const eventPath =
+                        typeof event.composedPath === "function" ? event.composedPath() : null;
+                    const resolvedTarget =
+                        Array.isArray(eventPath) &&
+                        eventPath.length > 0 &&
+                        eventPath[0] !== null &&
+                        eventPath[0] !== undefined
+                            ? eventPath[0]
+                            : event.target;
+                    const inEditable = isEditableTarget(resolvedTarget);
+                    for (const entry of bucket) {
+                        if (inEditable && !entry.allowInInput) {
+                            continue;
+                        }
+                        if (!matchesShortcutSpec(event, entry.spec)) {
+                            continue;
+                        }
+                        if (typeof entry.binding.when === "function" && !entry.binding.when(event)) {
+                            continue;
+                        }
+                        event.preventDefault?.();
+                        event.stopPropagation?.();
+                        entry.binding.action(event);
+                        return true;
+                    }
+                    return false;
+                };
+                return {
+                    attach(targetDoc, signal) {
+                        attachListener(targetDoc, "keydown", handleKeyDown, signal);
+                    },
+                    getSections: () => buildShortcutSections(sourceBindings),
+                    handleKeyDown,
+                };
+            },
+            formatShortcutKey,
+        });
+
+        const normalizeDialogWidth = (rawWidth) =>
+            rawWidth === "sm" || rawWidth === "lg" ? rawWidth : "md";
+
+        const createOverlayService = (overlayOptions = {}) => {
+            const safeOptions = overlayOptions ?? {};
+            const doc = safeOptions.documentObject ?? documentObject;
+            const win = safeOptions.globalObject ?? windowObject;
+            const shellRef = Object.hasOwn(safeOptions, "shell")
+                ? (safeOptions.shell ?? {})
+                : (defaultShell ?? {});
+            const activeModalClosers = new Set();
+            let activePopoverClose = null;
+            let overlayDisposed = false;
+            let pendingDelegatedModalCount = 0;
+
+            const closeActivePopover = () => {
+                if (activePopoverClose !== null) {
+                    const closer = activePopoverClose;
+                    activePopoverClose = null;
+                    closer();
+                }
+            };
+
+            const closeAllModals = () => {
+                for (const closer of [...activeModalClosers]) {
+                    closer();
+                }
+                activeModalClosers.clear();
+            };
+
+            const isTopMostModal = (closer) => {
+                let topMost = null;
+                for (const candidate of activeModalClosers) {
+                    topMost = candidate;
+                }
+                return topMost === closer;
+            };
+
+            const trackDelegatedModal = (invokeModal) => {
+                pendingDelegatedModalCount += 1;
+                let promise;
+                try {
+                    promise = Promise.resolve(invokeModal());
+                } catch (error) {
+                    pendingDelegatedModalCount = Math.max(0, pendingDelegatedModalCount - 1);
+                    return Promise.reject(error);
+                }
+                return promise.finally(() => {
+                    pendingDelegatedModalCount = Math.max(0, pendingDelegatedModalCount - 1);
+                });
+            };
+
+            const openLocalModal = (dialogElement, onDismiss) => {
+                closeActivePopover();
+                const modalController = new AbortController();
+                const backdrop = createSafeElement(doc, "div", {
+                    attrs: { "aria-modal": "true", role: "dialog" },
+                    className: "skit-modal-backdrop",
+                });
+                backdrop.appendChild(dialogElement);
+                if (doc.body) {
+                    doc.body.appendChild(backdrop);
+                }
+                let closed = false;
+                const close = () => {
+                    if (closed) {
+                        return;
+                    }
+                    closed = true;
+                    modalController.abort();
+                    activeModalClosers.delete(close);
+                    if (backdrop.parentNode) {
+                        backdrop.parentNode.removeChild(backdrop);
+                    }
+                    onDismiss?.();
+                };
+                backdrop.addEventListener(
+                    "mousedown",
+                    (event) => {
+                        if (event.target === backdrop) {
+                            close();
+                        }
+                    },
+                    { signal: modalController.signal }
+                );
+                doc.addEventListener(
+                    "keydown",
+                    (event) => {
+                        if (
+                            event.key !== "Escape" ||
+                            activePopoverClose !== null ||
+                            !isTopMostModal(close)
+                        ) {
+                            return;
+                        }
+                        event.preventDefault?.();
+                        event.stopPropagation?.();
+                        event.stopImmediatePropagation?.();
+                        close();
+                    },
+                    { capture: true, signal: modalController.signal }
+                );
+                activeModalClosers.add(close);
+                return { close, signal: modalController.signal };
+            };
+
+            const showCustomModal = (spec) => {
+                if (overlayDisposed || !spec || typeof spec !== "object") {
+                    return { close() {} };
+                }
+                closeActivePopover();
+                const widthToken = normalizeDialogWidth(spec.width);
+                const dialog = createSafeElement(doc, "div", {
+                    className: `skit-dialog skit-dialog-${widthToken}`,
+                });
+                const header = createSafeElement(doc, "div", { className: "skit-dialog-header" });
+                header.append(
+                    createSafeElement(doc, "h3", {
+                        className: "skit-dialog-title",
+                        textContent: String(spec.title ?? ""),
+                    }),
+                    createSafeElement(doc, "span", {
+                        className: "skit-dialog-hint",
+                        textContent: "Escape closes",
+                    })
+                );
+                const bodyHost = createSafeElement(doc, "div", { className: "skit-dialog-body" });
+                dialog.append(header, bodyHost);
+                let bodyCleanup = null;
+                let closedDuringMount = false;
+                const runBodyCleanup = () => {
+                    closedDuringMount = true;
+                    if (typeof bodyCleanup === "function") {
+                        const cleanup = bodyCleanup;
+                        bodyCleanup = null;
+                        cleanup();
+                    }
+                };
+                const modal = openLocalModal(dialog, runBodyCleanup);
+                try {
+                    if (typeof spec.body === "function") {
+                        bodyCleanup = spec.body(bodyHost) ?? null;
+                    } else if (typeof spec.body === "string") {
+                        bodyHost.textContent = spec.body;
+                    }
+                } catch (error) {
+                    modal.close();
+                    throw error;
+                }
+                if (closedDuringMount && typeof bodyCleanup === "function") {
+                    const cleanup = bodyCleanup;
+                    bodyCleanup = null;
+                    cleanup();
+                }
+                return { close: () => modal.close() };
+            };
+
+            const choose = (spec) => {
+                if (overlayDisposed || !spec || typeof spec !== "object") {
+                    return Promise.resolve(null);
+                }
+                return new Promise((resolve) => {
+                    let settled = false;
+                    const finish = (outcome) => {
+                        if (settled) {
+                            return;
+                        }
+                        settled = true;
+                        resolve(outcome);
+                    };
+                    let defaultFocusButton = null;
+                    let bodyMounted = false;
+                    let pendingClose = false;
+                    let closeDialog = null;
+                    const handle = showCustomModal({
+                        body(container) {
+                            bodyMounted = true;
+                            const contentAbort = new AbortController();
+                            const root = createSafeElement(doc, "div", {
+                                className: "skit-choice-dialog",
+                            });
+                            if (typeof spec.lead === "string" && spec.lead.length > 0) {
+                                root.appendChild(
+                                    createSafeElement(doc, "p", {
+                                        className: "skit-choice-lead",
+                                        textContent: spec.lead,
+                                    })
+                                );
+                            }
+                            if (typeof spec.message === "string" && spec.message.length > 0) {
+                                root.appendChild(
+                                    createSafeElement(doc, "p", {
+                                        className: "skit-dialog-message",
+                                        textContent: spec.message,
+                                    })
+                                );
+                            }
+                            let applyCheckbox = null;
+                            if (
+                                typeof spec.applyToAllLabel === "string" &&
+                                spec.applyToAllLabel.length > 0
+                            ) {
+                                const labelNode = createSafeElement(doc, "label", {
+                                    className: "skit-choice-apply-all",
+                                });
+                                applyCheckbox = createSafeElement(doc, "input", {
+                                    attrs: { "data-skit-choice-apply-all": "true" },
+                                    type: "checkbox",
+                                });
+                                labelNode.append(
+                                    applyCheckbox,
+                                    createSafeElement(doc, "span", {
+                                        textContent: spec.applyToAllLabel,
+                                    })
+                                );
+                                root.appendChild(labelNode);
+                            }
+                            const actions = createSafeElement(doc, "div", {
+                                className: "skit-dialog-actions",
+                            });
+                            const enabledButtons = [];
+                            const choices = Array.isArray(spec.choices) ? spec.choices : [];
+                            for (const option of choices) {
+                                if (!option || typeof option !== "object") {
+                                    continue;
+                                }
+                                const actionId =
+                                    typeof option.id === "string"
+                                        ? option.id
+                                        : String(option.id ?? "");
+                                const labelText =
+                                    typeof option.label === "string"
+                                        ? option.label
+                                        : String(option.label ?? actionId);
+                                const variantClass =
+                                    option.variant === "primary"
+                                        ? "skit-btn skit-btn-solid"
+                                        : option.variant === "danger"
+                                          ? "skit-btn skit-btn-danger-solid"
+                                          : "skit-btn";
+                                const button = createSafeElement(doc, "button", {
+                                    attrs: { "data-skit-choice": actionId },
+                                    className: variantClass,
+                                    disabled: Boolean(option.disabled),
+                                    textContent: labelText,
+                                    type: "button",
+                                });
+                                button.addEventListener(
+                                    "click",
+                                    () => {
+                                        finish({
+                                            actionId,
+                                            applyToAll: Boolean(applyCheckbox?.checked),
+                                        });
+                                        if (closeDialog !== null) {
+                                            closeDialog();
+                                        } else {
+                                            pendingClose = true;
+                                        }
+                                    },
+                                    { signal: contentAbort.signal }
+                                );
+                                actions.appendChild(button);
+                                if (!option.disabled) {
+                                    enabledButtons.push(button);
+                                    if (option.defaultFocus) {
+                                        defaultFocusButton = button;
+                                    }
+                                }
+                            }
+                            if (defaultFocusButton === null && enabledButtons.length > 0) {
+                                defaultFocusButton = enabledButtons[enabledButtons.length - 1];
+                            }
+                            root.appendChild(actions);
+                            container.replaceChildren(root);
+                            return () => {
+                                contentAbort.abort();
+                                finish(null);
+                            };
+                        },
+                        title: spec.title,
+                        width: normalizeDialogWidth(spec.width),
+                    });
+                    closeDialog = () => handle.close();
+                    if (pendingClose) {
+                        pendingClose = false;
+                        closeDialog();
+                        return;
+                    }
+                    if (!bodyMounted) {
+                        finish(null);
+                        return;
+                    }
+                    if (defaultFocusButton && typeof defaultFocusButton.focus === "function") {
+                        defaultFocusButton.focus();
+                    }
+                });
+            };
+
+            const confirm = (spec) => {
+                if (overlayDisposed) {
+                    return Promise.resolve(false);
+                }
+                closeActivePopover();
+                if (typeof shellRef.showConfirm === "function") {
+                    return trackDelegatedModal(() => shellRef.showConfirm(spec));
+                }
+                return new Promise((resolve) => {
+                    let settled = false;
+                    const finish = (outcome) => {
+                        if (settled) {
+                            return;
+                        }
+                        settled = true;
+                        resolve(outcome);
+                    };
+                    const dialog = createSafeElement(doc, "div", {
+                        className: "skit-dialog skit-dialog-sm",
+                    });
+                    const actions = createSafeElement(doc, "div", {
+                        className: "skit-dialog-actions",
+                    });
+                    const cancelButton = createSafeElement(doc, "button", {
+                        attrs: { "data-skit-dialog-cancel": "true" },
+                        className: "skit-btn",
+                        textContent: spec?.cancelLabel ?? "Cancel",
+                        type: "button",
+                    });
+                    const confirmButton = createSafeElement(doc, "button", {
+                        attrs: { "data-skit-dialog-confirm": "true" },
+                        className: spec?.confirmDanger
+                            ? "skit-btn skit-btn-danger-solid"
+                            : "skit-btn skit-btn-solid",
+                        textContent: spec?.confirmLabel ?? "Confirm",
+                        type: "button",
+                    });
+                    actions.append(cancelButton, confirmButton);
+                    dialog.append(
+                        createSafeElement(doc, "h3", {
+                            className: "skit-dialog-title",
+                            textContent: String(spec?.title ?? "Confirm"),
+                        }),
+                        createSafeElement(doc, "p", {
+                            className: "skit-dialog-message",
+                            textContent: typeof spec?.body === "string" ? spec.body : "",
+                        }),
+                        actions
+                    );
+                    const modal = openLocalModal(dialog, () => finish(false));
+                    cancelButton.addEventListener(
+                        "click",
+                        () => {
+                            finish(false);
+                            modal.close();
+                        },
+                        { signal: modal.signal }
+                    );
+                    confirmButton.addEventListener(
+                        "click",
+                        () => {
+                            finish(true);
+                            modal.close();
+                        },
+                        { signal: modal.signal }
+                    );
+                    if (typeof confirmButton.focus === "function") {
+                        confirmButton.focus();
+                    }
+                });
+            };
+
+            const prompt = (spec) => {
+                if (overlayDisposed) {
+                    return Promise.resolve(null);
+                }
+                closeActivePopover();
+                if (typeof shellRef.showPrompt === "function") {
+                    return trackDelegatedModal(() => shellRef.showPrompt(spec));
+                }
+                return new Promise((resolve) => {
+                    let settled = false;
+                    const finish = (outcome) => {
+                        if (settled) {
+                            return;
+                        }
+                        settled = true;
+                        resolve(outcome);
+                    };
+                    const dialog = createSafeElement(doc, "div", {
+                        className: "skit-dialog skit-dialog-sm",
+                    });
+                    const input = createSafeElement(doc, "input", {
+                        attrs: {
+                            "aria-label": String(spec?.label ?? spec?.title ?? "Input"),
+                            "data-skit-prompt-input": "true",
+                        },
+                        className: "skit-input skit-prompt-input",
+                        placeholder: spec?.placeholder ?? "",
+                        type: "text",
+                        value: spec?.defaultValue ?? "",
+                    });
+                    const errorNode = createSafeElement(doc, "div", {
+                        className: "skit-dialog-error",
+                        hidden: true,
+                    });
+                    const actions = createSafeElement(doc, "div", {
+                        className: "skit-dialog-actions",
+                    });
+                    const cancelButton = createSafeElement(doc, "button", {
+                        attrs: { "data-skit-dialog-cancel": "true" },
+                        className: "skit-btn",
+                        textContent: "Cancel",
+                        type: "button",
+                    });
+                    const confirmButton = createSafeElement(doc, "button", {
+                        attrs: { "data-skit-dialog-confirm": "true" },
+                        className: "skit-btn skit-btn-solid",
+                        textContent: spec?.confirmLabel ?? "Confirm",
+                        type: "button",
+                    });
+                    actions.append(cancelButton, confirmButton);
+                    dialog.append(
+                        createSafeElement(doc, "h3", {
+                            className: "skit-dialog-title",
+                            textContent: String(spec?.title ?? "Enter value"),
+                        }),
+                        input,
+                        errorNode,
+                        actions
+                    );
+                    const modal = openLocalModal(dialog, () => finish(null));
+                    const submit = () => {
+                        const candidate = input.value.trim();
+                        const errorText =
+                            typeof spec?.validate === "function" ? spec.validate(candidate) : null;
+                        if (typeof errorText === "string" && errorText.length > 0) {
+                            input.classList.add("skit-input-invalid");
+                            errorNode.textContent = errorText;
+                            errorNode.hidden = false;
+                            if (typeof input.focus === "function") {
+                                input.focus();
+                            }
+                            return;
+                        }
+                        input.classList.remove("skit-input-invalid");
+                        finish(candidate);
+                        modal.close();
+                    };
+                    cancelButton.addEventListener(
+                        "click",
+                        () => {
+                            finish(null);
+                            modal.close();
+                        },
+                        { signal: modal.signal }
+                    );
+                    confirmButton.addEventListener("click", submit, { signal: modal.signal });
+                    input.addEventListener(
+                        "keydown",
+                        (event) => {
+                            if (event.key === "Enter") {
+                                event.preventDefault?.();
+                                event.stopPropagation?.();
+                                submit();
+                            }
+                        },
+                        { signal: modal.signal }
+                    );
+                    if (typeof input.focus === "function") {
+                        input.focus();
+                    }
+                    const initialValue = input.value;
+                    if (Boolean(spec?.selectStem) && typeof input.setSelectionRange === "function") {
+                        const dotIndex = initialValue.lastIndexOf(".");
+                        if (dotIndex > 0) {
+                            input.setSelectionRange(0, dotIndex);
+                        } else if (typeof input.select === "function") {
+                            input.select();
+                        }
+                    } else if (typeof input.select === "function") {
+                        input.select();
+                    }
+                });
+            };
+
+            const showPopover = (spec) => {
+                if (overlayDisposed || !spec || typeof spec.mount !== "function") {
+                    return { close() {} };
+                }
+                closeActivePopover();
+                const popAbort = new AbortController();
+                const ariaLabel =
+                    typeof spec.ariaLabel === "string" && spec.ariaLabel.trim()
+                        ? spec.ariaLabel
+                        : "Popover";
+                const popover = createSafeElement(doc, "div", {
+                    attrs: { "aria-label": ariaLabel, role: "menu" },
+                    className: composeClasses("skit-popover", spec.className),
+                });
+                if (doc.body) {
+                    doc.body.appendChild(popover);
+                }
+                let mountCleanup = null;
+                let closed = false;
+                const close = () => {
+                    if (closed) {
+                        return;
+                    }
+                    closed = true;
+                    popAbort.abort();
+                    if (activePopoverClose === close) {
+                        activePopoverClose = null;
+                    }
+                    if (typeof mountCleanup === "function") {
+                        const cleanup = mountCleanup;
+                        mountCleanup = null;
+                        cleanup();
+                    }
+                    if (popover.parentNode) {
+                        popover.parentNode.removeChild(popover);
+                    }
+                    spec.onClose?.();
+                };
+                activePopoverClose = close;
+                try {
+                    mountCleanup = spec.mount(popover, close) ?? null;
+                } catch (error) {
+                    close();
+                    throw error;
+                }
+                if (closed) {
+                    if (typeof mountCleanup === "function") {
+                        const cleanup = mountCleanup;
+                        mountCleanup = null;
+                        cleanup();
+                    }
+                    return { close };
+                }
+                const anchorRect = readBoundingRect(spec.anchor) ?? {
+                    bottom: 40,
+                    height: 30,
+                    left: 16,
+                    right: 46,
+                    top: 10,
+                    width: 30,
+                };
+                const popRect = readBoundingRect(popover);
+                const width = popRect && popRect.width > 0 ? popRect.width : POPOVER_ESTIMATED_WIDTH_PX;
+                const height =
+                    popRect && popRect.height > 0 ? popRect.height : POPOVER_ESTIMATED_HEIGHT_PX;
+                const viewportWidth = Number.isFinite(win?.innerWidth) ? win.innerWidth : 1200;
+                const viewportHeight = Number.isFinite(win?.innerHeight) ? win.innerHeight : 800;
+                const rawLeft = spec.align === "end" ? anchorRect.right - width : anchorRect.left;
+                const rawTop =
+                    spec.placement === "top"
+                        ? anchorRect.top - height - POPOVER_GAP_PX
+                        : anchorRect.bottom + POPOVER_GAP_PX;
+                popover.style.left = `${Math.round(
+                    clampNumber(
+                        rawLeft,
+                        POPOVER_MARGIN_PX,
+                        Math.max(POPOVER_MARGIN_PX, viewportWidth - width - POPOVER_MARGIN_PX)
+                    )
+                )}px`;
+                popover.style.top = `${Math.round(
+                    clampNumber(
+                        rawTop,
+                        POPOVER_MARGIN_PX,
+                        Math.max(POPOVER_MARGIN_PX, viewportHeight - height - POPOVER_MARGIN_PX)
+                    )
+                )}px`;
+                doc.addEventListener(
+                    "mousedown",
+                    (event) => {
+                        if (
+                            !popover.contains(event.target) &&
+                            (!spec.anchor || !spec.anchor.contains?.(event.target))
+                        ) {
+                            close();
+                        }
+                    },
+                    { capture: true, signal: popAbort.signal }
+                );
+                doc.addEventListener(
+                    "keydown",
+                    (event) => {
+                        if (event.key === "Escape") {
+                            event.preventDefault?.();
+                            event.stopPropagation?.();
+                            close();
+                        }
+                    },
+                    { capture: true, signal: popAbort.signal }
+                );
+                return { close };
+            };
+
+            const showShortcutsModal = (title, sections) =>
+                showCustomModal({
+                    body(container) {
+                        const fragment = doc.createDocumentFragment();
+                        const safeSections = Array.isArray(sections) ? sections : [];
+                        for (const section of safeSections) {
+                            if (!section || typeof section !== "object") {
+                                continue;
+                            }
+                            const block = createSafeElement(doc, "section", {
+                                className: "skit-shortcuts-section",
+                            });
+                            block.appendChild(
+                                createSafeElement(doc, "h4", {
+                                    className: "skit-shortcuts-heading",
+                                    textContent: String(section.title ?? ""),
+                                })
+                            );
+                            const items = Array.isArray(section.items) ? section.items : [];
+                            for (const item of items) {
+                                if (!item || typeof item !== "object") {
+                                    continue;
+                                }
+                                const row = createSafeElement(doc, "div", {
+                                    className: "skit-shortcuts-row",
+                                });
+                                const keyGroup = createSafeElement(doc, "span", {
+                                    className: "skit-shortcuts-keys",
+                                });
+                                const keys = Array.isArray(item.keys) ? item.keys : [];
+                                for (const token of keys) {
+                                    if (typeof token !== "string" || token.length === 0) {
+                                        continue;
+                                    }
+                                    if (token === "/" || token === "+") {
+                                        keyGroup.appendChild(
+                                            createSafeElement(doc, "span", {
+                                                className: "skit-shortcuts-sep",
+                                                textContent: token,
+                                            })
+                                        );
+                                    } else {
+                                        keyGroup.appendChild(createKbdBadge(doc, token));
+                                    }
+                                }
+                                if (typeof item.note === "string" && item.note.length > 0) {
+                                    keyGroup.appendChild(
+                                        createSafeElement(doc, "span", {
+                                            className: "skit-shortcuts-note",
+                                            textContent: item.note,
+                                        })
+                                    );
+                                }
+                                row.append(
+                                    createSafeElement(doc, "span", {
+                                        className: "skit-shortcuts-desc",
+                                        textContent: String(item.description ?? ""),
+                                    }),
+                                    keyGroup
+                                );
+                                block.appendChild(row);
+                            }
+                            fragment.appendChild(block);
+                        }
+                        container.appendChild(fragment);
+                    },
+                    title,
+                    width: "lg",
+                });
+
+            return {
+                choose,
+                closeAll() {
+                    closeActivePopover();
+                    closeAllModals();
+                },
+                closePopover: closeActivePopover,
+                confirm,
+                dispose() {
+                    overlayDisposed = true;
+                    closeActivePopover();
+                    closeAllModals();
+                },
+                isModalOpen: () =>
+                    !overlayDisposed &&
+                    (activeModalClosers.size > 0 || pendingDelegatedModalCount > 0),
+                isPopoverOpen: () => !overlayDisposed && activePopoverClose !== null,
+                prompt,
+                showCustomModal,
+                showPopover,
+                showShortcutsModal,
+            };
+        };
+
+        const overlays = Object.freeze({
+            createOverlayService,
+        });
+
         return Object.freeze({
             components,
             dom,
+            overlays,
+            selection,
+            shortcuts,
             theme,
-            version: "1.0.0-sandbox",
+            version: "1.0.0",
         });
     };
 
@@ -1481,8 +3104,11 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             rightOpen: false,
         };
         const drawersBySide = { bottom: bottomDrawer, left: leftDrawer, right: rightDrawer };
+        const explicitActiveSide = { bottom: false, left: false, right: false };
         const lastTabSignatures = { bottom: "", left: "", right: "" };
         let lastSyncedSignature = "";
+        const isValidSide = (side) =>
+            typeof side === "string" && Object.hasOwn(drawersBySide, side);
 
         const computeOverlayMode = (leftOpen, rightOpen) =>
             activeWidthPx < 520 || (leftOpen && rightOpen && activeWidthPx < 760);
@@ -1512,6 +3138,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         };
 
         const disposeDrawer = (side) => {
+            if (!isValidSide(side)) {
+                return;
+            }
             if (typeof mountedDrawerCleanups[side] === "function") {
                 try {
                     mountedDrawerCleanups[side]();
@@ -1525,6 +3154,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         };
 
         const renderSide = (side, isOpen) => {
+            if (!isValidSide(side)) {
+                return;
+            }
             const list = drawerViews[side];
             const dom = drawersBySide[side];
             const activeKey =
@@ -1534,8 +3166,10 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                       ? "activeRightViewId"
                       : "activeBottomViewId";
             let activeId = drawerState[activeKey];
-            if (!list.some((view) => view.id === activeId)) {
-                activeId = list[0]?.id ?? null;
+            const hasActiveMatch = list.some((view) => view.id === activeId);
+            if (!hasActiveMatch || !explicitActiveSide[side]) {
+                const defaultView = list.find((view) => view.default) ?? list[0] ?? null;
+                activeId = defaultView?.id ?? null;
                 drawerState[activeKey] = activeId;
             }
             const tabSignature =
@@ -1555,6 +3189,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                         btn.setAttribute("aria-selected", String(view.id === activeId));
                         btn.textContent = view.title;
                         btn.addEventListener("click", () => {
+                            explicitActiveSide[side] = true;
                             drawerState[activeKey] = view.id;
                             syncDrawersLayout();
                         });
@@ -1584,6 +3219,13 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     : cleanup && typeof cleanup.dispose === "function"
                       ? () => cleanup.dispose()
                       : null;
+            if (typeof spec.onActivate === "function") {
+                try {
+                    spec.onActivate();
+                } catch (error) {
+                    reportPluginError(error, false);
+                }
+            }
         };
 
         const syncDrawersLayout = () => {
@@ -1603,7 +3245,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         };
 
         const toggleSide = (side, explicitOpen = null) => {
-            if (!drawersBySide[side] || drawerViews[side].length === 0) {
+            if (!isValidSide(side) || drawerViews[side].length === 0) {
                 return;
             }
             const openKey =
@@ -1634,7 +3276,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
 
         const windowShellApi = Object.freeze({
             activateDrawerView(side, viewId) {
-                if (!drawersBySide[side]) {
+                if (!isValidSide(side)) {
                     return;
                 }
                 const activeKey =
@@ -1643,6 +3285,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                         : side === "right"
                           ? "activeRightViewId"
                           : "activeBottomViewId";
+                explicitActiveSide[side] = true;
                 drawerState[activeKey] = viewId;
                 syncDrawersLayout();
             },
@@ -1659,7 +3302,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             onExternalFileDrop: () => () => {},
             registerDrawerView(side, spec) {
                 if (
-                    !drawersBySide[side] ||
+                    !isValidSide(side) ||
                     !spec ||
                     typeof spec.id !== "string" ||
                     typeof spec.mount !== "function"
@@ -1671,11 +3314,18 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     return () => {};
                 }
                 list.push({
+                    default: Boolean(spec.default),
                     icon: spec.icon ?? "folder",
                     id: spec.id,
                     mount: spec.mount,
+                    onActivate: typeof spec.onActivate === "function" ? spec.onActivate : null,
+                    order: Number.isFinite(spec.order) ? spec.order : 100,
                     title: spec.title ?? spec.id,
                 });
+                list.sort(
+                    (leftView, rightView) =>
+                        leftView.order - rightView.order || leftView.id.localeCompare(rightView.id)
+                );
                 syncDrawersLayout();
                 return () => {
                     const index = list.findIndex((entry) => entry.id === spec.id);
@@ -1823,39 +3473,26 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             warn: (event, fields = {}, message = null) =>
                 sendRpcRequest("log.event", { event, fields, level: "warn", message }),
         });
-        const flushDirtyStateProviders = () => {
-            if (stateSaveTimerId !== null) {
-                clearTimeout(stateSaveTimerId);
-                stateSaveTimerId = null;
-            }
-            if (disposed || activePort === null || stateProviders.length === 0) {
-                return;
-            }
-            const epochAtCapture = activeVaultEpoch;
-            for (const provider of [...stateProviders]) {
-                try {
-                    const data = provider.capture();
-                    if (data !== undefined) {
-                        void sendRpcRequest("state.save", {
-                            data,
-                            expectedVaultEpoch: epochAtCapture,
-                            version: Number.isInteger(provider.version) ? provider.version : 1,
-                        }).catch(() => {});
-                    }
-                } catch {
-                    // Isolate capture failures.
-                }
-            }
-        };
         const state = Object.freeze({
-            clear: (expectedVaultEpoch = null) =>
-                sendRpcRequest("state.clear", { expectedVaultEpoch }),
-            isEnabled: () => true,
-            load: () => sendRpcRequest("state.load", {}),
+            clear: (expectedVaultEpoch = undefined) => {
+                stateDirty = false;
+                return sendRpcRequest("state.clear", {
+                    expectedVaultEpoch:
+                        expectedVaultEpoch === undefined ? activeVaultEpoch : expectedVaultEpoch,
+                }).then((result) => Boolean(result?.saved));
+            },
+            isEnabled: () => activeRestoreWorkspaceState,
+            load: () => {
+                if (disposed || !activeRestoreWorkspaceState) {
+                    return Promise.resolve(null);
+                }
+                return sendRpcRequest("state.load", {});
+            },
             markDirty: () => {
-                if (disposed || stateProviders.length === 0) {
+                if (disposed || !activeRestoreWorkspaceState || stateProviders.length === 0) {
                     return;
                 }
+                stateDirty = true;
                 if (stateSaveTimerId !== null) {
                     clearTimeout(stateSaveTimerId);
                 }
@@ -1874,11 +3511,12 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                     return () => {};
                 }
                 stateProviders.push(provider);
-                if (provider.autoRestore !== false) {
+                if (provider.autoRestore !== false && activeRestoreWorkspaceState) {
                     void sendRpcRequest("state.load", {})
                         .then((entry) => {
                             if (
                                 !disposed &&
+                                activeRestoreWorkspaceState &&
                                 stateProviders.includes(provider) &&
                                 entry &&
                                 typeof entry === "object" &&
@@ -1901,8 +3539,17 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 };
             },
             runRestore: async () => {
+                if (disposed || !activeRestoreWorkspaceState) {
+                    return false;
+                }
                 const entry = await sendRpcRequest("state.load", {});
-                if (disposed || !entry || typeof entry !== "object" || !("data" in entry)) {
+                if (
+                    disposed ||
+                    !activeRestoreWorkspaceState ||
+                    !entry ||
+                    typeof entry !== "object" ||
+                    !("data" in entry)
+                ) {
                     return false;
                 }
                 for (const provider of [...stateProviders]) {
@@ -1913,12 +3560,27 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 }
                 return true;
             },
-            save: (data, saveOptions = {}) =>
-                sendRpcRequest("state.save", {
+            save: (data, rawSaveOptions = {}) => {
+                if (disposed || !activeRestoreWorkspaceState) {
+                    return Promise.resolve(false);
+                }
+                const saveOptions = /** @type {Record<string, any>} */ (
+                    rawSaveOptions && typeof rawSaveOptions === "object" ? rawSaveOptions : {}
+                );
+                const resolvedEpoch =
+                    Object.hasOwn(saveOptions, "expectedVaultEpoch") &&
+                    saveOptions.expectedVaultEpoch !== undefined
+                        ? saveOptions.expectedVaultEpoch
+                        : activeVaultEpoch;
+                return sendRpcRequest("state.save", {
                     data,
-                    expectedVaultEpoch: saveOptions?.expectedVaultEpoch ?? null,
-                    version: Number.isInteger(saveOptions?.version) ? saveOptions.version : 1,
-                }),
+                    expectedVaultEpoch: resolvedEpoch,
+                    version:
+                        Number.isSafeInteger(saveOptions.version) && saveOptions.version >= 1
+                            ? saveOptions.version
+                            : 1,
+                }).then((result) => Boolean(result?.saved));
+            },
         });
         const transport = Object.freeze({
             call: (command, args = {}) => sendRpcRequest("transport.call", { args, command }),
@@ -1986,63 +3648,58 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             validateRawNom: (rawSource, relativePath = null) =>
                 sendRpcRequest("transport.validateRawNom", { rawSource, relativePath }),
         });
-        const approvedHost = new Set(
-            Array.isArray(pluginMeta.approvedHostPermissions)
-                ? pluginMeta.approvedHostPermissions
-                : []
-        );
-        const systemFsMethods = {
+        const SYSTEM_FS_WRAPPERS = {
+            cancelJob: (jobId) => sendRpcRequest("systemFs.cancelJob", { jobId }),
+            compressEntries: (paths, targetArchivePath, options = null) =>
+                sendRpcRequest("systemFs.compressEntries", { options, paths, targetArchivePath }),
+            copyEntries: (sourcePaths, targetDir, options = null) =>
+                sendRpcRequest("systemFs.copyEntries", { options, sourcePaths, targetDir }),
+            createDirectory: (parentPath, name) =>
+                sendRpcRequest("systemFs.createDirectory", { name, parentPath }),
+            createFile: (parentPath, name) =>
+                sendRpcRequest("systemFs.createFile", { name, parentPath }),
+            deletePermanently: (paths, options = null) =>
+                sendRpcRequest("systemFs.deletePermanently", { options, paths }),
+            emptyTrash: () => sendRpcRequest("systemFs.emptyTrash", {}),
             getCapabilities: () => sendRpcRequest("systemFs.getCapabilities", {}),
-            invoke: (method, params = {}) => sendRpcRequest(`systemFs.${method}`, params),
+            listDirectory: (path, options = null) =>
+                sendRpcRequest("systemFs.listDirectory", { options, path }),
+            listOpenWithApps: (path) => sendRpcRequest("systemFs.listOpenWithApps", { path }),
+            listPlaces: () => sendRpcRequest("systemFs.listPlaces", {}),
+            listRecents: (options = null) => sendRpcRequest("systemFs.listRecents", { options }),
+            listTrash: () => sendRpcRequest("systemFs.listTrash", {}),
+            moveEntries: (sourcePaths, targetDir, options = null) =>
+                sendRpcRequest("systemFs.moveEntries", { options, sourcePaths, targetDir }),
+            openTerminal: (directoryPath) =>
+                sendRpcRequest("systemFs.openTerminal", { directoryPath }),
+            openWithApp: (path, appId = null) =>
+                sendRpcRequest("systemFs.openWithApp", { appId, path }),
+            renameEntry: (path, newName) =>
+                sendRpcRequest("systemFs.renameEntry", { newName, path }),
+            restoreTrashEntries: (ids) => sendRpcRequest("systemFs.restoreTrashEntries", { ids }),
+            searchDirectory: (rootPath, options = null) =>
+                sendRpcRequest("systemFs.searchDirectory", { options, rootPath }),
+            setExecutable: (path, executable) =>
+                sendRpcRequest("systemFs.setExecutable", {
+                    executable: Boolean(executable),
+                    path,
+                }),
+            statPath: (path) => sendRpcRequest("systemFs.statPath", { path }),
+            trashEntries: (paths) => sendRpcRequest("systemFs.trashEntries", { paths }),
+            unwatchDirectory: (watchId) =>
+                sendRpcRequest("systemFs.unwatchDirectory", { watchId }),
+            watchDirectory: (path) => sendRpcRequest("systemFs.watchDirectory", { path }),
         };
-        if (approvedHost.has("system_fs:read")) {
-            systemFsMethods.listDirectory = (path, options = null) =>
-                sendRpcRequest("systemFs.listDirectory", { options, path });
-            systemFsMethods.listPlaces = () => sendRpcRequest("systemFs.listPlaces", {});
-            systemFsMethods.listRecents = (options = null) =>
-                sendRpcRequest("systemFs.listRecents", { options });
-            systemFsMethods.searchDirectory = (rootPath, options = null) =>
-                sendRpcRequest("systemFs.searchDirectory", { options, rootPath });
-            systemFsMethods.statPath = (path) => sendRpcRequest("systemFs.statPath", { path });
-            systemFsMethods.unwatchDirectory = (watchId) =>
-                sendRpcRequest("systemFs.unwatchDirectory", { watchId });
-            systemFsMethods.watchDirectory = (path) =>
-                sendRpcRequest("systemFs.watchDirectory", { path });
-            systemFsMethods.cancelJob = (jobId) => sendRpcRequest("systemFs.cancelJob", { jobId });
-        }
-        if (approvedHost.has("system_fs:write")) {
-            systemFsMethods.compressEntries = (paths, targetArchivePath, options = null) =>
-                sendRpcRequest("systemFs.compressEntries", { options, paths, targetArchivePath });
-            systemFsMethods.copyEntries = (sourcePaths, targetDir, options = null) =>
-                sendRpcRequest("systemFs.copyEntries", { options, sourcePaths, targetDir });
-            systemFsMethods.createDirectory = (parentPath, name) =>
-                sendRpcRequest("systemFs.createDirectory", { name, parentPath });
-            systemFsMethods.createFile = (parentPath, name) =>
-                sendRpcRequest("systemFs.createFile", { name, parentPath });
-            systemFsMethods.deletePermanently = (paths, options = null) =>
-                sendRpcRequest("systemFs.deletePermanently", { options, paths });
-            systemFsMethods.moveEntries = (sourcePaths, targetDir, options = null) =>
-                sendRpcRequest("systemFs.moveEntries", { options, sourcePaths, targetDir });
-            systemFsMethods.renameEntry = (path, newName) =>
-                sendRpcRequest("systemFs.renameEntry", { newName, path });
-            systemFsMethods.setExecutable = (path, executable) =>
-                sendRpcRequest("systemFs.setExecutable", { executable: Boolean(executable), path });
-        }
-        if (approvedHost.has("system_fs:trash")) {
-            systemFsMethods.emptyTrash = () => sendRpcRequest("systemFs.emptyTrash", {});
-            systemFsMethods.listTrash = () => sendRpcRequest("systemFs.listTrash", {});
-            systemFsMethods.restoreTrashEntries = (ids) =>
-                sendRpcRequest("systemFs.restoreTrashEntries", { ids });
-            systemFsMethods.trashEntries = (paths) =>
-                sendRpcRequest("systemFs.trashEntries", { paths });
-        }
-        if (approvedHost.has("os:launch")) {
-            systemFsMethods.listOpenWithApps = (path) =>
-                sendRpcRequest("systemFs.listOpenWithApps", { path });
-            systemFsMethods.openTerminal = (directoryPath) =>
-                sendRpcRequest("systemFs.openTerminal", { directoryPath });
-            systemFsMethods.openWithApp = (path, appId = null) =>
-                sendRpcRequest("systemFs.openWithApp", { appId, path });
+        const hostEnabledSystemFsMethods = Array.isArray(initPayload.systemFsMethods)
+            ? initPayload.systemFsMethods
+            : ["getCapabilities"];
+        const systemFsMethods = {
+            getCapabilities: SYSTEM_FS_WRAPPERS.getCapabilities,
+        };
+        for (const methodName of hostEnabledSystemFsMethods) {
+            if (typeof methodName === "string" && Object.hasOwn(SYSTEM_FS_WRAPPERS, methodName)) {
+                systemFsMethods[methodName] = SYSTEM_FS_WRAPPERS[methodName];
+            }
         }
         const systemFs = Object.freeze(systemFsMethods);
 
@@ -2129,7 +3786,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
                 sendRpcRequest("shell.spawnWindow", { options, typeId }),
         });
 
-        const ui = buildSafeUiKit();
+        const ui = buildSafeUiKit(initPayload.hasShellApi ? shell : null);
 
         return Object.freeze({
             bridge,
@@ -2190,9 +3847,14 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         notifyHostFocus();
     };
 
-    const performUnmount = () => {
+    const performUnmount = (unmountOptions = {}) => {
         if (disposed) {
             return;
+        }
+        const shouldFlushState = unmountOptions?.flushState !== false;
+        const shouldSendUnmounted = unmountOptions?.sendUnmounted !== false;
+        if (shouldFlushState && (stateDirty || stateSaveTimerId !== null)) {
+            flushDirtyStateProviders();
         }
         disposed = true;
         if (stateSaveTimerId !== null) {
@@ -2241,10 +3903,12 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         eventListeners.clear();
         stateProviders.length = 0;
         if (activePort !== null) {
-            try {
-                activePort.postMessage({ protocol: PROTOCOL, type: "sandbox:unmounted" });
-            } catch {
-                // Ignore closed port errors.
+            if (shouldSendUnmounted) {
+                try {
+                    activePort.postMessage({ protocol: PROTOCOL, type: "sandbox:unmounted" });
+                } catch {
+                    // Ignore closed port errors.
+                }
             }
             try {
                 activePort.onmessage = null;
@@ -2373,6 +4037,57 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             if (typeof message.payload?.topic === "string") {
                 emitLocalEvent(message.payload.topic, message.payload.envelope ?? message.payload);
             }
+            return;
+        }
+        if (message.event === "core:resync") {
+            if (Number.isFinite(message.payload?.vaultEpoch)) {
+                activeVaultEpoch = message.payload.vaultEpoch;
+            }
+            emitLocalEvent("core:resync", message.payload?.envelope ?? message.payload);
+            return;
+        }
+        if (message.event === "vault:epoch") {
+            if (Number.isFinite(message.payload?.vaultEpoch)) {
+                activeVaultEpoch = message.payload.vaultEpoch;
+            }
+            return;
+        }
+        if (message.event === "session-state:changed") {
+            activeRestoreWorkspaceState = Boolean(message.payload?.enabled);
+            if (!activeRestoreWorkspaceState) {
+                if (stateSaveTimerId !== null) {
+                    clearTimeout(stateSaveTimerId);
+                    stateSaveTimerId = null;
+                }
+                stateDirty = false;
+            }
+            emitLocalEvent("session-state:changed", { enabled: activeRestoreWorkspaceState });
+            return;
+        }
+        if (message.event === "session-state:flush") {
+            if (
+                activeRestoreWorkspaceState &&
+                (message.payload?.captureAll === true || stateDirty || stateSaveTimerId !== null)
+            ) {
+                flushDirtyStateProviders();
+            }
+            return;
+        }
+        if (message.event === "session-state:reset") {
+            if (stateSaveTimerId !== null) {
+                clearTimeout(stateSaveTimerId);
+                stateSaveTimerId = null;
+            }
+            stateDirty = false;
+            for (const provider of [...stateProviders]) {
+                if (typeof provider.resetToDefault === "function") {
+                    try {
+                        provider.resetToDefault();
+                    } catch {
+                        // Isolate provider reset failures.
+                    }
+                }
+            }
         }
     };
 
@@ -2390,6 +4105,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             activeHeightPx = initPayload.size.height;
         }
         activeVaultEpoch = Number.isFinite(initPayload.vaultEpoch) ? initPayload.vaultEpoch : 0;
+        activeRestoreWorkspaceState = initPayload.restoreWorkspaceState !== false;
         applyThemeSnapshot(initPayload.themeSnapshot);
 
         if (

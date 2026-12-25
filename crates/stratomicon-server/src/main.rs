@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use stratomicon_core::RuntimeMode;
+use stratomicon_core::{ConfigScope, ConfigValue, RuntimeMode};
 use stratomicon_server::config::{
     parse_loopback_bind_address, usage_text, CliParseOutcome, ServerConfig, TransportMode,
 };
@@ -63,12 +63,11 @@ fn resolve_effective_bind_address(
     if config.explicit_bind_address {
         return Ok(config.bind_address);
     }
-    let core = state.core().lock_core()?;
-    if let Some(raw_address) = core
-        .config_document()
-        .get_module_str("server", "bind_address")
+    let scope = ConfigScope::module("server")?;
+    if let Some(ConfigValue::String(raw_address)) =
+        state.core().get_config_option(&scope, "bind_address")?
     {
-        if let Ok(parsed) = parse_loopback_bind_address(raw_address) {
+        if let Ok(parsed) = parse_loopback_bind_address(&raw_address) {
             return Ok(parsed);
         }
     }
@@ -80,12 +79,13 @@ fn resolve_effective_seed_flag(config: &ServerConfig, state: &ServerState) -> bo
     if config.explicit_seed_flag {
         return config.seed_vault_if_empty;
     }
-    let Ok(core) = state.core().lock_core() else {
+    let Ok(scope) = ConfigScope::module("core") else {
         return config.seed_vault_if_empty;
     };
-    core.config_document()
-        .get_module_bool("core", "seed_starter_vault")
-        .unwrap_or(config.seed_vault_if_empty)
+    match state.core().get_config_option(&scope, "seed_starter_vault") {
+        Ok(Some(ConfigValue::Bool(enabled))) => enabled,
+        _ => config.seed_vault_if_empty,
+    }
 }
 
 /// Initializes [`ServerState`] from CLI/environment/`config.nom` and runs the selected transport.

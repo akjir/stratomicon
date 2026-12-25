@@ -19,6 +19,7 @@ import {
     compileDeclarativeViewQuery,
     isCoreEventRelevantToView,
 } from "../../frontend/declarative_view_query.js";
+import { createShellDeclarativeViewsManager } from "../../frontend/shell_declarative_views.js";
 import { createShellHost } from "../../frontend/shell_host.js";
 import {
     createMockDocument,
@@ -981,4 +982,395 @@ test("declarative view registration validates non-empty unique view IDs, rolls b
     } finally {
         host.dispose();
     }
+});
+
+test("declarative_view_controller guards post-await vaultEpoch, handles vault open/close events, preserves body on reload, and protects pagination/dispose/state", async () => {
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    const listeners = new Map();
+    const notifications = [];
+    const openedEntities = [];
+    let currentVaultEpoch = 1;
+    let queryCalls = 0;
+    let failNextQuery = false;
+    let resolveDeferredQuery = null;
+    let resolveCreateEntity = null;
+    let resolveSetField = null;
+
+    const onEvent = (topic, handler) => {
+        if (!listeners.has(topic)) {
+            listeners.set(topic, new Set());
+        }
+        listeners.get(topic).add(handler);
+        return () => listeners.get(topic)?.delete(handler);
+    };
+    const emit = (topic, payload) => {
+        for (const handler of listeners.get(topic) ?? []) {
+            handler(payload);
+        }
+    };
+
+    const transport = {
+        createEntity() {
+            return new Promise((resolve) => {
+                resolveCreateEntity = resolve;
+            });
+        },
+        queryVault(query) {
+            queryCalls += 1;
+            if (failNextQuery) {
+                failNextQuery = false;
+                return Promise.reject(new Error("Temporary query failure"));
+            }
+            if (queryCalls === 2) {
+                return new Promise((resolve) => {
+                    resolveDeferredQuery = resolve;
+                });
+            }
+            return Promise.resolve({
+                hasMore: true,
+                indexStatus: "current",
+                items: [
+                    makeTaskHit("TaskA00001", "Alpha item", { status: "todo" }, "sha256:r1"),
+                    makeTaskHit("TaskB00002", "Beta item", { status: "done" }, "sha256:r2"),
+                ],
+                limit: 2,
+                nextCursor: "offset:2",
+                nextOffset: 2,
+                offset: 0,
+                target: "entities",
+                totalCount: 4,
+            });
+        },
+        setEntityField() {
+            return new Promise((resolve) => {
+                resolveSetField = resolve;
+            });
+        },
+    };
+
+    const spec = makeTableViewSpec({
+        actions: [
+            { entityType: "acme_task", kind: "create_entity", label: "New task", targetFolder: "/tasks/" },
+            { field: "status", kind: "set_entity_field", label: "Mark done", value: { kind: "bare", value: "done" } },
+        ],
+    });
+    const handle = mountDeclarativeView(container, spec, {
+        documentObject,
+        getVaultEpoch: () => currentVaultEpoch,
+        onEvent,
+        onNotify: (message, tone) => notifications.push({ message, tone }),
+        onOpenEntity: (entityId) => openedEntities.push(entityId),
+        transport,
+    });
+    await flushMicrotasks();
+
+    // 1. getState().activeSort returns a clone (mutating cannot corrupt internal sort state).
+    const stateSnapshot = handle.getState();
+    stateSnapshot.activeSort.direction = "desc";
+    assert.equal(handle.getState().activeSort.direction, "asc", "getState().activeSort must be cloned");
+
+    // Pre-indexed quick-filter filters rows cleanly by title and projected fields and resets on clear.
+    const filterInput = container.querySelector(".dview-filter-input");
+    assert.ok(filterInput);
+    filterInput.value = "beta";
+    filterInput.dispatchEvent({ type: "input" });
+    assert.equal(container.querySelectorAll(".dview-table-row").length, 1);
+    assert.match(container.querySelector(".dview-table-row").textContent, /Beta item/);
+    filterInput.value = "";
+    filterInput.dispatchEvent({ type: "input" });
+    assert.equal(container.querySelectorAll(".dview-table-row").length, 2);
+
+    // 2. Background reload keeps bodyHost DOM intact while state.loading is true (preserving focus/scroll).
+    const tableBeforeReload = container.querySelector(".dview-table-wrap");
+    assert.ok(tableBeforeReload);
+    const nextButton = container.querySelector('[data-action="dview-next-page"]');
+    nextButton.dispatchEvent({ type: "click" });
+    assert.equal(handle.getState().loading, true);
+    assert.equal(
+        container.querySelector(".dview-table-wrap"),
+        tableBeforeReload,
+        "loading with existing lastResult must update footer only without tearing down bodyHost"
+    );
+    // Overlapping click while loading must be ignored.
+    const callsWhileLoading = queryCalls;
+    nextButton.dispatchEvent({ type: "click" });
+    assert.equal(queryCalls, callsWhileLoading, "pagination must ignore clicks while loading");
+    // Cursor history must NOT commit before queryVault resolves.
+    assert.equal(handle.getState().currentCursor, null, "currentCursor must not commit before queryVault resolves");
+
+    resolveDeferredQuery({
+        hasMore: false,
+        indexStatus: "current",
+        items: [makeTaskHit("TaskC00003", "Gamma item", { status: "todo" }, "sha256:r3")],
+        limit: 2,
+        nextCursor: null,
+        nextOffset: null,
+        offset: 2,
+        target: "entities",
+        totalCount: 3,
+    });
+    await flushMicrotasks();
+    assert.equal(handle.getState().currentCursor, "offset:2", "currentCursor commits once queryVault resolves");
+
+    // Failed Previous page must keep currentCursor intact (not pop history prematurely).
+    failNextQuery = true;
+    container.querySelector('[data-action="dview-prev-page"]').dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        handle.getState().currentCursor,
+        "offset:2",
+        "failed pagination query must not corrupt currentCursor or cursorHistory"
+    );
+
+    // 3. vault:opened resets cursor/history/lastResult/conflictMessage and reloads; core:vault:closed clears state/view.
+    const callsBeforeVaultOpen = queryCalls;
+    emit("vault:opened", { vaultPath: "/tmp/vault-2" });
+    await flushMicrotasks();
+    assert.equal(handle.getState().currentCursor, null, "vault:opened must reset currentCursor");
+    assert.equal(queryCalls, callsBeforeVaultOpen + 1, "vault:opened must trigger reload");
+
+    // 4. Stale vaultEpoch after await in handleCreateEntity and handleFieldAction suppresses post-await effects.
+    container.querySelector('[data-action="dview-create-entity"]').dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(typeof resolveCreateEntity, "function");
+    const notificationsBeforeStaleCreate = notifications.length;
+    currentVaultEpoch = 2;
+    resolveCreateEntity({ file: { entity: { id: "StaleId001" } } });
+    await flushMicrotasks();
+    assert.equal(notifications.length, notificationsBeforeStaleCreate, "stale createEntity must not notify");
+    assert.deepEqual(openedEntities, [], "stale createEntity must not open entity");
+
+    container.querySelector('[data-action="dview-set-field"]').dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(typeof resolveSetField, "function");
+    const notificationsBeforeStaleField = notifications.length;
+    currentVaultEpoch = 3;
+    resolveSetField({ revision: "sha256:r9" });
+    await flushMicrotasks();
+    assert.equal(notifications.length, notificationsBeforeStaleField, "stale setEntityField must not notify");
+
+    // core:vault:closed clears state and view DOM.
+    emit("core:vault:closed", { event: { type: "vault_closed" } });
+    assert.equal(handle.getState().totalCount, 0);
+    assert.equal(container.querySelector(".dview-table-wrap"), null, "core:vault:closed must clear rendered body");
+
+    // 5. dispose() removes only root and preserves any foreign child already placed in container.
+    const foreignNode = documentObject.createElement("div");
+    foreignNode.textContent = "Foreign child";
+    container.replaceChildren(foreignNode);
+    handle.dispose();
+    assert.equal(
+        container.childNodes[0],
+        foreignNode,
+        "dispose() must only remove root when still attached to container"
+    );
+});
+
+test("declarative template creation strips targetFolder slashes, avoids nested sub-block duplicate IDs, and avoids fallback spin-lock without crypto", async () => {
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    const createdRequests = [];
+    const originalCrypto = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+
+    const transport = {
+        async createEntity(request) {
+            createdRequests.push(request);
+            return { file: { entity: { id: "Created001" } } };
+        },
+        async getEntity() {
+            return {
+                file: {
+                    entity: {
+                        blocks: [
+                            {
+                                children: [
+                                    { children: [], directive: "item", id: "sub1" },
+                                    { children: [], directive: "item", id: "sub2" },
+                                ],
+                                directive: "checklist",
+                                id: "blk1",
+                            },
+                            {
+                                children: [{ children: [], directive: "item", id: "sub3" }],
+                                directive: "checklist",
+                                id: "blk2",
+                            },
+                        ],
+                        directive: "template",
+                        fields: [{ arguments: [{ kind: "bare", value: "acme_task" }], name: "target_entity" }],
+                        id: "Tmpl000099",
+                    },
+                },
+            };
+        },
+        async queryVault() {
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: [],
+                limit: 10,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: 0,
+            };
+        },
+    };
+
+    const handle = mountDeclarativeView(
+        container,
+        makeTableViewSpec({
+            actions: [
+                {
+                    entityType: "acme_task",
+                    kind: "create_entity",
+                    label: "New task",
+                    targetFolder: "///tasks/nested///",
+                    template: "Tmpl000099",
+                },
+            ],
+        }),
+        { documentObject, transport }
+    );
+    await flushMicrotasks();
+
+    // Disable globalThis.crypto and freeze Date.now() to prove deterministic monotonic fallback never spin-locks.
+    const originalDateNow = Date.now;
+    Date.now = () => 1700000000000;
+    Object.defineProperty(globalThis, "crypto", { configurable: true, value: undefined });
+    try {
+        container.querySelector('[data-action="dview-create-entity"]').dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        await flushMicrotasks();
+    } finally {
+        Date.now = originalDateNow;
+        if (originalCrypto) {
+            Object.defineProperty(globalThis, "crypto", originalCrypto);
+        }
+    }
+
+    assert.equal(createdRequests.length, 1);
+    assert.match(
+        createdRequests[0].relativePath,
+        /^tasks\/nested\/[^/]+\.nom$/,
+        "targetFolder must strip leading and trailing slashes"
+    );
+    const allIds = [];
+    const collectIds = (blocks) => {
+        for (const block of blocks) {
+            allIds.push(block.id);
+            for (const child of block.children ?? []) {
+                if (child.kind === "sub_block") {
+                    collectIds([child]);
+                }
+            }
+        }
+    };
+    collectIds(createdRequests[0].blocks);
+    assert.equal(allIds.length, 5);
+    assert.equal(new Set(allIds).size, 5, "all top-level and nested sub-block IDs must be strictly unique");
+    handle.dispose();
+});
+
+test("shell_declarative_views includes plugin.name in signature and short-circuits JSON.stringify when packageSha256 and name are unchanged", () => {
+    const documentObject = createMockDocument();
+    const registered = new Map();
+    const manager = createShellDeclarativeViewsManager({
+        documentObject,
+        globalObject: globalThis,
+        notify() {},
+        on: () => () => {},
+        openEntity: () => true,
+        state: { activeVaultEpoch: 1, disposed: false, transport: null },
+        workspaceStore: {
+            getWindowType: (typeId) => registered.get(typeId) ?? null,
+            registerWindowType: (spec) => registered.set(spec.typeId, spec),
+            unregisterWindowType: (typeId) => registered.delete(typeId),
+        },
+    });
+
+    const viewSpec = makeTableViewSpec({ description: "", id: "sig-view", title: "Board" });
+    const pluginV1 = {
+        active: true,
+        declarativeViews: [viewSpec],
+        enabled: true,
+        id: "sig-plugin",
+        name: "Original name",
+        origin: "external",
+        packageSha256: "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+        status: "active",
+    };
+
+    assert.equal(manager.reconcile([pluginV1]), true);
+    assert.match(
+        registered.get("declarative-view:sig-plugin:sig-view").description,
+        /Original name/
+    );
+
+    // Reconcile again with identical packageSha256 and name: must short-circuit JSON.stringify!
+    let stringifyCalls = 0;
+    const origStringify = JSON.stringify;
+    JSON.stringify = (...args) => {
+        stringifyCalls += 1;
+        return origStringify(...args);
+    };
+    try {
+        assert.equal(manager.reconcile([pluginV1]), false);
+        assert.equal(
+            stringifyCalls,
+            0,
+            "reconcile must short-circuit JSON.stringify when packageSha256 is non-null and unchanged with plugin.name"
+        );
+    } finally {
+        JSON.stringify = origStringify;
+    }
+
+    // Changing plugin.name with same packageSha256 must re-register with updated description.
+    assert.equal(manager.reconcile([{ ...pluginV1, name: "Renamed plugin" }]), true);
+    assert.match(
+        registered.get("declarative-view:sig-plugin:sig-view").description,
+        /Renamed plugin/
+    );
+
+    manager.unloadAll();
+});
+
+test("compileDeclarativeViewQuery projects non-builtin set_entity_field action fields in selectFields", () => {
+    const spec = makeTableViewSpec({
+        actions: [
+            { kind: "open_entity", label: "Open" },
+            {
+                field: "archived_state",
+                kind: "set_entity_field",
+                label: "Archive",
+                value: { kind: "bare", value: "archived" },
+            },
+            {
+                field: "status",
+                kind: "set_entity_field",
+                label: "Mark done",
+                value: { kind: "bare", value: "done" },
+            },
+            {
+                field: "title",
+                kind: "set_entity_field",
+                label: "Builtin ignored",
+                value: { kind: "quoted", value: "x" },
+            },
+        ],
+        columns: [
+            { field: "title", label: "Task", renderer: "text", sortable: true },
+            { field: "status", label: "Status", renderer: "badge", sortable: true },
+        ],
+        groupBy: "priority_tier",
+    });
+
+    const query = compileDeclarativeViewQuery(spec, { cursor: null, sort: null });
+    assert.deepEqual(
+        query.selectFields,
+        ["status", "priority_tier", "archived_state"],
+        "selectFields must include deduplicated custom set_entity_field target fields and exclude builtins"
+    );
 });

@@ -545,7 +545,7 @@ fn app_state_verifies_core_plugin_whitelist_and_enforces_logging_isolation() {
 
     let initial_logs = state.core().get_logs().expect("get_logs must succeed");
     assert!(!initial_logs.enabled);
-    assert!(initial_logs.lines.is_empty());
+    assert_eq!(initial_logs.lines, Vec::new());
 
     let _ = state
         .core()
@@ -647,7 +647,7 @@ fn setup_verified_logging_app_state(temp_root: &Path) -> AppState {
         .core()
         .configure_core_plugins_dir_verified(&core_plugins, &whitelist, &[])
         .expect("verified core plugin loading must succeed");
-    assert!(report.rejected.is_empty());
+    assert_eq!(report.rejected, Vec::new());
     assert!(report.loaded_ids.iter().any(|id| id == "app-base"));
     assert!(report.loaded_ids.iter().any(|id| id == "app-log"));
     assert!(report.loaded_ids.iter().any(|id| id == "pdf"));
@@ -729,7 +729,7 @@ fn app_state_manages_vault_registry_create_open_rename_move_and_remove() {
         .core()
         .remove_vault_from_list(&alpha_id)
         .expect("remove_vault_from_list must succeed");
-    assert!(after_remove.vaults.is_empty());
+    assert_eq!(after_remove.vaults, Vec::new());
     assert!(target_dir.join("AlphaRenamed").is_dir());
 
     let _ = fs::remove_dir_all(&workspace);

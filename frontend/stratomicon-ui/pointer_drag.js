@@ -8,6 +8,7 @@
  */
 
 import {
+    AUTO_SCROLL_BASE_FRAME_MS,
     activateDragSession,
     applyDropTargetUpdates,
     buildDropPayload,
@@ -32,12 +33,15 @@ const CLICK_SUPPRESSION_WINDOW_MS = 250;
 export function createPointerDragController(options) {
     const config = normalizeDragConfig(options);
     const {
+        cancelAnimationFrameFn,
         documentObject,
         enableCopyMode,
         globalObject,
+        hasExplicitNow,
         now,
         onDragStateChange,
         onDrop,
+        requestAnimationFrameFn,
         resolveDropTarget,
     } = config;
 
@@ -82,11 +86,19 @@ export function createPointerDragController(options) {
         }
     };
 
+    const cancelScheduledFrame = (session) => {
+        if (session !== null && session.rafId !== null) {
+            cancelAnimationFrameFn?.(session.rafId);
+            session.rafId = null;
+        }
+    };
+
     const cancel = () => {
         toggleSessionListeners(documentObject, globalObject, sessionHandlers, false);
         if (activeSession === null) {
             return;
         }
+        cancelScheduledFrame(activeSession);
         const wasActive = teardownDragSession(documentObject, activeSession);
         activeSession = null;
         if (wasActive && typeof onDragStateChange === "function") {
@@ -94,10 +106,12 @@ export function createPointerDragController(options) {
         }
     };
 
-    const updateDropTarget = (pointerX, pointerY) => {
+    const updateDropTarget = (pointerX, pointerY, updateOptions = {}) => {
         if (activeSession === null || !Number.isFinite(pointerX) || !Number.isFinite(pointerY)) {
-            return;
+            return false;
         }
+        const allowAutoScroll = updateOptions.allowAutoScroll !== false;
+        const frameMs = Number.isFinite(updateOptions.frameMs) ? updateOptions.frameMs : now();
         // Batch all DOM/layout reads before applying transform, scroll, class, or text writes.
         const resolved = resolveDropTarget(pointerX, pointerY, {
             items: [...activeSession.items],
@@ -105,12 +119,24 @@ export function createPointerDragController(options) {
             sourceZone: activeSession.sourceZone,
         });
         if (activeSession === null) {
-            return;
+            return false;
         }
-        const scrollContainer = resolved?.scrollContainer ?? null;
-        const scrollDelta = scrollContainer
-            ? computeEdgeAutoScroll(scrollContainer, pointerX, pointerY)
-            : null;
+        const scrollContainer = allowAutoScroll ? (resolved?.scrollContainer ?? null) : null;
+        let scrollDelta = null;
+        if (scrollContainer !== null) {
+            const elapsedMs =
+                activeSession.lastAutoScrollMs === null
+                    ? AUTO_SCROLL_BASE_FRAME_MS
+                    : Math.max(0, frameMs - activeSession.lastAutoScrollMs);
+            scrollDelta = computeEdgeAutoScroll(scrollContainer, pointerX, pointerY, elapsedMs);
+            if (scrollDelta !== null) {
+                activeSession.lastAutoScrollMs = frameMs;
+            } else if (elapsedMs > 0) {
+                activeSession.lastAutoScrollMs = null;
+            }
+        } else if (allowAutoScroll) {
+            activeSession.lastAutoScrollMs = null;
+        }
         applyDropTargetUpdates(
             activeSession,
             resolved,
@@ -120,6 +146,30 @@ export function createPointerDragController(options) {
             pointerY,
             config
         );
+        return scrollDelta !== null;
+    };
+
+    const runScheduledFrame = (rafTimestamp) => {
+        if (activeSession === null) {
+            return;
+        }
+        activeSession.rafId = null;
+        const frameMs =
+            hasExplicitNow || !Number.isFinite(rafTimestamp) ? now() : rafTimestamp;
+        const didAutoScroll = updateDropTarget(
+            activeSession.pendingPointerX,
+            activeSession.pendingPointerY,
+            { allowAutoScroll: true, frameMs }
+        );
+        if (
+            didAutoScroll &&
+            activeSession !== null &&
+            activeSession.active &&
+            activeSession.rafId === null &&
+            requestAnimationFrameFn !== null
+        ) {
+            activeSession.rafId = requestAnimationFrameFn(runScheduledFrame);
+        }
     };
 
     const handlePointerMove = (event) => {
@@ -132,6 +182,8 @@ export function createPointerDragController(options) {
             return;
         }
         activeSession.mode = enableCopyMode && event.ctrlKey ? "copy" : "move";
+        activeSession.pendingPointerX = pointerX;
+        activeSession.pendingPointerY = pointerY;
 
         if (!activeSession.active) {
             if (!hasReachedDragThreshold(activeSession, pointerX, pointerY)) {
@@ -141,8 +193,17 @@ export function createPointerDragController(options) {
             if (typeof onDragStateChange === "function") {
                 onDragStateChange(true);
             }
+            if (activeSession === null) {
+                return;
+            }
         }
-        updateDropTarget(pointerX, pointerY);
+        if (requestAnimationFrameFn !== null) {
+            if (activeSession.rafId === null) {
+                activeSession.rafId = requestAnimationFrameFn(runScheduledFrame);
+            }
+            return;
+        }
+        updateDropTarget(pointerX, pointerY, { allowAutoScroll: true, frameMs: now() });
     };
 
     const handlePointerUp = (event) => {
@@ -153,13 +214,14 @@ export function createPointerDragController(options) {
         /** @type {UiPointerDropPayload | null} */
         let payload = null;
         try {
+            cancelScheduledFrame(activeSession);
             activeSession.mode = enableCopyMode && event.ctrlKey ? "copy" : "move";
             if (
                 activeSession.active &&
                 Number.isFinite(event.clientX) &&
                 Number.isFinite(event.clientY)
             ) {
-                updateDropTarget(event.clientX, event.clientY);
+                updateDropTarget(event.clientX, event.clientY, { allowAutoScroll: false });
             }
             if (activeSession !== null) {
                 wasActive = activeSession.active;
@@ -209,7 +271,9 @@ export function createPointerDragController(options) {
             return;
         }
         activeSession.mode = "copy";
-        updateDropTarget(activeSession.lastPointerX, activeSession.lastPointerY);
+        updateDropTarget(activeSession.pendingPointerX, activeSession.pendingPointerY, {
+            allowAutoScroll: false,
+        });
     };
 
     const handleKeyUp = (event) => {
@@ -225,7 +289,9 @@ export function createPointerDragController(options) {
             return;
         }
         activeSession.mode = "move";
-        updateDropTarget(activeSession.lastPointerX, activeSession.lastPointerY);
+        updateDropTarget(activeSession.pendingPointerX, activeSession.pendingPointerY, {
+            allowAutoScroll: false,
+        });
     };
 
     const sessionHandlers = {

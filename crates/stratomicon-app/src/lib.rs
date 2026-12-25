@@ -19,9 +19,7 @@ mod window_state;
 
 use std::process;
 #[cfg(not(target_os = "android"))]
-use std::thread;
-#[cfg(not(target_os = "android"))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use stratomicon_core::RuntimeMode;
 use tauri::http::Method as HttpMethod;
@@ -35,7 +33,7 @@ use crate::protocol::{
     PLUGIN_PROTOCOL_SCHEME,
 };
 #[cfg(not(target_os = "android"))]
-use crate::window_state::{LiveWindowSample, WINDOW_STATE_DEBOUNCE_MS};
+use crate::window_state::{persist_window_state, DebouncedFlushAction, LiveWindowSample};
 
 pub use crate::error::IpcError;
 
@@ -96,6 +94,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
                     .map(str::to_owned);
                 if method == HttpMethod::OPTIONS {
                     responder.respond(build_plugin_protocol_preflight_response(
+                        request.uri().path(),
                         origin_header.as_deref(),
                     ));
                     return;
@@ -170,27 +169,43 @@ fn handle_desktop_window_close_requested(window: &tauri::Window, api: &tauri::Cl
     }
     let _ = window.emit(WINDOW_CLOSE_REQUESTED_IPC_CHANNEL, ());
     let window_handle = window.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        thread::sleep(Duration::from_millis(WINDOW_CLOSE_FLUSH_FALLBACK_MS));
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(WINDOW_CLOSE_FLUSH_FALLBACK_MS)).await;
         if !state.is_window_close_allowed() {
             state.mark_window_close_allowed();
-            let _ = state.window_state().flush_now();
+            let flush_tracker = state.window_state();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let _ = flush_tracker.flush_now();
+            })
+            .await;
             let _ = window_handle.close();
         }
     });
 }
 
-/// Records live desktop move/resize changes, schedules debounced persistence, and emits maximize updates.
+/// Records live desktop move/resize changes, schedules coalesced debounced persistence, and emits maximize updates.
 #[cfg(not(target_os = "android"))]
 fn handle_desktop_window_geometry_event(window: &tauri::Window) {
     let state = window.state::<AppState>().inner().clone();
     let sample = sample_window_state(window);
     let tracker = state.window_state();
-    if let Some(generation) = tracker.record_passive_sample(sample) {
+    if tracker.record_passive_sample(sample).is_some() && tracker.try_schedule_debounced_flush() {
         let flush_tracker = tracker.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            thread::sleep(Duration::from_millis(WINDOW_STATE_DEBOUNCE_MS));
-            let _ = flush_tracker.flush_if_generation(generation);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match flush_tracker.poll_debounced_flush(Instant::now()) {
+                    DebouncedFlushAction::Sleep(remaining) => {
+                        tokio::time::sleep(remaining).await;
+                    }
+                    DebouncedFlushAction::Flush(path, snapshot) => {
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            let _ = persist_window_state(&path, &snapshot);
+                        })
+                        .await;
+                    }
+                    DebouncedFlushAction::Done => break,
+                }
+            }
         });
     }
     if tracker.take_maximized_change(sample.is_maximized) {

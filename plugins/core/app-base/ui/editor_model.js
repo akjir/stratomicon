@@ -27,6 +27,7 @@ export const MAX_HEADING_LEVEL = 6;
 export const MAX_NUMBERED_HEADING_LEVEL = 3;
 export const MIN_HEADING_LEVEL = 1;
 
+const CANDIDATE_COLLATOR = new Intl.Collator();
 const DEFAULT_AUTOCOMPLETE_LIMIT = 8;
 const INLINE_FORMAT_SPECS = new Map([
     ["bold", { delimiter: "**", placeholder: "bold" }],
@@ -410,6 +411,21 @@ function clampOffset(rawOffset, maxLength) {
 }
 
 /**
+ * Compares two candidate rank pairs by score ascending, then collator key ascending.
+ * @param {number} leftScore First candidate score.
+ * @param {string} leftKey First candidate tie-break label or ID.
+ * @param {number} rightScore Second candidate score.
+ * @param {string} rightKey Second candidate tie-break label or ID.
+ * @returns {number}
+ */
+function compareRankedCandidates(leftScore, leftKey, rightScore, rightKey) {
+    if (leftScore !== rightScore) {
+        return leftScore - rightScore;
+    }
+    return CANDIDATE_COLLATOR.compare(leftKey, rightKey);
+}
+
+/**
  * Computes a rank score for matching `needle` against candidate strings (`0` is best, `-1` no match).
  * @param {string} needle Lowercase search query.
  * @param {string} primary Primary field (such as ID).
@@ -437,6 +453,36 @@ function computeMatchScore(needle, primary, secondary, tertiary) {
 }
 
 /**
+ * Inserts a ranked candidate into a bounded ascending top-`limit` array in `O(limit)` time.
+ * Preserves input-order stability when score and collator key tie.
+ * @template T
+ * @param {Array<{ candidate: T, compareKey: string, score: number }>} topEntries Bounded sorted candidate buffer.
+ * @param {{ candidate: T, compareKey: string, score: number }} entry Candidate entry to insert.
+ * @param {number} limit Maximum retained entries.
+ */
+function insertTopRankedCandidate(topEntries, entry, limit) {
+    let insertIndex = topEntries.length;
+    while (
+        insertIndex > 0 &&
+        compareRankedCandidates(
+            entry.score,
+            entry.compareKey,
+            topEntries[insertIndex - 1].score,
+            topEntries[insertIndex - 1].compareKey
+        ) < 0
+    ) {
+        insertIndex -= 1;
+    }
+    if (insertIndex >= limit) {
+        return;
+    }
+    topEntries.splice(insertIndex, 0, entry);
+    if (topEntries.length > limit) {
+        topEntries.pop();
+    }
+}
+
+/**
  * Filters and ranks block candidates inside the currently open entity for canonical deep links.
  * @param {Array<NomBlock>} activeBlocks Blocks of the open entity.
  * @param {string} activeEntityId Open entity ID.
@@ -445,8 +491,12 @@ function computeMatchScore(needle, primary, secondary, tertiary) {
  * @returns {Array<{ blockId: string, entityId: string, label: string, subtitle: string }>}
  */
 function rankBlockCandidates(activeBlocks, activeEntityId, rawBlockQuery, limit) {
+    if (limit <= 0) {
+        return [];
+    }
     const needle = rawBlockQuery.trim().toLowerCase();
-    const ranked = [];
+    /** @type {Array<{ candidate: { blockId: string, entityId: string, label: string, subtitle: string }, compareKey: string, score: number }>} */
+    const topEntries = [];
 
     for (const block of activeBlocks ?? []) {
         const blockId = String(block.id ?? "");
@@ -455,24 +505,34 @@ function rankBlockCandidates(activeBlocks, activeEntityId, rawBlockQuery, limit)
         if (score === -1) {
             continue;
         }
-        ranked.push({
-            candidate: {
+        if (
+            topEntries.length === limit &&
+            compareRankedCandidates(
+                score,
                 blockId,
-                entityId: activeEntityId,
-                label: `:${blockId}`,
-                subtitle: `${blockDirective} block in current entity`,
+                topEntries[limit - 1].score,
+                topEntries[limit - 1].compareKey
+            ) >= 0
+        ) {
+            continue;
+        }
+        insertTopRankedCandidate(
+            topEntries,
+            {
+                candidate: {
+                    blockId,
+                    entityId: activeEntityId,
+                    label: `:${blockId}`,
+                    subtitle: `${blockDirective} block in current entity`,
+                },
+                compareKey: blockId,
+                score,
             },
-            score,
-        });
+            limit
+        );
     }
 
-    ranked.sort((left, right) => {
-        if (left.score !== right.score) {
-            return left.score - right.score;
-        }
-        return left.candidate.blockId.localeCompare(right.candidate.blockId);
-    });
-    return ranked.slice(0, limit).map((entry) => entry.candidate);
+    return topEntries.map((entry) => entry.candidate);
 }
 
 /**
@@ -483,8 +543,12 @@ function rankBlockCandidates(activeBlocks, activeEntityId, rawBlockQuery, limit)
  * @returns {Array<{ blockId: null, entityId: string, label: string, subtitle: string }>}
  */
 function rankEntityCandidates(entities, rawQuery, limit) {
+    if (limit <= 0) {
+        return [];
+    }
     const needle = rawQuery.trim().toLowerCase();
-    const ranked = [];
+    /** @type {Array<{ candidate: { blockId: null, entityId: string, label: string, subtitle: string }, compareKey: string, score: number }>} */
+    const topEntries = [];
 
     for (const summary of entities ?? []) {
         const id = String(summary.id ?? "");
@@ -499,22 +563,32 @@ function rankEntityCandidates(entities, rawQuery, limit) {
         if (score === -1) {
             continue;
         }
-        ranked.push({
-            candidate: {
-                blockId: null,
-                entityId: id,
-                label: title,
-                subtitle: `${id} · ${relativePath}`,
+        if (
+            topEntries.length === limit &&
+            compareRankedCandidates(
+                score,
+                title,
+                topEntries[limit - 1].score,
+                topEntries[limit - 1].compareKey
+            ) >= 0
+        ) {
+            continue;
+        }
+        insertTopRankedCandidate(
+            topEntries,
+            {
+                candidate: {
+                    blockId: null,
+                    entityId: id,
+                    label: title,
+                    subtitle: `${id} · ${relativePath}`,
+                },
+                compareKey: title,
+                score,
             },
-            score,
-        });
+            limit
+        );
     }
 
-    ranked.sort((left, right) => {
-        if (left.score !== right.score) {
-            return left.score - right.score;
-        }
-        return left.candidate.label.localeCompare(right.candidate.label);
-    });
-    return ranked.slice(0, limit).map((entry) => entry.candidate);
+    return topEntries.map((entry) => entry.candidate);
 }

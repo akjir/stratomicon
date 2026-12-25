@@ -9,7 +9,7 @@ use std::path::Path;
 use rusqlite::{params, params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use stratomicon_library::nom_base::FileNode;
 use stratomicon_library::rewrite_relative_path_prefix;
-use stratomicon_ruleset::CompiledRegistry;
+use stratomicon_ruleset::{CompiledRegistry, ValidationReport};
 
 use crate::error::CoreError;
 use crate::fs_util::FileStatSignature;
@@ -18,7 +18,7 @@ use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
 use crate::query_engine::{QueryResult, VaultQuery};
 use crate::runtime::RelativeNomPath;
 
-use super::extract::prepare_entity_rows;
+use super::extract::prepare_entity_rows_with_validation;
 use super::fingerprint::compute_ruleset_fingerprint;
 use super::query::{
     attach_fields_to_summaries, build_count_entities_query, build_list_entities_query,
@@ -27,12 +27,16 @@ use super::query::{
 };
 use super::query_engine_exec::execute_vault_query_on_connection;
 use super::schema::{
-    encode_offset_cursor, resolve_pagination_offset, wrap_sqlite_error, EntityFilter, EntityPage,
-    EntityPathMetadata, InsertStatements, INDEX_CONNECTION_PRAGMAS_SQL,
-    INDEX_READ_ONLY_PRAGMAS_SQL, INDEX_RESET_SQL, INDEX_SCHEMA_SQL, INDEX_SCHEMA_VERSION,
-    MAX_SEARCH_RESULTS, MAX_VAULT_FILES, RULESET_FINGERPRINT_META_KEY,
+    encode_offset_cursor, register_unicode_lower_function, resolve_pagination_offset,
+    wrap_sqlite_error, EntityFilter, EntityPage, EntityPathMetadata, InsertStatements,
+    ReadSnapshotGuard, INDEX_CONNECTION_PRAGMAS_SQL, INDEX_READ_ONLY_PRAGMAS_SQL, INDEX_RESET_SQL,
+    INDEX_SCHEMA_VERSION, INDEX_SECONDARY_INDEXES_SQL, INDEX_TABLES_SQL, MAX_SEARCH_RESULTS,
+    MAX_VAULT_FILES, RULESET_FINGERPRINT_META_KEY,
 };
-use super::sync::{rebuild_connection_from_vault_directory, sync_connection_from_vault_directory};
+use super::sync::{
+    rebuild_connection_from_vault_directory, rebuild_staging_bulk_from_vault_directory,
+    sync_connection_from_vault_directory,
+};
 
 /// Read-only `SQLite` WAL query connection strictly enforcing `SQLITE_OPEN_READ_ONLY` and
 /// `PRAGMA query_only = ON` so parallel reader threads can never mutate the disposable cache.
@@ -54,9 +58,26 @@ impl ReadOnlyVaultIndex {
         connection
             .execute_batch(INDEX_READ_ONLY_PRAGMAS_SQL)
             .map_err(wrap_sqlite_error)?;
+        register_unicode_lower_function(&connection)?;
         Ok(Self {
             inner: VaultIndex { connection },
         })
+    }
+
+    /// Executes `operation` inside a single consistent `SQLite` WAL read-only snapshot transaction
+    /// (`BEGIN` / `COMMIT`, auto-rolled back on error) so multi-statement reads observe one atomic view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when starting/committing the read transaction or `operation` fails.
+    pub(crate) fn with_read_snapshot<T>(
+        &self,
+        operation: impl FnOnce(&Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let snapshot = ReadSnapshotGuard::begin(&self.inner.connection)?;
+        let value = operation(self)?;
+        snapshot.finish()?;
+        Ok(value)
     }
 
     /// Executes a structured, schema-aware [`VaultQuery`] strictly read-only over this WAL handle.
@@ -192,8 +213,47 @@ impl VaultIndex {
         connection
             .execute_batch(INDEX_CONNECTION_PRAGMAS_SQL)
             .map_err(wrap_sqlite_error)?;
+        register_unicode_lower_function(&connection)?;
         initialize_index_schema(&connection)?;
         Ok(Self { connection })
+    }
+
+    /// Opens a fresh staging `SQLite` database with tables, `FTS5`, and delete trigger only
+    /// (deferring secondary index creation until after bulk row loading).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the parent directory or `SQLite` tables cannot be initialized.
+    pub(crate) fn open_staging_bulk(database_path: &Path) -> Result<Self, CoreError> {
+        if let Some(parent_directory) = database_path.parent() {
+            fs::create_dir_all(parent_directory)?;
+        }
+        let connection = Connection::open(database_path).map_err(wrap_sqlite_error)?;
+        connection
+            .execute_batch(INDEX_CONNECTION_PRAGMAS_SQL)
+            .map_err(wrap_sqlite_error)?;
+        register_unicode_lower_function(&connection)?;
+        connection
+            .execute_batch(INDEX_TABLES_SQL)
+            .map_err(wrap_sqlite_error)?;
+        connection
+            .pragma_update(None, "user_version", INDEX_SCHEMA_VERSION)
+            .map_err(wrap_sqlite_error)?;
+        Ok(Self { connection })
+    }
+
+    /// Bulk-populates a fresh staging database from `vault_root` before creating secondary indexes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when scanning, inserting, creating indexes, or analyzing fails.
+    pub(crate) fn rebuild_staging_bulk_from_vault_directory(
+        &mut self,
+        vault_root: &Path,
+        registry: &CompiledRegistry,
+    ) -> Result<IndexStats, CoreError> {
+        rebuild_staging_bulk_from_vault_directory(&mut self.connection, vault_root, registry)?;
+        self.get_stats()
     }
 
     /// Applies pre-validated `(entity_id, new_relative_path)` rewrites inside one atomic transaction.
@@ -424,6 +484,7 @@ impl VaultIndex {
     ///
     /// Returns [`CoreError::IndexFailure`] if the `SQLite` aggregation fails.
     pub fn get_stats(&self) -> Result<IndexStats, CoreError> {
+        let snapshot = ReadSnapshotGuard::begin(&self.connection)?;
         let entity_count = query_count(&self.connection, "SELECT COUNT(*) FROM entities")?;
         let block_count = query_count(&self.connection, "SELECT COUNT(*) FROM blocks")?;
         let link_count = query_count(&self.connection, "SELECT COUNT(*) FROM links")?;
@@ -434,6 +495,7 @@ impl VaultIndex {
              WHERE e.id IS NULL",
         )?;
         let entity_counts_by_directive = query_directive_counts(&self.connection)?;
+        snapshot.finish()?;
 
         Ok(IndexStats {
             block_count,
@@ -473,6 +535,7 @@ impl VaultIndex {
     ///
     /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
     pub fn list_all_entities(&self) -> Result<Vec<EntitySummary>, CoreError> {
+        let snapshot = ReadSnapshotGuard::begin(&self.connection)?;
         let limit_i64 = i64::try_from(MAX_VAULT_FILES).unwrap_or(250_000);
         let mut statement = self
             .connection
@@ -488,6 +551,7 @@ impl VaultIndex {
             .map_err(wrap_sqlite_error)?;
         let mut summaries = collect_rows(rows)?;
         attach_fields_to_summaries(&self.connection, &mut summaries)?;
+        snapshot.finish()?;
         Ok(summaries)
     }
 
@@ -505,6 +569,7 @@ impl VaultIndex {
         let effective_offset = resolve_pagination_offset(filter.cursor.as_deref(), filter.offset)?;
         let (sql_query, parameters) =
             build_list_entities_query(filter, effective_limit, effective_offset);
+        let snapshot = ReadSnapshotGuard::begin(&self.connection)?;
         let mut statement = self
             .connection
             .prepare(&sql_query)
@@ -515,6 +580,7 @@ impl VaultIndex {
             .map_err(wrap_sqlite_error)?;
         let mut summaries = collect_rows(rows)?;
         attach_fields_to_summaries(&self.connection, &mut summaries)?;
+        snapshot.finish()?;
         Ok(summaries)
     }
 
@@ -532,6 +598,7 @@ impl VaultIndex {
             .clamp(1, MAX_SEARCH_RESULTS);
         let effective_offset = resolve_pagination_offset(filter.cursor.as_deref(), filter.offset)?;
 
+        let snapshot = ReadSnapshotGuard::begin(&self.connection)?;
         let (count_sql, count_params) = build_count_entities_query(filter);
         let mut count_statement = self
             .connection
@@ -543,6 +610,7 @@ impl VaultIndex {
         let total_count = usize::try_from(total_i64).unwrap_or(0);
 
         if effective_offset >= total_count {
+            snapshot.finish()?;
             return Ok(EntityPage {
                 has_more: false,
                 items: Vec::new(),
@@ -565,6 +633,7 @@ impl VaultIndex {
             .map_err(wrap_sqlite_error)?;
         let mut items = collect_rows(rows)?;
         attach_fields_to_summaries(&self.connection, &mut items)?;
+        snapshot.finish()?;
 
         let end_offset = effective_offset.saturating_add(items.len());
         let has_more = end_offset < total_count;
@@ -815,14 +884,39 @@ impl VaultIndex {
         stat: FileStatSignature,
         revision: &str,
     ) -> Result<(), CoreError> {
-        let prepared = prepare_entity_rows(relative_path, file, registry, stat, revision);
+        self.upsert_entity_with_validation(relative_path, file, registry, stat, revision, None)
+    }
+
+    /// Inserts or replaces a single entity atomically, reusing an already-computed Layer 2
+    /// [`ValidationReport`] when supplied by the mutation pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if `SQLite` fails to update the rows.
+    pub(crate) fn upsert_entity_with_validation(
+        &mut self,
+        relative_path: &RelativeNomPath,
+        file: &FileNode,
+        registry: &CompiledRegistry,
+        stat: FileStatSignature,
+        revision: &str,
+        validation: Option<&ValidationReport>,
+    ) -> Result<(), CoreError> {
+        let prepared = prepare_entity_rows_with_validation(
+            relative_path,
+            file,
+            registry,
+            stat,
+            revision,
+            validation,
+        );
         let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
         {
             let mut delete_statement = transaction
-                .prepare("DELETE FROM entities WHERE id = ?1")
+                .prepare("DELETE FROM entities WHERE id = ?1 OR relative_path = ?2")
                 .map_err(wrap_sqlite_error)?;
             delete_statement
-                .execute(params![prepared.id])
+                .execute(params![prepared.id, prepared.relative_path])
                 .map_err(wrap_sqlite_error)?;
         }
         {
@@ -888,7 +982,10 @@ fn initialize_index_schema(connection: &Connection) -> Result<(), CoreError> {
             .map_err(wrap_sqlite_error)?;
     }
     connection
-        .execute_batch(INDEX_SCHEMA_SQL)
+        .execute_batch(INDEX_TABLES_SQL)
+        .map_err(wrap_sqlite_error)?;
+    connection
+        .execute_batch(INDEX_SECONDARY_INDEXES_SQL)
         .map_err(wrap_sqlite_error)?;
     if user_version != INDEX_SCHEMA_VERSION {
         connection
@@ -1159,14 +1256,14 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
         assert_eq!(search(&index, "q4"), vec!["4fTsAlPh01"]);
 
         // Cross-field boundary must not falsely match across separate tags/blocks.
-        assert!(search(&index, "q4 operator").is_empty());
+        assert_eq!(search(&index, "q4 operator"), Vec::<String>::new());
 
         // Path rename updates FTS5 in place.
         let renamed_path = RelativeNomPath::parse("archive/LaunchPlan.nom").expect("renamed path");
         index
             .update_entity_path("4fTsAlPh01", &renamed_path, FileStatSignature::default())
             .expect("update path");
-        assert!(search(&index, "ctatl").is_empty());
+        assert_eq!(search(&index, "ctatl"), Vec::<String>::new());
         assert_eq!(search(&index, "launchplan"), vec!["4fTsAlPh01"]);
 
         // Folder prefix rename updates FTS5 in place.
@@ -1180,7 +1277,7 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
 
         // Deleting entity triggers AFTER DELETE cleanup on FTS5.
         index.delete_entity("4fTsAlPh01").expect("delete alpha");
-        assert!(search(&index, "launchplan").is_empty());
+        assert_eq!(search(&index, "launchplan"), Vec::<String>::new());
         assert_eq!(search(&index, "backlog"), vec!["5fTsBeTa02"]);
 
         // trim_memory succeeds cleanly on active database.
@@ -1297,5 +1394,57 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
         );
 
         let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn upsert_entity_atomically_replaces_different_entity_id_occupying_same_path() {
+        let db_path = temp_index_path("atomic-upsert-same-path");
+        let mut index = VaultIndex::open(&db_path).expect("open index");
+        let registry = CompiledRegistry::empty();
+        let path = RelativeNomPath::parse("Shared.nom").expect("valid path");
+
+        let first =
+            parse_nom_base_str("NOM 1.0.0\n\ndocument 1aBcDeFg01 2026-12-06T12:00:00Z {\n}\n")
+                .expect("parse first");
+        let second =
+            parse_nom_base_str("NOM 1.0.0\n\ndocument 2xYzWvUt02 2026-12-06T12:05:00Z {\n}\n")
+                .expect("parse second");
+
+        index
+            .upsert_entity(
+                &path,
+                &first,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            )
+            .expect("insert first");
+        index
+            .upsert_entity(
+                &path,
+                &second,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+            )
+            .expect("atomic upsert replacing prior entity at same relative_path");
+
+        assert!(
+            index
+                .find_relative_path("1aBcDeFg01")
+                .expect("lookup old id")
+                .is_none(),
+            "prior entity ID at Shared.nom must be atomically removed"
+        );
+        assert_eq!(
+            index
+                .find_relative_path("2xYzWvUt02")
+                .expect("lookup new id")
+                .map(|p| p.as_str().to_owned()),
+            Some("Shared.nom".to_owned())
+        );
+        assert_eq!(index.get_stats().expect("stats").entity_count, 1);
+
+        let _ = fs::remove_file(&db_path);
     }
 }

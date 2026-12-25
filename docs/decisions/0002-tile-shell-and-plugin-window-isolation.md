@@ -1,4 +1,4 @@
-# ADR-0002: Fractal Tile Window Shell, Pure Plugin Core, and Isolated Plugin Abstractions
+# ADR-0002: Tile Window Shell, Pure Plugin Core, and Isolated Plugin Abstractions
 
 **Status:** Accepted
 **Date:** 2026-12-24
@@ -14,16 +14,16 @@ Stratomicon's initial seven-region App Shell (`Status bar`, `Left panel`, `Right
 3. **Weak external plugin ergonomics inside strict isolation:** External JS UI plugins ran inside `<iframe sandbox="allow-scripts">` with zero UI kit components, no per-window drawer coordination, and separate disconnected iframes per shell slot.
 4. **Heavy chrome on small screens and tiled layouts:** Seven fixed outer regions consumed horizontal and vertical space on narrow tiles and mobile screens.
 
-An interactive prototype (`prototypes/tile-ui/`) validated a fractal Binary Space Partitioning (BSP) tiling window manager with a minimal three-region outer skeleton, per-window container-responsive mini-shells, and explicit single-window vs multi-window plugin launch semantics.
+An interactive prototype (`prototypes/tile-ui/`) validated a Binary Space Partitioning (BSP) tiling window manager with a minimal three-region outer skeleton, per-window container-responsive mini-shells, and explicit single-window vs multi-window plugin launch semantics.
 
 ## 2. Decision
 
-On branch `tile-ui`, Stratomicon discards the legacy seven-region App Shell completely and adopts the **Fractal Tile Window Shell** as the sole production UI architecture:
+On branch `tile-ui`, Stratomicon discards the legacy seven-region App Shell completely and adopts the **Tile Window Shell** as the sole production UI architecture:
 
 1. **Three-Region Outer Skeleton:**
    - **Region A (Ribbon):** Vertical far-left launcher rail (`44px`) on desktop and tablet that moves to a `54px` Bottom Navigation Bar below `640px` (`5A`). Hosts registered plugin window-type launchers (with multi-window counts), Core bottom-placed utility launchers (`placement bottom`, such as `app-log`), Balance splits, and permanently anchored Shell-owned Vault switcher and Settings controls.
    - **Region B (Top Bar):** Compact single header strip (`38px` desktop, `44px` mobile) containing fixed-expandable Workspaces `1..5` expandable via `+` up to `9` with double-click rename (`2B`), the Active Window Fast Switcher pill (`4A`), Tiled/Maximized/Auto-max toggle, Hover-reveal/Pinned window header toggle (`6B`), frameless Tauri OS drag spacer, right-aligned Top Bar plugin status pills (`8A`), `?` shortcuts trigger, theme toggle, and pinned desktop OS window controls.
-   - **Region C (Tiling Stage):** Flat-projected fractal BSP tiling area hosting one window instance per leaf tile (`3A`, center drop swaps windows; plugins remain free to render internal tabs inside their central surface). Global Status bar is removed and replaced by Top Bar status pills plus bottom-right transient floating toast notices with inline `Undo` actions (`8A`).
+   - **Region C (Tiling Stage):** Flat-projected BSP tiling area hosting one window instance per leaf tile (`3A`, center drop swaps windows; plugins remain free to render internal tabs inside their central surface). Global Status bar is removed and replaced by Top Bar status pills plus bottom-right transient floating toast notices with inline `Undo` actions (`8A`).
 2. **Zero-Reparent Flat DOM Projection:**
    - The BSP split tree exists strictly in JavaScript state (`bsp_tree.js` + `layout_solver.js`). Every live `WindowShell` mounts as a direct flat child of `.tile-stage-windows` positioned with integer-exact coordinates.
    - Background workspace windows and non-focused windows in Maximum Mode remain mounted with `visibility: hidden`, `pointer-events: none`, `inert = true`, and `aria-hidden = "true"`. Splitting, dragging, swapping, maximizing, or switching workspaces never reparents DOM nodes and therefore never reloads sandboxed external `<iframe>` plugins or resets editor scroll/caret state.

@@ -592,7 +592,7 @@ fn find_concurrent_block_content_conflicts(
     }
     let local_blocks = map_top_level_blocks(local);
     let remote_blocks = map_top_level_blocks(remote);
-    let baseline_blocks = baseline.map(map_top_level_blocks).unwrap_or_default();
+    let baseline_blocks = baseline.map_or_default(map_top_level_blocks);
     let mut conflicts = Vec::new();
     for (&block_id, &local_block) in &local_blocks {
         let Some(&remote_block) = remote_blocks.get(block_id) else {
@@ -708,8 +708,8 @@ fn run_step2_tombstones(
 
     let local_blocks = map_top_level_blocks(local);
     let remote_blocks = map_top_level_blocks(remote);
-    let baseline_blocks = baseline.map(map_top_level_blocks).unwrap_or_default();
-    let baseline_deleted = baseline.map(map_tombstones).unwrap_or_default();
+    let baseline_blocks = baseline.map_or_default(map_top_level_blocks);
+    let baseline_deleted = baseline.map_or_default(map_tombstones);
 
     let mut all_live_ids: BTreeSet<&str> = BTreeSet::new();
     all_live_ids.extend(local_blocks.keys().copied());
@@ -901,7 +901,7 @@ fn reconcile_surviving_blocks(
 ) -> Result<BTreeMap<String, BlockNode>, NomReconcileError> {
     let local_blocks = map_top_level_blocks(local);
     let remote_blocks = map_top_level_blocks(remote);
-    let baseline_blocks = baseline.map(map_top_level_blocks).unwrap_or_default();
+    let baseline_blocks = baseline.map_or_default(map_top_level_blocks);
 
     let mut result = BTreeMap::new();
     for block_id in surviving_ids {
@@ -1576,7 +1576,7 @@ deleted {
                 resurrected_block_ids,
                 ..
             } => {
-                assert!(file.deleted.is_empty());
+                assert_eq!(file.deleted, Vec::new());
                 assert_eq!(file.entity.blocks.len(), 1);
                 assert_eq!(file.entity.blocks[0].id, "old-sec");
                 assert_eq!(expired_tombstones_pruned, vec!["old-sec"]);

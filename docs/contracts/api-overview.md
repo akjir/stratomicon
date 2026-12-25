@@ -18,7 +18,7 @@
 | MCP tools (`mcp.enabled`, strict opt-in) | `42` |
 | Auxiliary HTTP/streaming endpoints | `5` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
-| Registered wire error codes | `185` |
+| Registered wire error codes | `186` |
 
 ## 2. Auxiliary Endpoints
 

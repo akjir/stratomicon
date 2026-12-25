@@ -147,7 +147,7 @@ fn core_bridge_handles_config_logging_and_invalid_host_permissions() {
         .expect("record log");
     assert!(log_result.recorded);
     let logs = bridge.get_logs().expect("get logs");
-    assert!(!logs.lines.is_empty());
+    assert_ne!(logs.lines, Vec::new());
 
     let error = bridge
         .set_plugin_host_permissions("missing-plugin", &["not:a:permission".to_owned()])
@@ -539,8 +539,7 @@ fn subscribe_mutation_sources(bridge: &CoreBridge) -> Arc<Mutex<Vec<MutationSour
 
 fn take_recorded_sources(sink: &Arc<Mutex<Vec<MutationSource>>>) -> Vec<MutationSource> {
     sink.lock()
-        .map(|mut guard| std::mem::take(&mut *guard))
-        .unwrap_or_default()
+        .map_or_default(|mut guard| std::mem::take(&mut *guard))
 }
 
 #[test]

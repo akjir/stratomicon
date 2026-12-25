@@ -983,7 +983,7 @@ plugin 2iMpLiCiT1 2026-12-06T00:00:00Z {
     )
     .expect("UI plugin without file_handler must not require explicit ui_slot blocks or tag_name");
     assert!(implicit_ui_manifest.ui.is_some());
-    assert!(implicit_ui_manifest.ui_slots.is_empty());
+    assert_eq!(implicit_ui_manifest.ui_slots, Vec::new());
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     registry
@@ -1388,7 +1388,7 @@ plugin 7eXtScRp01 2026-12-06T00:00:00Z {
 
 #[test]
 fn known_extension_tables_and_normalization_enforce_bounds_and_sorting() {
-    assert!(!KNOWN_HANDLED_EXTENSIONS.is_empty());
+    assert_ne!(KNOWN_HANDLED_EXTENSIONS, [] as [&str; 0]);
     assert!(!KNOWN_HANDLED_EXTENSIONS.contains(&".nom"));
     for window in KNOWN_HANDLED_EXTENSIONS.windows(2) {
         assert!(
@@ -1784,10 +1784,12 @@ plugin 2bOaRdVw01 2026-12-06T00:00:00Z {
     );
 
     // External plugin starts inactive while allow_external_plugins is false.
-    assert!(registry
-        .read_active_plugin_rulesets()
-        .expect("inactive external rulesets skipped")
-        .is_empty());
+    assert_eq!(
+        registry
+            .read_active_plugin_rulesets()
+            .expect("inactive external rulesets skipped"),
+        Vec::new()
+    );
 
     // Activating external plugins publishes the ruleset.
     registry.set_allow_external_plugins(true);
@@ -1802,10 +1804,12 @@ plugin 2bOaRdVw01 2026-12-06T00:00:00Z {
     registry
         .set_plugin_enabled("board-view", false)
         .expect("disable board-view");
-    assert!(registry
-        .read_active_plugin_rulesets()
-        .expect("disabled plugin rulesets excluded")
-        .is_empty());
+    assert_eq!(
+        registry
+            .read_active_plugin_rulesets()
+            .expect("disabled plugin rulesets excluded"),
+        Vec::new()
+    );
 }
 
 fn assert_app_base_default_handlers(registry: &PluginRegistry) {

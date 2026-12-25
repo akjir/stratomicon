@@ -29,7 +29,9 @@ Options:
   -h, --help     Show this help text and exit.
 
 Environment:
-  CI=true|1      Enables strict tsc/wasm32 enforcement and stratomicon-app no-default-features Clippy.
+  CI=true|1                              Enables strict tsc/wasm32 enforcement and stratomicon-app no-default-features Clippy.
+  STRATOMICON_NODE_TEST_CONCURRENCY=N    Max parallel Node frontend test workers (default: 4).
+  STRATOMICON_NODE_TEST_TIMEOUT_MS=MS    Per-test Node timeout in milliseconds (default: 60000).
 EOF
 }
 
@@ -88,6 +90,27 @@ has_rust_target() {
     rustup target list --installed 2>/dev/null | tr -d '\r' | grep -Fxq "$target"
 }
 
+check_pinned_rust_toolchain() {
+    if [[ ! -f rust-toolchain.toml ]]; then
+        return 0
+    fi
+    local expected_channel
+    expected_channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | tr -d '\r')"
+    if [[ -z "$expected_channel" ]]; then
+        echo "Failed to parse toolchain channel from rust-toolchain.toml." >&2
+        return 1
+    fi
+    local actual_version
+    actual_version="$(rustc --version | awk '{print $2}')"
+    if [[ "$actual_version" != "$expected_channel" ]]; then
+        if [[ "$FULL_MODE" == "true" || "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+            echo "Active rustc (${actual_version}) does not match pinned rust-toolchain.toml (${expected_channel})." >&2
+            return 1
+        fi
+        echo "WARNING: Active rustc (${actual_version}) differs from pinned rust-toolchain.toml (${expected_channel})." >&2
+    fi
+}
+
 require_node() {
     if ! command -v node >/dev/null 2>&1 || ! node --version >/dev/null 2>&1; then
         echo "Node.js is required to run frontend tests." >&2
@@ -128,6 +151,7 @@ run_rules_and_shell_checks() {
 }
 
 run_rust_fmt_checks() {
+    check_pinned_rust_toolchain
     cargo fmt --all -- --check
     local manifest
     for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
@@ -244,7 +268,17 @@ run_frontend_tests() {
         echo "No frontend test files found under tests/frontend." >&2
         return 1
     fi
-    node --test "${test_files[@]}"
+    local concurrency="${STRATOMICON_NODE_TEST_CONCURRENCY:-4}"
+    local timeout_ms="${STRATOMICON_NODE_TEST_TIMEOUT_MS:-60000}"
+    if [[ ! "$concurrency" =~ ^[1-9][0-9]*$ ]]; then
+        echo "STRATOMICON_NODE_TEST_CONCURRENCY must be a positive integer, got: ${concurrency}" >&2
+        return 2
+    fi
+    if [[ ! "$timeout_ms" =~ ^[1-9][0-9]*$ ]]; then
+        echo "STRATOMICON_NODE_TEST_TIMEOUT_MS must be a positive integer, got: ${timeout_ms}" >&2
+        return 2
+    fi
+    node --test --test-concurrency="$concurrency" --test-timeout="$timeout_ms" "${test_files[@]}"
 }
 
 run_js_typecheck() {

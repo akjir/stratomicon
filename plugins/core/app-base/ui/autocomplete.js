@@ -12,6 +12,7 @@ import {
     insertLinkSuggestion,
 } from "./editor_model.js";
 
+const CARET_NAVIGATION_KEYS = new Set(["ArrowLeft", "ArrowRight", "End", "Home"]);
 const FORMAT_SHORTCUTS = new Map([
     ["b", "bold"],
     ["e", "code"],
@@ -22,7 +23,6 @@ const MAX_SUGGESTIONS = 8;
 const POPOVER_MARGIN_PX = 8;
 const POPOVER_MAX_WIDTH_PX = 340;
 const POPOVER_OFFSET_PX = 6;
-const POPOVER_NAVIGATION_KEYS = new Set(["ArrowDown", "ArrowUp", "Enter", "Escape", "Tab"]);
 
 /**
  * Creates a leak-free delegated interlink autocomplete and formatting shortcut controller.
@@ -62,7 +62,7 @@ export function createLinkAutocomplete(options) {
     };
     const handleKeyup = (event) => {
         const target = event.target;
-        if (!fieldUpdaters.has(target) || POPOVER_NAVIGATION_KEYS.has(event.key)) {
+        if (!fieldUpdaters.has(target) || !CARET_NAVIGATION_KEYS.has(event.key)) {
             return;
         }
         refreshForInput(target);

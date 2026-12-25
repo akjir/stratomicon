@@ -278,12 +278,14 @@ mod tests {
             Some("Edit from Vault B"),
             "later NOM-SYNC-013 block.modified timestamp must win deterministically"
         );
-        assert!(simulator
-            .device("vault-b")
-            .expect("vault-b")
-            .list_sync_conflicts()
-            .expect("conflicts")
-            .is_empty());
+        assert_eq!(
+            simulator
+                .device("vault-b")
+                .expect("vault-b")
+                .list_sync_conflicts()
+                .expect("conflicts"),
+            Vec::new()
+        );
 
         // Part C: Strict concurrent-edit escalation mode persists BlockContentConflict.
         let strict_temp = TempSimDir::new("s01-strict");
@@ -476,12 +478,14 @@ mod tests {
             .expect("resolved sync on vault-b");
         assert_eq!(resolved_b.merged, vec!["Spec.nom"]);
         assert!(!resolved_b.has_unresolved_conflicts());
-        assert!(simulator
-            .device("vault-b")
-            .expect("vault-b")
-            .list_sync_conflicts()
-            .expect("conflicts cleared")
-            .is_empty());
+        assert_eq!(
+            simulator
+                .device("vault-b")
+                .expect("vault-b")
+                .list_sync_conflicts()
+                .expect("conflicts cleared"),
+            Vec::new()
+        );
 
         // Vault A pulls resolved state cleanly via NOM-SYNC-011 Rule 1 without re-raising conflicts.
         let pull_a = simulator
@@ -889,14 +893,16 @@ mod tests {
                 body_update_patch("Keep A v2"),
             )
             .expect("save DocA triggers expiry pruning");
-        assert!(simulator
-            .device("vault-a")
-            .expect("vault-a")
-            .get_entity(&doc_a.file.entity.id)
-            .expect("DocA")
-            .file
-            .deleted
-            .is_empty());
+        assert_eq!(
+            simulator
+                .device("vault-a")
+                .expect("vault-a")
+                .get_entity(&doc_a.file.entity.id)
+                .expect("DocA")
+                .file
+                .deleted,
+            Vec::new()
+        );
 
         simulator
             .set_device_offline("vault-a", false)
@@ -1006,7 +1012,7 @@ mod tests {
                 ..
             }))
         ));
-        assert!(simulator.remote().list_objects().expect("list").is_empty());
+        assert_eq!(simulator.remote().list_objects().expect("list"), Vec::new());
 
         let retry_push = simulator.sync_device("vault-a").expect("retry push");
         assert_eq!(retry_push.pushed, vec!["Resilient.nom"]);
@@ -1109,12 +1115,14 @@ mod tests {
 
         let clean_pull = simulator.sync_device("vault-b").expect("retry full pull");
         assert_eq!(clean_pull.pulled, vec!["Resilient.nom"]);
-        assert!(simulator
-            .device("vault-b")
-            .expect("vault-b")
-            .list_sync_conflicts()
-            .expect("conflicts cleared after clean pull")
-            .is_empty());
+        assert_eq!(
+            simulator
+                .device("vault-b")
+                .expect("vault-b")
+                .list_sync_conflicts()
+                .expect("conflicts cleared after clean pull"),
+            Vec::new()
+        );
         assert_vaults_converged(&simulator, "vault-a", "vault-b");
 
         // 4. Non-atomic server TruncatedCommit leaves torn bytes on remote; Vault B preserves v2b.
@@ -1220,7 +1228,7 @@ mod tests {
         let sync_b = simulator
             .sync_device("vault-b")
             .expect("sync protects local files");
-        assert!(sync_b.pulled.is_empty());
+        assert_eq!(sync_b.pulled, Vec::<String>::new());
         assert_eq!(sync_b.conflicts.len(), 2);
         assert!(sync_b
             .conflicts
@@ -1454,8 +1462,8 @@ mod tests {
         let sync_b = simulator
             .sync_device("vault-b")
             .expect("sync B detects rollback");
-        assert!(sync_b.pulled.is_empty());
-        assert!(sync_b.deleted_local.is_empty());
+        assert_eq!(sync_b.pulled, Vec::<String>::new());
+        assert_eq!(sync_b.deleted_local, Vec::<String>::new());
         assert!(sync_b.conflicts.iter().any(|report| {
             report.kind == ConflictKind::SyncGenerationRollback
                 && report.relative_path == "Journal.nom"
@@ -1474,8 +1482,8 @@ mod tests {
                 &blind_remote,
             )
             .expect("generation-blind sync still detects rollback");
-        assert!(sync_a_blind.pulled.is_empty());
-        assert!(sync_a_blind.deleted_local.is_empty());
+        assert_eq!(sync_a_blind.pulled, Vec::<String>::new());
+        assert_eq!(sync_a_blind.deleted_local, Vec::<String>::new());
         assert!(sync_a_blind.conflicts.iter().any(|report| {
             report.kind == ConflictKind::SyncGenerationRollback
                 && report.relative_path == "Journal.nom"
@@ -1717,7 +1725,7 @@ mod tests {
             .expect("a")
             .get_entity(&entity_id)
             .expect("final ArchiveDoc");
-        assert!(final_doc.file.deleted.is_empty());
+        assert_eq!(final_doc.file.deleted, Vec::new());
         assert!(find_block(&final_doc.file.entity.blocks, "old_blk").is_some());
         assert_eq!(
             block_body_text(find_block(&final_doc.file.entity.blocks, "keep_blk").expect("keep")),
@@ -1760,14 +1768,16 @@ mod tests {
             .expect("a")
             .update_block(&id_b, "keep_blk", body_update_patch("Pruned on A"))
             .expect("save on A prunes expired tombstone");
-        assert!(sim_b
-            .device("vault-a")
-            .expect("a")
-            .get_entity(&id_b)
-            .expect("load A")
-            .file
-            .deleted
-            .is_empty());
+        assert_eq!(
+            sim_b
+                .device("vault-a")
+                .expect("a")
+                .get_entity(&id_b)
+                .expect("load A")
+                .file
+                .deleted,
+            Vec::new()
+        );
         let _ = sim_b.sync_device("vault-a").expect("push pruned A");
 
         let _ = sim_b.advance_all_clocks(Duration::from_mins(1));
@@ -2751,7 +2761,10 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
         let files = core_a.list_vault_files().expect("list files");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].relative_path, "Note.nom");
-        assert!(core_a.list_folders().expect("list folders").is_empty());
+        assert_eq!(
+            core_a.list_folders().expect("list folders"),
+            Vec::<String>::new()
+        );
 
         // Forced SQLite rebuild must ignore .stratomicon/sync/ and leave baseline intact!
         let _ = core_a.rebuild_index().expect("rebuild index");

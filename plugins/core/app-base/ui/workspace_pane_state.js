@@ -86,6 +86,10 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
             activeLine: 0,
             errorEndLine: 0,
             errorStartLine: 0,
+            lastCursorOffset: -1,
+            lastDiagnostic: null,
+            lastSelectionEnd: -1,
+            lastText: null,
             lineCount: 0,
         },
         rawMode: false,
@@ -180,6 +184,10 @@ export function resetPaneRuntimeState(pane) {
         activeLine: 0,
         errorEndLine: 0,
         errorStartLine: 0,
+        lastCursorOffset: -1,
+        lastDiagnostic: null,
+        lastSelectionEnd: -1,
+        lastText: null,
         lineCount: 0,
     };
     pane.rawMode = false;
@@ -227,6 +235,13 @@ export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPa
                     ? { vaultFile: nextActiveFile }
                     : { relativePath: rewrittenFilePath, vaultFile: nextActiveFile }
             );
+            if (
+                pane.viewport?.viewHeaderEmptyTitle &&
+                pane.activeDetail === null &&
+                pane.activeInvalidNom === null
+            ) {
+                pane.viewport.viewHeaderEmptyTitle.textContent = rewrittenFilePath;
+            }
             rewrittenPath = rewrittenFilePath;
             fileChanged = true;
         }
@@ -250,6 +265,7 @@ export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPa
             );
             if (pane.viewport) {
                 pane.viewport.docPathButton.textContent = rewrittenInvalidPath;
+                pane.viewport.docPathButton.title = rewrittenInvalidPath;
             }
             rewrittenPath = rewrittenInvalidPath;
             invalidNomChanged = true;
@@ -274,6 +290,9 @@ export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPa
             );
             if (pane.viewport) {
                 pane.viewport.docPathButton.textContent = rewrittenDocPath;
+                pane.viewport.docPathButton.title = pane.editMode
+                    ? "Move or rename .nom file"
+                    : rewrittenDocPath;
                 pane.viewport.movePathInput.value = rewrittenDocPath;
                 if (options.hideMoveForm) {
                     pane.viewport.moveFileForm.hidden = true;

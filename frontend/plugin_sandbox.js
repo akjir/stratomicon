@@ -86,6 +86,8 @@ export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "index:rebuilt",
     "plugins:changed",
     "session-state:changed",
+    "session-state:flush",
+    "session-state:reset",
     "shell:external-file-drop",
     "shell:open-entity",
     "theme:changed",
@@ -166,7 +168,7 @@ export function createScopedPluginFilesApi(scopedTransport, plugin) {
  */
 export function createScopedPluginTransport(rawTransport, plugin) {
     const guards = createPluginPermissionGuards(rawTransport, plugin);
-    const scoped = buildCoreScopedMethods(rawTransport, guards);
+    const scoped = buildCoreScopedMethods(rawTransport, guards, plugin);
     attachOptionalScopedMethods(scoped, rawTransport, guards);
     return Object.freeze(/** @type {ScopedPluginTransport} */ (scoped));
 }
@@ -222,8 +224,15 @@ export function isReservedShellEventTopic(eventName) {
  * @param {ReturnType<typeof createPluginPermissionGuards>} guards Permission guard closures.
  */
 function attachOptionalScopedMethods(scoped, rawTransport, guards) {
-    const { permissions, pluginId, requireCorePermission, requireOrigin, requirePermission } =
-        guards;
+    const {
+        isCore,
+        permissions,
+        pluginId,
+        requireCorePermission,
+        requireHostPermission,
+        requireOrigin,
+        requirePermission,
+    } = guards;
     const rawRecord = /** @type {Record<string, any>} */ (rawTransport);
     const hasCall = typeof rawTransport?.call === "function";
 
@@ -247,6 +256,9 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
     if (typeof rawTransport?.openFileExternally === "function" || hasCall) {
         scoped.openFileExternally = async (relativePath) => {
             requirePermission("file:read");
+            if (!isCore) {
+                requireHostPermission("os:launch");
+            }
             if (typeof rawTransport?.openFileExternally === "function") {
                 return rawTransport.openFileExternally(relativePath);
             }
@@ -339,7 +351,7 @@ function attachGuardedMethodTable(scoped, rawRecord, methods, guard) {
  * @param {ReturnType<typeof createPluginPermissionGuards>} guards Permission guard closures.
  * @returns {Record<string, any>}
  */
-function buildCoreScopedMethods(rawTransport, guards) {
+function buildCoreScopedMethods(rawTransport, guards, plugin) {
     const {
         invokeOptionalRaw,
         pluginId,
@@ -352,7 +364,7 @@ function buildCoreScopedMethods(rawTransport, guards) {
     /** @type {Record<string, any>} */
     const scoped = {
         call(command, argumentsObject = {}) {
-            return dispatchScopedPluginCall(scoped, command, argumentsObject, transportKind);
+            return dispatchScopedPluginCall(scoped, command, argumentsObject, transportKind, plugin);
         },
         hasEventStream: Boolean(
             rawTransport &&
@@ -566,12 +578,15 @@ function buildCoreScopedMethods(rawTransport, guards) {
 /**
  * Builds reusable permission, origin, config-scope, and raw-transport fallback guards for one plugin.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
- * @param {PluginDescriptor | { id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
  */
 function createPluginPermissionGuards(rawTransport, plugin) {
     const pluginId = String(plugin?.id ?? "");
     const isCore = plugin?.origin === "core";
     const permissions = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
+    const approvedHostPermissions = new Set(
+        Array.isArray(plugin?.approvedHostPermissions) ? plugin.approvedHostPermissions : []
+    );
     const transportKind = rawTransport?.kind ?? "plugin";
 
     const requireOrigin = () => {
@@ -589,6 +604,16 @@ function createPluginPermissionGuards(rawTransport, plugin) {
             throw new TransportError(
                 "permission_denied",
                 `Plugin ${pluginId} lacks required permission ${permission}.`,
+                transportKind
+            );
+        }
+    };
+
+    const requireHostPermission = (permission) => {
+        if (!permissions.has(permission) || !approvedHostPermissions.has(permission)) {
+            throw new TransportError(
+                "permission_denied",
+                `Plugin ${pluginId} lacks declared and approved host permission ${permission}.`,
                 transportKind
             );
         }
@@ -627,9 +652,11 @@ function createPluginPermissionGuards(rawTransport, plugin) {
 
     return {
         invokeOptionalRaw,
+        isCore,
         permissions,
         pluginId,
         requireCorePermission,
+        requireHostPermission,
         requireOrigin,
         requirePermission,
         requireWritableConfigScope,

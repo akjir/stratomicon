@@ -19,7 +19,7 @@ import { createWindowTypeRegistrar } from "./shell_plugin_registrars.js";
 export function createShellDeclarativeViewsManager(context) {
     const { documentObject, globalObject, notify, on, openEntity, state } = context;
 
-    /** @type {Map<string, { disposers: Array<() => void>, origin: string, signature: string }>} */
+    /** @type {Map<string, { disposers: Array<() => void>, origin: string, packageSha256: string | null, pluginName: string, signature: string }>} */
     const registeredByPlugin = new Map();
 
     const unloadPluginById = (pluginId) => {
@@ -39,7 +39,9 @@ export function createShellDeclarativeViewsManager(context) {
     };
 
     const mountViewsForPlugin = (plugin, views, signature) => {
-        const registerWindowType = createWindowTypeRegistrar(context, plugin);
+        const registerWindowType = createWindowTypeRegistrar(context, plugin, {
+            allowDeclarativeViewPrefix: true,
+        });
         /** @type {Array<() => void>} */
         const disposers = [];
         /** @type {Set<string>} */
@@ -102,9 +104,15 @@ export function createShellDeclarativeViewsManager(context) {
             throw error;
         }
 
+        const packageSha256 =
+            typeof plugin.packageSha256 === "string" && plugin.packageSha256.length > 0
+                ? plugin.packageSha256
+                : null;
         registeredByPlugin.set(plugin.id, {
             disposers,
             origin: plugin.origin ?? "external",
+            packageSha256,
+            pluginName: typeof plugin.name === "string" ? plugin.name : "",
             signature,
         });
     };
@@ -122,7 +130,8 @@ export function createShellDeclarativeViewsManager(context) {
             if (views.length === 0) {
                 continue;
             }
-            const signature = buildViewsSignature(plugin, views);
+            const existing = registeredByPlugin.get(plugin.id) ?? null;
+            const signature = buildViewsSignature(plugin, views, existing);
             desired.set(plugin.id, { plugin, signature, views });
         }
 
@@ -179,6 +188,19 @@ export function createShellDeclarativeViewsManager(context) {
     };
 }
 
-function buildViewsSignature(plugin, views) {
-    return `${plugin.packageSha256 ?? ""}::${JSON.stringify(views)}`;
+function buildViewsSignature(plugin, views, existing = null) {
+    const packageSha256 =
+        typeof plugin.packageSha256 === "string" && plugin.packageSha256.length > 0
+            ? plugin.packageSha256
+            : null;
+    const pluginName = typeof plugin.name === "string" ? plugin.name : "";
+    if (
+        packageSha256 !== null &&
+        existing !== null &&
+        existing.packageSha256 === packageSha256 &&
+        existing.pluginName === pluginName
+    ) {
+        return existing.signature;
+    }
+    return `${packageSha256 ?? ""}::${pluginName}::${JSON.stringify(views)}`;
 }

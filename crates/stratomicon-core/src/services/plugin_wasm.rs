@@ -4,6 +4,8 @@
 //! Plugin WASM ABI `v2` command preparation, commit mediation, asset reads, and desktop host
 //! permission verification on [`PluginService`].
 
+use std::fs;
+
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use stratomicon_library::mime_type_for_path;
 use stratomicon_plugin::{
@@ -23,6 +25,9 @@ use super::plugin_helpers::{
 };
 use super::telemetry::EventLogSink;
 
+/// Maximum configuration mutations accepted from a single WASM command response.
+const MAX_WASM_CONFIG_MUTATIONS_PER_CALL: usize = 64;
+
 /// Maximum structured log entries accepted from a single WASM command response.
 const MAX_WASM_LOG_ENTRIES_PER_CALL: usize = 32;
 
@@ -31,6 +36,7 @@ pub struct PreparedCorePluginCommand {
     command: String,
     file_input: WasmFileInput,
     invocation: PreparedWasmInvocation,
+    package_sha256: Option<String>,
     payload: JsonValue,
     plugin_id: String,
     vault_epoch: u64,
@@ -50,6 +56,12 @@ impl PreparedCorePluginCommand {
     /// Returns [`CoreError`] when module loading, validation, fuel/memory caps, file streaming, or guest logic fail.
     pub fn execute(&self) -> Result<JsonValue, CoreError> {
         Ok(self.invocation.execute(&self.payload, &self.file_input)?)
+    }
+
+    /// Returns the canonical package SHA-256 hex digest captured when this command was prepared.
+    #[must_use]
+    pub fn package_sha256(&self) -> Option<&str> {
+        self.package_sha256.as_deref()
     }
 
     /// Returns the canonical plugin identifier owning this invocation.
@@ -98,9 +110,11 @@ impl PluginService {
             return Err(CoreError::StaleVaultEpoch);
         }
         let plugin_id = prepared.plugin_id();
-        let _ = self
-            .registry()
-            .prepare_command(plugin_id, prepared.command())?;
+        self.registry().verify_command_executable(
+            plugin_id,
+            prepared.command(),
+            prepared.package_sha256(),
+        )?;
         self.apply_wasm_config_mutations(plugin_id, response, config, sink)?;
         self.apply_wasm_log_entries(plugin_id, response, sink);
         sink.record_log_lazy(
@@ -131,12 +145,14 @@ impl PluginService {
         files: Option<&FileStore>,
     ) -> Result<PreparedCorePluginCommand, CoreError> {
         let invocation = self.registry().prepare_command(plugin_id, command)?;
+        let package_sha256 = invocation.package_sha256().map(str::to_owned);
         let (prepared_payload, file_input) =
             self.prepare_plugin_command_inputs(plugin_id, payload, config, files)?;
         Ok(PreparedCorePluginCommand {
             command: command.to_owned(),
             file_input,
             invocation,
+            package_sha256,
             payload: prepared_payload,
             plugin_id: plugin_id.to_owned(),
             vault_epoch,
@@ -210,6 +226,11 @@ impl PluginService {
         }
         self.registry()
             .require_permission(plugin_id, PluginPermission::ConfigWrite)?;
+        if mutations.len() > MAX_WASM_CONFIG_MUTATIONS_PER_CALL {
+            return Err(CoreError::ConfigMaxOptionsExceeded {
+                max_options: MAX_WASM_CONFIG_MUTATIONS_PER_CALL,
+            });
+        }
         let own_scope = ConfigScope::plugin(plugin_id)?;
         let enforce_external_quota = !self.registry().is_core_plugin(plugin_id);
         let mut batch: Vec<(String, Option<ConfigValue>)> = Vec::with_capacity(mutations.len());
@@ -304,10 +325,14 @@ impl PluginService {
 
         let file_store = files.ok_or(CoreError::VaultNotOpen)?;
         let validated = RelativeVaultPath::parse(relative_path)?;
+        let canonical_root = fs::canonicalize(file_store.root_directory())?;
         let absolute_path = file_store.resolve_contained_file(&validated)?;
         Ok((
             JsonValue::Object(enriched),
-            WasmFileInput::File(absolute_path),
+            WasmFileInput::ContainedFile {
+                canonical_root,
+                path: absolute_path,
+            },
         ))
     }
 }

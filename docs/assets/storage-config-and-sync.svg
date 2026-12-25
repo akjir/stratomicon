@@ -1,0 +1,202 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 820" width="1200" height="820" role="img" aria-labelledby="title desc">
+  <title id="title">Local-First Storage Boundaries, Three-Tier config.nom, and WebDAV NOM Sync</title>
+  <desc id="desc">Visual diagram distinguishing synced vault files from strictly local device state, illustrating the six-level STRAT-CONFIG 0.9.0-draft precedence cascade with secret rejection, and mapping the five-step hardened RFC 4918 WebDAV and NOM Sync 1.0.0 reconciliation cycle.</desc>
+  <defs>
+    <style>
+      .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
+      .panel { fill: #161b22; stroke: #2a3442; stroke-width: 1.2; }
+      .zone-sync { fill: rgba(70, 190, 138, 0.11); stroke: #46be8a; stroke-width: 1.8; }
+      .zone-local { fill: rgba(227, 170, 79, 0.10); stroke: #e3aa4f; stroke-width: 1.8; stroke-dasharray: 6 3; }
+      .sub-card { fill: #12171f; stroke: #2c3747; stroke-width: 1.2; }
+      .tier-pill { fill: #1c2432; stroke: #5e9ff8; stroke-width: 1.3; }
+      .tier-pill-local { fill: rgba(227, 170, 79, 0.14); stroke: #e3aa4f; stroke-width: 1.3; }
+      .tier-pill-sync { fill: rgba(70, 190, 138, 0.13); stroke: #46be8a; stroke-width: 1.3; }
+      .step-blue { fill: rgba(94, 159, 248, 0.12); stroke: #5e9ff8; stroke-width: 1.4; }
+      .step-green { fill: rgba(70, 190, 138, 0.12); stroke: #46be8a; stroke-width: 1.4; }
+      .step-amber { fill: rgba(227, 170, 79, 0.12); stroke: #e3aa4f; stroke-width: 1.4; }
+      .step-purple { fill: rgba(181, 137, 255, 0.12); stroke: #b589ff; stroke-width: 1.4; }
+      .sec-bar { fill: #24171b; stroke: #e46868; stroke-width: 1.3; }
+      .pipe-blue { stroke: #5e9ff8; stroke-width: 2; fill: none; }
+      .pipe-muted { stroke: #64748b; stroke-width: 1.8; fill: none; }
+      .title-lg { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 18px; font-weight: 700; fill: #e8edf4; }
+      .title-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e8edf4; }
+      .title-sm { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12px; font-weight: 700; fill: #e8edf4; }
+      .label-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11.5px; font-weight: 600; fill: #d8e1ec; }
+      .label-muted { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 10.8px; fill: #93a1b5; }
+      .mono { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #cfe2ff; }
+      .mono-green { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #9be7c4; }
+      .mono-amber { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #f4d08c; }
+      .mono-purple { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #decbff; }
+      .mono-red { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; font-weight: 600; fill: #f49b9b; }
+    </style>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#5e9ff8" />
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+    </marker>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="804" rx="12" class="bg-canvas" />
+
+  <!-- Title -->
+  <text x="28" y="38" class="title-lg">Local-First Storage Boundaries, 3-Tier config.nom, and WebDAV NOM Sync</text>
+  <text x="28" y="57" class="label-muted">Strictly separates portable synced vault knowledge from device-only caches, trust approvals, workspace layouts, and OS credentials.</text>
+
+  <!-- ================= BAND 1: SYNCED vs STRICTLY LOCAL ================= -->
+  <!-- Zone A: Synced Vault Data -->
+  <rect x="28" y="76" width="448" height="252" rx="8" class="zone-sync" />
+  <text x="44" y="102" class="title-md">Synced Vault Content (&lt;vault_root&gt;/)</text>
+  <text x="44" y="120" class="mono-green">Participates in WebDAV sync across devices</text>
+
+  <rect x="44" y="134" width="416" height="178" rx="6" class="sub-card" />
+  <text x="58" y="156" class="label-md">• User .nom entities (documents, templates, tasks)</text>
+  <text x="58" y="175" class="label-muted">  Plain-text NOM Base 1.0.0 with immutable Base62 IDs.</text>
+  <text x="58" y="198" class="label-md">• User folders &amp; binary files (.pdf, images, .tdf)</text>
+  <text x="58" y="217" class="label-muted">  Synced via BinaryAtomicHandler or plugin sync rules.</text>
+  <text x="58" y="240" class="label-md">• Optional .stratomicon/config.nom (tier vault_shared)</text>
+  <text x="58" y="259" class="label-muted">  Portable non-security settings only. Security-filtered:</text>
+  <text x="58" y="276" class="mono-green">  can NEVER grant plugin trust, WASM approval, server</text>
+  <text x="58" y="292" class="mono-green">  exposure, OS file handlers, or local host paths.</text>
+
+  <!-- Zone B: Strictly Local Data -->
+  <rect x="494" y="76" width="678" height="252" rx="8" class="zone-local" />
+  <text x="510" y="102" class="title-md">Strictly Local, Never Synced (Disposable Caches, Security Trust, Layouts)</text>
+  <text x="510" y="120" class="mono-amber">Isolated from WebDAV sync, list_entities, and SQLite rebuilds</text>
+
+  <!-- Sub-card B1: Vault-local dotdir -->
+  <rect x="510" y="134" width="318" height="178" rx="6" class="sub-card" />
+  <text x="524" y="156" class="title-sm">Inside &lt;vault_root&gt;/.stratomicon/</text>
+  <text x="524" y="178" class="mono">• index.sqlite3</text>
+  <text x="524" y="194" class="label-muted">  Disposable SQLite v6 WAL + FTS5 cache</text>
+  <text x="524" y="214" class="mono">• index-recovery.json</text>
+  <text x="524" y="230" class="label-muted">  Crash-safe dirty-path repair ledger</text>
+  <text x="524" y="250" class="mono-amber">• history/ (manifest.json + blobs/)</text>
+  <text x="524" y="266" class="label-muted">  Local content-addressed version history</text>
+  <text x="524" y="286" class="mono-amber">• sync/ (baseline.json, blobs/, conflicts)</text>
+  <text x="524" y="302" class="label-muted">  Confirmed ETag baselines &amp; conflict copies</text>
+
+  <!-- Sub-card B2: App local data dir -->
+  <rect x="840" y="134" width="316" height="178" rx="6" class="sub-card" />
+  <text x="854" y="156" class="title-sm">Inside &lt;app_local_data_dir&gt;/</text>
+  <text x="854" y="178" class="mono">• config.nom (tier device)</text>
+  <text x="854" y="194" class="label-muted">  Vault registry, theme, trust, server, hashes</text>
+  <text x="854" y="214" class="mono">• vaults/&lt;vault_id&gt;/config.nom (vault_local)</text>
+  <text x="854" y="230" class="label-muted">  restore_workspace_state, sync.webdav_*</text>
+  <text x="854" y="250" class="mono-purple">• vaults/&lt;vault_id&gt;/workspace_state.json</text>
+  <text x="854" y="266" class="label-muted">  Disposable v2 flat BSP &amp; plugin slices</text>
+  <text x="854" y="286" class="mono-amber">• logs/ (7-day / 5-file) + OS Keychain</text>
+  <text x="854" y="302" class="label-muted">  Credentials stay in keychain; 0 secrets in .nom</text>
+
+  <!-- ================= BAND 2: 6-LEVEL CONFIG PRECEDENCE ================= -->
+  <rect x="28" y="346" width="1144" height="114" rx="8" class="panel" />
+  <text x="44" y="370" class="title-md">Configuration Resolution Precedence (STRAT-CONFIG 0.9.0-draft: Highest Priority Left -&gt; Lowest Right)</text>
+
+  <rect x="44" y="384" width="144" height="40" rx="6" class="tier-pill" />
+  <text x="116" y="402" text-anchor="middle" class="label-md">1. CLI Flags</text>
+  <text x="116" y="416" text-anchor="middle" class="mono">Process invocation</text>
+  <line x1="188" y1="404" x2="212" y2="404" class="pipe-muted" marker-end="url(#arrow-muted)" />
+
+  <rect x="216" y="384" width="148" height="40" rx="6" class="tier-pill" />
+  <text x="290" y="402" text-anchor="middle" class="label-md">2. Env Vars</text>
+  <text x="290" y="416" text-anchor="middle" class="mono">STRATOMICON_*</text>
+  <line x1="364" y1="404" x2="388" y2="404" class="pipe-muted" marker-end="url(#arrow-muted)" />
+
+  <rect x="392" y="384" width="176" height="40" rx="6" class="tier-pill-local" />
+  <text x="480" y="402" text-anchor="middle" class="label-md">3. vault_local</text>
+  <text x="480" y="416" text-anchor="middle" class="mono-amber">Per-vault local only</text>
+  <line x1="568" y1="404" x2="592" y2="404" class="pipe-muted" marker-end="url(#arrow-muted)" />
+
+  <rect x="596" y="384" width="180" height="40" rx="6" class="tier-pill-sync" />
+  <text x="686" y="402" text-anchor="middle" class="label-md">4. vault_shared</text>
+  <text x="686" y="416" text-anchor="middle" class="mono-green">Security-filtered</text>
+  <line x1="776" y1="404" x2="800" y2="404" class="pipe-muted" marker-end="url(#arrow-muted)" />
+
+  <rect x="804" y="384" width="160" height="40" rx="6" class="tier-pill-local" />
+  <text x="884" y="402" text-anchor="middle" class="label-md">5. device</text>
+  <text x="884" y="416" text-anchor="middle" class="mono-amber">Host config.nom</text>
+  <line x1="964" y1="404" x2="988" y2="404" class="pipe-muted" marker-end="url(#arrow-muted)" />
+
+  <rect x="992" y="384" width="164" height="40" rx="6" class="sub-card" />
+  <text x="1074" y="402" text-anchor="middle" class="label-md">6. Defaults</text>
+  <text x="1074" y="416" text-anchor="middle" class="mono">Schema + built-in</text>
+
+  <text x="44" y="448" class="label-muted">Sparse override persistence (zero disk mutation on read). Secret-like keys and plaintext credentials are rejected in all config.nom tiers.</text>
+
+  <!-- ================= BAND 3: HARDENED WEBDAV & NOM SYNC 1.0.0 ================= -->
+  <rect x="28" y="478" width="1144" height="314" rx="10" class="panel" />
+  <text x="44" y="504" class="title-md">Hardened RFC 4918 WebDAV and NOM Sync 1.0.0 Cycle (SyncEngine + WebDavRemote)</text>
+
+  <!-- Step 1 -->
+  <rect x="44" y="520" width="206" height="196" rx="7" class="step-blue" />
+  <text x="56" y="542" class="title-sm">1. Discover &amp; Guard</text>
+  <text x="56" y="560" class="mono">WebDavRemote PROPFIND</text>
+  <text x="56" y="582" class="label-muted">• Zero-dep XXE-safe XML</text>
+  <text x="56" y="599" class="label-muted">• Strict TLS https:// only</text>
+  <text x="56" y="616" class="label-muted">• Rejects URL userinfo &amp;</text>
+  <text x="56" y="631" class="label-muted">  silent http:// downgrades</text>
+  <text x="56" y="650" class="label-muted">• 3-layer rollback guard:</text>
+  <text x="56" y="666" class="mono">  sync_generation, ETag</text>
+  <text x="56" y="681" class="mono">  ring, monotonic UTC</text>
+
+  <line x1="250" y1="618" x2="268" y2="618" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- Step 2 -->
+  <rect x="271" y="520" width="206" height="196" rx="7" class="step-purple" />
+  <text x="283" y="542" class="title-sm">2. Dispatch Handler</text>
+  <text x="283" y="560" class="mono-purple">Format-Decoupled Sync</text>
+  <text x="283" y="582" class="label-muted">• .nom: NomSyncHandler</text>
+  <text x="283" y="598" class="label-muted">  6-step commutative block</text>
+  <text x="283" y="613" class="label-muted">  merge + tombstones + ID</text>
+  <text x="283" y="628" class="label-muted">  move/rename tracking</text>
+  <text x="283" y="649" class="label-muted">• Binary: BinaryAtomic</text>
+  <text x="283" y="665" class="label-muted">  (commutative keep_both)</text>
+  <text x="283" y="684" class="mono-purple">• Plugins: delegate_plugin</text>
+
+  <line x1="477" y1="618" x2="495" y2="618" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- Step 3 -->
+  <rect x="498" y="520" width="206" height="196" rx="7" class="step-green" />
+  <text x="510" y="542" class="title-sm">3. Local Commit (OCC)</text>
+  <text x="510" y="560" class="mono-green">MutationOrigin::Sync</text>
+  <text x="510" y="582" class="label-muted">• Writes ONLY through</text>
+  <text x="510" y="598" class="label-muted">  MutationCoordinator</text>
+  <text x="510" y="616" class="label-muted">• ExactOrMustNotExist OCC</text>
+  <text x="510" y="633" class="label-muted">  protects live editor edits</text>
+  <text x="510" y="650" class="label-muted">• Mid-sync local edit -&gt;</text>
+  <text x="510" y="666" class="mono-green">  deferred_local_occ</text>
+  <text x="510" y="684" class="label-muted">• Saves pre-sync History</text>
+
+  <line x1="704" y1="618" x2="722" y2="618" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- Step 4 -->
+  <rect x="725" y="520" width="206" height="196" rx="7" class="step-blue" />
+  <text x="737" y="542" class="title-sm">4. CAS Remote Publish</text>
+  <text x="737" y="560" class="mono">If-Match / If-None-Match</text>
+  <text x="737" y="582" class="label-muted">• Binary-safe PUT / DELETE</text>
+  <text x="737" y="599" class="label-muted">  and MKCOL creation</text>
+  <text x="737" y="616" class="label-muted">• Bounded CAS retry loop</text>
+  <text x="737" y="631" class="mono">  (MAX_PUBLISH_RETRIES=5)</text>
+  <text x="737" y="650" class="label-muted">• Handles 412 &amp; 423 Locked</text>
+  <text x="737" y="668" class="label-muted">• Credential provider keeps</text>
+  <text x="737" y="683" class="label-muted">  Authorization redacted</text>
+
+  <line x1="931" y1="618" x2="949" y2="618" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- Step 5 -->
+  <rect x="952" y="520" width="204" height="196" rx="7" class="step-amber" />
+  <text x="964" y="542" class="title-sm">5. Lossless Conflicts</text>
+  <text x="964" y="560" class="mono-amber">.stratomicon/sync/</text>
+  <text x="964" y="582" class="label-muted">• Updates baseline.json &amp;</text>
+  <text x="964" y="598" class="label-muted">  deduped SHA-256 blobs</text>
+  <text x="964" y="616" class="label-muted">• Unresolved conflicts save</text>
+  <text x="964" y="631" class="label-muted">  lossless side-blobs into</text>
+  <text x="964" y="647" class="mono-amber">  conflicts.json</text>
+  <text x="964" y="668" class="label-muted">• Resolved via UI block diff</text>
+  <text x="964" y="684" class="label-muted">  &amp; OCC resolve command</text>
+
+  <!-- Platform Security Strip -->
+  <rect x="44" y="730" width="1112" height="46" rx="6" class="sec-bar" />
+  <text x="600" y="750" text-anchor="middle" class="mono-red">PLATFORM SECURITY INVARIANTS: Rejects ., .., symlinks, NUL, and %2F traversal on Windows, Linux, Android</text>
+  <text x="600" y="766" text-anchor="middle" class="label-muted">Android enforces usesCleartextTraffic="false" and allowBackup="false" | Secrets never appear in logs, errors, Debug, or config.nom.</text>
+</svg>

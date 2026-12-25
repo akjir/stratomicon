@@ -1,8 +1,8 @@
 # Stratomicon Plugin Development and Tile App Shell Guide
 
-This practical guide walks through Stratomicon's **Fractal Tile App Shell** from a plugin's viewpoint: how plugins are isolated, how they interact with Shell abstractions and `context.ui`, how to build **single-window** and **multi-window** Tile Window plugins with opt-in drawers, how to author `.nom` block handlers and zero-code declarative views, and how to package `.nomp` archives.
+This practical guide walks through Stratomicon's **Tile App Shell** from a plugin's viewpoint: how plugins are isolated, how they interact with Shell abstractions and `context.ui`, how to build **single-window** and **multi-window** Tile Window plugins with opt-in drawers, how to author `.nom` block handlers and zero-code declarative views, and how to package `.nomp` archives.
 
-For a non-expert visual tour of workspaces, BSP tiling, flat DOM projection, and mobile layouts, see the [Fractal Tile Shell Visual Architecture Guide](tile-shell-architecture.md). Normative contracts live in the authoritative specifications:
+For a non-expert visual tour of workspaces, BSP tiling, flat DOM projection, and mobile layouts, see the [Tile Shell Visual Architecture Guide](tile-shell-architecture.md). For an exact function-by-function specification of every `context.*`, `shell.*`, `windowShell.*`, `context.ui.*`, handler, event, and `plugin-bridge/1` contract, see the [Shell and Plugin API Reference](shell-and-plugin-api-reference.md). Normative contracts live in the authoritative specifications:
 
 - [UI Framework `0.2.0-draft`](../specs/strat-ui-framework-spec-0.2.0-draft.md) (3-region Tile Shell, flat BSP projection, `WindowShell`, `context.shell`, shortcuts, `version: 2` session state)
 - [Plugin Runtime `0.4.0-draft`](../specs/strat-plugin-spec-0.4.0-draft.md) (`plugin_spec 0.4.0`, 4 Tile Shell regions, `window_mode single | multi`, permissions, `<iframe sandbox="allow-scripts">` + `plugin-bridge/1` RPC, WASM ABI v2, `.nom` handlers)
@@ -14,7 +14,7 @@ For a non-expert visual tour of workspaces, BSP tiling, flat DOM projection, and
 
 Stratomicon's App Shell (`frontend/`) provides a domain-neutral three-region window frame (**Region A: Ribbon**, **Region B: Top Bar**, **Region C: Tiling Stage**) plus Shell-owned overlays (Vault switcher, Settings, Fast Switcher, context menus, dialogs, and bottom-right Undo toasts).
 
-![Stratomicon Fractal Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
+![Stratomicon Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
 
 Every plugin (including mandatory Core `app-base` and `app-log`) interacts with Stratomicon strictly through frozen abstractions and libraries, never touching Shell DOM, `fetch()`, or Tauri IPC directly:
 
@@ -28,6 +28,10 @@ Every plugin (including mandatory Core `app-base` and `app-log`) interacts with 
 | **External JS UI** | `mock-external` | Dedicated `<iframe sandbox="allow-scripts">` per window | `IframeSandbox` (`Medium (Sandboxed UI)`): opaque `"null"` origin, SHA-256 CSP, `connect-src 'none'`, `plugin-bridge/1` RPC | `window_mode single` or `multi` + in-frame `windowShell` drawers + `context.ui` |
 | **Sandboxed WASM** | `pdf` / external compute | Pure-Rust `wasmi` ABI v2 interpreter | `WasmSandbox` (`High (WASM)`): fuel + 16 MiB RAM cap + streaming file slices; hash-pinned user approval for External | Invoked by file/UI handlers or sync hooks |
 | **Verified Core** | `app-base`, `app-log`, `mermaid` | App Shell realm (compile-time SHA-256 whitelisted) | `CoreIntegrated` (first-party verified); uses the **exact same public plugin APIs** with zero Shell hardcodes | `app-base` (`multi`), `app-log` (`single`), `mermaid` (lazy `.nom` block handler) |
+
+### Window Cardinality, Drag Zones, and Entity-Blind Routing
+
+![Tile 6-zone drag-and-drop, window cardinality, and entity-blind routing](../assets/tile-interactions-and-window-modes.svg)
 
 ### Lifecycle Flow: From `plugin.nom` to Live Tiled Windows
 
@@ -56,7 +60,7 @@ sequenceDiagram
    - Declare `window_mode multi` (default) when users benefit from opening multiple independent side-by-side instances (editors, boards, browsers, inspectors).
    - Declare `window_mode single` when the plugin represents one global singleton tool (diagnostic log stream, media controller, global monitor). The Shell enforces at most 1 live instance across workspaces `1..9`.
 2. **Use Per-Window Drawers Instead of Global Sidebars:** Register side or bottom panels dynamically on each window instance with `windowContext.windowShell.registerDrawerView("left" | "right" | "bottom", spec)`. The Shell automatically renders toggle buttons only for sides you use and switches between inline docked panes (`>= 520px`) and window-scoped slide-over overlays (`< 520px`).
-3. **Zero Direct I/O & Strict Capability Proxies:** Never call `fetch()`, `EventSource`, or `window.__TAURI__`. Use the frozen injected namespaces: `context.shell`, `windowContext.windowShell`, `context.ui`, `context.transport`, `context.config`, `context.files`, `context.state`, `context.log` (rate-limited at `128/s`, stamped `PLUGIN:<id>`), `context.systemFs` (desktop Tauri IPC only, hash-pinned user approval), and `context.signal`.
+3. **Zero Direct I/O & Strict Capability Proxies:** Never call `fetch()`, `EventSource`, or `window.__TAURI__`. Use the frozen injected namespaces: `context.shell`, `windowContext.windowShell`, `context.ui` (6 namespaces in External iframes, 8 in Core), `context.transport`, `context.config`, `context.files`, `context.state`, `context.log` (rate-limited at `128/s`, stamped `PLUGIN:<id>`), `context.systemFs` (desktop Tauri IPC only, hash-pinned user approval; `cancelJob` enabled for any `system_fs:*`), and `context.signal`. Interactive host actions (`notify`, `openEntity`, `openSettings`, `showConfirm`, `showPrompt`, `copyText`, non-Core `focusWindow`/`spawnWindow`) require active focus without modal occlusion, and external `openFileExternally` requires declared+approved `os:launch` plus user activation.
 4. **Safe DOM & Tier 2 Design Tokens Only:** Never use `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or `new Function`. Build UI with `context.ui` or `createElement`/`textContent`/`replaceChildren`, style strictly with `STRAT-UI` Tier 2 CSS custom properties (no hardcoded UI colors), prefix plugin selectors with `<plugin_id>-*`, and request icons via `shell.createIcon(name, extraClass)` or `context.ui.dom.createSvgIcon`.
 5. **Entity-Blind Collaboration:** To open a `.nom` document from any plugin or declarative view, call `shell.openEntity(entityId, blockId)`. Never assume `"app-base"` or hardcode another plugin's ID.
 6. **Deterministic Per-Window & Plugin Teardown:** Pass `windowContext.signal` to per-window listeners and `context.signal` to plugin-wide listeners, guard post-`await` resumes against `signal.aborted`, and return cleanup disposers from both `mount()` and `activate()`.
@@ -349,7 +353,7 @@ rustup target add wasm32-unknown-unknown
 
 ### Reference External Sandboxed Tile Window Plugin: `mock-external` (`plugins/examples/mock-external/`)
 
-- Pure vanilla JS external plugin (`plugin_spec 0.4.0`, `origin external`, `rulesets/config.nom`) declaring a `window_mode multi` Tile Window (`mock-panel`) with an opt-in Left drawer (`Controls`), `windowShell.setTitle`, `context.ui` components, and a `settings` section (`mock-external-settings`).
+- Pure vanilla JS external plugin (`plugin_spec 0.4.0`, `origin external`, `rulesets/config.nom`) declaring a `window_mode multi` Tile Window (`mock-panel`) with an opt-in Left drawer (`Sandbox info`), `windowShell.setTitle`, `context.ui` components, and a `settings` section (`mock-external-settings`).
 - Install into `<vault>/.stratomicon/plugins/` (unpacked or via `./scripts/pack-plugin.sh plugins/examples/mock-external`) and enable **Allow external plugins** in Settings to test sandboxed `<iframe sandbox="allow-scripts">` execution, zero-reparent tiling across splits and workspaces, `config.nom` persistence, and `PLUGIN:mock-external` logging.
 
 ### Reference Zero-Code Declarative Views: `task-tracker` (`plugins/examples/task-tracker/`)

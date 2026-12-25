@@ -650,3 +650,499 @@ test("split-view revert, cancel, raw-text dirty sync, scroll preservation, and c
         app.dispose();
     }
 });
+
+test("split-view autosave timer survives sibling close/tab switch and resolves active editing pane at fire time", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createObservedTransport();
+    const app = mountApp({
+        autoSaveDebounceMs: 35,
+        documentObject,
+        globalObject: createMockGlobalObject(),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Open Welcome in Window 1 and split into Window 2 (inherits Edit mode from Window 1).
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const secondWindowId = documentObject.querySelectorAll(".tile-window")[1]?.dataset.windowId;
+        assert.ok(secondWindowId);
+        const secondEl = (id) => documentObject.getElementById(`${secondWindowId}-${id}`);
+        assert.equal(secondEl("mode-toggle-button").dataset.mode, "edit");
+
+        // Window 1 starts inline edit and types -> schedules autosave timer on shared doc.
+        const firstTextCard = documentObject
+            .getElementById("display-blocks")
+            .querySelectorAll(".block-card")[1];
+        firstTextCard.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const firstTextarea = documentObject
+            .getElementById("display-blocks")
+            .querySelector("textarea");
+        assert.ok(firstTextarea);
+        const savesBefore = transport.calls.saveEntity.length;
+        firstTextarea.value = "Draft that must survive sibling close";
+        firstTextarea.dispatchEvent({ type: "input" });
+        await flushMicrotasks();
+
+        // Close sibling Window 2 BEFORE the 35ms debounce fires (previously resetPaneRuntimeState
+        // cleared aliased pane.autoSaveTimerId and killed Window 1's shared timer!).
+        const secondWindowEl = documentObject.querySelectorAll(".tile-window")[1];
+        const closeSecondBtn = secondWindowEl.querySelector(".tile-window-close-btn");
+        assert.ok(closeSecondBtn);
+        closeSecondBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // Wait past debounce: Window 1's shared autosave timer MUST still fire and persist!
+        await waitMs(80);
+        await flushMicrotasks();
+        assert.equal(
+            transport.calls.saveEntity.length,
+            savesBefore + 1,
+            "closing sibling pane must NOT kill shared DocumentInstance autosave timer"
+        );
+        const persisted = await transport.getEntity(WELCOME_ENTITY_ID);
+        assert.equal(
+            persisted.file.entity.blocks[1].children[0].arguments[0].value,
+            "Draft that must survive sibling close"
+        );
+
+        // Part 2: Split again (inherits Edit mode), open block 1 in Window 1, type, then close Window 1
+        // BEFORE debounce fires while Window 2 stays in Edit mode -> timer must resolve Window 2 at fire time!
+        documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const thirdWindowId = documentObject.querySelectorAll(".tile-window")[1]?.dataset.windowId;
+        assert.ok(thirdWindowId);
+        const thirdEl = (id) => documentObject.getElementById(`${thirdWindowId}-${id}`);
+        assert.equal(thirdEl("mode-toggle-button").dataset.mode, "edit");
+
+        documentObject
+            .getElementById("display-blocks")
+            .querySelectorAll(".block-card")[1]
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const firstTextarea2 = documentObject
+            .getElementById("display-blocks")
+            .querySelector("textarea");
+        assert.ok(firstTextarea2);
+        const savesBeforePart2 = transport.calls.saveEntity.length;
+        firstTextarea2.value = "Draft persisted via surviving Window 2";
+        firstTextarea2.dispatchEvent({ type: "input" });
+        await flushMicrotasks();
+
+        // Close originating Window 1 BEFORE debounce fires -> Window 2 retains doc in Edit mode.
+        const firstWindowCloseBtn = documentObject
+            .querySelectorAll(".tile-window")[0]
+            .querySelector(".tile-window-close-btn");
+        assert.ok(firstWindowCloseBtn);
+        firstWindowCloseBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        await waitMs(80);
+        await flushMicrotasks();
+        assert.equal(
+            transport.calls.saveEntity.length,
+            savesBeforePart2 + 1,
+            "shared autosave timer must resolve surviving editing pane after origin pane closes"
+        );
+        const persistedPart2 = await transport.getEntity(WELCOME_ENTITY_ID);
+        assert.equal(
+            persistedPart2.file.entity.blocks[1].children[0].arguments[0].value,
+            "Draft persisted via surviving Window 2"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("concurrent split-view block editing preserves both blocks and raw backspace-to-clean preserves sibling display edits", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createObservedTransport();
+    const app = mountApp({
+        autoSaveDebounceMs: 2500,
+        documentObject,
+        globalObject: createMockGlobalObject(),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Enter Edit mode in Window 1 and split into Window 2 (inherits Edit mode).
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const secondWindowId = documentObject.querySelectorAll(".tile-window")[1]?.dataset.windowId;
+        assert.ok(secondWindowId);
+        const secondEl = (id) => documentObject.getElementById(`${secondWindowId}-${id}`);
+        assert.equal(secondEl("mode-toggle-button").dataset.mode, "edit");
+
+        // Window 1 edits block 1 (text) while Window 2 concurrently opens and edits block 2 (checklist / second block).
+        const win1Cards = documentObject.getElementById("display-blocks").querySelectorAll(".block-card");
+        const win2Cards = secondEl("display-blocks").querySelectorAll(".block-card");
+        assert.ok(win1Cards.length >= 2 && win2Cards.length >= 2);
+
+        win1Cards[1].dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const win1Textarea = documentObject.getElementById("display-blocks").querySelector("textarea");
+        assert.ok(win1Textarea);
+        win1Textarea.value = "Window 1 concurrent block 1 edit";
+        win1Textarea.dispatchEvent({ type: "input" });
+        await flushMicrotasks();
+
+        // Window 2 starts editing block 0 (properties) without closing Window 1's editor.
+        const freshWin2Cards = secondEl("display-blocks").querySelectorAll(".block-card");
+        freshWin2Cards[0].querySelector(".inline-editable-cell").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const win2PropInputs = secondEl("display-blocks")
+            .querySelectorAll(".block-card")[0]
+            .querySelectorAll("input");
+        const win2ValueInput = win2PropInputs.find((node) => node.value === "active");
+        assert.ok(win2ValueInput);
+        win2ValueInput.value = "completed";
+        win2ValueInput.dispatchEvent({ type: "input" });
+        await flushMicrotasks();
+
+        // Window 1 types again into block 1 and commits -> BOTH Window 1 and Window 2 edits must survive!
+        win1Textarea.value = "Window 1 concurrent block 1 edit v2";
+        win1Textarea.dispatchEvent({ type: "input" });
+        await flushMicrotasks();
+        const win1Done = documentObject
+            .getElementById("display-blocks")
+            .querySelectorAll("button")
+            .find((btn) => btn.textContent === "Done");
+        assert.ok(win1Done);
+        win1Done.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const saved = await transport.getEntity(WELCOME_ENTITY_ID);
+        assert.equal(
+            saved.file.entity.blocks[1].children[0].arguments[0].value,
+            "Window 1 concurrent block 1 edit v2",
+            "Window 1 edit must persist"
+        );
+        const statusPropValue = saved.file.entity.blocks[0].children[0]?.arguments?.[0]?.value;
+        assert.equal(
+            statusPropValue,
+            "completed",
+            "Window 2 concurrent block edit must NOT be clobbered when Window 1 commits"
+        );
+
+        // Part 2: Raw pane backspacing back to lastSavedRawSource must NOT discard dirty sibling Display edits.
+        secondEl("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        // Window 1 enters inline edit on block 1 and types a dirty edit.
+        documentObject
+            .getElementById("display-blocks")
+            .querySelectorAll(".block-card")[1]
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const dirtyTextarea = documentObject
+            .getElementById("display-blocks")
+            .querySelector("textarea");
+        dirtyTextarea.value = "Unsaved Display edit in Window 1";
+        dirtyTextarea.dispatchEvent({ type: "input" });
+        await flushMicrotasks();
+
+        const firstWindowEl = documentObject.querySelectorAll(".tile-window")[0];
+        const secondWindowEl = documentObject.querySelectorAll(".tile-window")[1];
+        assert.equal(firstWindowEl.querySelector(".tile-window-dirty-dot").hidden, false);
+        assert.equal(secondWindowEl.querySelector(".tile-window-dirty-dot").hidden, false);
+
+        // Window 2 (Raw) types one character then backspaces back to lastSavedRawSource.
+        const secondRaw = secondEl("raw-nom-editor");
+        const savedRaw = secondRaw.value;
+        secondRaw.value = `${savedRaw} `;
+        secondRaw.dispatchEvent({ type: "input" });
+        secondRaw.value = savedRaw;
+        secondRaw.dispatchEvent({ type: "input" });
+        await flushMicrotasks();
+
+        assert.equal(
+            firstWindowEl.querySelector(".tile-window-dirty-dot").hidden,
+            false,
+            "Raw backspace-to-clean must NOT transition shared document to Clean while sibling Display pane is dirty"
+        );
+        assert.equal(
+            secondWindowEl.querySelector(".tile-window-dirty-dot").hidden,
+            false,
+            "Sibling Raw window dirty indicator must remain dirty while Display pane holds unsaved edits"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("in-flight saves settle shared DocumentInstance even when origin pane switches tabs before response", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const base = createObservedTransport();
+    /** @type {Array<() => void>} */
+    const releaseSaves = [];
+    const transport = {
+        ...base,
+        async saveEntity(file, expectedRevision) {
+            await new Promise((resolve) => {
+                releaseSaves.push(resolve);
+            });
+            return base.saveEntity(file, expectedRevision);
+        },
+        async saveRawNomFile(relativePath, rawNom, expectedRevision) {
+            await new Promise((resolve) => {
+                releaseSaves.push(resolve);
+            });
+            return base.saveRawNomFile(relativePath, rawNom, expectedRevision);
+        },
+    };
+    const app = mountApp({
+        autoSaveDebounceMs: 15,
+        documentObject,
+        globalObject: createMockGlobalObject(),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Open Welcome in Window 1 and split into Window 2.
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const secondWindowId = documentObject.querySelectorAll(".tile-window")[1]?.dataset.windowId;
+        assert.ok(secondWindowId);
+        const secondEl = (id) => documentObject.getElementById(`${secondWindowId}-${id}`);
+
+        // Trigger inline autosave in Window 1 and pause transport.saveEntity mid-flight.
+        documentObject
+            .getElementById("display-blocks")
+            .querySelectorAll(".block-card")[1]
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const win1Textarea = documentObject.getElementById("display-blocks").querySelector("textarea");
+        win1Textarea.value = "Inline autosave while origin pane switches";
+        win1Textarea.dispatchEvent({ type: "input" });
+        await waitMs(35);
+        await flushMicrotasks();
+        assert.equal(releaseSaves.length, 1, "inline autosave must be in flight");
+
+        // Close Window 1 (origin pane) while save is in flight; Window 2 still retains the shared DocumentInstance!
+        const firstWindowCloseBtn = documentObject
+            .querySelectorAll(".tile-window")[0]
+            .querySelector(".tile-window-close-btn");
+        assert.ok(firstWindowCloseBtn);
+        firstWindowCloseBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // Release the paused save -> shared doc MUST settle to Clean (not stay wedged in Saving)
+        // and Window 2 MUST be able to edit and save subsequently!
+        releaseSaves.shift()();
+        await flushMicrotasks();
+        await flushMicrotasks();
+
+        // Window 2 (already in Edit mode from split) switches to Raw and saves a follow-up edit;
+        // if doc were wedged in Saving this would be rejected!
+        assert.ok(
+            secondEl("display-blocks").textContent.includes(
+                "Inline autosave while origin pane switches"
+            ),
+            "sibling pane must receive SAVE_SUCCEEDED even after origin pane closed mid-save"
+        );
+        assert.equal(secondEl("mode-toggle-button").dataset.mode, "edit");
+        secondEl("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const secondRaw = secondEl("raw-nom-editor");
+        secondRaw.value = secondRaw.value.replace('"guide"', '"followup_raw_after_close"');
+        secondRaw.dispatchEvent({ type: "input" });
+        secondEl("raw-save-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            releaseSaves.length,
+            1,
+            "sibling pane follow-up save must NOT be blocked by a Saving deadlock"
+        );
+        releaseSaves.shift()();
+        await flushMicrotasks();
+
+        const finalEntity = await base.getEntity(WELCOME_ENTITY_ID);
+        assert.ok(
+            finalEntity.rawNom.includes('"followup_raw_after_close"'),
+            "sibling follow-up raw edit must persist after origin close"
+        );
+    } finally {
+        while (releaseSaves.length > 0) {
+            releaseSaves.shift()();
+        }
+        app.dispose();
+    }
+});
+
+test("invalid->valid .nom reload rekeys shared DocumentInstance in place so sibling panes sync cleanly", async () => {
+    const brokenRaw =
+        "NOM 1.0.0\n\ndocument 8bRoKeN001 {\n    doc_spec 0.1.0\n    BROKEN_SYNTAX\n}\n";
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createObservedTransport({
+        invalidNomFiles: [{ rawNom: brokenRaw, relativePath: "projects/Broken.nom" }],
+    });
+    const app = mountApp({
+        documentObject,
+        globalObject: createMockGlobalObject(),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Open projects/Broken.nom in Window 1 and split into Window 2.
+        const brokenItem = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "projects/Broken.nom");
+        assert.ok(brokenItem);
+        brokenItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const secondWindowId = documentObject.querySelectorAll(".tile-window")[1]?.dataset.windowId;
+        assert.ok(secondWindowId);
+        const secondEl = (id) => documentObject.getElementById(`${secondWindowId}-${id}`);
+        assert.equal(documentObject.getElementById("doc-kind-badge").textContent, "Invalid .nom");
+        assert.equal(secondEl("doc-kind-badge").textContent, "Invalid .nom");
+
+        // External tool repairs projects/Broken.nom into a valid .nom entity and emits core:entity:updated.
+        const currentBroken = await transport.openVaultFile("projects/Broken.nom");
+        const repairedSource = [
+            "NOM 1.0.0",
+            "",
+            "document rEpAiR9001 {",
+            "    doc_spec 0.1.0",
+            "",
+            "    text tXt1 {",
+            '        body "Repaired externally"',
+            "    }",
+            "}",
+            "",
+        ].join("\n");
+        const repaired = await transport.saveRawNomFile(
+            "projects/Broken.nom",
+            repairedSource,
+            currentBroken.revision
+        );
+        assert.equal(repaired.status, "valid");
+
+        transport.emitEvent({
+            event: {
+                entityId: repaired.detail.file.entity.id,
+                relativePath: "projects/Broken.nom",
+                revision: repaired.detail.revision,
+                type: "entity_updated",
+            },
+            seq: 50,
+            source: "mcp",
+            vaultEpoch: 1,
+        });
+        await waitMs(80);
+        await flushMicrotasks();
+
+        assert.equal(
+            documentObject.getElementById("doc-id-badge").textContent,
+            "rEpAiR9001",
+            "Window 1 must update to repaired valid entity"
+        );
+        assert.equal(
+            secondEl("doc-id-badge").textContent,
+            "rEpAiR9001",
+            "sibling Window 2 must sync to repaired valid entity and not wedge in Loading"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("raw-only local edits and background link refreshes do not rebuild sibling Display block DOM nodes", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createObservedTransport();
+    const app = mountApp({
+        autoSaveDebounceMs: 2500,
+        documentObject,
+        globalObject: createMockGlobalObject(),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Split Welcome across Window 1 (Display) and Window 2 (Raw Edit).
+        documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const secondWindowId = documentObject.querySelectorAll(".tile-window")[1]?.dataset.windowId;
+        assert.ok(secondWindowId);
+        const secondEl = (id) => documentObject.getElementById(`${secondWindowId}-${id}`);
+        secondEl("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        secondEl("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const win1FirstCardBefore = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card");
+        assert.ok(win1FirstCardBefore);
+
+        // 1. Typing in Raw Window 2 triggers LOCAL_EDIT with draftRawNom only -> Window 1 Display must keep exact block card node!
+        const secondRaw = secondEl("raw-nom-editor");
+        secondRaw.value = `${secondRaw.value}# raw typing should not rebuild Display\n`;
+        secondRaw.dispatchEvent({ type: "input" });
+        await flushMicrotasks();
+
+        const win1FirstCardAfterRawInput = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card");
+        assert.equal(
+            win1FirstCardAfterRawInput,
+            win1FirstCardBefore,
+            "raw-only LOCAL_EDIT must NOT rebuild sibling Display block DOM nodes"
+        );
+
+        // Revert Raw so Window 1 is clean, then emit an external update on a DIFFERENT entity (triggers refreshActiveLinks).
+        secondEl("raw-revert-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const cardBeforeLinkRefresh = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card");
+
+        const coreEntity = await transport.getEntity(CORE_DESIGN_ENTITY_ID);
+        transport.emitEvent({
+            event: {
+                entityId: CORE_DESIGN_ENTITY_ID,
+                relativePath: coreEntity.relativePath,
+                revision: `${coreEntity.revision}-ext`,
+                type: "entity_updated",
+            },
+            seq: 80,
+            source: "mcp",
+            vaultEpoch: 1,
+        });
+        await waitMs(80);
+        await flushMicrotasks();
+
+        const cardAfterLinkRefresh = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card");
+        assert.equal(
+            cardAfterLinkRefresh,
+            cardBeforeLinkRefresh,
+            "refreshActiveEntityLinks must update inspector panels without rebuilding Display block cards"
+        );
+    } finally {
+        app.dispose();
+    }
+});

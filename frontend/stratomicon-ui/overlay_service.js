@@ -150,13 +150,9 @@ export function createOverlayService(options) {
         dialog.append(header, bodyHost);
 
         let bodyCleanup = null;
-        if (typeof spec.body === "function") {
-            bodyCleanup = spec.body(bodyHost) ?? null;
-        } else if (typeof spec.body === "string") {
-            bodyHost.textContent = spec.body;
-        }
-
+        let closedDuringMount = false;
         const runBodyCleanup = () => {
+            closedDuringMount = true;
             if (typeof bodyCleanup === "function") {
                 const cleanup = bodyCleanup;
                 bodyCleanup = null;
@@ -165,6 +161,21 @@ export function createOverlayService(options) {
         };
 
         const modal = openLocalModal(dialog, runBodyCleanup);
+        try {
+            if (typeof spec.body === "function") {
+                bodyCleanup = spec.body(bodyHost) ?? null;
+            } else if (typeof spec.body === "string") {
+                bodyHost.textContent = spec.body;
+            }
+        } catch (error) {
+            modal.close();
+            throw error;
+        }
+        if (closedDuringMount && typeof bodyCleanup === "function") {
+            const cleanup = bodyCleanup;
+            bodyCleanup = null;
+            cleanup();
+        }
         return {
             close() {
                 modal.close();
@@ -189,13 +200,19 @@ export function createOverlayService(options) {
             /** @type {HTMLButtonElement | null} */
             let defaultFocusButton = null;
             let bodyMounted = false;
-            let closeDialog = () => {};
+            let pendingClose = false;
+            /** @type {(() => void) | null} */
+            let closeDialog = null;
 
             const mountChoiceContent = (container) => {
                 bodyMounted = true;
                 const refs = buildChoiceContent(documentObject, spec, (actionId, applyToAll) => {
                     finish({ actionId, applyToAll });
-                    closeDialog();
+                    if (closeDialog !== null) {
+                        closeDialog();
+                    } else {
+                        pendingClose = true;
+                    }
                 });
                 defaultFocusButton = refs.defaultButton;
                 container.replaceChildren(refs.root);
@@ -211,6 +228,11 @@ export function createOverlayService(options) {
                 width: normalizeDialogWidth(spec.width),
             });
             closeDialog = () => handle.close();
+            if (pendingClose) {
+                pendingClose = false;
+                closeDialog();
+                return;
+            }
             if (!bodyMounted) {
                 finish(null);
                 return;
@@ -490,10 +512,14 @@ function openLocalPopover(
     setActivePopoverClose
 ) {
     const popoverController = new AbortController();
+    const ariaLabel =
+        typeof spec.ariaLabel === "string" && spec.ariaLabel.trim() ? spec.ariaLabel : "Popover";
     const popover = createElement(documentObject, "div", {
-        attrs: { "aria-label": spec.ariaLabel ?? "Popover", role: "menu" },
+        attrs: { "aria-label": ariaLabel, role: "menu" },
         className: "skit-popover",
     });
+    const placement = spec.placement === "top" ? "top" : "bottom";
+    const align = spec.align === "end" ? "end" : "start";
     let mountCleanup = null;
     let closed = false;
 
@@ -516,7 +542,17 @@ function openLocalPopover(
         }
     };
 
-    mountCleanup = spec.mount(popover, close) ?? null;
+    if (documentObject.body) {
+        documentObject.body.appendChild(popover);
+    }
+    positionPopover(popover, spec.anchor, placement, align, globalObject);
+
+    try {
+        mountCleanup = spec.mount(popover, close) ?? null;
+    } catch (error) {
+        close();
+        throw error;
+    }
     if (closed) {
         if (typeof mountCleanup === "function") {
             const cleanup = mountCleanup;
@@ -525,16 +561,7 @@ function openLocalPopover(
         }
         return { close };
     }
-    if (documentObject.body) {
-        documentObject.body.appendChild(popover);
-    }
-    positionPopover(
-        popover,
-        spec.anchor,
-        spec.placement === "top" ? "top" : "bottom",
-        spec.align === "end" ? "end" : "start",
-        globalObject
-    );
+    positionPopover(popover, spec.anchor, placement, align, globalObject);
 
     documentObject.addEventListener(
         "mousedown",

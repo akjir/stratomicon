@@ -1,10 +1,10 @@
 # Stratomicon UI Framework and App Shell Specification (Working Draft)
 
 **Version:** 0.2.0-draft
-**Status:** Working Draft (replaces [UI Framework 0.1.0](strat-ui-framework-spec-0.1.0.md) seven-region layout with the Fractal Tile Window Shell)
+**Status:** Working Draft (replaces [UI Framework 0.1.0](strat-ui-framework-spec-0.1.0.md) seven-region layout with the Tile Window Shell)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
-This document specifies Stratomicon's **Fractal Tile App Shell** (`frontend/`), its three-region outer chrome, Binary Space Partitioning (BSP) tiling stage with flat zero-reparent DOM projection, per-window container-responsive mini-shell, single-window vs multi-window plugin lifecycle, uniform Core and External plugin isolation boundaries, entity-blind capability routing, disposable `version: 2` session persistence, and desktop/mobile adaptation across **Windows, Linux, and Android** (iOS architecturally considered via Tauri v2, untested; macOS out of scope).
+This document specifies Stratomicon's **Tile App Shell** (`frontend/`), its three-region outer chrome, Binary Space Partitioning (BSP) tiling stage with flat zero-reparent DOM projection, per-window container-responsive mini-shell, single-window vs multi-window plugin lifecycle, uniform Core and External plugin isolation boundaries, entity-blind capability routing, disposable `version: 2` session persistence, and desktop/mobile adaptation across **Windows, Linux, and Android** (iOS architecturally considered via Tauri v2, untested; macOS out of scope).
 
 For visual design tokens, contrast, radii, stacking tiers, and `.nom` block archetypes, see [UI Design Language 0.1.0-draft](strat-ui-design-spec-0.1.0-draft.md). For the built-in plugin UI library (`context.ui`), see [UI Kit 0.1.0-draft](strat-ui-kit-spec-0.1.0-draft.md). For normative plugin manifest, permission, and `<iframe sandbox="allow-scripts">` `plugin-bridge/1` RPC contracts, see [STRAT-PLUGIN 0.4.0-draft](strat-plugin-spec-0.4.0-draft.md). For non-expert visual walkthroughs and diagrams, see [`docs/guides/tile-shell-architecture.md`](../guides/tile-shell-architecture.md) and [`docs/guides/plugins.md`](../guides/plugins.md).
 
@@ -19,7 +19,7 @@ For visual design tokens, contrast, radii, stacking tiers, and `.nom` block arch
 
 ## 2. Three-Region Outer Shell Skeleton
 
-![Fractal Tile App Shell three-region layout and per-window mini-shell](../assets/app-shell-layout.svg)
+![Tile App Shell three-region layout and per-window mini-shell](../assets/app-shell-layout.svg)
 
 ### 2.1 Region A: Ribbon (`frontend/ribbon_bar.js`)
 
@@ -166,6 +166,6 @@ Primary desktop bindings (`Ctrl`) pair with browser-safe `Alt` aliases (skipped 
 Persisted inside `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json` when `app.restore_workspace_state == true` (debounced `450 ms`, flushed atomically on vault switch, hide, and exit):
 
 - **Shell Slice (`shell.version = 2`):** Stores `{ activeWorkspaceId, headerVisibility, nextWindowSequence, version: 2, visibleWorkspaceCount, windows: [{ dirty, drawerState, icon, pluginId, title, typeId, windowId, workspaceId }], workspaces: [{ focusedWindowId, id, label, layoutMode, mruWindowIds, nodes: [...], rootNodeId }] }`.
-- **Constant Depth Guarantee:** Flat `nodes` arrays keep maximum JSON nesting depth `<= 8` regardless of fractal BSP tree depth, strictly within Rust's `MAX_WORKSPACE_STATE_JSON_DEPTH = 16` and `MAX_SHELL_STATE_BYTES = 64 KiB`.
+- **Constant Depth Guarantee:** Flat `nodes` arrays keep maximum JSON nesting depth `<= 8` regardless of BSP tree depth, strictly within Rust's `MAX_WORKSPACE_STATE_JSON_DEPTH = 16` and `MAX_SHELL_STATE_BYTES = 64 KiB`.
 - **Graceful Degradation:** On restore, any saved window whose plugin or Window Type is currently disabled, missing, or returns `canRestore() === false` is pruned cleanly from its workspace BSP tree (promoting surviving siblings without leaving orphan splits). Legacy `version: 1` Shell slices are ignored cleanly, spawning the preferred `default` window type.
 - **Per-Window Plugin State:** Plugins persist per-window state keyed by `windowId` inside their own `plugins.<plugin_id>` slice via `context.state.registerProvider(...)`, reconciling restored entities against the live vault catalog.

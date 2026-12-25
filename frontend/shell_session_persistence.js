@@ -3,7 +3,7 @@
 
 /**
  * Pure JSON validation, null-prototype snapshot map helpers, and fault-isolated transport
- * persistence utilities for the Fractal Tile App Shell workspace session state coordinator.
+ * persistence utilities for the Tile App Shell workspace session state coordinator.
  */
 
 import { isPluginActive } from "./shell_dom.js";
@@ -261,16 +261,24 @@ export async function persistBatchToTransport(transport, batch, options) {
         try {
             const result = await transport.saveWorkspaceStateBatch(batch, requestOptions);
             if (!result?.saved) {
-                return { savedAny: false, savedPlugins: {}, savedShell: null };
+                return { savedAny: false, savedPlugins: Object.create(null), savedShell: null };
+            }
+            const savedPlugins = Object.create(null);
+            if (isPlainRecord(batch.plugins)) {
+                for (const [pluginId, payload] of Object.entries(batch.plugins)) {
+                    if (!isUnsafeObjectKey(pluginId) && payload) {
+                        savedPlugins[pluginId] = payload;
+                    }
+                }
             }
             return {
                 savedAny: true,
-                savedPlugins: batch.plugins ?? {},
+                savedPlugins,
                 savedShell: batch.shell ?? null,
             };
         } catch (error) {
             if (isVaultLifecycleAbortError(error)) {
-                return { savedAny: false, savedPlugins: {}, savedShell: null };
+                return { savedAny: false, savedPlugins: Object.create(null), savedShell: null };
             }
             logUiWarning("shell.session_state.batch_fallback", {
                 error: formatSessionStateError(error),
@@ -346,7 +354,7 @@ async function persistEntriesIndividually(
     logUiWarning
 ) {
     /** @type {Record<string, WorkspaceStatePayload>} */
-    const savedPlugins = {};
+    const savedPlugins = Object.create(null);
     /** @type {WorkspaceStatePayload | null} */
     let savedShell = null;
     let savedAny = false;
@@ -370,7 +378,7 @@ async function persistEntriesIndividually(
 
     if (batch.plugins) {
         for (const [pluginId, payload] of Object.entries(batch.plugins)) {
-            if (!payload) {
+            if (!payload || isUnsafeObjectKey(pluginId)) {
                 continue;
             }
             try {
@@ -405,6 +413,9 @@ async function persistSinglePluginSlice(
     expectedVaultEpoch,
     requestOptions
 ) {
+    if (isUnsafeObjectKey(pluginId)) {
+        return false;
+    }
     if (typeof transport.pluginSaveWorkspaceState === "function") {
         const result = await transport.pluginSaveWorkspaceState(
             pluginId,
@@ -416,8 +427,10 @@ async function persistSinglePluginSlice(
         return Boolean(result?.saved);
     }
     if (typeof transport.saveWorkspaceStateBatch === "function") {
+        const singlePlugins = Object.create(null);
+        singlePlugins[pluginId] = payload;
         const result = await transport.saveWorkspaceStateBatch(
-            { expectedVaultEpoch, plugins: { [pluginId]: payload } },
+            { expectedVaultEpoch, plugins: singlePlugins },
             requestOptions
         );
         return Boolean(result?.saved);

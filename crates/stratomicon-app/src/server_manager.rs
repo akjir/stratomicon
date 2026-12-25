@@ -436,9 +436,8 @@ mod tests {
     ) -> std::io::Result<String> {
         let mut stream = TcpStream::connect(listen)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        let auth_header = bearer_token
-            .map(|token| format!("Authorization: Bearer {token}\r\n"))
-            .unwrap_or_default();
+        let auth_header =
+            bearer_token.map_or_default(|token| format!("Authorization: Bearer {token}\r\n"));
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {listen}\r\n{auth_header}Connection: close\r\n\r\n"
         );

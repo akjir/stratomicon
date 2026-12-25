@@ -363,6 +363,8 @@ export function createDocumentStore(options = {}) {
                     return result;
                 }
                 if (
+                    result.toState === DOCUMENT_STATES.CLEAN ||
+                    result.toState === DOCUMENT_STATES.SAVING ||
                     result.toState === DOCUMENT_STATES.CLOSED ||
                     result.toState === DOCUMENT_STATES.CONFLICT ||
                     result.toState === DOCUMENT_STATES.LOADING
@@ -397,6 +399,7 @@ export function createDocumentStore(options = {}) {
                         {
                             accepted: true,
                             changed: false,
+                            deferredExternalRevision: null,
                             eventType: "METADATA_UPDATED",
                             fromState: current.status,
                             ignoredReason: null,

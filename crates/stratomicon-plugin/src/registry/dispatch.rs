@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
+use stratomicon_library::constant_time_eq_bytes;
 
 use crate::error::PluginError;
 use crate::manifest::types::{
@@ -222,8 +223,9 @@ pub(crate) fn prepare_command(
         cache_key,
         command: command.to_owned(),
         engine: Arc::clone(engine),
-        inline_wasm_bytes: entry.inline_wasm_bytes.clone(),
+        inline_wasm_bytes: entry.inline_wasm_bytes.as_ref().map(Arc::clone),
         limits: *policy.sandbox_limits(),
+        package_sha256: entry.package_sha256.clone(),
         package_source: entry.package_source.clone(),
         plugin_id: entry.manifest.id.clone(),
         wasm_path,
@@ -492,6 +494,45 @@ pub(crate) fn validate_host_permissions_approval(
     Ok(validated)
 }
 
+/// Verifies without cloning that `plugin_id` is still active, executable for `command` under the
+/// current trust policy, and matches `expected_package_sha256` from preparation time.
+pub(crate) fn verify_command_executable(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    plugin_id: &str,
+    command: &str,
+    expected_package_sha256: Option<&str>,
+) -> Result<(), PluginError> {
+    let entry = require_active_plugin(plugins, policy, plugin_id)?;
+    let wasm_spec = entry
+        .manifest
+        .wasm
+        .as_ref()
+        .ok_or(PluginError::WasmNotDeclared)?;
+    if !wasm_spec
+        .commands
+        .iter()
+        .any(|declared| declared == command)
+    {
+        return Err(PluginError::InvalidCommandName);
+    }
+    ensure_wasm_access_allowed(policy, entry)?;
+
+    let digest_matches = match (expected_package_sha256, entry.package_sha256.as_deref()) {
+        (Some(expected), Some(current)) => {
+            constant_time_eq_bytes(expected.as_bytes(), current.as_bytes())
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    if !digest_matches {
+        return Err(PluginError::WasmExecutionFailed {
+            reason: "plugin package changed before command commit".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Builds a [`ResolvedFileHandler`] from an already-selected active plugin and handler spec.
 fn build_resolved_file_handler(
     policy: &PluginTrustPolicy,
@@ -545,24 +586,29 @@ fn find_winning_file_handler<'a>(
     best_match
 }
 
+/// Verifies that `entry` is currently permitted to execute WebAssembly under `policy`.
+fn ensure_wasm_access_allowed(
+    policy: &PluginTrustPolicy,
+    entry: &RegisteredPlugin,
+) -> Result<(), PluginError> {
+    match evaluate_plugin_lifecycle(policy, entry).wasm_access {
+        WasmAccessState::Allowed => Ok(()),
+        WasmAccessState::ArtifactMissing => Err(PluginError::WasmArtifactMissing),
+        WasmAccessState::DisabledGlobally => Err(PluginError::WasmDisabled),
+        WasmAccessState::MissingPermission => Err(PluginError::PermissionDenied {
+            permission: PluginPermission::WasmExecute.as_str(),
+        }),
+        WasmAccessState::NotDeclared => Err(PluginError::WasmNotDeclared),
+        WasmAccessState::PendingApproval => Err(PluginError::WasmApprovalRequired),
+    }
+}
+
 /// Enforces trust policy and builds a zero-I/O cache key + relative `.wasm` path for `entry`.
 fn require_executable_wasm_target(
     policy: &PluginTrustPolicy,
     entry: &RegisteredPlugin,
 ) -> Result<(WasmModuleCacheKey, String), PluginError> {
-    let access = evaluate_plugin_lifecycle(policy, entry).wasm_access;
-    match access {
-        WasmAccessState::Allowed => {}
-        WasmAccessState::ArtifactMissing => return Err(PluginError::WasmArtifactMissing),
-        WasmAccessState::DisabledGlobally => return Err(PluginError::WasmDisabled),
-        WasmAccessState::MissingPermission => {
-            return Err(PluginError::PermissionDenied {
-                permission: PluginPermission::WasmExecute.as_str(),
-            });
-        }
-        WasmAccessState::NotDeclared => return Err(PluginError::WasmNotDeclared),
-        WasmAccessState::PendingApproval => return Err(PluginError::WasmApprovalRequired),
-    }
+    ensure_wasm_access_allowed(policy, entry)?;
 
     let wasm_spec = entry
         .manifest

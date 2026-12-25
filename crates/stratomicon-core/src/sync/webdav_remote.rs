@@ -514,10 +514,13 @@ impl SyncRemote for WebDavRemote {
             )?;
             let status = response.status().as_u16();
             if status == 404 {
-                if current_collection.is_empty() && self.endpoint.base_path().is_empty() {
-                    return Err(RemoteError::NotFound {
-                        path: "/".to_owned(),
-                    });
+                if current_collection.is_empty() {
+                    let missing_path = if self.endpoint.base_path().is_empty() {
+                        "/".to_owned()
+                    } else {
+                        self.endpoint.base_path().to_owned()
+                    };
+                    return Err(RemoteError::NotFound { path: missing_path });
                 }
                 continue;
             }

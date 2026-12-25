@@ -112,7 +112,7 @@ fn parallel_read_handle_runs_8_readers_against_continuous_writers_with_occ_integ
                                 ..EntityFilter::default()
                             })
                             .expect("parallel FTS5 search");
-                        assert!(!results.is_empty());
+                        assert_ne!(results, Vec::new());
                     }
                     2 => {
                         let id = &ids[(iterations + reader_idx) % 20];

@@ -6,7 +6,7 @@
  * `Card`, `EmptyState`, `FramedCard`, `ListRow`, `Section`, `Surface`, `Toolbar`).
  */
 
-import { lookupMapValue } from "./components_controls.js";
+import { filterStringAttrs, lookupMapValue } from "./components_controls.js";
 import {
     appendChildren,
     attachOptionalSignalListener,
@@ -52,7 +52,7 @@ export function createBadge(documentObject, options) {
     const toneClass = lookupMapValue(BADGE_TONE_CLASSES, safeOptions.tone, "");
     const shapeClass = safeOptions.mono ? "skit-chip" : "skit-badge";
     return createElement(documentObject, "span", {
-        attrs: safeOptions.attrs,
+        attrs: filterStringAttrs(safeOptions.attrs),
         className: composeClasses(
             shapeClass,
             toneClass,
@@ -73,11 +73,11 @@ export function createBadge(documentObject, options) {
 export function createBanner(documentObject, options) {
     const safeOptions = options ?? {};
     const toneClass = lookupMapValue(BANNER_TONE_CLASSES, safeOptions.tone, "skit-banner-info");
+    const requiredAttrs = {
+        role: safeOptions.tone === "danger" ? "alert" : "status",
+    };
     const root = createElement(documentObject, "div", {
-        attrs: {
-            role: safeOptions.tone === "danger" ? "alert" : "status",
-            ...safeOptions.attrs,
-        },
+        attrs: { ...filterStringAttrs(safeOptions.attrs, requiredAttrs), ...requiredAttrs },
         className: composeClasses("skit-banner", toneClass, safeOptions.className),
     });
 
@@ -121,12 +121,12 @@ export function createCard(documentObject, options = {}) {
     const safeOptions = options ?? {};
     const paddingClass = lookupMapValue(CARD_PADDING_CLASSES, safeOptions.padding, "");
     /** @type {Record<string, string>} */
-    const stateAttrs = {};
+    const requiredAttrs = {};
     if (typeof safeOptions.selected === "boolean") {
-        stateAttrs["data-selected"] = String(safeOptions.selected);
+        requiredAttrs["data-selected"] = String(safeOptions.selected);
     }
     const root = createElement(documentObject, "div", {
-        attrs: { ...stateAttrs, ...safeOptions.attrs },
+        attrs: { ...filterStringAttrs(safeOptions.attrs, requiredAttrs), ...requiredAttrs },
         className: composeClasses(
             "skit-card",
             paddingClass,
@@ -159,7 +159,7 @@ export function createCard(documentObject, options = {}) {
 export function createEmptyState(documentObject, options) {
     const safeOptions = options ?? { title: "" };
     const root = createElement(documentObject, "div", {
-        attrs: safeOptions.attrs,
+        attrs: filterStringAttrs(safeOptions.attrs),
         className: composeClasses("skit-empty-state", safeOptions.className),
     });
     if (safeOptions.icon && typeof safeOptions.icon === "object" && "nodeType" in safeOptions.icon) {
@@ -204,7 +204,7 @@ export function createFramedCard(documentObject, options = {}) {
     const safeOptions = options ?? {};
     const embedded = Boolean(safeOptions.embeddedInBlockCard);
     const root = createElement(documentObject, "div", {
-        attrs: safeOptions.attrs,
+        attrs: filterStringAttrs(safeOptions.attrs),
         className: composeClasses(
             embedded ? "skit-framed-embedded" : "skit-framed",
             safeOptions.className
@@ -272,14 +272,17 @@ export function createFramedCard(documentObject, options = {}) {
 export function createListRow(documentObject, options) {
     const safeOptions = options ?? { title: "" };
     /** @type {Record<string, string>} */
-    const attrs = {
+    const requiredAttrs = {
         "aria-selected": String(Boolean(safeOptions.selected)),
         "data-cursor": String(Boolean(safeOptions.cursor)),
         "data-selected": String(Boolean(safeOptions.selected)),
         role: "option",
     };
+    if (safeOptions.disabled) {
+        requiredAttrs["aria-disabled"] = "true";
+    }
     const row = createElement(documentObject, "div", {
-        attrs: { ...attrs, ...safeOptions.attrs },
+        attrs: { ...filterStringAttrs(safeOptions.attrs, requiredAttrs), ...requiredAttrs },
         className: composeClasses(
             "skit-list-row",
             safeOptions.disabled ? "skit-list-row-disabled" : "",
@@ -330,7 +333,7 @@ export function createListRow(documentObject, options) {
 export function createSection(documentObject, options) {
     const safeOptions = options ?? {};
     const root = createElement(documentObject, "section", {
-        attrs: safeOptions.attrs,
+        attrs: filterStringAttrs(safeOptions.attrs),
         className: composeClasses("skit-section", safeOptions.className),
     });
     const headerNode = createElement(documentObject, "div", { className: "skit-section-header" });
@@ -381,7 +384,7 @@ export function createSurface(documentObject, options = {}) {
         "skit-surface-workspace"
     );
     return createElement(documentObject, "div", {
-        attrs: safeOptions.attrs,
+        attrs: filterStringAttrs(safeOptions.attrs),
         children: safeOptions.children,
         className: composeClasses("skit-surface", planeClass, safeOptions.className),
     });
@@ -395,8 +398,9 @@ export function createSurface(documentObject, options = {}) {
  */
 export function createToolbar(documentObject, options = {}) {
     const safeOptions = options ?? {};
+    const requiredAttrs = { role: "toolbar" };
     const root = createElement(documentObject, "div", {
-        attrs: { role: "toolbar", ...safeOptions.attrs },
+        attrs: { ...filterStringAttrs(safeOptions.attrs, requiredAttrs), ...requiredAttrs },
         className: composeClasses("skit-toolbar", safeOptions.className),
     });
     if (safeOptions.left !== undefined && safeOptions.left !== null) {

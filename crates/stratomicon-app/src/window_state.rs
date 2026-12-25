@@ -159,6 +159,18 @@ pub(crate) struct RestoredWindowPlacement {
     pub(crate) state: WindowStartupState,
 }
 
+/// Next action returned by [`WindowStateTracker::poll_debounced_flush`] for the coalesced timer loop.
+#[cfg(any(test, not(target_os = "android")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DebouncedFlushAction {
+    /// State is still inside the debounce window; wait for the remaining duration.
+    Sleep(Duration),
+    /// Debounce window elapsed with dirty state; persist `(path, snapshot)` off the async worker.
+    Flush(PathBuf, PersistedWindowState),
+    /// No pending dirty state remains (or no file attached); release schedule slot and exit.
+    Done,
+}
+
 /// Internal mutex-guarded state owned by [`WindowStateTracker`].
 #[derive(Default)]
 struct WindowStateTrackerInner {
@@ -166,7 +178,9 @@ struct WindowStateTrackerInner {
     dirty: bool,
     file_path: Option<PathBuf>,
     flush_generation: u64,
+    flush_scheduled: bool,
     ignore_passive_events_until: Option<Instant>,
+    last_dirty_at: Option<Instant>,
     last_emitted_maximized: Option<bool>,
 }
 
@@ -208,29 +222,6 @@ impl WindowStateTracker {
         guard.last_emitted_maximized = Some(initial_maximized);
     }
 
-    /// Flushes dirty state to disk only when `expected_generation` is still the latest mutation.
-    #[cfg(any(test, not(target_os = "android")))]
-    pub(crate) fn flush_if_generation(&self, expected_generation: u64) -> Result<bool, IoError> {
-        let payload = {
-            let Ok(mut guard) = self.inner.lock() else {
-                return Ok(false);
-            };
-            if !guard.dirty || guard.flush_generation != expected_generation {
-                return Ok(false);
-            }
-            let Some(path) = guard.file_path.clone() else {
-                return Ok(false);
-            };
-            let Some(snapshot) = guard.current else {
-                return Ok(false);
-            };
-            guard.dirty = false;
-            (path, snapshot)
-        };
-        persist_window_state(&payload.0, &payload.1)?;
-        Ok(true)
-    }
-
     /// Immediately persists the latest tracked window state to disk if dirty (used on close).
     #[cfg(any(test, not(target_os = "android")))]
     pub(crate) fn flush_now(&self) -> Result<bool, IoError> {
@@ -254,6 +245,56 @@ impl WindowStateTracker {
         Ok(true)
     }
 
+    /// Inspects debounced flush readiness at `now` for the single coalesced async debouncer task.
+    ///
+    /// Keeps `flush_scheduled` armed across [`DebouncedFlushAction::Flush`] so concurrent move
+    /// events arriving during disk persistence serialize through the same task rather than spawning
+    /// overlapping writers; clears `flush_scheduled` only on [`DebouncedFlushAction::Done`].
+    #[cfg(any(test, not(target_os = "android")))]
+    pub(crate) fn poll_debounced_flush(&self, now: Instant) -> DebouncedFlushAction {
+        let Ok(mut guard) = self.inner.lock() else {
+            return DebouncedFlushAction::Done;
+        };
+        if !guard.dirty {
+            guard.flush_scheduled = false;
+            return DebouncedFlushAction::Done;
+        }
+        let debounce_window = Duration::from_millis(WINDOW_STATE_DEBOUNCE_MS);
+        if let Some(last_dirty_at) = guard.last_dirty_at {
+            let elapsed = now.saturating_duration_since(last_dirty_at);
+            if elapsed < debounce_window {
+                return DebouncedFlushAction::Sleep(debounce_window.saturating_sub(elapsed));
+            }
+        }
+        let Some(path) = guard.file_path.clone() else {
+            guard.flush_scheduled = false;
+            return DebouncedFlushAction::Done;
+        };
+        let Some(snapshot) = guard.current else {
+            guard.flush_scheduled = false;
+            return DebouncedFlushAction::Done;
+        };
+        guard.dirty = false;
+        DebouncedFlushAction::Flush(path, snapshot)
+    }
+
+    /// Atomically claims the single coalesced debouncer slot when dirty state is pending.
+    ///
+    /// Returns `true` only for the first caller in a burst so rapid OS move/resize streams reuse
+    /// one async timer task instead of spawning one sleeping thread per event.
+    #[cfg(any(test, not(target_os = "android")))]
+    #[must_use]
+    pub(crate) fn try_schedule_debounced_flush(&self) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        if !guard.dirty || guard.flush_scheduled {
+            return false;
+        }
+        guard.flush_scheduled = true;
+        true
+    }
+
     /// Records an explicit startup mode transition (`normal`, `maximized`, or `minimized`)
     /// without altering the preserved normal `(x, y, width, height)` bounds.
     #[cfg(any(test, not(target_os = "android")))]
@@ -272,6 +313,7 @@ impl WindowStateTracker {
         }
         guard.current = Some(next_state);
         guard.dirty = true;
+        guard.last_dirty_at = Some(Instant::now());
         guard.flush_generation = guard.flush_generation.saturating_add(1);
         Some(guard.flush_generation)
     }
@@ -501,6 +543,7 @@ fn apply_live_sample(guard: &mut WindowStateTrackerInner, sample: LiveWindowSamp
     }
     guard.current = Some(next_state);
     guard.dirty = true;
+    guard.last_dirty_at = Some(Instant::now());
     guard.flush_generation = guard.flush_generation.saturating_add(1);
     Some(guard.flush_generation)
 }
@@ -577,8 +620,15 @@ fn is_retryable_windows_rename_error(error: &IoError) -> bool {
 }
 
 /// Serializes and atomically writes `state` to `path` via a sibling temporary file.
+///
+/// # Errors
+///
+/// Returns [`IoError`] when serialization or atomic file replacement fails.
 #[cfg(any(test, not(target_os = "android")))]
-fn persist_window_state(path: &Path, state: &PersistedWindowState) -> Result<(), IoError> {
+pub(crate) fn persist_window_state(
+    path: &Path,
+    state: &PersistedWindowState,
+) -> Result<(), IoError> {
     let serialized = serialize_window_state(state)
         .map_err(|error| IoError::new(ErrorKind::InvalidData, error.to_string()))?;
     write_window_state_atomically(path, serialized.as_bytes())
@@ -718,6 +768,14 @@ fn write_window_state_atomically(target_path: &Path, bytes: &[u8]) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn expect_flush(action: DebouncedFlushAction) -> (PathBuf, PersistedWindowState) {
+        match action {
+            DebouncedFlushAction::Flush(path, state) => Some((path, state)),
+            DebouncedFlushAction::Sleep(_) | DebouncedFlushAction::Done => None,
+        }
+        .expect("expected Flush after debounce interval")
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -870,9 +928,18 @@ mod tests {
                 outer_position: Some((220, 110)),
             })
             .expect("normal move must mark dirty");
-        assert!(tracker
-            .flush_if_generation(generation_one)
-            .expect("debounced flush"));
+        assert!(tracker.try_schedule_debounced_flush());
+        assert!(
+            !tracker.try_schedule_debounced_flush(),
+            "second schedule in same burst must coalesce into the single active debouncer"
+        );
+        let ready_at = Instant::now() + Duration::from_millis(WINDOW_STATE_DEBOUNCE_MS + 10);
+        let (path, snapshot) = expect_flush(tracker.poll_debounced_flush(ready_at));
+        persist_window_state(&path, &snapshot).expect("debounced persist");
+        assert_eq!(
+            tracker.poll_debounced_flush(ready_at),
+            DebouncedFlushAction::Done
+        );
 
         // Maximize -> keeps normal bounds (220, 110, 1480, 920) while saving state = maximized.
         let generation_two = tracker
@@ -958,5 +1025,83 @@ mod tests {
         );
         assert!(outcome.is_ok());
         assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn coalesced_debouncer_schedules_once_across_rapid_move_burst_and_flushes_latest_bounds() {
+        let temp_dir = unique_temp_dir("coalesce");
+        let file_path = temp_dir.join(WINDOW_STATE_FILE_NAME);
+        let tracker = WindowStateTracker::new();
+        let _ = tracker.attach_and_load(file_path.clone());
+
+        let mut scheduled_tasks = 0_usize;
+        for step in 0..20_i32 {
+            let sample = LiveWindowSample {
+                inner_size: Some((1200 + u32::try_from(step).unwrap_or(0) * 10, 800)),
+                is_maximized: false,
+                is_minimized: false,
+                outer_position: Some((100 + step * 5, 80 + step * 3)),
+            };
+            assert!(tracker.record_passive_sample(sample).is_some());
+            if tracker.try_schedule_debounced_flush() {
+                scheduled_tasks += 1;
+            }
+        }
+        assert_eq!(
+            scheduled_tasks, 1,
+            "rapid 20-event move/resize burst must spawn only one coalesced debouncer"
+        );
+
+        let immediate = Instant::now();
+        assert!(
+            matches!(
+                tracker.poll_debounced_flush(immediate),
+                DebouncedFlushAction::Sleep(_)
+            ),
+            "debouncer must wait while inside debounce window"
+        );
+
+        let after_window = immediate + Duration::from_millis(WINDOW_STATE_DEBOUNCE_MS + 10);
+        let (flushed_path, flushed_state) =
+            expect_flush(tracker.poll_debounced_flush(after_window));
+        assert_eq!(flushed_path, file_path);
+        assert_eq!(flushed_state.x, 100 + 19 * 5);
+        assert_eq!(flushed_state.y, 80 + 19 * 3);
+        assert_eq!(flushed_state.width, 1200 + 19 * 10);
+
+        // New event arriving while disk write is in flight stays coalesced without double-spawning.
+        let follow_up = LiveWindowSample {
+            inner_size: Some((1600, 900)),
+            is_maximized: false,
+            is_minimized: false,
+            outer_position: Some((300, 200)),
+        };
+        assert!(tracker.record_passive_sample(follow_up).is_some());
+        assert!(
+            !tracker.try_schedule_debounced_flush(),
+            "in-flight flush must absorb follow-up move without spawning a second writer"
+        );
+        let follow_up_ready = Instant::now() + Duration::from_millis(WINDOW_STATE_DEBOUNCE_MS + 10);
+        assert!(matches!(
+            tracker.poll_debounced_flush(follow_up_ready),
+            DebouncedFlushAction::Flush(_, state) if state.width == 1600
+        ));
+        assert_eq!(
+            tracker.poll_debounced_flush(follow_up_ready),
+            DebouncedFlushAction::Done
+        );
+
+        // Once Done clears flush_scheduled, a subsequent move schedules cleanly again.
+        assert!(tracker
+            .record_passive_sample(LiveWindowSample {
+                inner_size: Some((1400, 850)),
+                is_maximized: false,
+                is_minimized: false,
+                outer_position: Some((120, 90)),
+            })
+            .is_some());
+        assert!(tracker.try_schedule_debounced_flush());
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

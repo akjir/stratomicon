@@ -45,7 +45,6 @@ enum PreparedExternalReconcile {
         entity_directive: String,
         entity_id: String,
         file: Box<FileNode>,
-        previous_id_at_path: Option<String>,
         previous_path: Option<RelativeNomPath>,
         relative_path: RelativeNomPath,
         revision: String,
@@ -150,19 +149,11 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     entity_directive,
                     entity_id,
                     file,
-                    previous_id_at_path,
                     previous_path,
                     relative_path,
                     revision,
                     stat,
                 } => {
-                    if let Some(old_id_at_path) = previous_id_at_path {
-                        if old_id_at_path != entity_id {
-                            if let Err(error) = index.delete_entity(&old_id_at_path) {
-                                return Stage4Outcome::Failed(error);
-                            }
-                        }
-                    }
                     if let Err(error) =
                         index.upsert_entity(&relative_path, &file, rulesets, stat, &revision)
                     {
@@ -214,7 +205,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         modified: delta.and_then(|item| item.modified.clone()),
                         relative_path: relative_path.clone(),
                         revision: reconciled.revision.clone(),
-                        title: delta.map(|item| item.title.clone()).unwrap_or_default(),
+                        title: delta.map_or_default(|item| item.title.clone()),
                     });
                 }
                 ExternalFileReconcileOutcome::EntityDeleted {
@@ -234,8 +225,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     let title = reconciled
                         .entity_delta
                         .as_ref()
-                        .map(|item| item.title.clone())
-                        .unwrap_or_default();
+                        .map_or_default(|item| item.title.clone());
                     sink.emit(CoreEvent::EntityMoved {
                         entity_id: entity_id.clone(),
                         new_relative_path: new_relative_path.clone(),
@@ -251,13 +241,12 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     sink.emit(CoreEvent::EntityUpdated {
                         block_count: delta.and_then(|item| item.block_count),
                         entity_directive: delta
-                            .map(|item| item.entity_directive.clone())
-                            .unwrap_or_default(),
+                            .map_or_default(|item| item.entity_directive.clone()),
                         entity_id: entity_id.clone(),
                         modified: delta.and_then(|item| item.modified.clone()),
                         relative_path: relative_path.clone(),
                         revision: reconciled.revision.clone(),
-                        title: delta.map(|item| item.title.clone()).unwrap_or_default(),
+                        title: delta.map_or_default(|item| item.title.clone()),
                     });
                 }
                 ExternalFileReconcileOutcome::FileChanged {
@@ -364,10 +353,11 @@ fn prepare_external_nom_reconcile(
             ObservedRevision::UncheckedExisting,
             PreparedExternalReconcile::InvalidateIndexedNom {
                 existing_id: existing_id_at_path,
-                relative_path: path_str,
+                relative_path: path_str.clone(),
                 revision: None,
             },
-        ));
+        )
+        .with_dirty_scope(DirtyLedgerScope::SinglePath(path_str)));
     };
     let file_revision = Revision::from_bytes(raw_nom.as_bytes());
     let observed = ObservedRevision::present(file_revision.clone());
@@ -377,10 +367,11 @@ fn prepare_external_nom_reconcile(
             observed,
             PreparedExternalReconcile::InvalidateIndexedNom {
                 existing_id: existing_id_at_path,
-                relative_path: path_str,
+                relative_path: path_str.clone(),
                 revision: Some(file_revision.into_string()),
             },
-        ));
+        )
+        .with_dirty_scope(DirtyLedgerScope::SinglePath(path_str)));
     };
 
     let entity_id = file.entity.id.clone();
@@ -393,10 +384,11 @@ fn prepare_external_nom_reconcile(
                 observed,
                 PreparedExternalReconcile::InvalidateIndexedNom {
                     existing_id: existing_id_at_path,
-                    relative_path: path_str,
+                    relative_path: path_str.clone(),
                     revision: Some(file_revision.into_string()),
                 },
-            ));
+            )
+            .with_dirty_scope(DirtyLedgerScope::SinglePath(path_str)));
         }
     }
 
@@ -414,7 +406,6 @@ fn prepare_external_nom_reconcile(
             entity_directive,
             entity_id,
             file: Box::new(file),
-            previous_id_at_path: existing_id_at_path,
             previous_path,
             relative_path,
             revision: file_revision.into_string(),

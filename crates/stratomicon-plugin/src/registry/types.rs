@@ -58,6 +58,24 @@ pub struct ActivePluginRuleset {
     pub raw_nom: String,
 }
 
+/// Summary produced by resilient external plugin discovery (`load_external_plugins_dir_resilient`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExternalPluginLoadReport {
+    /// Number of valid external plugins registered from the scanned directory.
+    pub loaded_count: usize,
+    /// Per-candidate discovery errors skipped without aborting vault open.
+    pub skipped: Vec<SkippedPluginCandidate>,
+}
+
+/// Non-fatal per-candidate discovery failure recorded while scanning an external plugins directory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SkippedPluginCandidate {
+    /// File name, folder name, or plugin identifier of the skipped candidate.
+    pub candidate_name: String,
+    /// Sanitized diagnostic explaining why the candidate could not be loaded.
+    pub reason: String,
+}
+
 /// Serializable metadata snapshot describing one loaded plugin and its current policy status.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,8 +165,9 @@ pub struct PreparedWasmInvocation {
     pub(crate) cache_key: WasmModuleCacheKey,
     pub(crate) command: String,
     pub(crate) engine: Arc<dyn WasmEngine>,
-    pub(crate) inline_wasm_bytes: Option<Vec<u8>>,
+    pub(crate) inline_wasm_bytes: Option<Arc<[u8]>>,
     pub(crate) limits: WasmSandboxLimits,
+    pub(crate) package_sha256: Option<String>,
     pub(crate) package_source: PluginPackageSource,
     pub(crate) plugin_id: String,
     pub(crate) wasm_path: String,
@@ -196,6 +215,12 @@ impl PreparedWasmInvocation {
         self.limits
     }
 
+    /// Returns the canonical package SHA-256 hex digest captured when this invocation was prepared.
+    #[must_use]
+    pub fn package_sha256(&self) -> Option<&str> {
+        self.package_sha256.as_deref()
+    }
+
     /// Returns the verified canonical plugin identifier owning this invocation.
     #[must_use]
     pub fn plugin_id(&self) -> &str {
@@ -207,11 +232,18 @@ impl PreparedWasmInvocation {
 #[derive(Clone, Debug)]
 pub struct ResolvedPluginAsset {
     pub(crate) asset_path: String,
+    pub(crate) origin: PluginOrigin,
     pub(crate) package_sha256: Option<String>,
     pub(crate) package_source: PluginPackageSource,
 }
 
 impl ResolvedPluginAsset {
+    /// Returns the normalized relative path of this plugin asset.
+    #[must_use]
+    pub fn asset_path(&self) -> &str {
+        self.asset_path.as_str()
+    }
+
     /// Computes a lightweight quoted HTTP `ETag` validator without reading or decompressing the file body.
     ///
     /// # Errors
@@ -225,6 +257,12 @@ impl ResolvedPluginAsset {
         )
     }
 
+    /// Returns the verified loader provenance (`core` or `external`) of the owning plugin.
+    #[must_use]
+    pub const fn origin(&self) -> PluginOrigin {
+        self.origin
+    }
+
     /// Reads the contained asset bytes off-lock while enforcing `max_bytes`.
     ///
     /// # Errors
@@ -232,6 +270,44 @@ impl ResolvedPluginAsset {
     /// Returns [`PluginError`] when the asset is missing, invalid, or exceeds `max_bytes`.
     pub fn read_bytes(&self, max_bytes: usize) -> Result<Vec<u8>, PluginError> {
         self.package_source.read_file(&self.asset_path, max_bytes)
+    }
+
+    /// Reads at most `length` bytes starting at `start` off-lock while enforcing `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the asset is missing, invalid, or exceeds `max_bytes`.
+    pub fn read_range(
+        &self,
+        start: u64,
+        length: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, PluginError> {
+        self.package_source
+            .read_file_range(&self.asset_path, start, length, max_bytes)
+    }
+
+    /// Computes both the quoted HTTP `ETag` validator and exact byte size without reading or
+    /// decompressing the file body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the asset is missing, invalid, or exceeds `max_bytes`.
+    pub fn stat_etag_and_size(&self, max_bytes: usize) -> Result<(String, u64), PluginError> {
+        self.package_source.compute_asset_etag_and_size(
+            &self.asset_path,
+            self.package_sha256.as_deref(),
+            max_bytes,
+        )
+    }
+
+    /// Returns the exact asset byte size without reading or decompressing the file body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the asset is missing, invalid, or exceeds `max_bytes`.
+    pub fn stat_size(&self, max_bytes: usize) -> Result<u64, PluginError> {
+        self.stat_etag_and_size(max_bytes).map(|(_, size)| size)
     }
 }
 
@@ -292,8 +368,8 @@ pub(crate) struct RegisteredPlugin {
     pub(crate) inline_rulesets: BTreeMap<String, String>,
     /// In-memory starter vault seed sources registered for synthetic inline Core plugins.
     pub(crate) inline_vault_seeds: BTreeMap<String, String>,
-    /// Optional in-memory WebAssembly bytes attached to an inline plugin registration.
-    pub(crate) inline_wasm_bytes: Option<Vec<u8>>,
+    /// Optional shared in-memory WebAssembly bytes attached to an inline plugin registration.
+    pub(crate) inline_wasm_bytes: Option<Arc<[u8]>>,
     /// Precomputed SHA-256 digest of `inline_wasm_bytes`, computed once at registration.
     pub(crate) inline_wasm_sha256: Option<[u8; SHA256_DIGEST_BYTES]>,
     /// Validated `plugin.nom` manifest.
@@ -321,6 +397,7 @@ impl RegisteredPlugin {
         declarative_views: Vec<DeclarativeViewSpec>,
         declarative_view_diagnostics: Vec<DeclarativeViewDiagnostic>,
     ) -> Self {
+        let inline_wasm_bytes: Option<Arc<[u8]>> = inline_wasm_bytes.map(Arc::from);
         let inline_wasm_sha256 = inline_wasm_bytes.as_deref().map(sha256_bytes);
         let wasm_artifact_available = manifest.wasm.as_ref().is_some_and(|wasm_spec| {
             inline_wasm_bytes.is_some() || package_source.has_file(&wasm_spec.path)

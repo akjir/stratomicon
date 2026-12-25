@@ -24,6 +24,8 @@ import { STRATOMICON_UI } from "./stratomicon-ui/index.js";
 
 const BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const DEFAULT_REFRESH_DEBOUNCE_MS = 150;
+const FALLBACK_ID_PRIME_STEP = 1_000_003;
+const FALLBACK_ID_STATE = { counter: 0 };
 const GENERATED_BLOCK_ID_LEN = 6;
 const REACTIVE_EVENT_TOPICS = [
     "core:entity:created",
@@ -34,6 +36,7 @@ const REACTIVE_EVENT_TOPICS = [
     "core:index:rebuilt",
     "core:resync",
 ];
+const VAULT_OPENED_EVENT_TOPICS = ["vault:opened", "core:vault:opened"];
 
 /**
  * @typedef {{
@@ -84,6 +87,8 @@ export function mountDeclarativeView(container, viewSpec, options) {
     let refreshTimer = null;
     /** @type {Array<() => void>} */
     const eventUnsubscribers = [];
+    /** @type {Array<{ item: QueryResultItem, searchText: string }>} */
+    let quickFilterIndex = [];
 
     const root = documentObject.createElement("section");
     root.className = "dview-root";
@@ -110,12 +115,25 @@ export function mountDeclarativeView(container, viewSpec, options) {
         (action) => action?.kind === "create_entity"
     );
 
+    const readVaultEpoch = () =>
+        typeof options.getVaultEpoch === "function" ? options.getVaultEpoch() : null;
+
+    const isVaultEpochChanged = (expectedVaultEpoch) =>
+        expectedVaultEpoch !== null &&
+        typeof options.getVaultEpoch === "function" &&
+        options.getVaultEpoch() !== expectedVaultEpoch;
+
     const isStaleSession = (generation, expectedVaultEpoch) =>
         state.disposed ||
         generation !== state.requestGeneration ||
-        (typeof options.getVaultEpoch === "function" &&
-            expectedVaultEpoch !== null &&
-            options.getVaultEpoch() !== expectedVaultEpoch);
+        isVaultEpochChanged(expectedVaultEpoch);
+
+    const cancelRefreshTimer = () => {
+        if (refreshTimer !== null) {
+            globalObject.clearTimeout(refreshTimer);
+            refreshTimer = null;
+        }
+    };
 
     const handleOpenEntity = (entityId, blockId = null) => {
         if (state.disposed || typeof entityId !== "string" || entityId.length === 0) {
@@ -128,20 +146,14 @@ export function mountDeclarativeView(container, viewSpec, options) {
         if (state.disposed || typeof transport?.createEntity !== "function") {
             return;
         }
-        const vaultEpochBefore =
-            typeof options.getVaultEpoch === "function" ? options.getVaultEpoch() : null;
+        const vaultEpochBefore = readVaultEpoch();
         try {
             const request = await buildCreateEntityPayload(transport, viewSpec, action);
-            if (
-                state.disposed ||
-                (vaultEpochBefore !== null &&
-                    typeof options.getVaultEpoch === "function" &&
-                    options.getVaultEpoch() !== vaultEpochBefore)
-            ) {
+            if (state.disposed || isVaultEpochChanged(vaultEpochBefore)) {
                 return;
             }
             const created = await transport.createEntity(request);
-            if (state.disposed) {
+            if (state.disposed || isVaultEpochChanged(vaultEpochBefore)) {
                 return;
             }
             const createdId = created?.file?.entity?.id ?? null;
@@ -151,7 +163,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
             }
             void loadCurrentPage();
         } catch (error) {
-            if (!state.disposed) {
+            if (!state.disposed && !isVaultEpochChanged(vaultEpochBefore)) {
                 options.onNotify?.(formatErrorMessage(error, "Unable to create entity."), "error");
             }
         }
@@ -170,9 +182,12 @@ export function mountDeclarativeView(container, viewSpec, options) {
         if (state.mutatingEntityIds.has(hit.id)) {
             return;
         }
+        const vaultEpochBefore = readVaultEpoch();
         state.mutatingEntityIds.add(hit.id);
         state.conflictMessage = null;
-        renderCurrentState();
+        renderNotices();
+        renderBody();
+        let needsBodyRefresh = true;
         try {
             await transport.setEntityField({
                 entityId: hit.id,
@@ -180,27 +195,37 @@ export function mountDeclarativeView(container, viewSpec, options) {
                 field: action.field,
                 value: [{ kind: action.value.kind, value: action.value.value }],
             });
-            if (state.disposed) {
+            state.mutatingEntityIds.delete(hit.id);
+            if (state.disposed || isVaultEpochChanged(vaultEpochBefore)) {
+                needsBodyRefresh = false;
                 return;
             }
             options.onNotify?.(`Updated ${action.field}.`, "success");
+            needsBodyRefresh = false;
             await loadCurrentPage();
         } catch (error) {
-            if (state.disposed) {
+            state.mutatingEntityIds.delete(hit.id);
+            if (state.disposed || isVaultEpochChanged(vaultEpochBefore)) {
+                needsBodyRefresh = false;
                 return;
             }
             if (isRevisionConflictError(error)) {
                 state.conflictMessage =
                     "This entity changed before your update completed. The view was refreshed without overwriting.";
                 options.onNotify?.("Revision conflict detected. View refreshed.", "warn");
+                needsBodyRefresh = false;
                 await loadCurrentPage();
             } else {
                 options.onNotify?.(formatErrorMessage(error, "Unable to update field."), "error");
             }
         } finally {
-            state.mutatingEntityIds.delete(hit.id);
-            if (!state.disposed) {
-                renderCurrentState();
+            const wasMutating = state.mutatingEntityIds.delete(hit.id);
+            if (
+                (wasMutating || needsBodyRefresh) &&
+                !state.disposed &&
+                !isVaultEpochChanged(vaultEpochBefore)
+            ) {
+                renderBody();
             }
         }
     };
@@ -223,38 +248,50 @@ export function mountDeclarativeView(container, viewSpec, options) {
     };
 
     const handleNextPage = () => {
+        if (state.loading) {
+            return;
+        }
         const nextCursor = state.lastResult?.nextCursor ?? null;
         if (!state.lastResult?.hasMore || typeof nextCursor !== "string" || nextCursor.length === 0) {
             return;
         }
-        state.cursorHistory.push(state.currentCursor);
-        state.currentCursor = nextCursor;
-        void loadCurrentPage();
+        void loadCurrentPage({
+            nextCursor,
+            nextCursorHistory: [...state.cursorHistory, state.currentCursor],
+        });
     };
 
     const handlePreviousPage = () => {
-        if (state.cursorHistory.length === 0) {
+        if (state.loading || state.cursorHistory.length === 0) {
             return;
         }
-        state.currentCursor = state.cursorHistory.pop() ?? null;
-        void loadCurrentPage();
+        const targetCursor = state.cursorHistory[state.cursorHistory.length - 1] ?? null;
+        void loadCurrentPage({
+            nextCursor: targetCursor,
+            nextCursorHistory: state.cursorHistory.slice(0, -1),
+        });
     };
 
-    const loadCurrentPage = async () => {
+    const loadCurrentPage = async (pageTransition = null) => {
         if (state.disposed || typeof transport?.queryVault !== "function") {
             return;
         }
         state.requestGeneration += 1;
         const generation = state.requestGeneration;
-        const vaultEpochBefore =
-            typeof options.getVaultEpoch === "function" ? options.getVaultEpoch() : null;
+        const vaultEpochBefore = readVaultEpoch();
+        const requestCursor = pageTransition !== null ? pageTransition.nextCursor : state.currentCursor;
 
         state.loading = true;
         state.error = null;
-        renderCurrentState();
+        if (state.lastResult !== null) {
+            renderNotices();
+            renderFooter();
+        } else {
+            renderCurrentState();
+        }
 
         const query = compileDeclarativeViewQuery(viewSpec, {
-            cursor: state.currentCursor,
+            cursor: requestCursor,
             sort: state.activeSort ? [state.activeSort] : null,
         });
 
@@ -263,7 +300,12 @@ export function mountDeclarativeView(container, viewSpec, options) {
             if (isStaleSession(generation, vaultEpochBefore)) {
                 return;
             }
+            if (pageTransition !== null) {
+                state.currentCursor = pageTransition.nextCursor;
+                state.cursorHistory = pageTransition.nextCursorHistory;
+            }
             state.lastResult = result;
+            quickFilterIndex = buildQuickFilterIndex(result, viewSpec);
             state.loading = false;
             state.error = null;
             renderCurrentState();
@@ -281,10 +323,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
         if (state.disposed) {
             return;
         }
-        if (refreshTimer !== null) {
-            globalObject.clearTimeout(refreshTimer);
-            refreshTimer = null;
-        }
+        cancelRefreshTimer();
         refreshTimer = globalObject.setTimeout(() => {
             refreshTimer = null;
             if (!state.disposed) {
@@ -292,6 +331,29 @@ export function mountDeclarativeView(container, viewSpec, options) {
             }
         }, refreshDebounceMs);
     };
+
+    const resetVaultViewState = () => {
+        cancelRefreshTimer();
+        state.requestGeneration += 1;
+        state.conflictMessage = null;
+        state.currentCursor = null;
+        state.cursorHistory = [];
+        state.error = null;
+        state.lastResult = null;
+        state.loading = false;
+        state.mutatingEntityIds.clear();
+        quickFilterIndex = [];
+    };
+
+    const buildLayoutCallbacks = () => ({
+        activeSort: state.activeSort,
+        mutatingEntityIds: state.mutatingEntityIds,
+        onFieldAction: (hit, action) => void handleFieldAction(hit, action),
+        onNextPage: handleNextPage,
+        onOpenEntity: handleOpenEntity,
+        onPreviousPage: handlePreviousPage,
+        onToggleSort: handleToggleSort,
+    });
 
     const renderCurrentState = () => {
         if (state.disposed) {
@@ -301,7 +363,8 @@ export function mountDeclarativeView(container, viewSpec, options) {
         countBadge.textContent = String(totalCount);
 
         renderNotices();
-        renderBodyAndFooter();
+        renderBody();
+        renderFooter();
     };
 
     const renderNotices = () => {
@@ -351,26 +414,26 @@ export function mountDeclarativeView(container, viewSpec, options) {
         STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, noticeHost, notices);
     };
 
-    const renderBodyAndFooter = () => {
+    const renderBody = () => {
+        if (state.disposed) {
+            return;
+        }
         if (state.loading && state.lastResult === null) {
             const loadingBox = documentObject.createElement("div");
             loadingBox.className = "dview-loading";
             loadingBox.setAttribute("data-state", "loading");
             loadingBox.textContent = "Loading view...";
             STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, bodyHost, [loadingBox]);
-            STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, footerHost, []);
             return;
         }
 
-        if (state.error !== null && state.lastResult === null) {
+        if (state.lastResult === null) {
             STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, bodyHost, []);
-            STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, footerHost, []);
             return;
         }
 
-        const result = state.lastResult;
-        const allItems = Array.isArray(result?.items) ? result.items : [];
-        const visibleItems = filterItemsByQuickText(allItems, viewSpec, state.quickFilterText);
+        const allItems = Array.isArray(state.lastResult.items) ? state.lastResult.items : [];
+        const visibleItems = filterIndexedItems(allItems, quickFilterIndex, state.quickFilterText);
 
         if (visibleItems.length === 0 && viewSpec.viewType !== "board") {
             const primaryCreate = createActions[0] ?? null;
@@ -391,45 +454,35 @@ export function mountDeclarativeView(container, viewSpec, options) {
                 title: "No items found",
             });
             STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, bodyHost, [emptyState]);
-        } else {
-            const layoutCallbacks = {
-                activeSort: state.activeSort,
-                mutatingEntityIds: state.mutatingEntityIds,
-                onFieldAction: (hit, action) => void handleFieldAction(hit, action),
-                onNextPage: handleNextPage,
-                onOpenEntity: handleOpenEntity,
-                onPreviousPage: handlePreviousPage,
-                onToggleSort: handleToggleSort,
-            };
-            const layoutElement =
-                viewSpec.viewType === "board"
-                    ? renderBoardLayout(documentObject, viewSpec, visibleItems, layoutCallbacks)
-                    : viewSpec.viewType === "list"
-                      ? renderListLayout(documentObject, viewSpec, visibleItems, layoutCallbacks)
-                      : renderTableLayout(documentObject, viewSpec, visibleItems, layoutCallbacks);
-            STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, bodyHost, [layoutElement]);
+            return;
         }
 
-        if (result !== null) {
-            const paginationBar = renderPaginationBar(
-                documentObject,
-                result,
-                state.cursorHistory.length > 0,
-                state.loading,
-                {
-                    activeSort: state.activeSort,
-                    mutatingEntityIds: state.mutatingEntityIds,
-                    onFieldAction: (hit, action) => void handleFieldAction(hit, action),
-                    onNextPage: handleNextPage,
-                    onOpenEntity: handleOpenEntity,
-                    onPreviousPage: handlePreviousPage,
-                    onToggleSort: handleToggleSort,
-                }
-            );
-            STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, footerHost, [paginationBar]);
-        } else {
-            STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, footerHost, []);
+        const layoutCallbacks = buildLayoutCallbacks();
+        const layoutElement =
+            viewSpec.viewType === "board"
+                ? renderBoardLayout(documentObject, viewSpec, visibleItems, layoutCallbacks)
+                : viewSpec.viewType === "list"
+                  ? renderListLayout(documentObject, viewSpec, visibleItems, layoutCallbacks)
+                  : renderTableLayout(documentObject, viewSpec, visibleItems, layoutCallbacks);
+        STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, bodyHost, [layoutElement]);
+    };
+
+    const renderFooter = () => {
+        if (state.disposed) {
+            return;
         }
+        if (state.lastResult === null) {
+            STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, footerHost, []);
+            return;
+        }
+        const paginationBar = renderPaginationBar(
+            documentObject,
+            state.lastResult,
+            state.cursorHistory.length > 0,
+            state.loading,
+            buildLayoutCallbacks()
+        );
+        STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, footerHost, [paginationBar]);
     };
 
     const toolbar = buildViewToolbar({
@@ -439,7 +492,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
         onCreateAction: (action) => void handleCreateEntity(action),
         onFilterInput: (value) => {
             state.quickFilterText = value;
-            renderBodyAndFooter();
+            renderBody();
         },
         onRefresh: () => void loadCurrentPage(),
         viewSpec,
@@ -459,6 +512,28 @@ export function mountDeclarativeView(container, viewSpec, options) {
                 eventUnsubscribers.push(unsubscribe);
             }
         }
+        for (const topic of VAULT_OPENED_EVENT_TOPICS) {
+            const unsubscribe = options.onEvent(topic, () => {
+                if (state.disposed) {
+                    return;
+                }
+                resetVaultViewState();
+                void loadCurrentPage();
+            });
+            if (typeof unsubscribe === "function") {
+                eventUnsubscribers.push(unsubscribe);
+            }
+        }
+        const unsubscribeClosed = options.onEvent("core:vault:closed", () => {
+            if (state.disposed) {
+                return;
+            }
+            resetVaultViewState();
+            renderCurrentState();
+        });
+        if (typeof unsubscribeClosed === "function") {
+            eventUnsubscribers.push(unsubscribeClosed);
+        }
     }
 
     void loadCurrentPage();
@@ -469,10 +544,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
                 return;
             }
             state.disposed = true;
-            if (refreshTimer !== null) {
-                globalObject.clearTimeout(refreshTimer);
-                refreshTimer = null;
-            }
+            cancelRefreshTimer();
             while (eventUnsubscribers.length > 0) {
                 const unsub = eventUnsubscribers.pop();
                 try {
@@ -481,11 +553,13 @@ export function mountDeclarativeView(container, viewSpec, options) {
                     // Continue cleaning up remaining listeners on teardown.
                 }
             }
-            STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, container, []);
+            if (root.parentNode === container) {
+                container.removeChild(root);
+            }
         },
         getState() {
             return {
-                activeSort: state.activeSort,
+                activeSort: state.activeSort ? { ...state.activeSort } : null,
                 conflictMessage: state.conflictMessage,
                 currentCursor: state.currentCursor,
                 disposed: state.disposed,
@@ -499,6 +573,20 @@ export function mountDeclarativeView(container, viewSpec, options) {
 }
 
 /**
+ * Allocates a unique Base62 block ID not yet present in `usedIds`.
+ * @param {Set<string>} usedIds Already allocated IDs within the entity.
+ * @returns {string}
+ */
+function allocateUniqueBlockId(usedIds) {
+    let freshId = generateRandomBase62(GENERATED_BLOCK_ID_LEN);
+    while (usedIds.has(freshId)) {
+        freshId = generateRandomBase62(GENERATED_BLOCK_ID_LEN);
+    }
+    usedIds.add(freshId);
+    return freshId;
+}
+
+/**
  * Builds a `CreateEntityRequest` from a declarative `create_entity` action (template or directive).
  * @param {StratomiconTransport | Record<string, any>} transport Active backend transport.
  * @param {DeclarativeViewSpec} viewSpec Enclosing declarative view specification.
@@ -506,11 +594,15 @@ export function mountDeclarativeView(container, viewSpec, options) {
  * @returns {Promise<CreateEntityRequest>}
  */
 async function buildCreateEntityPayload(transport, viewSpec, action) {
-    const targetFolder = action.targetFolder ?? viewSpec.source?.pathPrefix ?? null;
+    const rawTargetFolder = action.targetFolder ?? viewSpec.source?.pathPrefix ?? null;
+    const targetFolder =
+        typeof rawTargetFolder === "string"
+            ? rawTargetFolder.trim().replace(/^\/+|\/+$/g, "")
+            : "";
     const baseTitle = sanitizeDefaultEntityTitle(action.label || "Untitled");
     const uniqueSuffix = generateRandomBase62(GENERATED_BLOCK_ID_LEN);
     const title = `${baseTitle} ${uniqueSuffix}`;
-    const relativePath = targetFolder ? `${targetFolder}/${title}.nom` : `${title}.nom`;
+    const relativePath = targetFolder.length > 0 ? `${targetFolder}/${title}.nom` : `${title}.nom`;
 
     const templateDetail = await resolveActionTemplateDetail(transport, action.template ?? null);
     if (templateDetail !== null) {
@@ -550,6 +642,29 @@ function buildIndexDegradedBanner(documentObject, onRetry) {
     });
     banner.setAttribute("data-error-code", "index_degraded");
     return banner;
+}
+
+/**
+ * Pre-indexes lowercase quick-filter search text per query hit when `lastResult` updates.
+ * @param {QueryResult | null | undefined} result Latest query result snapshot.
+ * @param {DeclarativeViewSpec} viewSpec View specification.
+ * @returns {Array<{ item: QueryResultItem, searchText: string }>}
+ */
+function buildQuickFilterIndex(result, viewSpec) {
+    const items = Array.isArray(result?.items) ? result.items : [];
+    const columns = Array.isArray(viewSpec.columns) ? viewSpec.columns : [];
+    return items.map((item) => {
+        const parts = [extractViewHitFieldValue(item, "title").text];
+        for (const column of columns) {
+            if (column.field !== "title") {
+                parts.push(extractViewHitFieldValue(item, column.field).text);
+            }
+        }
+        return {
+            item,
+            searchText: parts.join("\0").toLowerCase(),
+        };
+    });
 }
 
 /**
@@ -622,31 +737,57 @@ function buildViewToolbar(spec) {
 }
 
 /**
- * Filters currently loaded items client-side against quick-search text across title and projected fields.
- * @param {Array<QueryResultItem>} items Loaded query hits.
- * @param {DeclarativeViewSpec} viewSpec View specification.
+ * Deep-clones a `.nom` block while assigning unique fresh Base62 IDs across top-level and nested
+ * sub-blocks and clearing stale timestamps.
+ * @param {NomBlock} block Source template block.
+ * @param {Set<string>} usedIds Shared set of already allocated block IDs.
+ * @returns {NomBlock}
+ */
+function cloneBlockWithFreshId(block, usedIds) {
+    const freshId = allocateUniqueBlockId(usedIds);
+    return {
+        children: (block.children ?? []).map((member) => {
+            if (member.kind === "field") {
+                return {
+                    arguments: (member.arguments ?? []).map((arg) => ({
+                        kind: arg.kind,
+                        value: arg.value,
+                    })),
+                    kind: "field",
+                    name: member.name,
+                };
+            }
+            return {
+                ...cloneBlockWithFreshId(member, usedIds),
+                kind: "sub_block",
+            };
+        }),
+        directive: block.directive,
+        id: freshId,
+        modified: null,
+    };
+}
+
+/**
+ * Filters currently loaded items using pre-indexed lowercase search text.
+ * @param {Array<QueryResultItem>} allItems Full current-page item list.
+ * @param {Array<{ item: QueryResultItem, searchText: string }>} indexedItems Pre-indexed search entries.
  * @param {string} queryText User quick-filter text.
  * @returns {Array<QueryResultItem>}
  */
-function filterItemsByQuickText(items, viewSpec, queryText) {
+function filterIndexedItems(allItems, indexedItems, queryText) {
     const needle = String(queryText ?? "").trim().toLowerCase();
     if (needle.length === 0) {
-        return items;
+        return allItems;
     }
-    const columns = Array.isArray(viewSpec.columns) ? viewSpec.columns : [];
-    return items.filter((item) => {
-        const title = extractViewHitFieldValue(item, "title").text.toLowerCase();
-        if (title.includes(needle)) {
-            return true;
+    /** @type {Array<QueryResultItem>} */
+    const matched = [];
+    for (const entry of indexedItems) {
+        if (entry.searchText.includes(needle)) {
+            matched.push(entry.item);
         }
-        for (const column of columns) {
-            const value = extractViewHitFieldValue(item, column.field).text.toLowerCase();
-            if (value.includes(needle)) {
-                return true;
-            }
-        }
-        return false;
-    });
+    }
+    return matched;
 }
 
 /**
@@ -669,7 +810,7 @@ function formatErrorMessage(error, fallback) {
 }
 
 /**
- * Generates a Base62 identifier using Web Crypto when available with deterministic fallback.
+ * Generates a Base62 identifier using Web Crypto when available with a monotonic non-spinning fallback.
  * @param {number} length Character count.
  * @returns {string}
  */
@@ -684,9 +825,15 @@ function generateRandomBase62(length) {
         }
         return output;
     }
-    const seed = Date.now();
+    FALLBACK_ID_STATE.counter += 1;
+    let value = Math.abs(Date.now() + FALLBACK_ID_STATE.counter * FALLBACK_ID_PRIME_STEP);
     for (let index = 0; index < length; index += 1) {
-        output += BASE62_ALPHABET[(seed + index * 17) % BASE62_ALPHABET.length];
+        const charIndex = (value + index * 17) % BASE62_ALPHABET.length;
+        output += BASE62_ALPHABET[charIndex];
+        value = Math.floor(value / BASE62_ALPHABET.length);
+        if (value === 0) {
+            value = FALLBACK_ID_STATE.counter + index + 1;
+        }
     }
     return output;
 }
@@ -736,14 +883,9 @@ function instantiateDeclarativeTemplate(templateDetail, viewSpec, action, title,
     }
 
     const usedIds = new Set();
-    const blocks = (templateEntity.blocks ?? []).map((block) => {
-        let freshId = generateRandomBase62(GENERATED_BLOCK_ID_LEN);
-        while (usedIds.has(freshId)) {
-            freshId = generateRandomBase62(GENERATED_BLOCK_ID_LEN);
-        }
-        usedIds.add(freshId);
-        return cloneBlockWithFreshId(block, freshId);
-    });
+    const blocks = (templateEntity.blocks ?? []).map((block) =>
+        cloneBlockWithFreshId(block, usedIds)
+    );
 
     return {
         blocks,
@@ -751,36 +893,6 @@ function instantiateDeclarativeTemplate(templateDetail, viewSpec, action, title,
         fields,
         relativePath,
         title,
-    };
-}
-
-/**
- * Deep-clones a `.nom` block while replacing its top-level ID and clearing stale timestamps.
- * @param {NomBlock} block Source template block.
- * @param {string} freshId Newly allocated Base62 block ID.
- * @returns {NomBlock}
- */
-function cloneBlockWithFreshId(block, freshId) {
-    return {
-        children: (block.children ?? []).map((member) => {
-            if (member.kind === "field") {
-                return {
-                    arguments: (member.arguments ?? []).map((arg) => ({
-                        kind: arg.kind,
-                        value: arg.value,
-                    })),
-                    kind: "field",
-                    name: member.name,
-                };
-            }
-            return {
-                ...cloneBlockWithFreshId(member, generateRandomBase62(GENERATED_BLOCK_ID_LEN)),
-                kind: "sub_block",
-            };
-        }),
-        directive: block.directive,
-        id: freshId,
-        modified: null,
     };
 }
 

@@ -13,6 +13,8 @@ import { mountPluginHostView } from "../../frontend/file_views.js";
 import {
     disposeAllLazyPluginRuntimes,
     disposeLazyPluginRuntime,
+    disposeStaleLazyPluginRuntimes,
+    disposeUnregisteredLazyModule,
     getTrackedLazyPluginIds,
     trimLazyPluginRuntimes,
 } from "../../frontend/lazy_plugin_runtime.js";
@@ -24,6 +26,7 @@ import {
     resolveInactiveBlockHandler,
     resolveInactiveEntityHandler,
 } from "../../frontend/nom_plugin_views.js";
+import { acquirePluginStylesheet } from "../../frontend/plugin_style_registry.js";
 import { TransportError } from "../../frontend/transport_normalizers.js";
 import { MockElement, createMockDocument } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
@@ -800,4 +803,401 @@ test("mountPluginHostView passes AbortSignal, cleans up throwing setPluginContex
         await settleSandboxMessages(20);
         disposeAllLazyPluginRuntimes();
     }
+});
+
+test("disposeUnregisteredLazyModule preserves live shared runtimes and active mounts when another mount goes stale", async () => {
+    disposeAllLazyPluginRuntimes();
+    const documentObject = createMockDocument();
+    const globalObject = {
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    };
+    const transport = {
+        kind: "tauri",
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+    let runtimeDisposeCalls = 0;
+    const sharedModule = {
+        disposePluginRuntime() {
+            runtimeDisposeCalls += 1;
+        },
+        registerNomComponents(scope) {
+            if (!scope.customElements.get("shared-mermaid-block")) {
+                scope.customElements.define(
+                    "shared-mermaid-block",
+                    class extends scope.HTMLElement {
+                        setPluginContext() {}
+                    }
+                );
+            }
+        },
+    };
+    const plugin = makePlugin("shared-mermaid", {
+        blockHandlers: [
+            { appliesTo: ["*"], directive: "shared_diagram", priority: 100, tagName: "shared-mermaid-block" },
+        ],
+        origin: "core",
+    });
+    const match = resolveBlockHandler([plugin], "document", "shared_diagram");
+
+    const liveContainer = documentObject.createElement("div");
+    const liveHandle = await mountNomPluginElement(
+        liveContainer,
+        match,
+        { block: { children: [], directive: "shared_diagram", id: "live1" } },
+        { globalObject, importModule: async () => sharedModule, transport }
+    );
+    assert.ok(liveHandle);
+
+    // Mount a second window whose epoch becomes stale mid-import: shared live runtime must NOT dispose!
+    let resolveStaleImport;
+    let windowBEpochCurrent = true;
+    const staleContainer = documentObject.createElement("div");
+    const stalePromise = mountNomPluginElement(
+        staleContainer,
+        match,
+        { block: { children: [], directive: "shared_diagram", id: "stale1" } },
+        {
+            globalObject,
+            importModule: () =>
+                new Promise((resolve) => {
+                    resolveStaleImport = resolve;
+                }),
+            isCurrentEpoch: () => windowBEpochCurrent,
+            transport,
+        }
+    );
+    windowBEpochCurrent = false;
+    resolveStaleImport(sharedModule);
+    const staleHandle = await stalePromise;
+    assert.equal(staleHandle, null);
+    assert.equal(
+        runtimeDisposeCalls,
+        0,
+        "stale mount in another window must NEVER invoke disposePluginRuntime on a shared live runtime"
+    );
+
+    // Direct call with a fresh module belonging to a plugin that still has an active mount must also be ignored.
+    let siblingDisposeCalls = 0;
+    disposeUnregisteredLazyModule(
+        {
+            disposePluginRuntime() {
+                siblingDisposeCalls += 1;
+            },
+        },
+        "shared-mermaid"
+    );
+    assert.equal(
+        siblingDisposeCalls,
+        0,
+        "disposeUnregisteredLazyModule must not dispose while pluginId still has active mounts"
+    );
+
+    // Truly unregistered module with no live mounts still disposes cleanly.
+    let orphanDisposeCalls = 0;
+    disposeUnregisteredLazyModule(
+        {
+            disposePluginRuntime() {
+                orphanDisposeCalls += 1;
+            },
+        },
+        "unmounted-plugin"
+    );
+    assert.equal(orphanDisposeCalls, 1);
+
+    liveHandle.dispose();
+    disposeAllLazyPluginRuntimes();
+});
+
+test("disposeStaleLazyPluginRuntimes disposes external lazy iframes and hookless mounts on packageSha256 or host-permission change", async () => {
+    disposeAllLazyPluginRuntimes();
+    const documentObject = createMockDocument();
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-block-reload": {
+                registerNomComponents(scope) {
+                    scope.customElements.define(
+                        "ext-reload-block",
+                        class extends MockElement {
+                            setPluginContext() {}
+                        }
+                    );
+                },
+            },
+        },
+    });
+    const transport = {
+        kind: "tauri",
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+    const extPlugin = makePlugin("ext-block-reload", {
+        approvedHostPermissions: ["system_fs:read"],
+        blockHandlers: [
+            { appliesTo: ["*"], directive: "reload_block", priority: 100, tagName: "ext-reload-block" },
+        ],
+        origin: "external",
+        packageSha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    const match = resolveBlockHandler([extPlugin], "document", "reload_block");
+    const containerA = documentObject.createElement("div");
+    const handleA = await mountNomPluginElement(containerA, match, {}, {
+        fetchAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        transport,
+    });
+    assert.ok(handleA);
+    assert.ok(containerA.querySelector("iframe"));
+
+    // Package SHA change disposes external iframe mount even without disposePluginRuntime export.
+    const disposedOnSha = disposeStaleLazyPluginRuntimes(
+        new Map([["ext-block-reload", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]),
+        new Map([["ext-block-reload", "system_fs:read"]])
+    );
+    assert.deepEqual(disposedOnSha, ["ext-block-reload"]);
+    assert.equal(
+        containerA.querySelector("iframe"),
+        null,
+        "external lazy iframe must unmount when packageSha256 changes"
+    );
+
+    // Remount and test approvedHostPermissions change with same packageSha256.
+    const containerB = documentObject.createElement("div");
+    const handleB = await mountNomPluginElement(containerB, match, {}, {
+        fetchAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        transport,
+    });
+    assert.ok(handleB);
+    assert.ok(containerB.querySelector("iframe"));
+
+    const disposedOnPerms = disposeStaleLazyPluginRuntimes(
+        new Map([["ext-block-reload", extPlugin.packageSha256]]),
+        new Map([["ext-block-reload", ""]])
+    );
+    assert.deepEqual(disposedOnPerms, ["ext-block-reload"]);
+    assert.equal(
+        containerB.querySelector("iframe"),
+        null,
+        "external lazy iframe must unmount when approvedHostPermissions change"
+    );
+
+    disposeAllLazyPluginRuntimes();
+});
+
+test("mountSandboxedNomPluginElement forwards post-update RPCs to fresh update() callbacks", async () => {
+    disposeAllLazyPluginRuntimes();
+    const documentObject = createMockDocument();
+    const invokedLog = [];
+    let latestNomProxy = null;
+
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-callback-fresh": {
+                registerNomComponents(scope) {
+                    scope.customElements.define(
+                        "ext-fresh-block",
+                        class extends MockElement {
+                            setPluginContext(ctx) {
+                                latestNomProxy = ctx.nom;
+                            }
+
+                            updateNomContext(nextNom) {
+                                latestNomProxy = nextNom;
+                            }
+                        }
+                    );
+                },
+            },
+        },
+    });
+    const transport = {
+        kind: "tauri",
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+    const extPlugin = makePlugin("ext-callback-fresh", {
+        blockHandlers: [
+            { appliesTo: ["*"], directive: "fresh_block", priority: 100, tagName: "ext-fresh-block" },
+        ],
+        origin: "external",
+    });
+    const match = resolveBlockHandler([extPlugin], "document", "fresh_block");
+    const container = documentObject.createElement("div");
+
+    const handle = await mountNomPluginElement(
+        container,
+        match,
+        {
+            block: { children: [], directive: "fresh_block", id: "blk1" },
+            onMutateBlock: (block) => invokedLog.push({ generation: 1, id: block?.id }),
+            onNavigateEntity: (entityId) => invokedLog.push({ entityId, generation: 1 }),
+        },
+        {
+            fetchAssetText: harness.fetchPluginAssetText,
+            globalObject: harness.globalObject,
+            onIframeMounted: harness.onSandboxIframeMounted,
+            transport,
+        }
+    );
+    try {
+        await settleSandboxMessages(25);
+        assert.ok(latestNomProxy, "sandboxed block component must receive nom proxy");
+
+        handle.update({
+            block: { children: [], directive: "fresh_block", id: "blk2" },
+            onMutateBlock: (block) => invokedLog.push({ generation: 2, id: block?.id }),
+            onNavigateEntity: (entityId) => invokedLog.push({ entityId, generation: 2 }),
+        });
+        await settleSandboxMessages(25);
+
+        await latestNomProxy.onMutateBlock({ children: [], directive: "fresh_block", id: "blk2" });
+        await latestNomProxy.onNavigateEntity("4wElC0mE1a");
+        await settleSandboxMessages(15);
+
+        assert.deepEqual(
+            invokedLog,
+            [
+                { generation: 2, id: "blk2" },
+                { entityId: "4wElC0mE1a", generation: 2 },
+            ],
+            "post-update RPCs must invoke fresh closures passed to handle.update(), not stale mount closures"
+        );
+    } finally {
+        handle?.dispose();
+        await settleSandboxMessages(20);
+        disposeAllLazyPluginRuntimes();
+    }
+});
+
+test("mountNomPluginElement prevents double disconnectedCallback on native Custom Elements, isolates updateNomContext throws, and uses isPluginActive", async () => {
+    disposeAllLazyPluginRuntimes();
+    const documentObject = createMockDocument();
+    const globalObject = {
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    };
+    const transport = {
+        kind: "tauri",
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+
+    // Simulate a native browser container whose removeChild triggers native Custom Element disconnectedCallback.
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+    const originalRemoveChild = container.removeChild.bind(container);
+    container.removeChild = (child) => {
+        const wasConnected = child.isConnected;
+        const removed = originalRemoveChild(child);
+        if (wasConnected && typeof child.disconnectedCallback === "function") {
+            child.disconnectedCallback();
+        }
+        return removed;
+    };
+
+    let disconnectCalls = 0;
+    const nativeModule = {
+        registerNomComponents(scope) {
+            if (!scope.customElements.get("native-ce-block")) {
+                scope.customElements.define(
+                    "native-ce-block",
+                    class extends scope.HTMLElement {
+                        setPluginContext() {}
+
+                        updateNomContext() {
+                            throw new Error("Simulated render crash");
+                        }
+
+                        disconnectedCallback() {
+                            disconnectCalls += 1;
+                        }
+                    }
+                );
+            }
+        },
+    };
+
+    // Plugin without explicit boolean `active` (enabled: true, status: "active") must match via isPluginActive().
+    const pluginWithoutActiveFlag = {
+        blockHandlers: [
+            { appliesTo: ["*"], directive: "native_block", priority: 100, tagName: "native-ce-block" },
+        ],
+        enabled: true,
+        id: "native-ce-plugin",
+        name: "Native CE",
+        origin: "core",
+        permissions: [],
+        status: "active",
+        ui: { entry: "ui/native.js", styles: null, tagName: null },
+    };
+    const disabledWithoutActiveFlag = {
+        ...pluginWithoutActiveFlag,
+        enabled: false,
+        id: "disabled-no-flag",
+        status: "disabled",
+    };
+    assert.equal(resolveBlockHandler([disabledWithoutActiveFlag], "document", "native_block"), null);
+    const match = resolveBlockHandler([pluginWithoutActiveFlag], "document", "native_block");
+    assert.equal(match?.plugin.id, "native-ce-plugin");
+
+    const handle = await mountNomPluginElement(container, match, { readOnly: true }, {
+        globalObject,
+        importModule: async () => nativeModule,
+        transport,
+    });
+    assert.ok(handle);
+
+    // Throwing updateNomContext must be caught cleanly.
+    assert.doesNotThrow(() => handle.update({ readOnly: false }));
+
+    // Disposing a natively connected Custom Element must invoke disconnectedCallback ONCE, not twice.
+    handle.dispose();
+    assert.equal(
+        disconnectCalls,
+        1,
+        "natively connected Custom Element must not receive double disconnectedCallback on dispose"
+    );
+
+    disposeAllLazyPluginRuntimes();
+});
+
+test("acquirePluginStylesheet uses O(1) refMap fast path without rescanning head children on repeat mounts", () => {
+    const documentObject = createMockDocument();
+    let headChildrenReads = 0;
+    const realChildren = documentObject.head.childNodes;
+    Object.defineProperty(documentObject.head, "children", {
+        configurable: true,
+        get() {
+            headChildrenReads += 1;
+            return realChildren;
+        },
+    });
+
+    const first = acquirePluginStylesheet(
+        documentObject,
+        "fast-style-plugin",
+        "mock-plugin://fast-style-plugin/ui/style.css"
+    );
+    const readsAfterFirst = headChildrenReads;
+    const second = acquirePluginStylesheet(
+        documentObject,
+        "fast-style-plugin",
+        "mock-plugin://fast-style-plugin/ui/style.css"
+    );
+    assert.equal(
+        headChildrenReads,
+        readsAfterFirst,
+        "repeat acquirePluginStylesheet must hit refMap fast path without scanning head.children"
+    );
+
+    first.release();
+    second.release();
 });

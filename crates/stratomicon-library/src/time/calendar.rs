@@ -429,8 +429,8 @@ mod tests {
 
     #[test]
     fn parse_timestamp_error_reports_display_and_no_source() {
-        assert!(!ParseTimestampError::InvalidFormat.to_string().is_empty());
-        assert!(!ParseTimestampError::OutOfRange.to_string().is_empty());
+        assert_ne!(ParseTimestampError::InvalidFormat.to_string(), "");
+        assert_ne!(ParseTimestampError::OutOfRange.to_string(), "");
         let error_ref: &dyn Error = &ParseTimestampError::InvalidFormat;
         assert!(error_ref.source().is_none());
     }

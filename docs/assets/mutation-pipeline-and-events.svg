@@ -1,0 +1,225 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-labelledby="title desc">
+  <title id="title">Five-Stage MutationCoordinator Write Pipeline, Crash Recovery, and Reactive Events</title>
+  <desc id="desc">Visual flow diagram of Stratomicon's authoritative five-stage vault write pipeline in stratomicon-core (Prepare and Validate, OCC Revision Check, Atomic FileStore Disk Commit with recovery ledger and fault-isolated HistoryStore, Best-Effort SQLite Index Update, and EventBus/LogStore broadcast) alongside off-lock parallel WAL reads and vault_epoch guards.</desc>
+  <defs>
+    <style>
+      .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
+      .panel { fill: #161b22; stroke: #2a3442; stroke-width: 1.2; }
+      .stage-blue { fill: rgba(94, 159, 248, 0.12); stroke: #5e9ff8; stroke-width: 1.5; }
+      .stage-amber { fill: rgba(227, 170, 79, 0.12); stroke: #e3aa4f; stroke-width: 1.5; }
+      .stage-commit { fill: rgba(70, 190, 138, 0.16); stroke: #46be8a; stroke-width: 2.2; }
+      .stage-purple { fill: rgba(181, 137, 255, 0.12); stroke: #b589ff; stroke-width: 1.5; }
+      .stage-danger { fill: rgba(228, 104, 104, 0.11); stroke: #e46868; stroke-width: 1.4; }
+      .sub-card { fill: #12171f; stroke: #2c3747; stroke-width: 1.2; }
+      .actor-pill { fill: #1c232d; stroke: #3a4a60; stroke-width: 1.1; }
+      .badge-blue { fill: #5e9ff8; }
+      .badge-amber { fill: #e3aa4f; }
+      .badge-green { fill: #46be8a; }
+      .badge-purple { fill: #b589ff; }
+      .badge-num { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11px; font-weight: 700; fill: #0f1318; }
+      .pipe-blue { stroke: #5e9ff8; stroke-width: 2; fill: none; }
+      .pipe-green { stroke: #46be8a; stroke-width: 2; fill: none; }
+      .pipe-amber { stroke: #e3aa4f; stroke-width: 2; fill: none; }
+      .pipe-purple { stroke: #b589ff; stroke-width: 2; fill: none; }
+      .title-lg { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 18px; font-weight: 700; fill: #e8edf4; }
+      .title-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e8edf4; }
+      .title-sm { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12px; font-weight: 700; fill: #e8edf4; }
+      .label-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11.5px; font-weight: 600; fill: #d8e1ec; }
+      .label-muted { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 10.8px; fill: #93a1b5; }
+      .mono { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #cfe2ff; }
+      .mono-green { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #9be7c4; }
+      .mono-amber { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #f4d08c; }
+      .mono-purple { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #decbff; }
+      .mono-red { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.8px; fill: #f49b9b; }
+    </style>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#5e9ff8" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#46be8a" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e3aa4f" />
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b589ff" />
+    </marker>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="704" rx="12" class="bg-canvas" />
+
+  <!-- Title -->
+  <text x="28" y="38" class="title-lg">Five-Stage MutationCoordinator Write Pipeline, Crash Recovery, and Reactive Events</text>
+  <text x="28" y="57" class="label-muted">Every vault content change flows through one deterministic pipeline so disk truth, OCC safety, index health, and live UI stay consistent.</text>
+
+  <!-- ================= TOP ENTRY ROW: WRITERS vs PARALLEL READERS ================= -->
+  <rect x="28" y="74" width="768" height="84" rx="8" class="panel" />
+  <text x="44" y="96" class="title-sm">All Vault Write Actors (Serialized via CoreBridge::mutate_core -&gt; MutationCoordinator)</text>
+
+  <rect x="44" y="108" width="134" height="36" rx="5" class="actor-pill" />
+  <text x="111" y="130" text-anchor="middle" class="mono">GUI / Tauri IPC</text>
+
+  <rect x="190" y="108" width="134" height="36" rx="5" class="actor-pill" />
+  <text x="257" y="130" text-anchor="middle" class="mono-green">HTTP REST /api/*</text>
+
+  <rect x="336" y="108" width="138" height="36" rx="5" class="actor-pill" />
+  <text x="405" y="130" text-anchor="middle" class="mono-purple">MCP AI Agents</text>
+
+  <rect x="486" y="108" width="142" height="36" rx="5" class="actor-pill" />
+  <text x="557" y="130" text-anchor="middle" class="mono-amber">WebDAV SyncEngine</text>
+
+  <rect x="640" y="108" width="140" height="36" rx="5" class="actor-pill" />
+  <text x="710" y="130" text-anchor="middle" class="mono">External Disk Sync</text>
+
+  <!-- Parallel Read Bypass -->
+  <rect x="814" y="74" width="358" height="84" rx="8" class="stage-blue" />
+  <text x="830" y="96" class="title-sm">Off-Lock Parallel Readers (Bypass Mutex)</text>
+  <text x="830" y="116" class="mono">CoreReadHandle -&gt; SQLite WAL IndexReadPool</text>
+  <text x="830" y="134" class="label-muted">Catalog, search, backlinks, VaultQuery, and MCP reads</text>
+  <text x="830" y="149" class="label-muted">never block behind writers or WASM jobs.</text>
+
+  <!-- Funnel Arrow into Stage 1 -->
+  <path d="M 134 158 L 134 190" class="pipe-blue" marker-end="url(#arrow-blue)" />
+  <text x="148" y="179" class="mono">MutationKind + MutationOrigin + RevisionCheck</text>
+
+  <!-- ================= MIDDLE ROW: FIVE PIPELINE STAGES ================= -->
+  <!-- Stage 1 -->
+  <rect x="28" y="194" width="212" height="270" rx="8" class="stage-blue" />
+  <circle cx="48" cy="216" r="11" class="badge-blue" />
+  <text x="48" y="220" text-anchor="middle" class="badge-num">1</text>
+  <text x="66" y="220" class="title-sm">Prepare &amp; Validate</text>
+  <line x1="40" y1="234" x2="228" y2="234" stroke="#2c4461" />
+  <text x="40" y="254" class="label-md">Read-Only Prechecks:</text>
+  <text x="40" y="274" class="label-muted">• NOM Base Layer 1 parse</text>
+  <text x="40" y="291" class="label-muted">• CompiledRegistry Layer 2</text>
+  <text x="40" y="308" class="label-muted">  (blocks Error on Matched)</text>
+  <text x="40" y="325" class="label-muted">• Captures ObservedRevision</text>
+  <text x="40" y="342" class="label-muted">• Prepares pre-write bytes</text>
+  <text x="40" y="357" class="label-muted">  for optional HistoryStore</text>
+  <rect x="40" y="406" width="188" height="46" rx="5" class="sub-card" />
+  <text x="50" y="424" class="mono">Zero disk/index side effects</text>
+  <text x="50" y="440" class="mono-green">dry_run exits after Stage 2</text>
+
+  <line x1="240" y1="326" x2="259" y2="326" class="pipe-amber" marker-end="url(#arrow-amber)" />
+
+  <!-- Stage 2 -->
+  <rect x="261" y="194" width="212" height="270" rx="8" class="stage-amber" />
+  <circle cx="281" cy="216" r="11" class="badge-amber" />
+  <text x="281" y="220" text-anchor="middle" class="badge-num">2</text>
+  <text x="299" y="220" class="title-sm">Revision Check (OCC)</text>
+  <line x1="273" y1="234" x2="461" y2="234" stroke="#5a4926" />
+  <text x="273" y="254" class="label-md">OptimisticRevisionGuard:</text>
+  <text x="273" y="274" class="label-muted">• Exact(sha256:&lt;64-hex&gt;)</text>
+  <text x="273" y="291" class="label-muted">  required on all overwrites</text>
+  <text x="273" y="308" class="label-muted">• ExactOrMustNotExist for</text>
+  <text x="273" y="325" class="label-muted">  SyncWrite &amp; HistoryRestore</text>
+  <text x="273" y="342" class="label-muted">• MustNotExist on create</text>
+  <text x="273" y="359" class="label-muted">• ChangeGroup cancel gate</text>
+  <rect x="273" y="406" width="188" height="46" rx="5" class="stage-danger" />
+  <text x="283" y="424" class="mono-red">Mismatch -&gt; revision_conflict</text>
+  <text x="283" y="440" class="mono-amber">Zero silent data clobber</text>
+
+  <line x1="473" y1="326" x2="492" y2="326" class="pipe-green" marker-end="url(#arrow-green)" />
+
+  <!-- Stage 3 -->
+  <rect x="494" y="194" width="212" height="270" rx="8" class="stage-commit" />
+  <circle cx="514" cy="216" r="11" class="badge-green" />
+  <text x="514" y="220" text-anchor="middle" class="badge-num">3</text>
+  <text x="532" y="220" class="title-sm">Disk Commit Point</text>
+  <line x1="506" y1="234" x2="694" y2="234" stroke="#2c5345" />
+  <text x="506" y="254" class="label-md">Authoritative FileStore:</text>
+  <text x="506" y="274" class="label-muted">• Pre-marks dirty path in</text>
+  <text x="506" y="289" class="mono-green">  index-recovery.json</text>
+  <text x="506" y="307" class="label-muted">• Re-hashes live file on disk</text>
+  <text x="506" y="322" class="label-muted">  (pre-commit TOCTOU guard)</text>
+  <text x="506" y="340" class="label-muted">• Atomic replace/rename/rm</text>
+  <text x="506" y="358" class="label-muted">• Fault-isolated HistoryStore</text>
+  <text x="506" y="373" class="label-muted">  snapshot + retention prune</text>
+  <rect x="506" y="406" width="188" height="46" rx="5" class="sub-card" />
+  <text x="516" y="424" class="mono-green">POINT OF NO RETURN</text>
+  <text x="516" y="440" class="mono">.nom on disk = Truth</text>
+
+  <line x1="706" y1="326" x2="725" y2="326" class="pipe-purple" marker-end="url(#arrow-purple)" />
+
+  <!-- Stage 4 -->
+  <rect x="727" y="194" width="212" height="270" rx="8" class="stage-purple" />
+  <circle cx="747" cy="216" r="11" class="badge-purple" />
+  <text x="747" y="220" text-anchor="middle" class="badge-num">4</text>
+  <text x="765" y="220" class="title-sm">Best-Effort Index</text>
+  <line x1="739" y1="234" x2="927" y2="234" stroke="#4c386e" />
+  <text x="739" y="254" class="label-md">IndexService (SQLite v6):</text>
+  <text x="739" y="274" class="label-muted">• Syncs entities, blocks,</text>
+  <text x="739" y="289" class="label-muted">  fields, links, FTS5 tables</text>
+  <text x="739" y="307" class="label-muted">• Success clears path from</text>
+  <text x="739" y="322" class="mono-purple">  index-recovery.json</text>
+  <text x="739" y="340" class="label-muted">• On SQLite failure: NEVER</text>
+  <text x="739" y="355" class="label-muted">  rolls back committed disk!</text>
+  <text x="739" y="373" class="label-muted">• Marks Dirty / Degraded for</text>
+  <text x="739" y="388" class="label-muted">  targeted crash auto-repair</text>
+  <rect x="739" y="406" width="188" height="46" rx="5" class="sub-card" />
+  <text x="749" y="424" class="mono-purple">Health: Current -&gt; Dirty</text>
+  <text x="749" y="440" class="mono">Tags DTO index_status</text>
+
+  <line x1="939" y1="326" x2="958" y2="326" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- Stage 5 -->
+  <rect x="960" y="194" width="212" height="270" rx="8" class="stage-blue" />
+  <circle cx="980" cy="216" r="11" class="badge-blue" />
+  <text x="980" y="220" text-anchor="middle" class="badge-num">5</text>
+  <text x="998" y="220" class="title-sm">Event &amp; Log Publish</text>
+  <line x1="972" y1="234" x2="1160" y2="234" stroke="#2c4461" />
+  <text x="972" y="254" class="label-md">EventBus &amp; LogStore:</text>
+  <text x="972" y="274" class="label-muted">• Always runs after Stage 3</text>
+  <text x="972" y="289" class="label-muted">  even if Stage 4 degraded</text>
+  <text x="972" y="307" class="label-muted">• Emits CoreEventEnvelope:</text>
+  <text x="972" y="324" class="mono">  event_seq (monotonic)</text>
+  <text x="972" y="340" class="mono">  content_revision</text>
+  <text x="972" y="356" class="mono">  vault_epoch + sha256 rev</text>
+  <text x="972" y="374" class="label-muted">• Emits IndexHealthChanged</text>
+  <rect x="972" y="406" width="188" height="46" rx="5" class="sub-card" />
+  <text x="982" y="424" class="mono">Redacted LogStore audit</text>
+  <text x="982" y="440" class="mono-green">Zero UI missed writes</text>
+
+  <!-- Arrow Stage 5 -> Reactive Fan-Out -->
+  <path d="M 1066 464 L 1066 492" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- ================= BOTTOM ROW: REACTIVE FAN-OUT & SAFETY GUARDS ================= -->
+  <rect x="28" y="496" width="1144" height="196" rx="10" class="panel" />
+  <text x="44" y="522" class="title-md">Reactive Fan-Out and Session Safety Guards (Keeping Multi-Window UI, Server, and Sandboxes Synchronized)</text>
+
+  <!-- Delivery 1: Tauri IPC -->
+  <rect x="44" y="538" width="234" height="138" rx="7" class="sub-card" />
+  <text x="58" y="560" class="title-sm">Tauri IPC Push</text>
+  <text x="58" y="578" class="mono">stratomicon://core-event</text>
+  <text x="58" y="598" class="label-muted">• Subscribes directly to EventBus</text>
+  <text x="58" y="616" class="label-muted">• Bounded ring buffer + overflow</text>
+  <text x="58" y="632" class="label-muted">  lag recovery resync event</text>
+  <text x="58" y="654" class="mono-green">Desktop &amp; Android (0 port)</text>
+
+  <!-- Delivery 2: HTTP SSE -->
+  <rect x="292" y="538" width="234" height="138" rx="7" class="sub-card" />
+  <text x="306" y="560" class="title-sm">HTTP SSE Stream</text>
+  <text x="306" y="578" class="mono-green">GET /api/events</text>
+  <text x="306" y="598" class="label-muted">• Streams JSON envelopes live to</text>
+  <text x="306" y="614" class="label-muted">  browser / local HTTP clients</text>
+  <text x="306" y="632" class="label-muted">• Replays missed sequence window</text>
+  <text x="306" y="654" class="mono-green">Parity with Tauri event bus</text>
+
+  <!-- Delivery 3: Plugin Sandboxes -->
+  <rect x="540" y="538" width="234" height="138" rx="7" class="sub-card" />
+  <text x="554" y="560" class="title-sm">Plugin Subscriptions</text>
+  <text x="554" y="578" class="mono-purple">shell.on("core:*")</text>
+  <text x="554" y="598" class="label-muted">• Filtered per plugin permissions</text>
+  <text x="554" y="616" class="label-muted">• Core plugins direct; External</text>
+  <text x="554" y="632" class="label-muted">  iframes over plugin-bridge/1</text>
+  <text x="554" y="654" class="mono-purple">Declarative views auto-refresh</text>
+
+  <!-- Safety Guards Card -->
+  <rect x="788" y="538" width="368" height="138" rx="7" class="stage-amber" />
+  <text x="802" y="560" class="title-sm">Session &amp; Multi-Window Guards</text>
+  <text x="802" y="582" class="label-muted">• Monotonic vault_epoch increments on every vault open/close:</text>
+  <text x="802" y="598" class="mono-amber">  stale async writes fail with stale_vault_epoch</text>
+  <text x="802" y="618" class="label-muted">• Multiple app-base windows retain one shared DocumentStore;</text>
+  <text x="802" y="634" class="label-muted">  dirty drafts compare revision before applying external updates</text>
+  <text x="802" y="654" class="mono-green">  so unsaved typing is never silently overwritten.</text>
+</svg>

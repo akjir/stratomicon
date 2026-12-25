@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Static Fractal Tile App Shell desktop window chrome bindings, external OS file drop hit-testing,
+ * Static Tile App Shell desktop window chrome bindings, external OS file drop hit-testing,
  * platform capability synchronization, and defensive shell listener/IPC error reporting.
  */
 
@@ -85,15 +85,33 @@ export function bindShellChromeListeners(context) {
 
 /**
  * Creates the external OS drag-and-drop highlight and per-window delivery controller.
- * @param {{ emit: (eventName: string, payload?: unknown) => void, getWindowShell: (windowId: string) => MountedWindowShell | null, isModalOpen: () => boolean, resolveWindowAtPoint: (clientX: number, clientY: number) => string | null }} context External drop routing context.
+ * @param {{ emit: (eventName: string, payload?: unknown) => void, getStageClientRect?: () => DOMRect | null, getWindowShell: (windowId: string) => MountedWindowShell | null, isModalOpen: () => boolean, resolveWindowAtPoint: (clientX: number, clientY: number, getCachedStageClientRect?: () => DOMRect | null) => string | null }} context External drop routing context.
  * @returns {{ clearHighlight: () => void, handleEvent: (eventPayload: any) => void }}
  */
 export function createExternalFileDropHandler(context) {
-    const { emit, getWindowShell, isModalOpen, resolveWindowAtPoint } = context;
+    const { emit, getStageClientRect, getWindowShell, isModalOpen, resolveWindowAtPoint } = context;
     /** @type {string | null} */
     let highlightedWindowId = null;
+    /** @type {DOMRect | null} */
+    let cachedStageClientRect = null;
+    let hasCachedStageClientRect = false;
+
+    const resetCachedStageClientRect = () => {
+        cachedStageClientRect = null;
+        hasCachedStageClientRect = false;
+    };
+
+    const readCachedStageClientRect = () => {
+        if (!hasCachedStageClientRect) {
+            cachedStageClientRect =
+                typeof getStageClientRect === "function" ? getStageClientRect() : null;
+            hasCachedStageClientRect = true;
+        }
+        return cachedStageClientRect;
+    };
 
     const clearHighlight = () => {
+        resetCachedStageClientRect();
         if (highlightedWindowId !== null) {
             getWindowShell(highlightedWindowId)?.root?.classList?.remove("is-external-drag-over");
             highlightedWindowId = null;
@@ -105,12 +123,24 @@ export function createExternalFileDropHandler(context) {
             clearHighlight();
             return;
         }
+        if (eventPayload.type === "enter") {
+            resetCachedStageClientRect();
+        }
         const clientX = Number.isFinite(eventPayload.clientX) ? eventPayload.clientX : 0;
         const clientY = Number.isFinite(eventPayload.clientY) ? eventPayload.clientY : 0;
-        const windowId = resolveWindowAtPoint(clientX, clientY);
+        const windowId = resolveWindowAtPoint(
+            clientX,
+            clientY,
+            typeof getStageClientRect === "function" ? readCachedStageClientRect : undefined
+        );
         if (eventPayload.type === "enter" || eventPayload.type === "over") {
             if (highlightedWindowId !== windowId) {
-                clearHighlight();
+                if (highlightedWindowId !== null) {
+                    getWindowShell(highlightedWindowId)?.root?.classList?.remove(
+                        "is-external-drag-over"
+                    );
+                    highlightedWindowId = null;
+                }
                 if (windowId !== null) {
                     getWindowShell(windowId)?.root?.classList?.add("is-external-drag-over");
                     highlightedWindowId = windowId;
@@ -128,8 +158,9 @@ export function createExternalFileDropHandler(context) {
         if (paths.length === 0) {
             return;
         }
+        const frozenPaths = /** @type {string[]} */ (Object.freeze(paths));
         /** @type {ExternalFileDropEvent} */
-        const payload = { clientX, clientY, paths, windowId };
+        const payload = Object.freeze({ clientX, clientY, paths: frozenPaths, windowId });
         if (windowId !== null) {
             getWindowShell(windowId)?.deliverExternalFileDrop(payload);
         }

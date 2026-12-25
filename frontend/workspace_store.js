@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure multi-workspace state store for the Stratomicon Fractal Tile App Shell:
+ * Pure multi-workspace state store for the Stratomicon Tile App Shell:
  * fixed-expandable workspaces 1..9, strict single-window vs multi-window plugin cardinality,
  * MRU focus tracking, Maximum Mode, bounded layout undo, bulk plugin unload, and flat JSON
  * persistence (`version: 2`).
@@ -37,9 +37,12 @@ import {
     SERIALIZED_STATE_VERSION,
     clampFiniteNumber,
     createDefaultDrawerState,
+    isSafeObjectKey,
     sanitizeLabel,
 } from "./tile_types.js";
 
+const MAX_SAFE_WINDOW_SEQUENCE = Number.MAX_SAFE_INTEGER - 1_000_000;
+const MAX_WINDOW_ID_LENGTH = 64;
 const WINDOW_SEQUENCE_ID_PATTERN = /^win-(\d+)$/;
 
 /**
@@ -158,7 +161,16 @@ export function createWorkspaceStore(options = {}) {
                 continue;
             }
             const typeSpec = windowTypes.get(item.typeId);
-            if (!typeSpec || typeof item.windowId !== "string" || item.windowId.length === 0) {
+            if (
+                !typeSpec ||
+                !isSafeObjectKey(item.windowId) ||
+                item.windowId.length > MAX_WINDOW_ID_LENGTH ||
+                nextWindows.has(item.windowId)
+            ) {
+                continue;
+            }
+            const workspaceId = normalizeWorkspaceId(item.workspaceId);
+            if (workspaceId === null) {
                 continue;
             }
             if (typeof typeSpec.canRestore === "function") {
@@ -182,24 +194,32 @@ export function createWorkspaceStore(options = {}) {
                 }
                 usedSingletonTypes.add(typeSpec.typeId);
             }
-            const workspaceId = normalizeWorkspaceId(item.workspaceId);
-            if (workspaceId === null) {
-                continue;
-            }
             const seqMatch = WINDOW_SEQUENCE_ID_PATTERN.exec(item.windowId);
             if (seqMatch) {
                 const parsed = Number.parseInt(seqMatch[1], 10);
-                if (Number.isSafeInteger(parsed) && parsed < Number.MAX_SAFE_INTEGER) {
+                if (Number.isSafeInteger(parsed) && parsed > 0 && parsed < MAX_SAFE_WINDOW_SEQUENCE) {
                     maxParsedSequence = Math.max(maxParsedSequence, parsed + 1);
                 }
             }
+            const liveRecord = hydrateOptions.preserveLiveWindowMeta
+                ? windows.get(item.windowId) ?? null
+                : null;
+            const preserveLive = liveRecord !== null && liveRecord.typeId === typeSpec.typeId;
             nextWindows.set(item.windowId, {
-                badge: null,
-                dirty: Boolean(item.dirty),
-                drawerState: createDefaultDrawerState(item.drawerState),
-                icon: typeof item.icon === "string" && item.icon ? item.icon : typeSpec.icon,
+                badge: preserveLive ? (liveRecord.badge ? { ...liveRecord.badge } : null) : null,
+                dirty: preserveLive ? Boolean(liveRecord.dirty) : Boolean(item.dirty),
+                drawerState: preserveLive
+                    ? { ...liveRecord.drawerState }
+                    : createDefaultDrawerState(item.drawerState),
+                icon: preserveLive
+                    ? liveRecord.icon
+                    : typeof item.icon === "string" && item.icon
+                      ? item.icon
+                      : typeSpec.icon,
                 pluginId: typeSpec.pluginId,
-                title: sanitizeLabel(item.title, MAX_TITLE_LENGTH, typeSpec.title),
+                title: preserveLive
+                    ? liveRecord.title
+                    : sanitizeLabel(item.title, MAX_TITLE_LENGTH, typeSpec.title),
                 typeId: typeSpec.typeId,
                 windowId: item.windowId,
                 workspaceId,
@@ -229,8 +249,18 @@ export function createWorkspaceStore(options = {}) {
             const presentIds = new Set(listLeafWindowIds(tree));
             for (const missingId of allowedIds) {
                 if (!presentIds.has(missingId) && countLeaves(tree) < MAX_WINDOWS_PER_WORKSPACE) {
-                    tree = insertLeaf(tree, null, missingId, "auto", "row");
-                    presentIds.add(missingId);
+                    const shallowestTargetId = findShallowestLeafWindowId(tree);
+                    const candidateTree = insertLeaf(
+                        tree,
+                        shallowestTargetId,
+                        missingId,
+                        "auto",
+                        "row"
+                    );
+                    if (getTreeDepth(candidateTree) <= MAX_SPLIT_DEPTH) {
+                        tree = candidateTree;
+                        presentIds.add(missingId);
+                    }
                 }
             }
             const leafIds = listLeafWindowIds(tree);
@@ -300,13 +330,15 @@ export function createWorkspaceStore(options = {}) {
         if (!hydrateOptions.preserveHeaderVisibility) {
             headerVisibility = rawSnapshot.headerVisibility === "pinned" ? "pinned" : "auto";
         }
-        nextWindowSequence = Math.max(
-            maxParsedSequence,
+        const restoredSequence =
             Number.isSafeInteger(rawSnapshot.nextWindowSequence) &&
-                rawSnapshot.nextWindowSequence > 0 &&
-                rawSnapshot.nextWindowSequence < Number.MAX_SAFE_INTEGER
+            rawSnapshot.nextWindowSequence > 0 &&
+            rawSnapshot.nextWindowSequence <= MAX_SAFE_WINDOW_SEQUENCE
                 ? rawSnapshot.nextWindowSequence
-                : 1
+                : 1;
+        nextWindowSequence = Math.min(
+            MAX_SAFE_WINDOW_SEQUENCE,
+            Math.max(maxParsedSequence, restoredSequence)
         );
 
         emit(recordEmitReason, activeWorkspaceId);
@@ -741,7 +773,11 @@ export function createWorkspaceStore(options = {}) {
             ) {
                 return null;
             }
-            const windowId = `win-${nextWindowSequence}`;
+            let candidateSequence = nextWindowSequence;
+            while (windows.has(`win-${candidateSequence}`)) {
+                candidateSequence += 1;
+            }
+            const windowId = `win-${candidateSequence}`;
 
             const existingSameTypeCount = this.getWindowCountByType(typeId);
             const defaultTitle =
@@ -778,7 +814,7 @@ export function createWorkspaceStore(options = {}) {
                 return null;
             }
 
-            nextWindowSequence += 1;
+            nextWindowSequence = candidateSequence + 1;
             windows.set(windowId, record);
             workspace.root = candidateTree;
             touchMru(workspace, windowId);
@@ -862,7 +898,10 @@ export function createWorkspaceStore(options = {}) {
             if (!previous) {
                 return false;
             }
-            return applySerializedState(previous, "undo", { preserveHeaderVisibility: true });
+            return applySerializedState(previous, "undo", {
+                preserveHeaderVisibility: true,
+                preserveLiveWindowMeta: true,
+            });
         },
 
         unloadPluginWindows(pluginId) {
@@ -1013,6 +1052,31 @@ function createEmptyWorkspace(id) {
         mruWindowIds: [],
         root: null,
     };
+}
+
+function findShallowestLeafWindowId(root) {
+    if (!root) {
+        return null;
+    }
+    /** @type {string | null} */
+    let bestWindowId = null;
+    let bestDepth = Number.POSITIVE_INFINITY;
+    const visit = (node, depth) => {
+        if (!node) {
+            return;
+        }
+        if (node.type === "leaf") {
+            if (depth < bestDepth) {
+                bestDepth = depth;
+                bestWindowId = node.windowId;
+            }
+            return;
+        }
+        visit(node.first, depth + 1);
+        visit(node.second, depth + 1);
+    };
+    visit(root, 1);
+    return bestWindowId;
 }
 
 function normalizeWorkspaceId(rawId) {

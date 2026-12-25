@@ -12,6 +12,7 @@ import {
     hideExternalChangeBanner,
     reloadActiveEntityFromDisk,
     reloadActiveVaultFileFromDisk,
+    scheduleReactiveSync,
     showExternalChangeBanner,
 } from "./external_conflict_sync.js";
 import { invalidateSearchCache, isSearchCacheCurrent } from "./search_inspector_controller.js";
@@ -51,6 +52,8 @@ export function createReactiveSyncController(runtime, controllers) {
             reloadActiveVaultFileFromDisk(runtime, controllers, reloadOptions),
         restoreSavedWorkspaceState: (saved) =>
             restoreSavedWorkspaceState(runtime, controllers, saved),
+        scheduleReactiveSync: (syncOptions = {}) =>
+            scheduleReactiveSync(runtime, controllers, syncOptions),
         showExternalChangeBanner: (paneId, message, conflictInfo) => {
             showExternalChangeBanner(runtime, paneId, message, conflictInfo);
             controllers.conflict?.syncIndicators();

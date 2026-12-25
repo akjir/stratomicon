@@ -13,8 +13,85 @@ use crate::error::CoreError;
 use crate::sync::engine::{SyncCycleSummary, SyncEngine};
 use crate::sync::error::SyncError;
 use crate::sync::remote::SyncRemote;
+use crate::sync::webdav_remote::WebDavRemote;
+
+/// Prepared off-lock synchronization handle constructed under a short [`CoreApi`] lock so
+/// transport bridges (`CoreBridge`) can execute all remote `WebDAV` I/O and local file scans off
+/// `Mutex<CoreApi>` while enforcing single-vault epoch continuity.
+#[derive(Debug)]
+pub struct PreparedSyncRun {
+    redaction_tokens: Vec<String>,
+    remote: WebDavRemote,
+    vault_epoch: u64,
+}
+
+impl PreparedSyncRun {
+    /// Returns the secret redaction tokens registered for sanitizing terminal failure messages.
+    #[must_use]
+    pub fn redaction_tokens(&self) -> &[String] {
+        &self.redaction_tokens
+    }
+
+    /// Borrows the validated [`WebDavRemote`] client for off-lock sync execution.
+    #[must_use]
+    pub const fn remote(&self) -> &WebDavRemote {
+        &self.remote
+    }
+
+    /// Returns the active vault epoch captured when this sync run started.
+    #[must_use]
+    pub const fn vault_epoch(&self) -> u64 {
+        self.vault_epoch
+    }
+}
 
 impl CoreApi {
+    /// Prepares a configured [`WebDavRemote`], marks the vault's sync run active, and emits
+    /// `SyncStarted` so callers holding `Arc<Mutex<CoreApi>>` can release the lock before executing
+    /// [`SyncEngine::sync_once_with_access`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`], [`CoreError::SyncNotConfigured`],
+    /// [`CoreError::SyncInProgress`], or [`CoreError::SyncConfigInvalid`].
+    pub fn prepare_sync_run(&mut self, trigger: &str) -> Result<PreparedSyncRun, CoreError> {
+        let remote = self.build_configured_webdav_remote()?;
+        let redaction_tokens = remote.redaction_tokens().to_vec();
+        self.begin_sync_run(trigger)?;
+        Ok(PreparedSyncRun {
+            redaction_tokens,
+            remote,
+            vault_epoch: self.vault_epoch(),
+        })
+    }
+
+    /// Commits a successful off-lock synchronization cycle prepared via [`Self::prepare_sync_run`],
+    /// verifying `vault_epoch` continuity before emitting terminal `SyncCompleted` events.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`] when the vault was closed or switched mid-sync.
+    pub fn commit_sync_run_success(
+        &mut self,
+        prepared: &PreparedSyncRun,
+        summary: &SyncCycleSummary,
+    ) -> Result<(), CoreError> {
+        if self.vault_epoch() != prepared.vault_epoch {
+            return Err(CoreError::StaleVaultEpoch);
+        }
+        let notice = build_sync_completed_notice(summary, self.now_utc().to_string());
+        self.finish_sync_run_success(notice);
+        Ok(())
+    }
+
+    /// Commits a failed off-lock synchronization cycle prepared via [`Self::prepare_sync_run`],
+    /// clearing `sync_in_progress` and emitting sanitized `SyncFailed` when `vault_epoch` still matches.
+    pub fn commit_sync_run_failure(&mut self, prepared: &PreparedSyncRun, error: &CoreError) {
+        if self.vault_epoch() == prepared.vault_epoch {
+            self.finish_sync_run_failure(error, &prepared.redaction_tokens);
+        }
+    }
+
     /// Runs one full synchronization cycle against the active vault's configured `WebDAV` remote,
     /// emitting `SyncStarted`, optional `SyncConflictsDetected`, and `SyncCompleted` or sanitized
     /// `SyncFailed` events.
@@ -72,23 +149,7 @@ impl CoreApi {
         self.begin_sync_run(trigger)?;
         match engine.sync_once(self, remote) {
             Ok(summary) => {
-                let conflict_ids = summary
-                    .conflicts
-                    .iter()
-                    .map(|report| report.conflict_id.clone())
-                    .collect();
-                let notice = SyncCompletedNotice {
-                    conflict_ids,
-                    deferred_local_occ_count: summary.deferred_local_occ.len(),
-                    deleted_local_count: summary.deleted_local.len(),
-                    deleted_remote_count: summary.deleted_remote.len(),
-                    last_synced_at: self.now_utc().to_string(),
-                    merged_count: summary.merged.len(),
-                    moved_local_count: summary.moved_local.len(),
-                    moved_remote_count: summary.moved_remote.len(),
-                    pulled_count: summary.pulled.len(),
-                    pushed_count: summary.pushed.len(),
-                };
+                let notice = build_sync_completed_notice(&summary, self.now_utc().to_string());
                 self.finish_sync_run_success(notice);
                 Ok(summary)
             }
@@ -98,5 +159,29 @@ impl CoreApi {
                 Err(core_error)
             }
         }
+    }
+}
+
+/// Projects a completed [`SyncCycleSummary`] into a [`SyncCompletedNotice`] for event emission.
+fn build_sync_completed_notice(
+    summary: &SyncCycleSummary,
+    last_synced_at: String,
+) -> SyncCompletedNotice {
+    let conflict_ids = summary
+        .conflicts
+        .iter()
+        .map(|report| report.conflict_id.clone())
+        .collect();
+    SyncCompletedNotice {
+        conflict_ids,
+        deferred_local_occ_count: summary.deferred_local_occ.len(),
+        deleted_local_count: summary.deleted_local.len(),
+        deleted_remote_count: summary.deleted_remote.len(),
+        last_synced_at,
+        merged_count: summary.merged.len(),
+        moved_local_count: summary.moved_local.len(),
+        moved_remote_count: summary.moved_remote.len(),
+        pulled_count: summary.pulled.len(),
+        pushed_count: summary.pushed.len(),
     }
 }

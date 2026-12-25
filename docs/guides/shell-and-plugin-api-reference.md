@@ -1,0 +1,326 @@
+# Stratomicon Shell and Plugin API Reference
+
+**Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
+
+This reference documents every public function, namespace, event, permission gate, numeric bound, and security boundary exposed by the Stratomicon **Tile App Shell** and **Plugin Runtime**. It covers both **Verified Core plugins** (`app-base`, `app-log`, `mermaid`, `pdf`) and **Sandboxed External plugins** (`<iframe sandbox="allow-scripts">` over `plugin-bridge/1` RPC, Declarative-Only plugins, and `wasmi` ABI v2 modules).
+
+For visual walkthroughs and step-by-step tutorials, see [Tile Shell Architecture](tile-shell-architecture.md), [Plugin Development Guide](plugins.md), and [UI Kit Developer Guide](ui-kit.md). For normative contracts, see [STRAT-PLUGIN `0.4.0-draft`](../specs/strat-plugin-spec-0.4.0-draft.md), [UI Framework `0.2.0-draft`](../specs/strat-ui-framework-spec-0.2.0-draft.md), and [UI Kit `0.1.0-draft`](../specs/strat-ui-kit-spec-0.1.0-draft.md).
+
+## 1. Execution Models and Entrypoints
+
+Stratomicon enforces strict separation between plugin code and host internals. No plugin may access `window.__TAURI__`, `fetch()`, Shell chrome DOM, sibling plugin state, or raw vault/config files on disk.
+
+![Plugin isolation architecture and uniform abstraction layers](../assets/plugin-isolation-architecture.svg)
+
+| Execution Model | Manifest Entry | Runtime Isolation | Entrypoint Signature |
+| :--- | :--- | :--- | :--- |
+| **Declarative-Only** | `ruleset_file`, `view_file` | `DataModelOnly` (0 JS, 0 WASM) | Host compiles `.nom` views directly into `window_mode multi` Tile Windows. |
+| **External JS UI** | `ui.entry` + `ui_slot` | `<iframe sandbox="allow-scripts">` (opaque `"null"` origin, SHA-256 CSP, `connect-src`/`worker-src`/`child-src`/`media-src 'none'`, `plugin-bridge/1` RPC) | `export async function activate(context)` returning `{ dispose(): void }` or `() => void` (or `export function mount(root, context)`). |
+| **External `.nom` / File Handler** | `entity_handler`, `block_handler`, or `file_handler` + `ui.tag_name` | Dedicated `<iframe sandbox="allow-scripts">` per mounted handler | Custom Element (`customElements.define(tagName, Cls)`) implementing `setNomContext(ctx)` / `updateNomContext(ctx)` or `setFileContext(ctx)`. |
+| **Sandboxed WASM** | `wasm` (`mode: optional \| required`) | Pure-Rust `wasmi` ABI v2 interpreter (fuel cap, `16 MiB` RAM cap, canonical vault-root streaming slices, SHA-256 commit pin) | Exported WASM ABI v2 command/sync functions invoked via `context.transport.invokePluginCommand(...)`. |
+| **Verified Core** | Build-time SHA-256 whitelist (`crates/stratomicon-app/build.rs`) | Host Shell realm using the exact same public frozen plugin abstractions (zero hardcoded Shell hooks) | `export async function activate(context)` for UI plugins; Custom Element + optional `disposePluginRuntime()` / `trimPluginMemory()` for lazy handlers. |
+
+## 2. Activation Context (`ShellPluginContext`)
+
+Passed frozen (`Object.freeze`) to `activate(context)` in both Core plugins (`frontend/shell_plugins.js`) and External iframe plugins (`frontend/plugin_sandbox_bootstrap.js`).
+
+| Property | Type | Core | External | Purpose and Invariants |
+| :--- | :--- | :---: | :---: | :--- |
+| `plugin` | `Readonly<PluginDescriptor>` (Core) / 7-field snapshot (External) | Yes | Yes | Frozen plugin metadata (`id`, `name`, `origin`, `permissions`, `approvedHostPermissions`, `uiSlots`, `version`; Core receives full frozen clone of descriptor). Mutations never affect host `state.pluginDescriptors`. |
+| `pluginId` | `string` | No (`plugin.id`) | Yes | Verified lowercase plugin identifier string. |
+| `shell` | `Readonly<ShellPluginApi>` | Full | 21-method RPC subset | Window registration, layout actions, dialogs, toasts, events, theme, and Core-only host helpers (Section 3). |
+| `ui` | `Readonly<StratomiconUiApi>` | 8 namespaces | 6 namespaces | Frozen `stratomicon-ui` v`1.0.0` library (`components`, `dom`, `theme`, `overlays`, `selection`, `shortcuts` in both; `pointerDrag`, `splitWorkspace` in Core/Handlers; Section 5). |
+| `transport` | `Readonly<ScopedPluginTransport>` | Yes | Yes | Identity-pinned, permission-checked transport proxy (Section 6.1). |
+| `config` | `Readonly<PluginConfigApi>` | Yes | Yes | Scoped `config.nom` read/write API (Section 6.2). |
+| `files` | `Readonly<PluginFilesApi>` | Yes | Yes | Vault file and folder mutation API gated by `file:write` (Section 6.3). |
+| `log` | `Readonly<PluginLogApi>` | Yes | Yes | Structured diagnostic logger stamped `PLUGIN:<plugin_id>` (Section 6.4). |
+| `state` | `Readonly<PluginStateApi>` | Yes | Yes | Disposable per-vault UI session state keyed by `windowId` (Section 6.5). |
+| `systemFs` | `Readonly<SystemFsHostApi>` | Yes | Yes | Desktop OS filesystem/launcher API gated by declared + hash-pinned host permissions (Section 6.6). |
+| `signal` | `AbortSignal` | Yes | Yes | Per-activation `AbortSignal`, aborted synchronously before `dispose()` on unload or reload. Pass to all plugin-wide listeners and check after every `await`. |
+| `documentObject` | `Document` | Host `document` | Iframe `document` | DOM document factory target; always pass to `context.ui.*` builders. |
+| `globalObject` | `Window` / `globalThis` | Host `window` | Iframe `window` | Window global for timers, `ResizeObserver`, and `getComputedStyle`. |
+| `autoSaveDebounceMs` | `number \| undefined` | Yes | No | Host-configured editor autosave delay in milliseconds. |
+| `importPluginModule` | `(url: string) => Promise<unknown>` | Yes | No | Dynamic ES-module loader for verified Core plugins only. |
+| `bridge` | `Readonly<{ on, protocol, request }>` | No | Yes | Low-level `plugin-bridge/1` `MessagePort` handle (`protocol: "plugin-bridge/1"`). |
+
+### Lifecycle and Teardown Rules
+- **Return disposer:** Return `{ dispose() { ... } }` or `() => void` from `activate(context)` and from every `mount(...)` callback.
+- **Automatic cleanup:** Host tracks every registration (`registerWindowType`, `registerTopBarStatusItem`, `registerRibbonAction`, `registerSettingsSection`, `shell.on`), closes plugin-owned overlays (`overlayController.closeForOwner`) and context menus (`contextMenu.closeForOwner`), revokes capabilities (`isAlive()` becomes `false`), unloads plugin windows, and removes plugin stylesheets even if a plugin disposer throws.
+- **Post-`await` guards:** Always check `if (signal.aborted) return;` (or `windowContext.signal.aborted`) after every `await` before mutating DOM or calling host APIs.
+
+## 3. Tile App Shell API (`context.shell`)
+
+Frozen capability namespace built by `frontend/shell_plugin_api.js` (Core) and bridged by `frontend/plugin_iframe_rpc.js` + `frontend/plugin_sandbox_bootstrap.js` (External).
+
+### Interactive Authorization Rule (`isAuthorizedInteractive`)
+User-disruptive operations (`notify`, `openEntity`, `openSettings`, `closeSettings`, `showConfirm`, `showPrompt`, `copyText`, and non-Core `focusWindow` / `spawnWindow` / `openFileExternally`) enforce interactive authorization for non-Core plugins:
+- When **no Shell modal is open**, the external plugin must own the currently focused Tile Window (`getFocusedPluginId() === pluginId`).
+- When **any Shell modal is open** (Settings, Vault Manager, Fast Switcher, Shortcuts, External Warning, or another dialog), background workspace windows behind the modal are **never** authorized. Only a plugin whose own Settings section is currently active in Settings passes `isAuthorizedInteractive()`, and `closeSettings()` for non-Core plugins is restricted strictly to that active Settings tab.
+- `copyText` and external `openFileExternally` additionally require active browser user activation (`navigator.userActivation.isActive === true`) so timers cannot silently touch the clipboard or launch OS applications.
+
+### 3.1 Slot Registration Functions
+
+| Function | Signature | Bounds, Defaults, and Behavior | Core / External |
+| :--- | :--- | :--- | :--- |
+| `registerWindowType` | `(spec: WindowTypeRegistrationSpec) => () => void` | Registers a Tile Window type in Region A (Ribbon) and Fast Switcher. **Required:** plain object `spec`, non-empty bounded `id` (`<= 128` chars, no control chars), `typeof spec.mount === "function"`. Non-Core `id` must be prefixed `${pluginId}:`; `declarative-view:` is reserved for host declarative views. **Options:** `title`, `description`, `icon` (default `"plug"`), `order` (default `100`), `windowMode: "multi" \| "single"` (default `"multi"`), `placement: "top" \| "bottom"` (`"bottom"` requires verified Core manifest declaration), `capabilities: string[]` (non-Core filtered strictly to manifest declarations, e.g. `nom_entity_host`), `minWidth` (clamped `180..1600`, default `280`), `minHeight` (clamped `140..1200`, default `180`), `default: boolean`, `canRestore: boolean`, `ribbonVisible: boolean`, `onOpenEntity(payload)`. Returns idempotent unregister disposer. | Core: registers directly. External: matches host-pre-registered manifest `ui_slot` (`region window`) and mounts into iframe surface. |
+| `registerTopBarStatusItem` | `(spec: { id: string, mount: (container: HTMLElement) => Cleanup, order?: number, title?: string }) => () => void` | Mounts a compact status pill in Region B (Top Bar). Cap: **`MAX_TOP_BAR_ITEMS_PER_PLUGIN = 8`**; rejects duplicate `(pluginId, id)` and non-function `mount`. Returns idempotent disposer. | Core: host Top Bar container. External: mounts when `surface === "top_bar"` matches `slotId`. |
+| `registerRibbonAction` | `(spec: { id: string, onClick: () => void, title?: string, tooltip?: string, icon?: string, order?: number, placement?: "top" \| "bottom", isActive?: () => boolean }) => () => void` | Adds an action button in Region A (Ribbon). Cap: **`MAX_RIBBON_ACTIONS_PER_PLUGIN = 8`**; rejects duplicate `(pluginId, id)` and non-function `onClick`; `"bottom"` requires Core declaration. Keyed internally by `action:${placement}:${pluginId}:${id}` so plugins never collide. Returns idempotent disposer. | Core: host Ribbon button. External: registers local `slot:action` handler for manifest `ribbon_action` slot. |
+| `registerSettingsSection` | `(spec: { id?: string, title?: string, description?: string, icon?: string, order?: number, mount: (container: HTMLElement) => Cleanup, onActivate?: () => void }) => () => void` | Registers a tab inside Settings. Rejects empty, duplicate, or reserved IDs (`appearance`, `file_handling`, `server`, `plugins`). External manifest settings slots are automatically namespaced `${pluginId}:${slot.id}` to prevent cross-plugin collisions. Cleanup exceptions are isolated in `finally`. | Core: host Settings panel. External: mounts inside Settings iframe when `surface === "settings"` matches `slotId`. |
+
+### 3.2 Window Management and Entity Routing Functions
+
+| Function | Signature | Core Return | External Return | Authorization and Behavior |
+| :--- | :--- | :--- | :--- | :--- |
+| `spawnWindow` | `(typeId: string, options?: { axis?: "row" \| "column", drawerState?: Partial<WindowDrawerState>, targetWindowId?: string \| null, workspaceId?: number }) => string \| null` | `string \| null` | `Promise<string \| null>` | Spawns a window (or focuses existing window when `windowMode === "single"`). Non-Core requires `isAuthorizedInteractive()`, restricts `typeId` to own plugin, ignores foreign `targetWindowId`, disallows arbitrary `workspaceId` hijacking, and enforces **`MAX_WINDOWS_PER_EXTERNAL_PLUGIN = 8`** (global limits: `16`/workspace, `48` total). |
+| `focusWindow` | `(windowId: string) => boolean` | `boolean` | `Promise<boolean>` | Focuses `windowId` (switching active workspace if needed) and transfers DOM focus into the tile. Non-Core requires `isAuthorizedInteractive()` and ownership of `windowId`. |
+| `closeWindow` | `(windowId: string) => Promise<boolean>` | `Promise<boolean>` | `Promise<boolean>` | Runs `onBeforeClose` guards, removes window, and displays an Undo toast. Non-Core restricted to own plugin's windows. |
+| `getFocusedWindowId` | `() => string \| null` | `string \| null` | `Promise<string \| null>` | Returns focused window ID if alive. Non-Core receives the ID only when the focused window belongs to `pluginId`, else `null`. |
+| `getOpenWindows` | `() => ReadonlyArray<Readonly<ShellOpenWindowInfo>>` | Frozen array | `Promise<Frozen array>` | Returns frozen `{ dirty, icon, pluginId, title, typeId, windowId, workspaceId }` entries (empty when revoked). Non-Core filtered strictly to own `pluginId`. |
+| `openEntity` | `(entityId: string, blockId?: string \| null, options?: { newWindow?: boolean, placement?: string }) => boolean` | `boolean` | `Promise<boolean>` | Entity-blind document routing: locates a window type with capability `nom_entity_host` (preferring an open window in the active workspace, else spawning the default host) and calls `onOpenEntity(...)`. Non-Core requires `isAuthorizedInteractive()` AND `file:read` permission. |
+
+### 3.3 Feedback, Modals, Settings, Clipboard, and Events
+
+| Function | Signature | Core Return | External Return | Authorization, Bounds, and Behavior |
+| :--- | :--- | :--- | :--- | :--- |
+| `notify` | `(message: string, tone?: "info" \| "success" \| "warn" \| "error", undoHandler?: (() => void) \| null) => void` | `void` | `Promise<boolean>` | Shows a bottom-right floating toast (`4200ms`, or `6500ms` for `"error"`). Requires `isAuthorizedInteractive()`. Message sanitized single-line and clamped to **`280` chars** (`2000` pre-RPC cap). `undoHandler` is Core-only, guarded by `isAlive()` and `try/catch`. |
+| `showConfirm` | `(spec: { title: string, body?: string, message?: string, confirmLabel?: string, cancelLabel?: string, danger?: boolean }) => Promise<boolean>` | `Promise<boolean>` | `Promise<boolean>` | Modal confirmation dialog (`#app-shell` marked `inert`, `Tab` focus trapped). Requires `isAuthorizedInteractive()`. External plugins capped at **1 active modal** at a time (`too_many_requests`), with string clamps (`title <= 160`, `body <= 2000`, button labels `<= 80`). |
+| `showPrompt` | `(spec: { title: string, label?: string, body?: string, placeholder?: string, defaultValue?: string, confirmLabel?: string, cancelLabel?: string, selectStem?: boolean, validate?: (value: string) => string \| null }) => Promise<string \| null>` | `Promise<string \| null>` | `Promise<string \| null>` | Modal text prompt dialog. Same authorization, 1-modal cap, and string clamps (`placeholder`/`defaultValue <= 512`). `selectStem` selects filename stem before extension in both Core and External; `validate` runs in Core only (isolated in `try/catch`). |
+| `copyText` | `(text: string) => Promise<boolean>` | `Promise<boolean>` | `Promise<boolean>` | Writes UTF-8 text (bounded `<= 1 MiB`, no NUL) to native/WebView clipboard. Requires `isAuthorizedInteractive()`; non-Core also requires active `navigator.userActivation.isActive`. |
+| `openSettings` | `(tabId?: string) => void` | `void` | `Promise<boolean>` | Opens Settings modal. Requires `isAuthorizedInteractive()`. If `tabId` is specified, non-Core may open only its own registered settings tab (automatically normalized to `${pluginId}:${tabId}`). |
+| `closeSettings` | `() => void` | `void` | `Promise<boolean>` | Closes Settings modal. Non-Core allowed strictly when its own Settings tab is currently active. |
+| `on` | `(eventName: string, handler: (payload?: any) => void) => () => void` | `() => void` | `() => void` | Subscribes to Shell/Core events (Section 8). Auto-disposed on plugin unload; empty listener buckets removed automatically. |
+| `emit` | `(eventName: string, payload?: unknown) => void` | `void` | `Promise<boolean>` | Emits a custom event on the host bus. Throws/rejects (`permission_denied`) on reserved Shell topics (`vault:*`, `config:*`, `plugins:*`, `index:*`, `window:*`, `workspace:*`, `theme:*`, `shell:*`, `file-handlers:*`, `session-state:*`), `core:*`, and (for External) `logging:changed`. |
+| `getTheme` | `() => "dark" \| "light"` | `"dark" \| "light"` | `"dark" \| "light"` | Synchronous active polarity in both Core and External. |
+| `getVaultEpoch` | `() => number` | `number` | `number` | Synchronous monotonic active vault epoch (`0` when closed) in both Core and External. |
+| `getPlatformCapabilities` | `() => PlatformCapabilities \| null` | Snapshot clone | `Promise<Snapshot \| null>` | Returns `{ os, isDesktop, isMobile, nativeDialogSupported, externalOpenSupported, embeddedServerSupported, clipboardWriteSupported }` (shallow clone). |
+
+### 3.4 Core-Only Shell Functions (`origin === "core"`)
+
+These members exist only on Core `context.shell` (`undefined` in External sandboxes) and throw/no-op if invoked after capability revocation:
+- **Overlays & Menus:** `showDialog(spec)` (custom modal, owner-tracked for unload cleanup), `showPopover(spec)` (viewport-clamped popover auto-dismissing on `resize`, `blur`, and workspace switch), `showContextMenu(clientX, clientY, items)` (cascading menu tagged with `ownerPluginId` and auto-closed on unload), `isModalOpen()`, `isContextMenuOpen()`, `isNodeInContextMenu(node)`.
+- **Chrome & Theme Helpers:** `createIcon(iconName, extraClass?)` (safe-DOM monochrome SVG, fallback `"plug"`), `setTheme(theme)`, `toggleTheme()`, `refreshRibbon()`.
+- **Vault Lifecycle:** `getVaultSnapshot()` (requires `isAlive()` and `isCore || file:read`; returns shallow-frozen snapshot), `openVault(rawPath, options?)`, `openVaultSwitcher()`, `rebuildIndex()`.
+- **`.nom` Handler Host (`shell.nomViews`):** `resolveEntityHandler(entityDirective)`, `resolveInactiveEntityHandler(entityDirective)`, `resolveBlockHandler(entityDirective, blockDirective)`, `resolveInactiveBlockHandler(entityDirective, blockDirective)`, `mountEntityView(container, entityDirective, nomContext, options?)`, `mountBlockView(container, entityDirective, blockDirective, nomContext, options?)`. Handler arrays (`appliesTo`) are frozen clones; `container` is validated with `isGenuineHostContainer`.
+- **Non-`.nom` File Handler Host (`shell.fileViews`):** `mountPluginHostView(container, openedFile, options?)`, `renderBinaryUnsupportedView(container, openedFile, callbacks?)`, `renderRawTextFileView(container, openedFile, callbacks?)`, `setAlwaysOpenExternally(extension, alwaysExternal)` (guarded post-`await` against `isAlive()` and `vaultEpoch`).
+
+## 4. Per-Window Mini-Shell API (`windowContext` and `windowShell`)
+
+When the Tile Shell mounts a window instance, `registerWindowType({ mount(windowContext) })` receives a frozen `windowContext`:
+- `container: HTMLDivElement`: Isolated central plugin surface (`.tile-window-surface` in Core; `.tile-sandbox-surface` in External).
+- `signal: AbortSignal`: Per-window abort signal, aborted on window close or plugin unload.
+- `windowId: string`: Stable window identifier preserved across restarts in `workspace_state.json` (`version: 2`). Use as key in `context.state` for multi-window plugins.
+- `workspaceId: number`: Initial workspace (`1..9`) when mounted. Moving a tile across workspaces or splits **never reparents DOM and never remounts the window**.
+- `windowShell: Readonly<WindowShellApi>`: Per-window mini-shell controller (12 methods below).
+
+![Inside a Tile Window: mini-shell anatomy, STRAT-UI tokens, context.ui, and z-index tiers](../assets/window-mini-shell-and-ui-kit.svg)
+
+| Method | Signature | Core Behavior and Bounds | External Iframe Behavior |
+| :--- | :--- | :--- | :--- |
+| `setTitle` | `(nextTitle: string) => void` (`Promise<boolean>` External) | Sanitizes single-line (`<= 128` chars, falls back to current title on empty) before writing DOM and `workspaceStore`. | Sends `windowShell.setTitle` RPC (clamped `<= 160` at RPC, `128` at store). |
+| `setDirty` | `(dirty: boolean) => void` (`Promise<boolean>` External) | Toggles dirty indicator dot in window header and updates store. | Sends `windowShell.setDirty` RPC. |
+| `setHeaderBadge` | `(text: string \| null, tone?: "error" \| "info" \| "success" \| "warn") => void` (`Promise<boolean>` External) | Sanitizes single-line (`<= 32` chars; CSS `max-width: 140px; text-overflow: ellipsis`); empty/null clears pill. Unknown tone defaults to `"info"`. | Sends `windowShell.setHeaderBadge` RPC. |
+| `setHeaderActions` | `(elements: ReadonlyArray<HTMLElement>) => void` | Filters to genuine `HTMLElement`s belonging to `documentObject` (rejecting ancestors and Shell chrome nodes), caps at **`MAX_HEADER_ACTIONS = 6`**, constrained to `max-width: 40%` so Close/Menu controls are never pushed off screen. | Safe no-op stub (external plugins cannot inject DOM into host chrome). |
+| `registerDrawerView` | `(side: "left" \| "right" \| "bottom", spec: WindowDrawerViewSpec) => () => void` | Registers an opt-in drawer tab. Strict `Object.hasOwn` side check (`left`, `right`, `bottom` only). Rejects empty/unsafe `spec.id` and duplicate IDs; sanitizes `spec.title` (`<= 128`); cap **`MAX_DRAWER_VIEWS_PER_SIDE = 12`**. Sorted by `order` asc (default `100`) then `id`. Selects `default: true` view first (else first view). Lazy-mounts on drawer open, isolates `mount`/`onActivate` exceptions, and disposes cleanly on switch/unregister. | Renders in-iframe `.tile-sandbox-drawer-*` with identical `Object.hasOwn` guard, cap `12`, `order`+`id` sorting, `default: true`, and `onActivate()` invocation; mirrors `{ availability, state, drawerMode }` to host header toggles via `windowShell.syncDrawers` RPC. |
+| `setDrawerOpen` | `(side: "left" \| "right" \| "bottom", open: boolean) => void` | Opens/closes side drawer if side has `>= 1` registered view; enforces left/right mutual exclusion in overlay mode and sets `centerColumn.inert = true` while overlay scrim is active. Persists to `workspaceStore`. | Toggles local in-iframe drawer with overlay mutual exclusion and syncs to host header toggles. |
+| `activateDrawerView` | `(side: "left" \| "right" \| "bottom", viewId: string) => void` | Switches active tab on `side` (without forcing open) and persists to `workspaceStore`. | Switches active local drawer tab inside iframe and re-renders. |
+| `getMetrics` | `() => { drawerMode: "docked" \| "overlay", height: number, sizeClass: "compact" \| "medium" \| "wide", width: number }` | Synchronous live dimensions (`sizeClass`: `>= 760` `"wide"`, `>= 520` `"medium"`, `< 520` `"compact"`). | Synchronous iframe-cached metrics updated on host `resize` events (host RPC `windowShell.getMetrics` also available). |
+| `focus` | `() => void` (`Promise<boolean>` External) | Focuses this window inside its workspace and moves DOM focus to tile. | Sends `windowShell.focus` RPC (requires interactive authorization and `!isModalOpen()`). |
+| `close` | `() => void` (`Promise<boolean>` External) | Invokes `closeWindowById(windowId)` (runs `onBeforeClose`, shows Undo toast). | Sends `windowShell.close` RPC. |
+| `onBeforeClose` | `(guard: () => Promise<boolean> \| boolean) => () => void` | Registers sequential interactive close guard. Strict `false` cancels close; thrown/rejected errors are caught and aborted if the window disposes mid-close. Not invoked on plugin unload or vault close. | Safe no-op stub (external plugins cannot block window close). |
+| `onExternalFileDrop` | `(handler: (event: Readonly<{ clientX: number, clientY: number, paths: ReadonlyArray<string>, windowId: string \| null }>) => void) => () => void` | Receives frozen desktop OS file-drop payload when dropped onto this window while `!isModalOpen()`. | Safe no-op stub (external plugins do not receive host filesystem paths). |
+
+### CSS Stacking Containment and Breakpoint Invariants
+- **Containment (`frontend/styles/window_shell.css`, `tile_shell.css`):** `.tile-window` enforces `contain: layout paint; isolation: isolate; overflow: hidden; container-type: inline-size;`, preventing `position: fixed` descendants from escaping a tile. `.tile-stage` (`isolation: isolate; z-index: 0`), `.tile-window-body` (`isolation: isolate; z-index: 1`), and `.tile-window-surface` / docked `.tile-drawer` (`position: relative; isolation: isolate; z-index: 0`) keep `.tile-drawer-scrim` (`9`), overlay `.tile-drawer` (`10`), `.tile-window-hover-sensor` (`14`), and `.tile-window-header` (`15`) strictly above plugin content.
+- **Drawer thresholds:** `>= 760px` allows Left + Right docked inline (keeping center `>= 250px`); `520..759px` allows 1 side docked inline; `< 520px` switches side drawers to window-scoped overlay with `.tile-drawer-scrim` and `centerColumn.inert = true` (sibling tiles remain interactive).
+- **Header compaction:** `@container tile-window-frame (max-width: 459px)` hides grip, maximize, and bottom-drawer toggle; `(max-width: 319px)` hides L/R drawer toggles (all remain accessible via `...` menu and `Ctrl+[` / `Ctrl+]`).
+
+## 5. Built-In UI Kit (`context.ui` / `stratomicon-ui` v`1.0.0`)
+
+Deeply frozen library (`version: "1.0.0"`) injected into Core UI plugins, Core `.nom`/file handlers, and External `<iframe>` sandboxes alongside host-loaded `stratomicon-ui.css`.
+
+| Namespace | Core UI / Core Handlers | External `<iframe>` | Exports Summary |
+| :--- | :---: | :---: | :--- |
+| `components` | Yes (16) | Yes (16) | All 16 `.skit-*` safe-DOM component factories. |
+| `theme` | Yes (7) | Yes (7) | `UI_TOKENS` (28 keys), `UI_Z_INDEX`, `createStyleScope`, `getActiveTheme`, `readThemeSnapshot` (camelCase keys), `readToken`, `tokenVar`. |
+| `dom` | Yes (10) | Yes (10) | Safe DOM/SVG builders, executable-tag/attr guards, Shadow-DOM-aware `isEditableTarget`, geometry/math helpers. |
+| `overlays` | Yes (`createOverlayService`) | Yes (`createOverlayService`) | `confirm`/`prompt` (host-delegated via `shell`) + local safe-DOM `choose`, `showCustomModal`, `showPopover`, `showShortcutsModal`, `closeAll`, `dispose`. |
+| `selection` | Yes (11) | Yes (11) | Pure single, range (`Shift`), toggle (`Ctrl`), keyboard cursor, and marquee selection engine. |
+| `shortcuts` | Yes (3) | Yes (3) | Shadow-DOM-safe (`composedPath()[0]`) keyboard shortcut manager and cheat-sheet section builder. |
+| `pointerDrag` | Yes (1 -> 5) | No | Generalized pointer-capture drag-and-drop with ghost pill, auto-scroll, and optional `Ctrl` copy mode. |
+| `splitWorkspace` | Yes (21) | No | Optional domain-agnostic internal tab and back/forward navigation state machine with bounded prototype-safe hydration. |
+
+### 5.1 `context.ui.components` (16 Factories)
+Every factory requires `(documentObject, options)` (External sandbox also tolerates 1-arg `(options)`), uses `textContent` (zero `innerHTML`), accepts `className` (appended safely via `composeClasses` without erasing `.skit-*` base classes), accepts `attrs` (filtered so callers can never override `class`, `type`, `on*`, or required ARIA/state attributes), and binds event listeners to optional `signal: AbortSignal`:
+
+| Factory | Key Options | Return Value |
+| :--- | :--- | :--- |
+| `createBadge` | `{ label, tone?: "neutral"\|"accent"\|"success"\|"warn"\|"danger"\|"template", mono?, tabular?, title?, className?, attrs? }` | `<span class="skit-badge ...">` |
+| `createBanner` | `{ tone?: "info"\|"success"\|"warn"\|"danger", title?, message?, children?, actions?, className?, attrs? }` (`warn`/`danger` set `role="alert"`, else `"status"`) | `<div class="skit-banner ...">` |
+| `createButton` | `{ label?, icon?, variant?: "default"\|"primary"\|"solid"\|"danger"\|"danger-solid"\|"ghost"\|"ghost-danger", size?: "md"\|"xs", disabled?, pressed?, ariaLabel?, title?, onClick?, signal?, className?, attrs? }` | `<button type="button" class="skit-btn ...">` |
+| `createCard` | `{ header?, children?, footer?, padding?: "md"\|"sm"\|"none", interactive?, selected?, className?, attrs? }` | `<div class="skit-card ...">` |
+| `createEmptyState` | `{ title, description?, icon?, actions?, className?, attrs? }` | `<div class="skit-empty-state">` |
+| `createField` | `{ label, control, id?, hint?, error?, className?, attrs? }` | `{ root, labelNode, errorNode, setError(msg \| null) }` |
+| `createFramedCard` | `{ chip?, actions?, body?, footer?, embeddedInBlockCard?, className?, attrs? }` (Archetype 5 Canonical Framed Block Card) | `{ root, headerNode, chipNode, actionsNode, bodyNode, footerNode, setChip(label), setFooter(content) }` |
+| `createIconButton` | `{ ariaLabel, icon?, size?: "md"\|"sm", activeTab?, disabled?, pressed?, title?, onClick?, signal?, className?, attrs? }` | `<button type="button" class="skit-icon-btn ...">` |
+| `createInput` | `{ type?: "text"\|"search"\|"number"\|"email"\|"url", value?, placeholder?, disabled?, readOnly?, invalid?, mono?, ariaLabel?, title?, onInput?(val, ev), onChange?(val, ev), signal?, className?, attrs? }` | `<input class="skit-input ...">` |
+| `createListRow` | `{ title, subtitle?, titleTooltip?, leading?, trailing?, selected?, cursor?, disabled?, onClick?, signal?, className?, attrs? }` (`role="option"`, `aria-selected`, `aria-disabled`) | `<div class="skit-list-row ...">` |
+| `createSection` | `{ title?, description?, actions?, children?, className?, attrs? }` | `{ root, headerNode, bodyNode }` |
+| `createSelect` | `{ options: Array<{ value, label, disabled? }>, value?, disabled?, invalid?, ariaLabel?, title?, onChange?(val, ev), signal?, className?, attrs? }` | `<select class="skit-select ...">` |
+| `createSurface` | `{ plane?: "chrome"\|"workspace"\|"surface"\|"contained", children?, className?, attrs? }` | `<div class="skit-surface ...">` |
+| `createTextarea` | `{ value?, placeholder?, rows? (1..40), disabled?, readOnly?, invalid?, mono?, ltrCode?, ariaLabel?, title?, onInput?(val, ev), onChange?(val, ev), signal?, className?, attrs? }` | `<textarea class="skit-textarea ...">` |
+| `createToggle` | `{ label?, description?, ariaLabel?, checked?, disabled?, onChange?(checked, ev), signal?, className?, attrs? }` | `{ root, button, isChecked(), setChecked(bool), setDisabled(bool) }` |
+| `createToolbar` | `{ left?, center?, right?, className?, attrs? }` (`role="toolbar"`) | `<div class="skit-toolbar">` |
+
+### 5.2 `context.ui.theme` (7 Exports)
+- `UI_TOKENS`: Frozen map of **28** canonical Tier 2 tokens (`accent`, `accentSoft`, `bg`, `border`, `borderSubtle`, `chromeBg`, `danger`, `dangerSoft`, `fontMono`, `fontSans`, `onAccent`, `onDanger`, `radius`, `radiusSm`, `selectChevron`, `shadowPopover`, `success`, `successSoft`, `surface`, `surfaceAlt`, `surfaceHover`, `template`, `templateSoft`, `text`, `textMuted`, `warn`, `warnSoft`, `workspaceBg`).
+- `UI_Z_INDEX`: Frozen `{ local: 1, workspace: 20, extensionOverlay: 1200, hostModal: 1220, priorityTop: 1300 }`. Custom plugin overlays must stay `<= 1200`.
+- `createStyleScope(prefix)`: Validates `/^[a-z][a-z0-9-]{0,31}$/` (throws `RangeError`), returning frozen `{ prefix, className(...parts), extend(el, ...parts), varName(suffix) }` so plugins scope styles cleanly as `<plugin_id>-*` and `--<plugin_id>-*`.
+- `getActiveTheme(documentObject)` -> `"dark" | "light"`.
+- `readThemeSnapshot(documentObject, globalObject?)` -> frozen `{ theme: "dark" | "light", tokens: Readonly<Record<keyof UiTokens, string>> }` (camelCase keys in both Core and External).
+- `readToken(documentObject, tokenKeyOrVar, globalObject?)` -> computed `string` (accepts camelCase `UI_TOKENS` key or `"--*"` CSS var).
+- `tokenVar(tokenKeyOrVar)` -> `"var(--...)"` (throws `RangeError` if outside `UI_TOKENS` allowlist).
+
+### 5.3 `context.ui.dom` (10 Exports)
+- `SVG_NAMESPACE`: `"http://www.w3.org/2000/svg"`.
+- `createElement(documentObject, tagName, options?)`: Throws `RangeError` for executable/active HTML tags (`applet`, `base`, `embed`, `iframe`, `link`, `math`, `meta`, `noscript`, `object`, `script`, `style`, `svg`, `template`). Blocks `on*`, `class`, `data`, `formaction`, `href`, `is`, `src`, `srcdoc`, `srcset`, `style`, `xlink:href`, `xml:base`, `xmlns`, explicit `type` overrides, and invalid attribute name characters (`/^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/`).
+- `createSvgIcon(documentObject, shapes, options?)`: Allowlists SVG shape tags (`circle`, `ellipse`, `g`, `line`, `path`, `polygon`, `polyline`, `rect`), validates 4-number `viewBox` (fallback `"0 0 24 24"`), validates `fill`/`strokeWidth`, and rejects `url(...)` and control chars in all SVG attributes.
+- `appendChildren(documentObject, parent, children)` and `replaceChildrenSafe(documentObject, parent, children)`: Batched via `DocumentFragment` when `> 1` node; supports nested arrays/iterables up to depth `16` with cycle detection.
+- `composeClasses(...inputs)`: Deduplicated whitespace-safe class builder.
+- `createKbdBadge(documentObject, keyLabel)`: Creates `<kbd class="skit-kbd">`.
+- `isEditableTarget(target)`: True for `INPUT`/`SELECT`/`TEXTAREA`, `isContentEditable`, or nodes inside `[contenteditable]` ancestors (safe across Shadow DOM).
+- `readBoundingRect(element)` -> `{ bottom, height, left, right, top, width } | null`.
+- `clampNumber(value, minimum, maximum)` -> finite clamped `number`.
+
+### 5.4 `context.ui.overlays`, `selection`, `shortcuts`, `pointerDrag`, and `splitWorkspace`
+- **`overlays.createOverlayService({ documentObject, globalObject?, shell? })`:** Returns 11 methods: `confirm(spec)`, `prompt(spec)` (delegated to `shell.showConfirm`/`shell.showPrompt` when present, else safe local modal with focus, `selectStem`, `trim()`, and `spec.validate`), `choose(spec)` (multi-action + optional `applyToAllLabel`), `showCustomModal(spec)`, `showPopover(spec)` (attached to `body` before `spec.mount(popover, close)` so synchronous `.focus()` and `close()` work identically in Core and External), `showShortcutsModal(title, sections)`, `closePopover()`, `closeAll()`, `isModalOpen()`, `isPopoverOpen()`, `dispose()`.
+- **`selection` (11 functions):** `createSelectionState()`, `clearSelection(state, opts?)`, `computeNormalizedRect(x1, y1, x2, y2)`, `getSelectedIds(state, visibleIds?)`, `moveCursor(state, visibleIds, delta, opts?)`, `reconcileSelection(state, visibleIds)`, `selectAll(state, visibleIds)`, `selectByMarqueeRect(state, itemRects, rect, opts?)`, `selectRange(state, visibleIds, targetId, additive)`, `selectSingle(state, id)`, `toggleItem(state, id)`.
+- **`shortcuts` (3 exports):** `buildShortcutSections(bindings)`, `formatShortcutKey(keyName)`, `createShortcutManager({ bindings, isActive?, isSuspended? })` returning `{ attach(documentObject, signal?), getSections(), handleKeyDown(event) }`. Resolves Shadow DOM targets via `event.composedPath()[0]` so typing inside Web Components never triggers host shortcuts.
+- **`pointerDrag.createPointerDragController(options)` (Core / Core Handlers):** Returns `{ beginDrag(event, spec), cancel(), dispose(), isDragging(), shouldSuppressClick() }` with `6px` threshold, `250ms` post-drop click suppression, `rAF` edge auto-scroll, `Escape` cancel, and optional `Ctrl` copy mode.
+- **`splitWorkspace` (21 functions; Core / Core Handlers):** `createSplitWorkspace`, `hydrateSplitWorkspace`, `serializeSplitWorkspace`, `activateTab`, `buildShellTabsPayload`, `canGoBack`, `canGoForward`, `closeOtherTabs`, `closeSplit`, `closeTab`, `getActiveTab`, `getHistoryState`, `getOppositePaneId`, `getPane`, `goBack`, `goForward`, `moveTab`, `navigateTab`, `openSplit`, `openTab`, `setHistoryState`. Hydration and serialization enforce bounded depth (`16`) prototype-safe recursive cloning rejecting `__proto__`, `constructor`, and `prototype`.
+
+## 6. Scoped Data, Config, Files, Logs, State, and Desktop Host APIs
+
+### 6.1 `context.transport` (`ScopedPluginTransport`)
+Every `plugin*` and `invokePluginCommand` call ignores any caller-supplied `pluginId` argument and pins the verified `context.plugin.id`. Denied operations reject with `TransportError` (`permission_denied`, `origin_mismatch`, `config_scope_forbidden`, `unknown_command`, `transport_unavailable`).
+
+| Permission / Origin Gate | Methods Available |
+| :--- | :--- |
+| **None (Active plugin)** | `kind`, `getActiveSchema()`, `pluginLogEvent(...)`, `pluginGetWorkspaceState()`, `pluginSaveWorkspaceState(...)`, `pluginClearWorkspaceState(...)`, `call(command, args)` (dispatched through 30-command allowlist below); Core also gets `hasEventStream` and `resolvePluginAssetUrl(_ignored, assetPath)`. |
+| **`file:read`** | `getEntity(entityId)`, `listEntities(filter?)`, `listEntitiesPage(filter?)`, `listFolders()`, `listVaultFiles()`, `listVaultFilesPage(filter?)`, `openVaultFile(relativePath, mimeType?)`, `queryVault(query?)`, `readVaultFileBase64(relativePath)`, `validateRawNom(rawSource, relativePath?)`. Core also gets `openFileExternally(relativePath)`, `revealFileInExplorer(relativePath)`, and `resolveVaultFileUrl(relativePath)`. |
+| **`file:read` + `os:launch` (declared & hash-pinned) + interactive + `userActivation`** | External `openFileExternally(relativePath)` and `call("open_file_externally", ...)`. |
+| **`file:write`** | `createEntity(req)`, `createFolder(path)`, `deleteEntity(id, expectedRev?)`, `moveEntity(id, newPath, expectedRev?)`, `saveEntity(file, expectedRev)`, `saveRawNom(id, raw, expectedRev)`, `saveRawNomFile(path, raw, expectedRev)`, `saveRawTextFile(path, content, expectedRev)`, plus `pluginCopyVaultFile`, `pluginDeleteFolder`, `pluginDeleteVaultFile`, `pluginMoveFolder`, `pluginMoveVaultFile`, `pluginRenameFolder`. |
+| **`config:read` / `config:write`** | `pluginGetConfig(_ignored, scope, key?)`, `pluginSetConfigOption(_ignored, key, value, scope?)`, `pluginRemoveConfigOption(_ignored, key, scope?)`. |
+| **`sync:rules`** | `getSyncRulesFor(relativePath)` / `pluginGetSyncRulesFor(_ignored, relativePath)`. |
+| **`wasm:execute`** | `invokePluginCommand(_ignored, command, payload?)` (external binaries require hash-pinned user approval). |
+| **Core only (`origin === "core"`)** | `listPlugins()`, `listSyncConflicts()` (`file:read`), `getSyncConflict(id)` (`file:read`), `resolveSyncConflict(req)` (`file:write`), `pluginGetLogs()` (`log:read`), `pluginClearLogs()` (`log:manage`). |
+
+**`transport.call(command, args)` 30-Command Allowlist (`frontend/plugin_sandbox_dispatch.js`):**
+`get_active_schema`, `get_sync_rules_for`, `invoke_plugin_command`, `list_entities_page`, `list_plugins`, `list_vault_files`, `list_vault_files_page`, `open_file_externally`, `open_vault_file`, `plugin_clear_logs`, `plugin_clear_workspace_state`, `plugin_copy_vault_file`, `plugin_delete_folder`, `plugin_delete_vault_file`, `plugin_get_config`, `plugin_get_logs`, `plugin_get_sync_rules_for`, `plugin_get_workspace_state`, `plugin_log_event`, `plugin_move_folder`, `plugin_move_vault_file`, `plugin_read_vault_file_base64`, `plugin_remove_config_option`, `plugin_rename_folder`, `plugin_save_raw_text_file`, `plugin_save_workspace_state`, `plugin_set_config_option`, `query_vault`, `read_vault_file_base64`, `save_raw_text_file`. All other commands reject with `unknown_command`.
+
+### 6.2 `context.config` (`PluginConfigApi`)
+- `get(scope, key = null) -> Promise<unknown>`: Requires `config:read`. External plugins may read only `{ kind: "plugin", name: pluginId }`, `{ kind: "module", name: "global" }`, or `{ kind: "module", name: "editor" }`. Core plugins may read all modules.
+- `setOption(key, value, scope = null) -> Promise<unknown>` and `removeOption(key, scope = null) -> Promise<unknown>`: Require `config:write`. External plugins may write strictly to their own plugin scope (`null` or `{ kind: "plugin", name: pluginId }`); Core owns explicit modules (`app-base` -> `editor`, `app-log` -> `logging`). Secret-like keys are rejected across all `config.nom` tiers.
+
+### 6.3 `context.files` (`PluginFilesApi`)
+All six methods require `file:write` and route exclusively through `MutationCoordinator`:
+- `copyVaultFile(sourceRelativePath, targetRelativePath)` -> `Promise<VaultFileEntry>`
+- `deleteFolder(relativePath, deleteOptions?)` (`boolean` or `{ recursive?: boolean }`) -> `Promise<DeletedFolder>`
+- `deleteVaultFile(relativePath, expectedRevision = null)` -> `Promise<IndexStats>`
+- `moveFolder(oldRelativePath, newRelativePath)` -> `Promise<RenamedFolder>`
+- `moveVaultFile(oldRelativePath, newRelativePath, expectedRevision = null)` -> `Promise<MovedVaultFile>`
+- `renameFolder(oldRelativePath, newName)` -> `Promise<RenamedFolder>`
+
+### 6.4 `context.log` (`PluginLogApi`)
+Requires zero manifest permissions; logs are tagged `PLUGIN:<plugin_id>`, rate-limited at **`128/s`**, redacted by `stratomicon-core`, and subject to `7`-day/`5`-file retention:
+- `debug(event, fields?, message?)`, `info(event, fields?, message?)`, `warn(event, fields?, message?)`, `error(event, fields?, message?)`, `event(level, event, fields?, message?)` -> `Promise<{ recorded: boolean }>`.
+
+### 6.5 `context.state` (`PluginStateApi`)
+Stores disposable per-vault UI layout/view state inside `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json` (never synced; never store secrets or unsaved document buffers):
+- `registerProvider({ version: number, capture: () => unknown, restore: (entry) => boolean | Promise<boolean>, resetToDefault: () => void }) => () => void`: Registers automatic state capture/restore. External iframes automatically flush dirty providers during graceful unmount.
+- `markDirty() => void`: Marks plugin state dirty (debounced `450ms` in Core / `150ms` in External, flushed on vault switch, hide, and exit; gated during vault activation/restore to prevent clobbering saved state).
+- `load() => Promise<{ data: unknown, version: number } | null>`: Reads the plugin's own slice.
+- `save(data, options?: { expectedVaultEpoch?: number | null, immediate?: boolean, version?: number }) => Promise<boolean>`: Saves the plugin's own slice, defaulting `expectedVaultEpoch` to the active vault epoch and returning `Promise<boolean>` in both Core and External.
+- `clear(expectedVaultEpoch?: number | null) => Promise<boolean>`: Clears the plugin's own slice, returning `Promise<boolean>` in both Core and External.
+- `isEnabled() => boolean`: Reflects per-vault `app.restore_workspace_state` (live-synced via `session-state:changed` in both Core and External).
+
+### 6.6 `context.systemFs` (`SystemFsHostApi`)
+Desktop Tauri IPC only (`cfg(not(target_os = "android"))`; omitted on HTTP/MCP/Android). Every gated method requires **both** manifest declaration AND hash-pinned user approval (`approvedHostPermissions`), and is omitted from `context.systemFs` when unavailable so `typeof context.systemFs?.listDirectory === "function"` works identically in Core and External plugins:
+
+| Permission Gate | Methods |
+| :--- | :--- |
+| **Unconditional** | `getCapabilities() -> Promise<SystemFsCapabilities>` (returns all-false browser fallback on HTTP/Android). |
+| **Any of `system_fs:read`, `system_fs:write`, `system_fs:trash`** | `cancelJob(jobId)` (matches Rust `ipc.rs`). |
+| **`system_fs:read`** | `listPlaces()`, `listDirectory(path, opts?)`, `statPath(path)`, `searchDirectory(rootPath, opts?)`, `listRecents(opts?)`, `watchDirectory(path)`, `unwatchDirectory(watchId)`. |
+| **`system_fs:write`** | `createDirectory(parentPath, name)`, `createFile(parentPath, name)`, `renameEntry(path, newName)`, `moveEntries(sourcePaths, targetDir, opts?)`, `copyEntries(sourcePaths, targetDir, opts?)`, `deletePermanently(paths, opts?)`, `compressEntries(paths, targetArchivePath, opts?)`, `setExecutable(path, executable)`. |
+| **`system_fs:trash`** | `trashEntries(paths)`, `listTrash()`, `restoreTrashEntries(ids)`, `emptyTrash()`. |
+| **`os:launch`** | `listOpenWithApps(path)`, `openWithApp(path, appId?)`, `openTerminal(directoryPath)`. |
+
+## 7. `.nom` Entity/Block Handlers and File Handlers
+
+Handler-only Web Component plugins omit `ui_slot` blocks and load lazily with `?v=<sha12>` only when a matching entity, block, or file extension opens.
+
+### `.nom` Handler Custom Element Contract (`NomHandlerViewContext`)
+- **Lifecycle methods on element:** `setNomContext(context)`, `updateNomContext(context)` (for incremental updates without remounting), and `disconnectedCallback()` (invoked once cleanly by host/browser without double invocation). Core heavy runtimes (such as `mermaid`) may also export module-level `disposePluginRuntime()` and `trimPluginMemory()`.
+- **Context fields:** `documentObject`, `globalObject`, `plugin`, `pluginId`, `signal`, `theme`, `transport`, `config`, `files`, `log`, `systemFs`, `ui`, `vaultEpoch`, `handler`, `nom`.
+- **`context.nom` data and callbacks:**
+  - Data: `activeSchema`, `block`, `blockIndex`, `blockRule`, `detail`, `diagnostics`, `editingTarget`, `entityRule`, `file`, `focusHint`, `headingNumberLabel`, `isEditing`, `isReadOnly`, `mode`, `vaultEpoch`.
+  - **Least-privilege redaction (`nom_block`):** For external block handlers (`surface === "nom_block"`), the host omits `file` and redacts `detail` to `{ entityDirective, entityId, revision, title }` so block handlers without `file:read` cannot inspect sibling blocks or full `rawNom`.
+  - Callbacks: `onCancelInline()`, `onCommitInline()`, `onDirtyChange()`, `onInputBlock(block)`, `onInputFile(file)`, `onMutateBlock(block)`, `onMutateFile(file)`, `onNavigateEntity(entityId, blockPath?)`, `onRegisterCardChrome("framed" | "default")`, `onRegisterCommitMode("enter" | "ctrl-enter")`, `onStartEdit(focusHint?)`, plus External-only `reportHeight(heightPx)` (clamped `48..2400px`). Host merges partial `update(nextNomContext)` calls cleanly so updated closures take effect without dropping omitted callbacks.
+
+### Non-`.nom` File Handler Contract (`PluginFileHostContext`)
+- **Lifecycle methods on element:** `setFileContext(context)` and `disconnectedCallback()`.
+- **Context fields:** `documentObject`, `globalObject`, `plugin`, `pluginId`, `signal`, `theme`, `transport`, `config`, `files`, `log`, `systemFs`, `ui`, `vaultEpoch`, `file` (`{ extension, fileName, mimeType, relativePath, sizeBytes, url }`), plus `openExternally()` in External sandboxes (requires `file:read`, `os:launch`, interactive focus, and active user gesture).
+
+## 8. Shell Event Bus and `CoreEvent` Delivery (`shell.on`)
+
+Core plugins subscribe directly to the host event bus. External plugins receive only `"theme:changed"`, `"session-state:changed"`, `"session-state:flush"`, `"session-state:reset"`, `"vault:epoch"`, `"core:resync"`, permission-filtered `"core:event"` (+ mapped `core:*` topic), and three iframe-local surface events (`"resize"`, `"slot:activate"`, `"slot:action"`). External `context.state` RPCs route through `sessionStateController` (honoring `restore_workspace_state`, serialized writes, and bounded unmount-save awaits).
+
+### 8.1 Host Shell Events
+
+| Event Name | Payload Shape | Core | External |
+| :--- | :--- | :---: | :---: |
+| `theme:changed` | Core: `{ theme }`; External: `{ theme, tokens }` (camelCase 28-token snapshot) | Yes | Yes |
+| `session-state:changed` | `{ enabled: boolean }` | Yes | Yes |
+| `vault:opened` | `VaultSnapshot` (`{ entities, files, folders, stats, vaultPath }`) | Yes (awaited) | No (receives sanitized `core:vault:opened`) |
+| `index:rebuilt` | `{ stats: IndexStats }` | Yes (awaited) | No (receives sanitized `core:index:rebuilt`) |
+| `config:changed` | `ConfigSnapshot` | Yes | No (receives scope-gated `core:config:changed`) |
+| `plugins:changed` | `{ plugins: PluginDescriptor[] }` | Yes | No (receives sanitized `core:plugins:changed`) |
+| `file-handlers:changed` | `{ handlers: FileHandlerPreference[] }` | Yes | No |
+| `window:focused` | `{ windowId: string \| null, workspaceId: number }` (strictly on focus/workspace change) | Yes | No |
+| `shell:open-entity` | `{ blockId, entityId, newWindow, windowId }` | Yes | No |
+| `shell:external-file-drop` | Frozen `{ clientX, clientY, paths, windowId }` | Yes | No |
+| `logging:changed` | Logging policy snapshot (emitted by Core `app-log`) | Yes | No |
+| `resize` / `slot:activate` / `slot:action` | `{ width, height }` / `{ slotId }` | No | Yes (iframe-local) |
+
+### 8.2 Core Event Stream (`core:event` and Mapped `core:*` Topics)
+
+| External Permission Gate | Mapped Topics Delivered to External Iframes |
+| :--- | :--- |
+| **None (Sanitized; paths/stats stripped)** | `core:vault:opened`, `core:vault:closing`, `core:vault:closed`, `core:index:rebuilt`, `core:index:health-changed`, `core:plugins:changed`, `core:resync` (including sequence gaps) |
+| **`file:read`** | `core:entity:created`, `core:entity:updated`, `core:entity:moved`, `core:entity:deleted`, `core:folder:created`, `core:folder:renamed`, `core:folder:deleted`, `core:vault:file-changed`, `core:vault:file-moved`, `core:change-group:updated` |
+| **`config:read` + readable scope** | `core:config:changed` (filtered to own plugin scope, `global`, or `editor`) |
+| **`system_fs:read` (declared & approved)** | `core:system-fs:changed` |
+| **Never delivered to External** | `logs_*`, `sync_*`, `vault_registry_changed` |
+
+## 9. `plugin-bridge/1` Protocol Bounds and Rust Host Security
+
+### 9.1 Sandbox Handshake, CSP, and Rate Limits
+1. **Handshake:** Host mounts `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">` from a `blob:` URL with `#nonce=<32-hex CSPRNG>` (fails closed without CSPRNG). CSP enforces `default-src 'none'; script-src 'self' 'sha256-...' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; child-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`. On verified `sandbox:ready` (`event.origin === "null"`, `iframe.contentWindow !== null`, exact `nonce`), host transfers `MessageChannel.port2` via `host:init`.
+2. **Error Redaction:** `plugin-bridge/1` forwards sanitized `{ code, message }` (`<= 512` chars) only for structured `TransportError` instances; all unexpected internal host exceptions return `{ code: "rpc_error", message: "Plugin RPC operation failed." }`.
+
+| Security / Resource Bound | Enforced Limit |
+| :--- | :--- |
+| Handshake / Graceful unmount timeout | `10,000 ms` / `120 ms` |
+| Host / Client RPC timeout | `15,000 ms` / `16,000 ms` (exempt: `shell.showConfirm`, `shell.showPrompt`) |
+| RPC request rate limit (`O(1)` ring buffer) | `120` requests / `1,000 ms` |
+| Concurrent inflight RPCs (host / client cap) | `32` host inflight / `128` client pending |
+| Max RPC payload bytes / AST nodes / depth / method len | `1 MiB` / `16,384` nodes / depth `16` / `96` chars |
+| Concurrent interactive modals per external plugin | `1` (`too_many_requests`) |
+| `sandbox:focus` & `plugin:error` rate limits | `20` / `1,000 ms` each (`plugin:error` clamped `<= 512` chars before regex) |
+| Asset / UI-kit CSS streaming fetch limits | `4 MiB` (`10s`) / `512 KiB` (`4s`), `redirect: "error"`, same-origin/loopback allowlist, in-flight dedup |
+| Forbidden object keys | `__proto__`, `constructor`, `prototype` |
+
+### 9.2 Rust Plugin Host Security Invariants (`stratomicon-plugin`, `stratomicon-core`, `stratomicon-app`, `stratomicon-server`)
+- **Active-Document Sandbox CSP & `/vault/*` CORS Isolation:** Both Tauri `stratomicon-plugin://` (`crates/stratomicon-app/src/protocol.rs`) and `axum` HTTP (`crates/stratomicon-server/src/http/{binary,files,plugins}.rs`) emit `Content-Security-Policy: sandbox; default-src 'none'` on `text/html`, `image/svg+xml`, and `application/xhtml+xml` across all `/vault/*`, `/api/files/raw/*`, and plugin assets (exempting only verified Core `mermaid` `ui/mermaid-sandbox.html` and `--frontend-dir` static hosting). `/vault/*` CORS (including `OPTIONS` preflights) is restricted strictly to Tauri WebView origins (excluding `stratomicon-plugin://` origins). `HEAD` and `416` responses short-circuit without reading asset/file payloads.
+- **Fault-Tolerant Policy & Ruleset Isolation:** Disabling external plugins (`set_allow_external_plugins(false)`) never scans malformed external packages on disk; `open_vault` isolates broken external plugin candidates per package (`load_external_plugins_dir_resilient`, logging warnings instead of aborting vault open); unreadable external rulesets fall back to Core-only rulesets instead of clearing `CompiledRegistry`; `device` `config.nom` persistence applies targeted updates so `vault_local` overrides never leak across vaults.
+- **WASM ABI v2 Hardening:** `apply_wasm_config_mutations` enforces `MAX_WASM_CONFIG_MUTATIONS_PER_CALL = 64`; WASM log records cap fields at `24` with `O(1)` container summaries; `commit_plugin_command` verifies constant-time `package_sha256` against the live registry via zero-clone `verify_command_executable`; `OpenedScopedFile::open` verifies segment-by-segment non-symlink walk and canonical vault-root containment (`WasmFileInput::ContainedFile`).

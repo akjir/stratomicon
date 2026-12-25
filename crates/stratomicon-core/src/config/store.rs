@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use stratomicon_library::NomUtcTimestamp;
 
@@ -21,11 +23,36 @@ use super::types::{
 };
 use super::validation::{is_valid_option_key_for_directive, scope_to_directive};
 
+/// Lock-free atomic snapshot of `server.mcp_enabled` shared with transport bridges so MCP
+/// endpoints can enforce the toggle without acquiring the [`crate::CoreApi`] mutex.
+#[derive(Clone, Debug)]
+pub struct McpEnabledGate(Arc<AtomicBool>);
+
+impl McpEnabledGate {
+    /// Returns true when `server.mcp_enabled` is currently enabled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Creates a new gate initialized with `enabled`.
+    #[must_use]
+    fn new(enabled: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(enabled)))
+    }
+
+    /// Publishes an updated `server.mcp_enabled` state for lock-free readers.
+    fn store(&self, enabled: bool) {
+        self.0.store(enabled, Ordering::Relaxed);
+    }
+}
+
 /// Internal `CoreApi` coordinator combining `NOM Base 1.0.0` [`StoredConfigFile`], optional
 /// per-vault `tier vault_local` overlay, resolved [`ConfigDocument`], and atomic disk persistence.
 pub(crate) struct ConfigStore {
     config_path: Option<PathBuf>,
     document: ConfigDocument,
+    mcp_enabled_gate: McpEnabledGate,
     stored: StoredConfigFile,
     vault_local_id: Option<String>,
     vault_local_path: Option<PathBuf>,
@@ -39,9 +66,13 @@ impl ConfigStore {
     pub(crate) fn new() -> Self {
         let stored = StoredConfigFile::new_minimal(ConfigTier::Device, NomUtcTimestamp::now());
         let document = compute_effective_document(&stored, None);
+        let mcp_enabled = document
+            .get_module_bool("server", "mcp_enabled")
+            .unwrap_or(true);
         Self {
             config_path: None,
             document,
+            mcp_enabled_gate: McpEnabledGate::new(mcp_enabled),
             stored,
             vault_local_id: None,
             vault_local_path: None,
@@ -78,7 +109,10 @@ impl ConfigStore {
             },
             None => None,
         };
-        self.document = compute_effective_document(&self.stored, self.vault_local_stored.as_ref());
+        self.set_effective_document(compute_effective_document(
+            &self.stored,
+            self.vault_local_stored.as_ref(),
+        ));
         warning
     }
 
@@ -87,7 +121,7 @@ impl ConfigStore {
         self.vault_local_id = None;
         self.vault_local_path = None;
         self.vault_local_stored = None;
-        self.document = compute_effective_document(&self.stored, None);
+        self.set_effective_document(compute_effective_document(&self.stored, None));
     }
 
     /// Returns the attached per-vault `vault_local` vault identifier when present.
@@ -162,7 +196,10 @@ impl ConfigStore {
             }
             Err(error) => return Err(error),
         };
-        self.document = compute_effective_document(&loaded, self.vault_local_stored.as_ref());
+        self.set_effective_document(compute_effective_document(
+            &loaded,
+            self.vault_local_stored.as_ref(),
+        ));
         self.stored = loaded;
         self.config_path = Some(path.to_path_buf());
         Ok(())
@@ -194,7 +231,10 @@ impl ConfigStore {
             Err(error) => return Err(error),
         };
 
-        self.document = compute_effective_document(&loaded, self.vault_local_stored.as_ref());
+        self.set_effective_document(compute_effective_document(
+            &loaded,
+            self.vault_local_stored.as_ref(),
+        ));
         self.stored = loaded;
         self.config_path = Some(path.to_path_buf());
         Ok(self.snapshot())
@@ -204,6 +244,12 @@ impl ConfigStore {
     #[must_use]
     pub(crate) const fn document(&self) -> &ConfigDocument {
         &self.document
+    }
+
+    /// Returns a cloned lock-free [`McpEnabledGate`] tracking the active `server.mcp_enabled` toggle.
+    #[must_use]
+    pub(crate) fn mcp_enabled_gate(&self) -> McpEnabledGate {
+        self.mcp_enabled_gate.clone()
     }
 
     /// Updates the attached on-disk `config.nom` paths when a parent vault directory moved or renamed.
@@ -508,7 +554,10 @@ impl ConfigStore {
         if let Some(path) = self.config_path.as_deref() {
             write_config_atomically(path, &raw_nom)?;
         }
-        self.document = compute_effective_document(&candidate, self.vault_local_stored.as_ref());
+        self.set_effective_document(compute_effective_document(
+            &candidate,
+            self.vault_local_stored.as_ref(),
+        ));
         self.stored = candidate;
         Ok(raw_nom)
     }
@@ -520,14 +569,14 @@ impl ConfigStore {
                 delete_regular_config_file(path)?;
             }
             self.vault_local_stored = None;
-            self.document = compute_effective_document(&self.stored, None);
+            self.set_effective_document(compute_effective_document(&self.stored, None));
             return Ok(());
         }
         let raw_nom = candidate.to_canonical_nom()?;
         if let Some(path) = self.vault_local_path.as_deref() {
             write_config_atomically(path, &raw_nom)?;
         }
-        self.document = compute_effective_document(&self.stored, Some(&candidate));
+        self.set_effective_document(compute_effective_document(&self.stored, Some(&candidate)));
         self.vault_local_stored = Some(candidate);
         Ok(())
     }
@@ -536,6 +585,15 @@ impl ConfigStore {
     fn commit_stored_quiet(&mut self, candidate: StoredConfigFile) -> Result<(), CoreError> {
         let _ = self.commit_stored_inner(candidate)?;
         Ok(())
+    }
+
+    /// Replaces the resolved [`ConfigDocument`] and publishes updated lock-free atomic config gates.
+    fn set_effective_document(&mut self, document: ConfigDocument) {
+        let mcp_enabled = document
+            .get_module_bool("server", "mcp_enabled")
+            .unwrap_or(true);
+        self.mcp_enabled_gate.store(mcp_enabled);
+        self.document = document;
     }
 }
 

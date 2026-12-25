@@ -445,13 +445,15 @@ export function syncRawErrorHighlight(documentObject, viewport, text, diagnostic
 
 /**
  * Updates the synchronized Raw `.nom` line-number gutter, marking active and error lines.
- * Skips DOM rebuilding when line count and highlighted line range are unchanged.
+ * Uses incremental append/remove and range diffs when the gutter is already mounted, avoiding
+ * full `lineCount` DOM rebuilds on single-line edits.
  * @param {Document} documentObject DOM document factory.
  * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
  * @param {string} text Current raw `.nom` editor text.
  * @param {NomDiagnostic | null | undefined} diagnostic Active `.nom` diagnostic or `null`.
  * @param {RawLineNumbersCache | null | undefined} [cache] Optional mutable cache avoiding redundant rebuilds.
  * @param {number} [activeLine] Optional one-based active caret line number (`0` when unfocused/omitted).
+ * @param {number | null} [precomputedLineCount] Optional precomputed line count from a single-pass scan.
  */
 export function syncRawLineNumbers(
     documentObject,
@@ -459,12 +461,17 @@ export function syncRawLineNumbers(
     text,
     diagnostic,
     cache = null,
-    activeLine = 0
+    activeLine = 0,
+    precomputedLineCount = null
 ) {
     if (!viewport?.rawLineNumbersList) {
         return;
     }
-    const lineCount = computeLineCount(text);
+    const listElement = viewport.rawLineNumbersList;
+    const lineCount =
+        Number.isSafeInteger(precomputedLineCount) && precomputedLineCount >= 1
+            ? precomputedLineCount
+            : computeLineCount(text);
     const errorStartLine = diagnostic
         ? clampPositiveInteger(diagnostic.startLine, 1, lineCount)
         : 0;
@@ -475,7 +482,7 @@ export function syncRawLineNumbers(
         Number.isFinite(activeLine) && activeLine >= 1 && activeLine <= lineCount
             ? Math.floor(activeLine)
             : 0;
-    const currentChildCount = viewport.rawLineNumbersList.childNodes?.length ?? 0;
+    const currentChildCount = listElement.childNodes?.length ?? 0;
 
     if (
         cache !== null &&
@@ -485,8 +492,83 @@ export function syncRawLineNumbers(
         cache.errorEndLine === errorEndLine &&
         currentChildCount === lineCount
     ) {
-        updateActiveLineClass(viewport.rawLineNumbersList, cache.activeLine ?? 0, normalizedActiveLine);
+        updateActiveLineClass(listElement, cache.activeLine ?? 0, normalizedActiveLine);
         cache.activeLine = normalizedActiveLine;
+        syncRawEditorScroll(viewport);
+        return;
+    }
+
+    if (
+        cache !== null &&
+        cache !== undefined &&
+        currentChildCount > 0 &&
+        cache.lineCount === currentChildCount
+    ) {
+        const previousActiveLine = cache.activeLine ?? 0;
+        const previousErrorStart = cache.errorStartLine ?? 0;
+        const previousErrorEnd = cache.errorEndLine ?? 0;
+        if (previousActiveLine >= 1 && previousActiveLine <= currentChildCount) {
+            /** @type {HTMLElement | undefined} */ (
+                listElement.childNodes[previousActiveLine - 1]
+            )?.classList?.remove("raw-line-number-active");
+        }
+        if (lineCount < currentChildCount) {
+            for (let count = currentChildCount; count > lineCount; count -= 1) {
+                const tailNode = listElement.childNodes[listElement.childNodes.length - 1];
+                if (tailNode) {
+                    listElement.removeChild(tailNode);
+                }
+            }
+        }
+        const survivingCount = Math.min(currentChildCount, lineCount);
+        updateErrorLineRange(
+            listElement,
+            survivingCount,
+            previousErrorStart,
+            previousErrorEnd,
+            errorStartLine,
+            errorEndLine
+        );
+        if (lineCount > currentChildCount) {
+            const delta = lineCount - currentChildCount;
+            if (delta === 1) {
+                listElement.appendChild(
+                    createLineNumberNode(
+                        documentObject,
+                        lineCount,
+                        normalizedActiveLine,
+                        errorStartLine,
+                        errorEndLine
+                    )
+                );
+            } else {
+                const fragment = documentObject.createDocumentFragment();
+                for (let lineNumber = currentChildCount + 1; lineNumber <= lineCount; lineNumber += 1) {
+                    fragment.appendChild(
+                        createLineNumberNode(
+                            documentObject,
+                            lineNumber,
+                            normalizedActiveLine,
+                            errorStartLine,
+                            errorEndLine
+                        )
+                    );
+                }
+                listElement.appendChild(fragment);
+            }
+        }
+        if (normalizedActiveLine >= 1 && normalizedActiveLine <= survivingCount) {
+            /** @type {HTMLElement | undefined} */ (
+                listElement.childNodes[normalizedActiveLine - 1]
+            )?.classList?.add("raw-line-number-active");
+        }
+        cache.activeLine = normalizedActiveLine;
+        cache.lineCount = lineCount;
+        cache.errorStartLine = errorStartLine;
+        cache.errorEndLine = errorEndLine;
+        if (viewport.rawLineNumbers?.dataset) {
+            viewport.rawLineNumbers.dataset.lineCount = String(lineCount);
+        }
         syncRawEditorScroll(viewport);
         return;
     }
@@ -500,27 +582,18 @@ export function syncRawLineNumbers(
 
     const fragment = documentObject.createDocumentFragment();
     for (let lineNumber = 1; lineNumber <= lineCount; lineNumber += 1) {
-        const lineElement = documentObject.createElement("div");
-        const isErrorLine =
-            errorStartLine > 0 && lineNumber >= errorStartLine && lineNumber <= errorEndLine;
-        const isActiveLine = normalizedActiveLine === lineNumber;
-        const classes = ["raw-line-number"];
-        if (isActiveLine) {
-            classes.push("raw-line-number-active");
-        }
-        if (isErrorLine) {
-            classes.push("raw-line-number-error");
-        }
-        lineElement.className = classes.join(" ");
-        lineElement.setAttribute("data-line", String(lineNumber));
-        if (isErrorLine) {
-            lineElement.setAttribute("data-error-line", "true");
-        }
-        lineElement.textContent = String(lineNumber);
-        fragment.appendChild(lineElement);
+        fragment.appendChild(
+            createLineNumberNode(
+                documentObject,
+                lineNumber,
+                normalizedActiveLine,
+                errorStartLine,
+                errorEndLine
+            )
+        );
     }
 
-    viewport.rawLineNumbersList.replaceChildren(fragment);
+    listElement.replaceChildren(fragment);
     if (viewport.rawLineNumbers?.dataset) {
         viewport.rawLineNumbers.dataset.lineCount = String(lineCount);
     }
@@ -675,6 +748,42 @@ function countLeadingSpaces(lineText) {
 }
 
 /**
+ * Creates a single `.raw-line-number` gutter `<div>` for `lineNumber`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {number} lineNumber One-based line number.
+ * @param {number} activeLine One-based active caret line number (`0` if none).
+ * @param {number} errorStartLine Inclusive diagnostic start line (`0` if none).
+ * @param {number} errorEndLine Inclusive diagnostic end line (`0` if none).
+ * @returns {HTMLDivElement}
+ */
+function createLineNumberNode(
+    documentObject,
+    lineNumber,
+    activeLine,
+    errorStartLine,
+    errorEndLine
+) {
+    const lineElement = documentObject.createElement("div");
+    const isErrorLine =
+        errorStartLine > 0 && lineNumber >= errorStartLine && lineNumber <= errorEndLine;
+    const isActiveLine = activeLine === lineNumber;
+    const classes = ["raw-line-number"];
+    if (isActiveLine) {
+        classes.push("raw-line-number-active");
+    }
+    if (isErrorLine) {
+        classes.push("raw-line-number-error");
+    }
+    lineElement.className = classes.join(" ");
+    lineElement.setAttribute("data-line", String(lineNumber));
+    if (isErrorLine) {
+        lineElement.setAttribute("data-error-line", "true");
+    }
+    lineElement.textContent = String(lineNumber);
+    return lineElement;
+}
+
+/**
  * Extracts one 1-based line and its UTF-16 start offset from `text`.
  * @param {string} text Source text.
  * @param {number} targetLine One-based target line number.
@@ -717,5 +826,53 @@ function updateActiveLineClass(listElement, previousLine, nextLine) {
         /** @type {HTMLElement | undefined} */ (
             listElement.childNodes[nextLine - 1]
         )?.classList?.add("raw-line-number-active");
+    }
+}
+
+/**
+ * Diffs `.raw-line-number-error` classes and `data-error-line` attributes in place across existing gutter nodes.
+ * @param {HTMLElement} listElement Line numbers list container.
+ * @param {number} survivingCount Number of existing gutter rows still present.
+ * @param {number} previousStart Previous inclusive error start line (`0` if none).
+ * @param {number} previousEnd Previous inclusive error end line (`0` if none).
+ * @param {number} nextStart Next inclusive error start line (`0` if none).
+ * @param {number} nextEnd Next inclusive error end line (`0` if none).
+ */
+function updateErrorLineRange(
+    listElement,
+    survivingCount,
+    previousStart,
+    previousEnd,
+    nextStart,
+    nextEnd
+) {
+    if (previousStart === nextStart && previousEnd === nextEnd) {
+        return;
+    }
+    if (previousStart > 0 && previousEnd >= previousStart) {
+        const clearEnd = Math.min(previousEnd, survivingCount);
+        for (let lineNumber = previousStart; lineNumber <= clearEnd; lineNumber += 1) {
+            if (nextStart > 0 && lineNumber >= nextStart && lineNumber <= nextEnd) {
+                continue;
+            }
+            const node = /** @type {HTMLElement | undefined} */ (
+                listElement.childNodes[lineNumber - 1]
+            );
+            node?.classList?.remove("raw-line-number-error");
+            node?.removeAttribute?.("data-error-line");
+        }
+    }
+    if (nextStart > 0 && nextEnd >= nextStart) {
+        const applyEnd = Math.min(nextEnd, survivingCount);
+        for (let lineNumber = nextStart; lineNumber <= applyEnd; lineNumber += 1) {
+            if (previousStart > 0 && lineNumber >= previousStart && lineNumber <= previousEnd) {
+                continue;
+            }
+            const node = /** @type {HTMLElement | undefined} */ (
+                listElement.childNodes[lineNumber - 1]
+            );
+            node?.classList?.add("raw-line-number-error");
+            node?.setAttribute?.("data-error-line", "true");
+        }
     }
 }

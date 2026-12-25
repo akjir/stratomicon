@@ -687,9 +687,12 @@ fn assemble_entity_detail_read_only(
     registry: &CompiledRegistry,
 ) -> Result<EntityDetail, CoreError> {
     let validation = validate(&file, registry);
-    let backlinks = index.get_backlinks(&file.entity.id)?;
-    let outgoing_links = index.get_outgoing_links(&file.entity.id)?;
-    let mut stats = index.get_stats()?;
+    let (backlinks, outgoing_links, mut stats) = index.with_read_snapshot(|snapshot_index| {
+        let backlinks = snapshot_index.get_backlinks(&file.entity.id)?;
+        let outgoing_links = snapshot_index.get_outgoing_links(&file.entity.id)?;
+        let stats = snapshot_index.get_stats()?;
+        Ok((backlinks, outgoing_links, stats))
+    })?;
     stats.index_status = index_status;
     let ruleset_errors = collect_ruleset_authoring_errors(&file);
     let revision = Revision::from_bytes(raw_nom.as_bytes()).into_string();

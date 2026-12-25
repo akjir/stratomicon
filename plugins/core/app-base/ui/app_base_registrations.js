@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Fractal Tile Shell registrations (`app-base:nom-workspace` multi-window type with per-window
+ * Tile Shell registrations (`app-base:nom-workspace` multi-window type with per-window
  * Left/Right drawers, Top Bar status items, Editor settings section), context-menu action map,
  * and global keyboard/overlay listeners for `app-base`.
  */

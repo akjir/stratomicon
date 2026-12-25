@@ -663,7 +663,7 @@ fn validates_appendix_b2_record_depth_8_recursion_and_concurrent_reentrancy() {
     let report =
         CoreApi::validate_nom_with_registry(APPENDIX_B2_RECORD, &registry).expect("layer 1 parse");
     assert!(report.is_conformant());
-    assert!(report.diagnostics.is_empty());
+    assert_eq!(report.diagnostics, Vec::new());
     assert!(!report.truncated);
     assert_eq!(
         report.entity_status,
@@ -797,7 +797,7 @@ config 4kM9pQr2Tx 2026-12-05T12:00:00Z {
 "##;
     let report = CoreApi::validate_nom_with_registry(sample_cfg, &registry).expect("layer 1 parse");
     assert!(report.is_conformant(), "{:?}", report.diagnostics);
-    assert!(report.diagnostics.is_empty());
+    assert_eq!(report.diagnostics, Vec::new());
 }
 
 #[test]
@@ -1388,7 +1388,7 @@ fn enforces_open_entity_diagnostics_coordinates_and_warning_conformance() {
         meta_report.entity_status,
         EntityValidationStatus::MetaRuleset
     );
-    assert!(meta_report.diagnostics.is_empty());
+    assert_eq!(meta_report.diagnostics, Vec::new());
     assert!(!meta_report.is_conformant());
 
     let unknown_ent = "NOM 1.0.0\nunknown_type 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    x 1\n}\n";
@@ -1397,7 +1397,7 @@ fn enforces_open_entity_diagnostics_coordinates_and_warning_conformance() {
         unknown_report.entity_status,
         EntityValidationStatus::UnrecognizedEntity
     );
-    assert!(unknown_report.diagnostics.is_empty());
+    assert_eq!(unknown_report.diagnostics, Vec::new());
 
     let open_doc = r#"NOM 1.0.0
 open_doc 1a2b3c4d5e 2026-12-05T12:00:00Z {

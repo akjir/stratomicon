@@ -20,12 +20,14 @@ import { resolveEntityDirectiveBadge } from "./block_ui_helpers.js";
  * @property {boolean} delegatedBound
  * @property {Map<string, HTMLElement>} entityRowsById
  * @property {Map<string, HTMLElement>} fileRowsByPath
- * @property {boolean} hasTruncatedFolders
  * @property {Record<string, any> | null} lastViewState
  * @property {number} renderedLimitsVersion
  * @property {string | null} renamingFilePath
  * @property {string | null} renamingFolderPath
  * @property {VaultTreeRoot | null} treeRef
+ * @property {Set<string>} truncatedEntityIds
+ * @property {Set<string>} truncatedFilePaths
+ * @property {Set<string>} truncatedFolderPaths
  * @property {Map<string, number>} visibleFileLimits
  * @property {number} visibleLimitsVersion
  */
@@ -78,7 +80,9 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
     cache.entityRowsById.clear();
     cache.fileRowsByPath.clear();
     cache.activeElement = null;
-    cache.hasTruncatedFolders = false;
+    cache.truncatedEntityIds.clear();
+    cache.truncatedFilePaths.clear();
+    cache.truncatedFolderPaths.clear();
     const fragment = documentObject.createDocumentFragment();
     appendTreeChildren(documentObject, fragment, tree, viewState, callbacks, cache, "");
     container.replaceChildren(fragment);
@@ -107,12 +111,14 @@ function acquireVaultTreeCache(container, callbacks) {
             delegatedBound: false,
             entityRowsById: new Map(),
             fileRowsByPath: new Map(),
-            hasTruncatedFolders: false,
             lastViewState: null,
             renderedLimitsVersion: 0,
             renamingFilePath: null,
             renamingFolderPath: null,
             treeRef: null,
+            truncatedEntityIds: new Set(),
+            truncatedFilePaths: new Set(),
+            truncatedFolderPaths: new Set(),
             visibleFileLimits: new Map(),
             visibleLimitsVersion: 0,
         };
@@ -181,7 +187,15 @@ function appendTreeChildren(
         );
     }
     if (files.length > renderCount) {
-        cache.hasTruncatedFolders = true;
+        cache.truncatedFolderPaths.add(folderPath);
+        for (let index = renderCount; index < files.length; index += 1) {
+            const hiddenEntry = files[index];
+            if ("isVaultFile" in hiddenEntry && hiddenEntry.isVaultFile) {
+                cache.truncatedFilePaths.add(hiddenEntry.relativePath);
+            } else {
+                cache.truncatedEntityIds.add(/** @type {EntitySummary} */ (hiddenEntry).id);
+            }
+        }
         const remaining = files.length - renderCount;
         const nextChunk = Math.min(pageSize, remaining);
         const showMoreButton = documentObject.createElement("button");
@@ -614,12 +628,14 @@ function resetVaultTreeCacheStructure(cache) {
     cache.collapsedKey = "";
     cache.entityRowsById.clear();
     cache.fileRowsByPath.clear();
-    cache.hasTruncatedFolders = false;
     cache.lastViewState = null;
     cache.renderedLimitsVersion = 0;
     cache.renamingFilePath = null;
     cache.renamingFolderPath = null;
     cache.treeRef = null;
+    cache.truncatedEntityIds.clear();
+    cache.truncatedFilePaths.clear();
+    cache.truncatedFolderPaths.clear();
     cache.visibleFileLimits.clear();
     cache.visibleLimitsVersion = 0;
 }
@@ -687,27 +703,28 @@ function findRevealedFileIndex(files, viewState) {
 }
 
 /**
- * Returns true when the active selection is not currently mounted while one or more folders are truncated.
+ * Returns true only when the active selection is an unrendered direct child of an expanded truncated folder.
+ * Active targets inside collapsed folders return false so O(1) tree selection updates avoid full DOM rebuilds.
  * @param {VaultFileTreeDomCache} cache Container tree DOM cache.
  * @param {{ activeEntityId?: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null }} viewState Active selection state.
  * @returns {boolean}
  */
 function isActiveTargetHiddenInTruncatedFolder(cache, viewState) {
-    if (!cache.hasTruncatedFolders) {
+    if (cache.truncatedFolderPaths.size === 0) {
         return false;
     }
-    if (viewState.activeEntityId && !cache.entityRowsById.has(viewState.activeEntityId)) {
+    if (viewState.activeEntityId && cache.truncatedEntityIds.has(viewState.activeEntityId)) {
         return true;
     }
     if (
         viewState.activeVaultFilePath &&
-        !cache.fileRowsByPath.has(viewState.activeVaultFilePath)
+        cache.truncatedFilePaths.has(viewState.activeVaultFilePath)
     ) {
         return true;
     }
     if (
         viewState.activeInvalidNomPath &&
-        !cache.fileRowsByPath.has(viewState.activeInvalidNomPath)
+        cache.truncatedFilePaths.has(viewState.activeInvalidNomPath)
     ) {
         return true;
     }

@@ -194,8 +194,13 @@ impl Sha256 {
         compress_block(&mut self.state, &self.buffer);
 
         let mut digest = [0_u8; SHA256_DIGEST_BYTES];
-        for (chunk, word) in digest.chunks_exact_mut(4).zip(self.state.iter()) {
-            chunk.copy_from_slice(&word.to_be_bytes());
+        for (chunk, word) in digest
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(self.state.iter())
+        {
+            *chunk = word.to_be_bytes();
         }
         digest
     }
@@ -231,12 +236,9 @@ impl Sha256 {
             bytes = tail;
         }
 
-        let chunks = bytes.chunks_exact(SHA256_BLOCK_BYTES);
-        let remainder = chunks.remainder();
-        for chunk in chunks {
-            if let Ok(block) = <&[u8; SHA256_BLOCK_BYTES]>::try_from(chunk) {
-                compress_block(&mut self.state, block);
-            }
+        let (chunks, remainder) = bytes.as_chunks::<SHA256_BLOCK_BYTES>();
+        for block in chunks {
+            compress_block(&mut self.state, block);
         }
 
         if !remainder.is_empty() {
@@ -349,10 +351,8 @@ fn execute_round(working: &mut [u32; 8], schedule_word: u32, round_constant: u32
 /// Expands a 64-byte message block into the 64-word SHA-256 message schedule.
 fn expand_message_schedule(block: &[u8; SHA256_BLOCK_BYTES]) -> [u32; 64] {
     let mut schedule = [0_u32; 64];
-    for (slot, chunk) in schedule.iter_mut().take(16).zip(block.chunks_exact(4)) {
-        if let Ok(word_bytes) = <[u8; 4]>::try_from(chunk) {
-            *slot = u32::from_be_bytes(word_bytes);
-        }
+    for (slot, &word_bytes) in schedule.iter_mut().take(16).zip(block.as_chunks::<4>().0) {
+        *slot = u32::from_be_bytes(word_bytes);
     }
     for index in 16..64 {
         let previous_fifteen = schedule[index - 15];

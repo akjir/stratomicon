@@ -90,14 +90,15 @@ export function buildBlockReorderHandle(documentObject, options) {
  *   blockIndex: number,
  *   captureTarget: HTMLElement | null,
  *   cardElement: HTMLElement,
+ *   cardMetrics: Array<{ height: number, top: number }>,
  *   cards: Array<Element>,
  *   destinationIndex: number,
  *   indicatorCard: Element | null,
  *   indicatorClass: string | null,
- *   initialCardHeight: number,
- *   initialCardTop: number,
+ *   metricsScrollTop: number,
  *   onReorder: (sourceIndex: number, destinationIndex: number) => void,
  *   pointerId: number | null,
+ *   scrollBounds: { bottom: number, top: number } | null,
  *   startPointerX: number,
  *   startPointerY: number,
  *   startScrollTop: number,
@@ -142,22 +143,31 @@ export function createBlockDragController(options) {
         activeSession = null;
     };
 
-    const updateDragTarget = (pointerY) => {
+    const updateDragTarget = (pointerY, allowAutoScroll = true) => {
         if (activeSession === null || !Number.isFinite(pointerY)) {
             return;
         }
-        applyEdgeAutoScroll(scrollContainer, pointerY, AUTO_SCROLL_EDGE_PX, AUTO_SCROLL_STEP_PX);
-        const scrollDelta = readScrollTop(scrollContainer) - activeSession.startScrollTop;
+        if (allowAutoScroll) {
+            applyEdgeAutoScroll(
+                scrollContainer,
+                pointerY,
+                AUTO_SCROLL_EDGE_PX,
+                AUTO_SCROLL_STEP_PX,
+                activeSession.scrollBounds
+            );
+        }
+        const currentScrollTop = readScrollTop(scrollContainer);
+        const scrollDelta = currentScrollTop - activeSession.startScrollTop;
         const offsetY = pointerY - activeSession.startPointerY + scrollDelta;
         if (activeSession.cardElement.style) {
             activeSession.cardElement.style.transform = `translateY(${Math.round(offsetY)}px)`;
         }
 
-        const cardMetrics = measureBlockCardMetrics(activeSession, scrollContainer);
+        const metricsScrollDelta = currentScrollTop - activeSession.metricsScrollTop;
         const dropTarget = resolveBlockDropTarget(
-            cardMetrics,
+            activeSession.cardMetrics,
             activeSession.blockIndex,
-            pointerY
+            pointerY + metricsScrollDelta
         );
         clearDropIndicator(activeSession);
         activeSession.destinationIndex = dropTarget.destinationIndex;
@@ -203,6 +213,9 @@ export function createBlockDragController(options) {
             if (distance < DRAG_ACTIVATION_THRESHOLD_PX) {
                 return;
             }
+            activeSession.cardMetrics = captureBlockCardMetrics(activeSession.cards);
+            activeSession.metricsScrollTop = readScrollTop(scrollContainer);
+            activeSession.scrollBounds = readVerticalBounds(scrollContainer);
             activeSession.active = true;
             activeSession.cardElement.classList.add("block-card-dragging");
             documentObject.body?.classList?.add("is-dragging-block");
@@ -223,7 +236,7 @@ export function createBlockDragController(options) {
             return;
         }
         if (activeSession.active && Number.isFinite(event.clientY)) {
-            updateDragTarget(event.clientY);
+            updateDragTarget(event.clientY, false);
         }
         const wasActive = activeSession.active;
         const sourceIndex = activeSession.blockIndex;
@@ -266,34 +279,30 @@ export function createBlockDragController(options) {
                 return;
             }
 
-            const initialRect = dragOptions.cardElement.getBoundingClientRect();
-            const initialCardTop = Number.isFinite(initialRect?.top) ? initialRect.top : 0;
-            const initialCardHeight =
-                Number.isFinite(initialRect?.height) && initialRect.height >= 0
-                    ? initialRect.height
-                    : 0;
             const pointerId = Number.isFinite(event?.pointerId) ? event.pointerId : null;
             const captureTarget = /** @type {HTMLElement | null} */ (
                 event?.currentTarget ?? event?.target ?? null
             );
             capturePointerSafely(captureTarget, pointerId);
+            const startScrollTop = readScrollTop(scrollContainer);
 
             activeSession = {
                 active: false,
                 blockIndex: dragOptions.blockIndex,
                 captureTarget,
                 cardElement: dragOptions.cardElement,
+                cardMetrics: [],
                 cards,
                 destinationIndex: dragOptions.blockIndex,
                 indicatorCard: null,
                 indicatorClass: null,
-                initialCardHeight,
-                initialCardTop,
+                metricsScrollTop: startScrollTop,
                 onReorder: dragOptions.onReorder,
                 pointerId,
+                scrollBounds: null,
                 startPointerX: Number.isFinite(event?.clientX) ? event.clientX : 0,
                 startPointerY,
-                startScrollTop: readScrollTop(scrollContainer),
+                startScrollTop,
             };
 
             documentObject.addEventListener("pointermove", handlePointerMove);
@@ -405,6 +414,23 @@ function buildGripIconSvg(documentObject) {
 }
 
 /**
+ * Captures untransformed vertical bounds for every card once when a drag session activates.
+ * @param {Array<Element>} cards Ordered block card elements.
+ * @returns {Array<{ height: number, top: number }>}
+ */
+function captureBlockCardMetrics(cards) {
+    const metrics = new Array(cards.length);
+    for (let index = 0; index < cards.length; index += 1) {
+        const rect = cards[index].getBoundingClientRect();
+        metrics[index] = {
+            height: Number.isFinite(rect?.height) && rect.height >= 0 ? rect.height : 0,
+            top: Number.isFinite(rect?.top) ? rect.top : 0,
+        };
+    }
+    return metrics;
+}
+
+/**
  * Removes any active drop-target indicator class from the previous target card.
  * @param {BlockDragSession} session Active drag session state.
  */
@@ -417,29 +443,6 @@ function clearDropIndicator(session) {
 }
 
 /**
- * Measures untransformed vertical bounds for every card in the active drag session.
- * @param {BlockDragSession} session Active drag session state.
- * @param {HTMLElement | null} scrollContainer Scrollable workspace container.
- * @returns {Array<{ height: number, top: number }>}
- */
-function measureBlockCardMetrics(session, scrollContainer) {
-    const scrollDelta = readScrollTop(scrollContainer) - session.startScrollTop;
-    return session.cards.map((cardElement, index) => {
-        if (index === session.blockIndex) {
-            return {
-                height: session.initialCardHeight,
-                top: session.initialCardTop - scrollDelta,
-            };
-        }
-        const rect = cardElement.getBoundingClientRect();
-        return {
-            height: Number.isFinite(rect?.height) && rect.height >= 0 ? rect.height : 0,
-            top: Number.isFinite(rect?.top) ? rect.top : 0,
-        };
-    });
-}
-
-/**
  * Reads a finite scroll offset from `scrollContainer`, defaulting to `0` when unavailable.
  * @param {HTMLElement | null} scrollContainer Scrollable container element.
  * @returns {number}
@@ -448,4 +451,23 @@ function readScrollTop(scrollContainer) {
     return scrollContainer !== null && Number.isFinite(scrollContainer.scrollTop)
         ? scrollContainer.scrollTop
         : 0;
+}
+
+/**
+ * Reads vertical viewport bounds from `element` once for cached edge auto-scroll checks.
+ * @param {HTMLElement | null} element Scroll container element.
+ * @returns {{ bottom: number, top: number } | null}
+ */
+function readVerticalBounds(element) {
+    if (element === null || typeof element.getBoundingClientRect !== "function") {
+        return null;
+    }
+    const rect = element.getBoundingClientRect();
+    if (!Number.isFinite(rect?.top) || !Number.isFinite(rect?.bottom)) {
+        return null;
+    }
+    return {
+        bottom: rect.bottom,
+        top: rect.top,
+    };
 }

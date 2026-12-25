@@ -266,14 +266,17 @@ function applyRemovedTabsToPanes(runtime, controllers, removed) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} entityId Deleted entity ID.
+ * @returns {boolean} True when at least one visible pane held the deleted entity.
  */
 function clearDeletedEntityFromPanes(runtime, controllers, entityId) {
     const existingDoc = runtime.documentStore?.findByEntityId(entityId) ?? null;
+    let clearedAny = false;
     for (const pane of runtime.getVisiblePanes()) {
         if (
             pane.activeDetail?.file.entity.id === entityId ||
             (existingDoc !== null && pane.document === existingDoc)
         ) {
+            clearedAny = true;
             controllers.save.clearAutoSaveTimer(pane.paneId);
             controllers.renderer.disposeActiveDisplayView(pane.paneId);
             detachPaneFromDocument(runtime, pane);
@@ -291,6 +294,7 @@ function clearDeletedEntityFromPanes(runtime, controllers, entityId) {
     if (existingDoc !== null && existingDoc.status !== DOCUMENT_STATES.CLOSED) {
         existingDoc.close();
     }
+    return clearedAny;
 }
 
 /**
@@ -298,15 +302,18 @@ function clearDeletedEntityFromPanes(runtime, controllers, entityId) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} normalizedPath Deleted normalized relative file path.
+ * @returns {boolean} True when at least one visible pane held the deleted file.
  */
 function clearDeletedVaultFileFromPanes(runtime, controllers, normalizedPath) {
     const existingDoc = runtime.documentStore?.findByPath(normalizedPath) ?? null;
+    let clearedAny = false;
     for (const pane of runtime.getVisiblePanes()) {
         const matchesVaultFile =
             normalizeVaultRelativePath(pane.activeVaultFile?.relativePath) === normalizedPath;
         const matchesInvalidNom =
             normalizeVaultRelativePath(pane.activeInvalidNom?.relativePath) === normalizedPath;
         if (matchesVaultFile) {
+            clearedAny = true;
             controllers.save.clearAutoSaveTimer(pane.paneId);
             controllers.renderer.disposeActivePluginHost(pane.paneId);
             detachPaneFromDocument(runtime, pane);
@@ -315,6 +322,7 @@ function clearDeletedVaultFileFromPanes(runtime, controllers, normalizedPath) {
             hideExternalChangeBanner(runtime, controllers, pane.paneId);
         }
         if (matchesInvalidNom) {
+            clearedAny = true;
             controllers.save.clearAutoSaveTimer(pane.paneId);
             controllers.save.clearRawValidationTimer(pane.paneId);
             detachPaneFromDocument(runtime, pane);
@@ -326,6 +334,7 @@ function clearDeletedVaultFileFromPanes(runtime, controllers, normalizedPath) {
     if (existingDoc !== null && existingDoc.status !== DOCUMENT_STATES.CLOSED) {
         existingDoc.close();
     }
+    return clearedAny;
 }
 
 /**
@@ -353,14 +362,19 @@ function handleCoreEntityDeleted(runtime, controllers, envelope) {
     const { state } = runtime;
     const entityId = envelope?.event?.entityId ?? null;
     const relativePath = envelope?.event?.relativePath ?? null;
-    if (entityId !== null) {
-        clearDeletedEntityFromPanes(runtime, controllers, entityId);
-    }
+    const clearedAny =
+        entityId !== null ? clearDeletedEntityFromPanes(runtime, controllers, entityId) : false;
     const delta = applyEntityDeletedCatalogDelta(state, entityId, relativePath);
     commitCatalogDeltaUi(runtime, controllers, delta);
     if (entityId !== null) {
         const removed = removeEntityFromWorkspace(state.workspace, entityId);
-        applyRemovedTabsToPanes(runtime, controllers, removed);
+        if (
+            clearedAny ||
+            removed.activeChangedPanes.length > 0 ||
+            removed.touchedPanes.length > 0
+        ) {
+            applyRemovedTabsToPanes(runtime, controllers, removed);
+        }
     }
 }
 
@@ -430,15 +444,41 @@ function handleCoreEntityUpdated(runtime, controllers, envelope) {
     const previousKnownRevision =
         entityId !== null ? (state.entityRevisions.get(entityId) ?? null) : null;
 
+    const eventRelativePath =
+        typeof envelope?.event?.relativePath === "string" ? envelope.event.relativePath : null;
+    const openDoc =
+        runtime.documentStore?.findByEntityId(entityId) ??
+        runtime.documentStore?.findByPath(eventRelativePath) ??
+        null;
+
     const delta = applyEntityUpdatedCatalogDelta(state, envelope?.event);
     if (delta.needsResync) {
+        if (
+            openDoc !== null &&
+            openDoc.status !== DOCUMENT_STATES.CLOSED &&
+            envelope?.source !== "ui"
+        ) {
+            reconcileDocumentDirtyFromPanes(runtime, controllers, openDoc);
+            const transition = openDoc.transition({
+                deleted: false,
+                entityId,
+                relativePath: eventRelativePath ?? openDoc.state.relativePath,
+                revision: eventRevision,
+                source: envelope?.source ?? null,
+                type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+                vaultGeneration: state.vaultGeneration,
+            });
+            scheduleReactiveSync(runtime, controllers, {
+                fullCatalogResync: true,
+                refreshActiveEntity: transition.toState === DOCUMENT_STATES.LOADING,
+            });
+            return;
+        }
         scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
         return;
     }
     commitCatalogDeltaUi(runtime, controllers, delta);
 
-    const openDoc =
-        entityId !== null ? (runtime.documentStore?.findByEntityId(entityId) ?? null) : null;
     if (openDoc !== null && openDoc.status !== DOCUMENT_STATES.CLOSED) {
         reconcileDocumentDirtyFromPanes(runtime, controllers, openDoc);
         if (
@@ -732,15 +772,54 @@ function handleCoreFolderDeleted(runtime, controllers, envelope) {
             }
         }
     }
+    /** @type {Set<string>} */
+    const activeChangedPanes = new Set();
+    /** @type {Set<string>} */
+    const touchedPanes = new Set();
+    let clearedAnyPane = false;
+    let removedAnyTab = false;
+
     for (const deletedId of delta.deletedEntityIds ?? []) {
-        clearDeletedEntityFromPanes(runtime, controllers, deletedId);
+        if (clearDeletedEntityFromPanes(runtime, controllers, deletedId)) {
+            clearedAnyPane = true;
+        }
         const removed = removeEntityFromWorkspace(state.workspace, deletedId);
-        applyRemovedTabsToPanes(runtime, controllers, removed);
+        if (removed.activeChangedPanes.length > 0 || removed.touchedPanes.length > 0) {
+            removedAnyTab = true;
+            for (const paneId of removed.touchedPanes) {
+                touchedPanes.add(paneId);
+            }
+            for (const paneId of removed.activeChangedPanes) {
+                activeChangedPanes.add(paneId);
+            }
+        }
     }
     for (const deletedPath of delta.deletedFilePaths ?? []) {
-        handleCoreFileDeleted(runtime, controllers, deletedPath);
+        const normalizedPath = normalizeVaultRelativePath(deletedPath);
+        if (normalizedPath.length === 0) {
+            continue;
+        }
+        if (clearDeletedVaultFileFromPanes(runtime, controllers, normalizedPath)) {
+            clearedAnyPane = true;
+        }
+        const removed = removeVaultFileFromWorkspace(state.workspace, normalizedPath);
+        if (removed.removedAny || removed.touchedPanes.length > 0) {
+            removedAnyTab = true;
+            for (const paneId of removed.touchedPanes) {
+                touchedPanes.add(paneId);
+                activeChangedPanes.add(paneId);
+            }
+        }
     }
-    commitCatalogDeltaUi(runtime, controllers, delta);
+
+    if (clearedAnyPane || removedAnyTab || touchedPanes.size > 0 || activeChangedPanes.size > 0) {
+        applyRemovedTabsToPanes(runtime, controllers, {
+            activeChangedPanes: [...activeChangedPanes],
+            touchedPanes: [...touchedPanes],
+        });
+        runtime.markSessionStateDirty();
+    }
+    commitCatalogDeltaUi(runtime, controllers, delta, { skipTabPush: true });
 }
 
 /**
@@ -782,25 +861,14 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
         if (isPathInsideFolder(extendedPane.renamingFilePath ?? null, oldRelativePath)) {
             extendedPane.renamingFilePath = null;
         }
-        if (pane.document !== null && rekeyedDocuments.has(pane.document)) {
-            if (pane.activeVaultFile !== null) {
-                activeFileInside = true;
-            }
-            if (pane.activeDetail !== null) {
-                activeDocInside = true;
-            }
-            if (pane.activeInvalidNom !== null) {
-                activeInvalidNomInside = true;
-            }
-            continue;
-        }
         const rewritten = rewritePanePathsForFolderRename(pane, oldRelativePath, newRelativePath, {
             deferDocumentRekey: true,
         });
         if (
             (rewritten.docChanged || rewritten.fileChanged || rewritten.invalidNomChanged) &&
             pane.document !== null &&
-            rewritten.rewrittenPath !== null
+            rewritten.rewrittenPath !== null &&
+            !rekeyedDocuments.has(pane.document)
         ) {
             rekeyedDocuments.add(pane.document);
             if (runtime.documentStore) {

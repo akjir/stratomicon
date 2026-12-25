@@ -740,6 +740,9 @@ async function reconcileOpenDocumentsAfterSyncResolution(runtime, controllers, d
 
         const capturedGeneration = runtime.state.vaultGeneration;
         const loadSeq = doc.loadSeq;
+        let settled = false;
+        /** @type {unknown} */
+        let lastError = null;
         if (
             (result.entityId !== null || doc.state.kind === "nom_entity") &&
             typeof runtime.transport.getEntity === "function"
@@ -776,8 +779,10 @@ async function reconcileOpenDocumentsAfterSyncResolution(runtime, controllers, d
                         vaultFile: null,
                         vaultGeneration: capturedGeneration,
                     });
+                    settled = true;
                     continue;
-                } catch {
+                } catch (error) {
+                    lastError = error;
                     // Fall through to openVaultFile when entity ID changed or file is non-.nom.
                 }
             }
@@ -842,9 +847,28 @@ async function reconcileOpenDocumentsAfterSyncResolution(runtime, controllers, d
                         vaultGeneration: capturedGeneration,
                     });
                 }
-            } catch {
-                // Ignore transient reload error; reactive core event will reconcile state.
+                settled = true;
+            } catch (error) {
+                lastError = error;
             }
+        }
+        if (
+            !settled &&
+            !runtime.disposed &&
+            runtime.state.vaultGeneration === capturedGeneration &&
+            doc.status === DOCUMENT_STATES.LOADING &&
+            doc.loadSeq === loadSeq
+        ) {
+            doc.transition({
+                code: /** @type {{ code?: string }} */ (lastError)?.code ?? null,
+                loadSeq,
+                message:
+                    lastError !== null
+                        ? formatErrorMessage(lastError)
+                        : "Failed to reload document after sync conflict resolution.",
+                type: DOCUMENT_EVENTS.LOAD_FAILED,
+                vaultGeneration: capturedGeneration,
+            });
         }
     }
 }

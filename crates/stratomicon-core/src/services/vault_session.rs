@@ -200,22 +200,25 @@ impl VaultSession {
         let commit_result = {
             let vault = self.active.as_mut().ok_or(CoreError::VaultNotOpen)?;
             let (files, index, _history) = vault.parts_mut();
-            let swap_result = index
-                .swap_built_staging_index(built.database_path(), built.staging_path())
-                .and_then(|()| {
+            let database_path = built.database_path().to_path_buf();
+            let staging_path = built.staging_path().to_path_buf();
+            let swap_result = index.swap_built_staging_index_and_finalize(
+                &database_path,
+                &staging_path,
+                |swapped_index| {
                     built.mark_committed();
                     if content_changed {
-                        index.sync_from_vault_directory(
+                        swapped_index.sync_from_vault_directory(
                             files.root_directory(),
                             plugins.ruleset_registry(),
                         )
                     } else {
                         Ok(built.stats().clone())
                     }
-                });
+                },
+            );
             match swap_result {
-                Ok(mut stats) => {
-                    let health_change = index.mark_current();
+                Ok((mut stats, health_change)) => {
                     stats.index_status = index.health_status();
                     Ok((stats, health_change))
                 }
@@ -921,14 +924,22 @@ impl VaultSession {
                 .attach_vault_local(id, local_config_path, &mut sink);
         }
 
-        let external_count = match deps
-            .plugins
-            .load_external_plugins_dir(&external_plugins_dir)
-        {
-            Ok(count) => count,
-            Err(error) => {
-                rollback_failed_vault_open(deps, pre_open_epoch);
-                return Err(error);
+        let external_count = {
+            let mut sink = EventLogSink::new(
+                deps.events,
+                deps.logging.store_mut(),
+                pre_open_epoch,
+                deps.active_source,
+            );
+            match deps
+                .plugins
+                .load_external_plugins_dir(&external_plugins_dir, &mut sink)
+            {
+                Ok(count) => count,
+                Err(error) => {
+                    rollback_failed_vault_open(deps, pre_open_epoch);
+                    return Err(error);
+                }
             }
         };
         let _ = deps.plugins.sync_policy_from_config(deps.config);

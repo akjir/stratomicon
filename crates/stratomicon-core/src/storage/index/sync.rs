@@ -19,7 +19,7 @@ use super::fingerprint::compute_ruleset_fingerprint;
 use super::query::collect_rows;
 use super::schema::{
     discover_nom_files, wrap_sqlite_error, DiscoveredNomFile, InsertStatements, PreparedEntityRows,
-    INDEX_BATCH_SIZE, RULESET_FINGERPRINT_META_KEY,
+    INDEX_BATCH_SIZE, INDEX_SECONDARY_INDEXES_SQL, RULESET_FINGERPRINT_META_KEY,
 };
 
 /// Existing `SQLite` stat state loaded for one relative `.nom` path during incremental sync.
@@ -34,6 +34,45 @@ struct IncrementalPartition<'a> {
     stale_ids: Vec<String>,
     to_parse: Vec<&'a DiscoveredNomFile>,
     unchanged_ids: HashSet<String>,
+}
+
+/// Bulk-populates a fresh staging `SQLite` database (opened with tables only, zero secondary
+/// indexes) in one transaction, then creates all 29 secondary B-tree indexes and runs `ANALYZE`.
+pub(super) fn rebuild_staging_bulk_from_vault_directory(
+    connection: &mut Connection,
+    vault_root: &Path,
+    registry: &CompiledRegistry,
+) -> Result<(), CoreError> {
+    let discovered = discover_nom_files(vault_root)?;
+    let fingerprint = compute_ruleset_fingerprint(registry);
+
+    let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
+    {
+        let mut statements = InsertStatements::prepare(&transaction)?;
+        let mut seen_ids = HashSet::with_capacity(discovered.len());
+        for chunk in discovered.chunks(INDEX_BATCH_SIZE) {
+            let batch = parse_chunk_in_parallel(chunk, registry);
+            insert_rebuild_batch(&mut statements, &mut seen_ids, &batch)?;
+        }
+    }
+    {
+        let mut meta_statement = transaction
+            .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")
+            .map_err(wrap_sqlite_error)?;
+        meta_statement
+            .execute(params![RULESET_FINGERPRINT_META_KEY, fingerprint])
+            .map_err(wrap_sqlite_error)?;
+    }
+    transaction.commit().map_err(wrap_sqlite_error)?;
+
+    // Build all 29 secondary B-tree indexes in optimal bulk-sorted passes after rows are loaded.
+    connection
+        .execute_batch(INDEX_SECONDARY_INDEXES_SQL)
+        .map_err(wrap_sqlite_error)?;
+    connection
+        .execute_batch("PRAGMA analysis_limit = 400; ANALYZE;")
+        .map_err(wrap_sqlite_error)?;
+    Ok(())
 }
 
 /// Rebuilds the disposable `SQLite` cache completely from all `.nom` files under `vault_root`

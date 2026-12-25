@@ -8,7 +8,9 @@
 
 import { readBoundingRect } from "./dom_helpers.js";
 
+export const AUTO_SCROLL_BASE_FRAME_MS = 1000 / 60;
 const AUTO_SCROLL_EDGE_PX = 40;
+const AUTO_SCROLL_MAX_DELTA_MS = 100;
 const AUTO_SCROLL_STEP_PX = 14;
 const DRAG_ACTIVATION_THRESHOLD_PX = 6;
 const GHOST_OFFSET_X_PX = 14;
@@ -117,13 +119,28 @@ export function buildDropPayload(session) {
 }
 
 /**
- * Computes the next `scrollTop` and `scrollLeft` for edge auto-scrolling using layout reads only.
+ * Computes the next `scrollTop` and `scrollLeft` for edge auto-scrolling using layout reads only,
+ * scaling scroll distance proportionally by `deltaMs` relative to a 60Hz baseline frame.
  * @param {HTMLElement} scrollContainer Scrollable container element.
  * @param {number} pointerX Pointer viewport X coordinate.
  * @param {number} pointerY Pointer viewport Y coordinate.
+ * @param {number} [deltaMs] Elapsed milliseconds since the previous auto-scroll frame.
  * @returns {{ nextScrollLeft: number | null, nextScrollTop: number | null } | null}
  */
-export function computeEdgeAutoScroll(scrollContainer, pointerX, pointerY) {
+export function computeEdgeAutoScroll(
+    scrollContainer,
+    pointerX,
+    pointerY,
+    deltaMs = AUTO_SCROLL_BASE_FRAME_MS
+) {
+    if (!Number.isFinite(deltaMs) || deltaMs <= 0) {
+        return null;
+    }
+    const clampedDeltaMs = Math.min(AUTO_SCROLL_MAX_DELTA_MS, deltaMs);
+    const stepPx = AUTO_SCROLL_STEP_PX * (clampedDeltaMs / AUTO_SCROLL_BASE_FRAME_MS);
+    if (stepPx <= 0) {
+        return null;
+    }
     const rect = readBoundingRect(scrollContainer);
     if (rect === null) {
         return null;
@@ -134,7 +151,8 @@ export function computeEdgeAutoScroll(scrollContainer, pointerX, pointerY) {
         rect.bottom,
         scrollContainer.scrollTop,
         scrollContainer.scrollHeight,
-        scrollContainer.clientHeight
+        scrollContainer.clientHeight,
+        stepPx
     );
     const nextScrollLeft = computeAxisScroll(
         pointerX,
@@ -142,7 +160,8 @@ export function computeEdgeAutoScroll(scrollContainer, pointerX, pointerY) {
         rect.right,
         scrollContainer.scrollLeft,
         scrollContainer.scrollWidth,
-        scrollContainer.clientWidth
+        scrollContainer.clientWidth,
+        stepPx
     );
     if (nextScrollTop === null && nextScrollLeft === null) {
         return null;
@@ -186,10 +205,14 @@ export function createPendingDragSession(event, dragOptions, enableCopyMode) {
             typeof dragOptions.label === "string" && dragOptions.label.length > 0
                 ? dragOptions.label
                 : fallbackLabel,
+        lastAutoScrollMs: null,
         lastPointerX: startPointerX,
         lastPointerY: startPointerY,
         mode: enableCopyMode && event.ctrlKey ? "copy" : "move",
+        pendingPointerX: startPointerX,
+        pendingPointerY: startPointerY,
         pointerId: Number.isFinite(event?.pointerId) ? event.pointerId : null,
+        rafId: null,
         resolvedTarget: null,
         sourceElement: dragOptions.sourceElement ?? null,
         sourceZone: typeof dragOptions.sourceZone === "string" ? dragOptions.sourceZone : null,
@@ -232,7 +255,12 @@ export function matchesSessionPointer(session, event) {
 export function normalizeDragConfig(options) {
     const globalObject = options.globalObject ?? globalThis;
     const enableCopyMode = Boolean(options.enableCopyMode);
+    const hasExplicitNow = typeof options.now === "function";
     return {
+        cancelAnimationFrameFn:
+            typeof globalObject.cancelAnimationFrame === "function"
+                ? globalObject.cancelAnimationFrame.bind(globalObject)
+                : null,
         clearTimeoutFn:
             typeof globalObject.clearTimeout === "function"
                 ? globalObject.clearTimeout.bind(globalObject)
@@ -244,13 +272,18 @@ export function normalizeDragConfig(options) {
         documentObject: options.documentObject,
         enableCopyMode,
         globalObject,
+        hasExplicitNow,
         moveModeLabel:
             typeof options.modeLabels?.move === "string" && options.modeLabels.move.length > 0
                 ? options.modeLabels.move
                 : "Move",
-        now: typeof options.now === "function" ? options.now : () => Date.now(),
+        now: hasExplicitNow ? options.now : () => Date.now(),
         onDragStateChange: options.onDragStateChange,
         onDrop: options.onDrop,
+        requestAnimationFrameFn:
+            typeof globalObject.requestAnimationFrame === "function"
+                ? globalObject.requestAnimationFrame.bind(globalObject)
+                : null,
         resolveDropTarget: options.resolveDropTarget,
         setTimeoutFn:
             typeof globalObject.setTimeout === "function"
@@ -361,7 +394,15 @@ function clearDropHighlight(session) {
  * @param {number} clientSize Visible viewport extent.
  * @returns {number | null}
  */
-function computeAxisScroll(pointerCoord, minEdge, maxEdge, currentScroll, scrollSize, clientSize) {
+function computeAxisScroll(
+    pointerCoord,
+    minEdge,
+    maxEdge,
+    currentScroll,
+    scrollSize,
+    clientSize,
+    stepPx
+) {
     if (!Number.isFinite(currentScroll) || !Number.isFinite(scrollSize) || !Number.isFinite(clientSize)) {
         return null;
     }
@@ -370,11 +411,11 @@ function computeAxisScroll(pointerCoord, minEdge, maxEdge, currentScroll, scroll
         return null;
     }
     if (pointerCoord - minEdge < AUTO_SCROLL_EDGE_PX) {
-        const nextOffset = Math.max(0, currentScroll - AUTO_SCROLL_STEP_PX);
+        const nextOffset = Math.max(0, currentScroll - stepPx);
         return nextOffset !== currentScroll ? nextOffset : null;
     }
     if (maxEdge - pointerCoord < AUTO_SCROLL_EDGE_PX) {
-        const nextOffset = Math.min(maxScroll, currentScroll + AUTO_SCROLL_STEP_PX);
+        const nextOffset = Math.min(maxScroll, currentScroll + stepPx);
         return nextOffset !== currentScroll ? nextOffset : null;
     }
     return null;
@@ -456,10 +497,14 @@ function syncGhostContent(session, config) {
  *   highlightedElement: Element | null,
  *   items: Array<string>,
  *   label: string,
+ *   lastAutoScrollMs: number | null,
  *   lastPointerX: number,
  *   lastPointerY: number,
  *   mode: "copy" | "move",
+ *   pendingPointerX: number,
+ *   pendingPointerY: number,
  *   pointerId: number | null,
+ *   rafId: number | null,
  *   resolvedTarget: UiResolvedDropTarget | null,
  *   sourceElement: HTMLElement | null,
  *   sourceZone: string | null,
@@ -481,15 +526,18 @@ function syncGhostContent(session, config) {
 
 /**
  * @typedef {{
+ *   cancelAnimationFrameFn: ((id: number) => void) | null,
  *   clearTimeoutFn: typeof clearTimeout,
  *   copyModeLabel: string,
  *   documentObject: Document,
  *   enableCopyMode: boolean,
  *   globalObject: Record<string, any>,
+ *   hasExplicitNow: boolean,
  *   moveModeLabel: string,
  *   now: () => number,
  *   onDragStateChange?: (dragging: boolean) => void,
  *   onDrop: (payload: UiPointerDropPayload) => void,
+ *   requestAnimationFrameFn: ((callback: (timestamp: number) => void) => number) | null,
  *   resolveDropTarget: UiPointerDragOptions["resolveDropTarget"],
  *   setTimeoutFn: typeof setTimeout,
  *   showModeBadge: boolean,
