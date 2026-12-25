@@ -130,7 +130,7 @@ export function createInitialShellState(documentObject) {
         vaultSnapshot: null,
         vaultTransitionGeneration: 0,
         windowCloseRequestedUnsubscribe: null,
-        windowHeaderMode: "auto",
+        windowHeaderMode: "pinned",
         windowState: createDefaultWindowState(),
         windowStateChangedUnsubscribe: null,
     };

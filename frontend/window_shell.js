@@ -64,7 +64,7 @@ export function createWindowShell(options) {
     let lastSyncedDrawerStateRef = record.drawerState;
     let currentWidthPx = 800;
     let currentHeightPx = 600;
-    let headerMode = "hover-reveal";
+    let headerMode = "pinned";
     let isMaximized = false;
     let isDisposed = false;
     let isMountingPlugin = false;

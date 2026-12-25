@@ -11,7 +11,7 @@ For normative contracts, see [UI Framework `0.2.0-draft`](../specs/strat-ui-fram
 Instead of locking you into one main editor surrounded by global sidebars, Stratomicon works like a fast tiling window manager inside the app:
 
 - **Region A (Ribbon):** Launches plugin windows (shows open counts), hosts Core bottom utility icons (like Diagnostic logs), balances splits, and permanently anchors the **Vault switcher** and **Settings** buttons. On phones (`< 640px`), Region A moves to a **Bottom Navigation Bar**.
-- **Region B (Top Bar):** Holds Workspaces `1..5` (expandable via `+` up to `9`), the **Active Window Fast Switcher** pill (`Ctrl+P` / `Ctrl+Tab`), Tiled vs Maximized mode toggle, Auto vs Pinned window header toggle, right-side plugin status pills (sync conflicts, vault stats), `?` shortcuts, theme toggle, and desktop OS window buttons.
+- **Region B (Top Bar):** Holds Workspaces `1..5` (expandable via `+` up to `9`), the **Active Window Fast Switcher** pill (`Ctrl+P` / `Ctrl+Tab`), Tiled vs Maximized mode toggle, Pinned vs Auto window header toggle, right-side plugin status pills (sync conflicts, vault stats), `?` shortcuts, theme toggle, and desktop OS window buttons.
 - **Region C (Tiling Stage):** Arranges any combination of plugin windows side by side (for example, a `.nom` document workspace next to a Kanban task board and a live diagnostic log viewer). There is no global bottom status bar: temporary feedback appears as bottom-right floating **Undo toasts**.
 
 ![Stratomicon Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
@@ -84,7 +84,7 @@ flowchart LR
 ```
 
 - **Opt-in drawers only:** If a plugin registers zero drawers (like a Task Board), zero drawer toggle buttons appear in its window header. If `app-base` registers Left (`Files`, `Search`) and Right (`Backlinks`, `Outgoing links`, `Outline`) drawers, `[L]` and `[R]` toggle icons appear automatically.
-- **Minimal window headers (`6B`):** On desktop (`app.window_header_mode = auto`), resting tiles show only a clean `1px` border (`--accent` on the focused tile). Moving the mouse to the top `14px` edge reveals the `31px` header. Press `Alt+H` or click **Headers** in the Top Bar to pin headers permanently. On touch screens and Android, headers automatically switch to an always-visible `40px` `touch-bar`.
+- **Window headers (`6B`):** On desktop (`app.window_header_mode = pinned` by default), tiles show an always-visible `31px` header above the body. Press `Alt+H` or click **Headers pinned** in the Top Bar (or select **Auto (hover-reveal)** in Settings) to switch to border-only resting tiles (`--accent` on the focused tile) where moving the mouse to the top `14px` edge reveals the `31px` header. On touch screens and Android, headers always switch automatically to an always-visible `40px` `touch-bar`.
 
 ## 6. Responsive Layout: Desktop, Tablet, and Mobile (`< 640px`)
 
@@ -142,7 +142,7 @@ If you launch Stratomicon with `STRATOMICON_DISABLE_APP_PLUGINS=1`, `app-base` a
 | Toggle Maximum Mode | `Ctrl+M` | `Alt+M` |
 | Split window / flip split direction | `Ctrl+\` / `Ctrl+R` | `Alt+\` / `Alt+R` |
 | Balance all split ratios (`50/50`) | `Ctrl+Shift+B` | `Alt+B` |
-| Toggle Auto vs Pinned window headers | None | `Alt+H` |
+| Toggle Pinned vs Auto window headers | None | `Alt+H` |
 | Focus / swap neighboring tile | None | `Alt+Arrow` / `Alt+Shift+Arrow` |
 | Toggle focused window Left / Right drawer | `Ctrl+[` / `Ctrl+]` | `Alt+[` / `Alt+]` |
 | Resize or reset focused split gutter | `Arrow` / `Shift+Arrow` / `Enter` (`0`) | Same (on focused split gutter) |

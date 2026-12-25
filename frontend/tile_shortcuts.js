@@ -37,7 +37,7 @@ export const SHORTCUT_CHEAT_SHEET = Object.freeze([
         items: [
             { description: "Toggle focused window left drawer", keys: ["Ctrl+[", "Alt+["] },
             { description: "Toggle focused window right drawer", keys: ["Ctrl+]", "Alt+]"] },
-            { description: "Toggle hover-reveal vs pinned window headers", keys: ["Alt+H"] },
+            { description: "Toggle pinned vs hover-reveal window headers", keys: ["Alt+H"] },
             { description: "Close focused window", keys: ["Ctrl+Shift+W", "Alt+Q"] },
             { description: "Undo last layout or close action", keys: ["Alt+Z"] },
             { description: "Show this shortcut reference", keys: ["?"] },

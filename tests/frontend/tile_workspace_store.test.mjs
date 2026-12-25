@@ -55,10 +55,36 @@ const SAMPLE_TYPES = [
     },
 ];
 
-test("workspace store starts with 5 visible fixed workspaces and expands up to 9", () => {
+test("workspace store starts with 5 visible fixed workspaces, pinned headers by default, and expands up to 9", () => {
     const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
     assert.equal(store.getActiveWorkspaceId(), 1);
     assert.equal(store.getVisibleWorkspaceCount(), 5);
+    assert.equal(store.getHeaderVisibility(), "pinned");
+    assert.equal(store.serializeState().headerVisibility, "pinned");
+
+    const doc = createMockDocument();
+    const record = store.spawnWindow("mock-notes:doc");
+    const windowShell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: () => {},
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject: doc,
+        record,
+    });
+    assert.equal(windowShell.root.dataset.headerMode, "pinned");
+    windowShell.dispose();
+
+    store.setHeaderVisibility("auto");
+    assert.equal(store.getHeaderVisibility(), "auto");
+    store.setHeaderVisibility(/** @type {any} */ ("invalid"));
+    assert.equal(store.getHeaderVisibility(), "pinned");
 
     store.expandWorkspaces();
     assert.equal(store.getVisibleWorkspaceCount(), 6);

@@ -261,7 +261,7 @@ export function createShellHost(options) {
     };
 
     const setWindowHeaderMode = (mode, headerOptions = {}) => {
-        const normalized = mode === "pinned" ? "pinned" : "auto";
+        const normalized = mode === "auto" ? "auto" : "pinned";
         state.windowHeaderMode = normalized;
         workspaceStore.setHeaderVisibility(normalized);
         settingsController?.setWindowHeaderMode?.(normalized);

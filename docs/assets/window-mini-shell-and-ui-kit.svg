@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" role="img" aria-labelledby="title desc">
   <title id="title">Inside a Tile Window: Mini-Shell Anatomy, STRAT-UI Tokens, context.ui, and Z-Index Tiers</title>
-  <desc id="desc">Detailed architectural view inside one isolated Tile WindowShell showing hover-reveal and touch-bar headers, container-responsive Left, Right, and Bottom drawers, the Archetype 5 Canonical Framed Block Card, STRAT-UI Dark and Light figure-ground tokens, the eight frozen context.ui namespaces, and deterministic UI_Z_INDEX stacking tiers.</desc>
+  <desc id="desc">Detailed architectural view inside one isolated Tile WindowShell showing pinned (default), hover-reveal, and touch-bar headers, container-responsive Left, Right, and Bottom drawers, the Archetype 5 Canonical Framed Block Card, STRAT-UI Dark and Light figure-ground tokens, the eight frozen context.ui namespaces, and deterministic UI_Z_INDEX stacking tiers.</desc>
   <defs>
     <style>
       .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
@@ -47,7 +47,7 @@
 
   <!-- 14px Hover Sensor -->
   <rect x="44" y="112" width="582" height="24" rx="4" class="sensor-bar" />
-  <text x="335" y="128" text-anchor="middle" class="mono">14px Top Hover Sensor (Auto) -&gt; reveals 31px header | Touch/Android: 40px touch-bar</text>
+  <text x="335" y="128" text-anchor="middle" class="mono">Pinned 31px header (default) | Auto: 14px hover sensor | Touch: 40px touch-bar</text>
 
   <!-- Window Header -->
   <rect x="44" y="140" width="582" height="32" rx="5" class="win-hdr" />

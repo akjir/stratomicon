@@ -30,16 +30,16 @@ export function resolvePresentationPolicy(metrics) {
     const isAndroid = Boolean(metrics?.isAndroid);
     const isCoarsePointer = Boolean(metrics?.isCoarsePointer);
     const userLayoutMode = metrics?.userLayoutMode === "maximized" ? "maximized" : "tiled";
-    const headerVisibility = metrics?.headerVisibility === "pinned" ? "pinned" : "auto";
+    const headerVisibility = metrics?.headerVisibility === "auto" ? "auto" : "pinned";
 
     const breakpoint = classifyBreakpoint(viewportWidth, isAndroid);
     const ribbonPlacement = viewportWidth < NARROW_PHONE_BREAKPOINT_PX ? "bottom" : "left";
     const headerMode =
-        headerVisibility === "pinned"
-            ? "pinned"
-            : isCoarsePointer || breakpoint === "mobile"
-              ? "touch-bar"
-              : "hover-reveal";
+        isCoarsePointer || breakpoint === "mobile"
+            ? "touch-bar"
+            : headerVisibility === "auto"
+              ? "hover-reveal"
+              : "pinned";
 
     const gapPx = breakpoint === "ultrawide" ? 8 : breakpoint === "mobile" ? 0 : 6;
     const outerGapPx = breakpoint === "ultrawide" ? 8 : breakpoint === "mobile" ? 0 : 6;

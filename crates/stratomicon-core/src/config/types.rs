@@ -74,7 +74,7 @@ impl ConfigDocument {
         );
         app.insert(
             "window_header_mode".to_owned(),
-            ConfigValue::String("auto".to_owned()),
+            ConfigValue::String("pinned".to_owned()),
         );
         sections.insert(ConfigScope::Module("app".to_owned()), app);
 
@@ -857,7 +857,7 @@ mod tests {
         );
         assert_eq!(
             document.get_module_str("app", "window_header_mode"),
-            Some("auto")
+            Some("pinned")
         );
         assert_eq!(document.get_module_i64("editor", "tab_width"), Some(4));
         assert_eq!(document.get_module_str("global", "theme"), Some("dark"));

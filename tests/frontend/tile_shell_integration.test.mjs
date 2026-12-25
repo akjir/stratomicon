@@ -191,7 +191,7 @@ async function createProductionTileShellHarness() {
     });
     let siblingShell = null;
     const configWrites = [];
-    let appHeaderMode = "auto";
+    let appHeaderMode = "pinned";
     let loggingEnabled = true;
 
     const transport = {
@@ -476,7 +476,22 @@ test("header pin persistence, fast switcher, entity-blind openEntity routing, un
     const { app, appShell, configWrites, documentObject, setViewportSize, siblingShell, stage } =
         await createProductionTileShellHarness();
     try {
-        // Alt+H toggles hover-reveal <-> pinned headers and persists app.window_header_mode.
+        // Desktop headers start pinned by default; Alt+H toggles pinned <-> hover-reveal and persists app.window_header_mode.
+        const initialWindow = stage.querySelector(".tile-window");
+        assert.equal(initialWindow?.dataset.headerMode, "pinned");
+        documentObject.dispatchEvent({ altKey: true, key: "h", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(
+            configWrites.some(
+                (write) =>
+                    write.scope?.name === "app" &&
+                    write.key === "window_header_mode" &&
+                    write.value === "auto"
+            ),
+            true,
+            "Alt+H persists app.window_header_mode = auto"
+        );
+        assert.equal(stage.querySelector(".tile-window")?.dataset.headerMode, "hover-reveal");
         documentObject.dispatchEvent({ altKey: true, key: "h", type: "keydown" });
         await flushMicrotasks();
         assert.equal(
@@ -487,8 +502,9 @@ test("header pin persistence, fast switcher, entity-blind openEntity routing, un
                     write.value === "pinned"
             ),
             true,
-            "Alt+H persists app.window_header_mode = pinned"
+            "Second Alt+H persists app.window_header_mode = pinned"
         );
+        assert.equal(stage.querySelector(".tile-window")?.dataset.headerMode, "pinned");
 
         // Alt+P opens Fast Switcher and Escape closes it.
         documentObject.dispatchEvent({ altKey: true, key: "p", type: "keydown" });

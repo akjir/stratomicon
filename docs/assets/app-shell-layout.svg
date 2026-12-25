@@ -97,7 +97,7 @@
     <rect x="546" y="85" width="70" height="30" rx="6" class="slot-shell" />
     <text x="581" y="104" text-anchor="middle" class="label-muted">Tiled</text>
     <rect x="622" y="85" width="82" height="30" rx="6" class="slot-shell" />
-    <text x="663" y="104" text-anchor="middle" class="label-muted">Hdr: Auto</text>
+    <text x="663" y="104" text-anchor="middle" class="label-muted">Hdr: Pinned</text>
 
     <!-- OS Drag spacer -->
     <rect x="712" y="85" width="90" height="30" rx="6" fill="none" stroke="#2a3442" stroke-dasharray="3 3" />
@@ -175,7 +175,7 @@
     <g id="tile-win-1">
       <rect x="110" y="160" width="590" height="448" rx="8" class="win-focused" />
 
-      <!-- Window Header (31px hover-reveal or pinned) -->
+      <!-- Window Header (31px pinned by default or hover-reveal) -->
       <rect x="111" y="161" width="588" height="32" rx="7" class="win-header" />
       <text x="124" y="181" class="label-sm">⋮⋮  Workspace · Welcome to Stratomicon.nom  ●</text>
       <text x="535" y="181" class="mono">[L] [R]  [□] [⋮] [×]</text>
@@ -219,7 +219,7 @@
       <text x="322" y="440" class="label-muted">mount inside any window via shell.nomViews / fileViews.</text>
 
       <text x="310" y="570" class="mono">Focused tile border: 1px solid var(--accent)</text>
-      <text x="310" y="586" class="mono-muted">Hover sensor (14px) reveals header in Auto mode</text>
+      <text x="310" y="586" class="mono-muted">Pinned by default; Auto uses 14px hover sensor</text>
     </g>
 
     <!-- Vertical Split Resize Gutter -->

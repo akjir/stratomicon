@@ -46,7 +46,7 @@ Single compact horizontal bar (`38px` desktop, `44px` mobile):
 2. **Center Cluster (Active Window & Layout Controls + Frameless OS Drag):**
    - **Active Window Fast Switcher Pill (`4A`):** Shows `<icon> <window title> (<position>/<total>)` in Maximum/Auto-max modes and quick switcher access on all sizes; clicking opens the Fast Switcher (`Ctrl+Tab` / `Ctrl+P` / `Alt+P`).
    - **Layout Mode Toggle:** Cycles Tiled vs Maximized mode (displaying `Auto-max` indicator when forced below `720px`).
-   - **Header Visibility Toggle (`6B`):** Toggles desktop window headers between `auto` (`hover-reveal`) and `pinned` (persisted via `app.window_header_mode` in `config.nom`; hidden on touch devices where `touch-bar` is always active).
+   - **Header Visibility Toggle (`6B`):** Toggles desktop window headers between `pinned` (default) and `auto` (`hover-reveal`) (persisted via `app.window_header_mode` in `config.nom`; hidden on touch devices where `touch-bar` is always active).
    - **Frameless OS Drag Spacer:** On desktop Tauri (`app.window_frame == "custom"`), empty space initiates native OS window dragging (`startWindowDragging`) and double-click toggles OS maximize (`toggleWindowMaximize`).
 3. **Right Cluster (Status Pills, Utility Controls, OS Window Controls):**
    - **Plugin Top Bar Status Pills (`region top_bar`, `8A`):** Compact status/sync/conflict indicators (for example `app-base` Sync conflicts badge and Vault stats pill) sorted by `(order, id)`.
@@ -71,8 +71,8 @@ Single compact horizontal bar (`38px` desktop, `44px` mobile):
 Every tiled window instance wraps plugin content in a standardized `WindowShell` with `isolation: isolate` and CSS container queries (`container-name: tile-window-frame` on the outer frame, `container-name: tile-window-body` on the body):
 
 1. **Window Header (`31px` desktop / `40px` `touch-bar` mobile):**
+   - **Desktop `pinned` (`app.window_header_mode == "pinned"`, default):** Always visible above the body.
    - **Desktop `hover-reveal` (`app.window_header_mode == "auto"`):** Hidden at rest (`opacity: 0; pointer-events: none`), revealing smoothly on hover over a `14px` invisible top edge sensor (`.tile-window-hover-sensor`) or keyboard focus inside the header (`:focus-within`). Focused tile displays a subtle `1px` `--accent` border so active focus is always unmistakable at rest.
-   - **Desktop `pinned` (`app.window_header_mode == "pinned"`):** Always visible above the body.
    - **Coarse-Pointer / Mobile (`touch-bar`):** Always visible `40px` bar with touch-friendly buttons.
    - **Header Contents:** Drag grip + icon + live title (`setTitle`) + dirty indicator dot (`setDirty`) + optional mono badge (`setHeaderBadge`) + conditional Left/Right/Bottom drawer toggle buttons (rendered ONLY when that window registers `>= 1` view on that side) + optional plugin header actions + maximize/restore + overflow `⋮` menu (drawer toggles, Split right, Split below, Flip split direction, Maximize/Restore, Move to WS `1..N`, Close window) + close button (`×`).
    - **Progressive Compaction (`@container tile-window-frame`):**
@@ -152,7 +152,7 @@ Primary desktop bindings (`Ctrl`) pair with browser-safe `Alt` aliases (skipped 
 | Toggle Maximum Mode | `Ctrl+M` | `Alt+M` |
 | Split focused window (or flip direction) | `Ctrl+\` / `Ctrl+R` | `Alt+\` / `Alt+R` |
 | Balance all split ratios (`0.5`) | `Ctrl+Shift+B` | `Alt+B` |
-| Toggle window headers (`auto` / `pinned`) | None | `Alt+H` |
+| Toggle window headers (`pinned` / `auto`) | None | `Alt+H` |
 | Focus directional neighbor | None | `Alt+Arrow` |
 | Swap with directional neighbor | None | `Alt+Shift+Arrow` |
 | Toggle focused window Left / Right drawer | `Ctrl+[` / `Ctrl+]` | `Alt+[` / `Alt+]` |

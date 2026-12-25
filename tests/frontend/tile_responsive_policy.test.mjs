@@ -7,6 +7,18 @@ import test from "node:test";
 import { resolvePresentationPolicy } from "../../frontend/responsive_policy.js";
 
 test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow mobile breakpoints", () => {
+    const defaultDesktop = resolvePresentationPolicy({
+        isAndroid: false,
+        isCoarsePointer: false,
+        layoutExceedsBounds: false,
+        stageHeight: 900,
+        stageWidth: 1400,
+        userLayoutMode: "tiled",
+        viewportWidth: 1440,
+    });
+    assert.equal(defaultDesktop.breakpoint, "desktop");
+    assert.equal(defaultDesktop.headerMode, "pinned");
+
     const ultrawide = resolvePresentationPolicy({
         headerVisibility: "auto",
         isAndroid: false,
@@ -24,7 +36,7 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
     assert.ok(ultrawide.splitWidthMultiplier > 1.0);
 
     const mobile = resolvePresentationPolicy({
-        headerVisibility: "auto",
+        headerVisibility: "pinned",
         isAndroid: false,
         isCoarsePointer: true,
         layoutExceedsBounds: false,
@@ -37,6 +49,22 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
     assert.equal(mobile.effectiveMode, "maximized-auto");
     assert.equal(mobile.ribbonPlacement, "bottom");
     assert.equal(mobile.headerMode, "touch-bar");
+
+    const coarseTabletPinned = resolvePresentationPolicy({
+        headerVisibility: "pinned",
+        isAndroid: false,
+        isCoarsePointer: true,
+        layoutExceedsBounds: false,
+        stageHeight: 760,
+        stageWidth: 960,
+        userLayoutMode: "tiled",
+        viewportWidth: 1000,
+    });
+    assert.equal(
+        coarseTabletPinned.headerMode,
+        "touch-bar",
+        "coarse-pointer devices must always use touch-bar even when headerVisibility is pinned"
+    );
 });
 
 test("resolvePresentationPolicy auto-maximizes when tree overflows stage and honors soft-keyboard hysteresis", () => {

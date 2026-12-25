@@ -30,7 +30,7 @@ export function createSkeletonTransport(overrides = {}) {
     const appConfig = {
         restore_workspace_state: true,
         window_frame: "custom",
-        window_header_mode: "auto",
+        window_header_mode: "pinned",
     };
     const workspaceStateByVault = new Map();
     const restoreEnabledByVault = new Map();

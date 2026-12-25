@@ -123,6 +123,13 @@ test("index.html defines a pure 3-region Tile App Shell skeleton without legacy 
         assert.ok(html.includes(regionId), `index.html skeleton must declare ${regionId}`);
     }
 
+    assert.ok(
+        html.includes('id="tile-header-mode-btn"') &&
+            html.indexOf('<option value="pinned">') !== -1 &&
+            html.indexOf('<option value="pinned">') < html.indexOf('<option value="auto">'),
+        "index.html must list pinned window headers as the default option"
+    );
+
     for (const removedId of [
         'id="status-bar"',
         'id="left-panel"',
@@ -162,6 +169,7 @@ test("bare 3-region Tile Shell skeleton operates cleanly with zero plugins, empt
         const appShell = doc.getElementById("app-shell");
         assert.equal(appShell.dataset.breakpoint, "desktop");
         assert.equal(appShell.dataset.ribbonPlacement, "left");
+        assert.equal(doc.getElementById("tile-header-mode-btn").getAttribute("aria-pressed"), "true");
         assert.equal(doc.getElementById("window-controls").hidden, false);
         assert.equal(doc.getElementById("topbar-status-slot").hidden, true);
         assert.equal(doc.getElementById("tile-ribbon-bottom-plugins").hidden, true);
@@ -1128,11 +1136,12 @@ test("window header mode toggle awaits pending config write before window close,
     try {
         await app.ready;
         const headerModeBtn = doc.getElementById("tile-header-mode-btn");
-        assert.equal(headerModeBtn.getAttribute("aria-pressed"), "false");
-
-        // Toggle header visibility Auto -> Pinned (starts pending config write).
-        headerModeBtn.dispatchEvent({ type: "click" });
         assert.equal(headerModeBtn.getAttribute("aria-pressed"), "true");
+        assert.equal(doc.getElementById("settings-window-header-mode-select").value, "pinned");
+
+        // Toggle header visibility Pinned -> Auto (starts pending config write).
+        headerModeBtn.dispatchEvent({ type: "click" });
+        assert.equal(headerModeBtn.getAttribute("aria-pressed"), "false");
 
         // Stale config_changed arriving before write commits must not revert local toggle.
         assert.equal(typeof coreEventListener, "function");
@@ -1145,7 +1154,7 @@ test("window header mode toggle awaits pending config write before window close,
         await flushMicrotasks();
         assert.equal(
             headerModeBtn.getAttribute("aria-pressed"),
-            "true",
+            "false",
             "stale config_changed must not revert an in-flight window_header_mode toggle"
         );
 
@@ -1161,8 +1170,8 @@ test("window header mode toggle awaits pending config write before window close,
         await firstWriteResolver();
         await flushMicrotasks();
         assert.deepEqual(callOrder, [
-            "setConfigOption:start:window_header_mode=pinned",
-            "setConfigOption:done:window_header_mode=pinned",
+            "setConfigOption:start:window_header_mode=auto",
+            "setConfigOption:done:window_header_mode=auto",
             "closeWindow",
         ]);
 

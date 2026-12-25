@@ -738,7 +738,7 @@ mod tests {
                 &ConfigScope::module("app").expect("scope"),
                 "window_header_mode"
             ),
-            Some("auto")
+            Some("pinned")
         );
         assert_eq!(
             initial
@@ -758,12 +758,21 @@ mod tests {
             .set_option(
                 &ConfigScope::module("app").expect("scope"),
                 "window_header_mode",
-                ConfigValue::String("pinned".to_owned()),
+                ConfigValue::String("auto".to_owned()),
             )
             .expect("setting app.window_header_mode must persist");
         assert!(updated.raw_nom.contains("auto_start true\n"));
-        assert!(updated.raw_nom.contains("window_header_mode pinned\n"));
-        assert!(!updated.raw_nom.contains("window_header_mode \"pinned\""));
+        assert!(updated.raw_nom.contains("window_header_mode auto\n"));
+        assert!(!updated.raw_nom.contains("window_header_mode \"auto\""));
+        let repinned = store
+            .set_option(
+                &ConfigScope::module("app").expect("scope"),
+                "window_header_mode",
+                ConfigValue::String("pinned".to_owned()),
+            )
+            .expect("setting app.window_header_mode back to pinned must persist");
+        assert!(repinned.raw_nom.contains("window_header_mode pinned\n"));
+        assert!(!repinned.raw_nom.contains("window_header_mode \"pinned\""));
         assert!(matches!(
             store.set_option(
                 &ConfigScope::module("app").expect("scope"),

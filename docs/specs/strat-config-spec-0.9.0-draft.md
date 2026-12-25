@@ -217,7 +217,7 @@ Every built-in Core module section below defines its canonical fields, types, co
 
 - `restore_workspace_state` (`bool`, default `true`, **`local_only`**): Controls whether the App Shell and active UI plugins persist and restore per-vault workspace session state (workspaces `1..9`, flat BSP split trees, open tile windows, focus/MRU state, layout mode, per-window drawer state, and plugin-owned state slices such as per-window document tabs, scroll offsets, collapsed folders, and filters) inside disposable `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json`. Stored per vault in `tier vault_local` (`<app_local_data_dir>/vaults/<vault_id>/config.nom`, never synced to `vault_shared`, defaulting to `true` when absent). Setting `app.restore_workspace_state` to `false` MUST immediately delete the active vault's `workspace_state.json` file on disk; re-enabling it resumes saving live session state. Reopening the last active vault on startup remains governed independently by `vaults.active_id` in `tier device` `config.nom` even when `app.restore_workspace_state` is `false`. Desktop OS window position, size, and startup state (`normal`, `maximized`, `minimized`) are never stored in `config.nom`; on desktop (Windows and Linux) they persist separately in disposable device-local `<app_local_data_dir>/window_state.json` ([UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md)).
 - `window_frame` (`enum`: `custom` | `native`, default `custom`, **`device_only`**): Selects desktop OS window chrome mode (`custom` for frameless Top Bar with OS drag and pinned controls, or `native` for OS decorations; ignored on Android and browser debug mode).
-- `window_header_mode` (`enum`: `auto` | `pinned`, default `auto`, **`device_only`**): Selects desktop per-window header visibility inside tiled workspaces (`auto` for Hyprland-style border-only resting windows with a `14px` top hover sensor revealing the `31px` header on hover or focus, or `pinned` for always-visible `31px` headers; ignored on coarse-pointer and Android mobile devices, which always use `40px` `touch-bar` headers). Legacy `0.8.0` `left_panel_open` and `right_panel_open` keys, if present in an older user file on disk, are ignored harmlessly without failing config load.
+- `window_header_mode` (`enum`: `auto` | `pinned`, default `pinned`, **`device_only`**): Selects desktop per-window header visibility inside tiled workspaces (`pinned` for always-visible `31px` headers, or `auto` for Hyprland-style border-only resting windows with a `14px` top hover sensor revealing the `31px` header on hover or focus; ignored on coarse-pointer and Android mobile devices, which always use `40px` `touch-bar` headers). Legacy `0.8.0` `left_panel_open` and `right_panel_open` keys, if present in an older user file on disk, are ignored harmlessly without failing config load.
 
 #### 2. `global` (`portable`)
 
@@ -563,7 +563,7 @@ config 4kM9pQr2Tx 2026-12-05T12:00:00Z {
 
     app 3xN9rT 2026-12-05T12:00:00Z {
         window_frame custom
-        window_header_mode auto
+        window_header_mode pinned
     }
 
     editor 8pQr2m 2026-12-05T12:00:00Z {

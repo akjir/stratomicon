@@ -74,7 +74,7 @@ export function createWorkspaceStore(options = {}) {
     let visibleWorkspaceCount = DEFAULT_VISIBLE_WORKSPACES;
     let nextWindowSequence = 1;
     /** @type {"auto" | "pinned"} */
-    let headerVisibility = "auto";
+    let headerVisibility = "pinned";
 
     const emit = (reason, workspaceId = activeWorkspaceId) => {
         for (const listener of [...listeners]) {
@@ -328,7 +328,7 @@ export function createWorkspaceStore(options = {}) {
         );
         visibleWorkspaceCount = Math.max(savedVisible, activeWorkspaceId, maxOccupied);
         if (!hydrateOptions.preserveHeaderVisibility) {
-            headerVisibility = rawSnapshot.headerVisibility === "pinned" ? "pinned" : "auto";
+            headerVisibility = rawSnapshot.headerVisibility === "auto" ? "auto" : "pinned";
         }
         const restoredSequence =
             Number.isSafeInteger(rawSnapshot.nextWindowSequence) &&
@@ -715,7 +715,7 @@ export function createWorkspaceStore(options = {}) {
         serializeState: captureSerializedState,
 
         setHeaderVisibility(mode) {
-            const normalized = mode === "pinned" ? "pinned" : "auto";
+            const normalized = mode === "auto" ? "auto" : "pinned";
             if (headerVisibility === normalized) {
                 return;
             }

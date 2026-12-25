@@ -312,7 +312,7 @@ export function createShellSettingsController(options) {
         setWindowHeaderMode(mode) {
             if (!state.disposed && elements.settingsWindowHeaderModeSelect) {
                 elements.settingsWindowHeaderModeSelect.value =
-                    mode === "pinned" ? "pinned" : "auto";
+                    mode === "auto" ? "auto" : "pinned";
             }
         },
         setWindowState(windowState) {
@@ -412,7 +412,7 @@ function bindSettingsModalListeners(context) {
     });
     bindListener(elements.settingsWindowHeaderModeSelect, "change", () => {
         const nextMode =
-            elements.settingsWindowHeaderModeSelect?.value === "pinned" ? "pinned" : "auto";
+            elements.settingsWindowHeaderModeSelect?.value === "auto" ? "auto" : "pinned";
         void onWindowHeaderModeChange?.(nextMode);
     });
     bindListener(elements.settingsRestoreWorkspaceStateCheckbox, "change", () => {

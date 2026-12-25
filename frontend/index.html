@@ -63,8 +63,8 @@
                         type="button"
                         class="tile-topbar-pill-btn tile-topbar-desktop-only"
                         id="tile-header-mode-btn"
-                        title="Toggle hover-reveal vs pinned window headers (Alt+H)"
-                        aria-pressed="false"
+                        title="Toggle pinned vs hover-reveal window headers (Alt+H)"
+                        aria-pressed="true"
                     ></button>
                 </div>
 
@@ -333,11 +333,11 @@
                         <div class="settings-row" id="settings-window-header-mode-row">
                             <div class="settings-row-info">
                                 <label class="settings-label" for="settings-window-header-mode-select">Window headers</label>
-                                <p class="muted-note">Auto hides desktop tile headers until hovered near the top edge (touch devices keep a persistent bar); Pinned keeps headers always visible.</p>
+                                <p class="muted-note">Pinned keeps desktop tile headers always visible; Auto hides them until hovered near the top edge (touch devices keep a persistent bar).</p>
                             </div>
                             <select id="settings-window-header-mode-select" class="select-input settings-select" aria-label="Window headers">
-                                <option value="auto">Auto (hover-reveal)</option>
                                 <option value="pinned">Pinned</option>
+                                <option value="auto">Auto (hover-reveal)</option>
                             </select>
                         </div>
 
