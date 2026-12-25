@@ -15,6 +15,11 @@ const TRAILING_SLASH_PATTERN = /\/+$/;
 /** @type {Map<string, (adapter: StratomiconTransport, parameters: Record<string, any>) => Promise<unknown>>} */
 const TRANSPORT_CALL_HANDLERS = new Map([
     [
+        "create_binary_vault_file",
+        (adapter, parameters) =>
+            adapter.createBinaryVaultFile(parameters.relativePath, parameters.bytesBase64 ?? ""),
+    ],
+    [
         "create_raw_text_file",
         (adapter, parameters) =>
             adapter.createRawTextFile(parameters.relativePath, parameters.content ?? ""),
@@ -58,6 +63,15 @@ const TRANSPORT_CALL_HANDLERS = new Map([
                 parameters.pluginId,
                 parameters.sourceRelativePath,
                 parameters.targetRelativePath
+            ),
+    ],
+    [
+        "plugin_create_binary_vault_file",
+        (adapter, parameters) =>
+            adapter.pluginCreateBinaryVaultFile(
+                parameters.pluginId,
+                parameters.relativePath,
+                parameters.bytesBase64 ?? ""
             ),
     ],
     [
@@ -426,6 +440,9 @@ export function normalizeTransportError(rawError, transportKind) {
     }
     if (typeof rawError === "object" && rawError !== null) {
         const record = /** @type {Record<string, unknown>} */ (rawError);
+        if (record.name === "AbortError" && typeof record.code !== "string") {
+            return new TransportError("request_timeout", "Backend request timed out.", transportKind);
+        }
         const code =
             typeof record.code === "string" && record.code.length > 0
                 ? record.code

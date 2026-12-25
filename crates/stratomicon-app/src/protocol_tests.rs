@@ -627,10 +627,13 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
     let plugins = state.core().list_plugins().expect("list plugins");
     assert!(!plugins.iter().any(|entry| entry.required));
     assert!(plugins.iter().any(|entry| entry.id == "pdf"));
-    assert!(plugins.iter().any(|entry| entry.id == "image"));
+    assert!(plugins.iter().any(|entry| entry.id == "mermaid"));
 
     let excluded_docs = resolve_protocol_response(&state, "/plugins/app-docs/ui/app-docs.js");
     assert_eq!(excluded_docs.status_code, 404);
+
+    let excluded_images = resolve_protocol_response(&state, "/plugins/app-images/ui/app-images.js");
+    assert_eq!(excluded_images.status_code, 404);
 
     let excluded_log = resolve_protocol_response(&state, "/plugins/app-log/ui/app-log.js");
     assert_eq!(excluded_log.status_code, 404);

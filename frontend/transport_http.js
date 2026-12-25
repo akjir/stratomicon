@@ -48,6 +48,7 @@ const BROWSER_WINDOW_STATE = Object.freeze({
     maximized: false,
     platform: "browser",
 });
+const BINARY_UPLOAD_DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_HTTP_KEEPALIVE_BODY_BYTES = 60_000;
 const UTF8_ENCODER = new TextEncoder();
 
@@ -72,13 +73,17 @@ export function createHttpTransport(configuration) {
             ? rawFetchFunction.bind(globalThis)
             : rawFetchFunction;
 
+    const hasExplicitTimeout = configuration?.timeoutMs !== undefined;
     const sendJson = (method, routePath, body, requestOptions = null) =>
         requestHttpJson({
             body,
             fetchFunction,
             keepalive: Boolean(requestOptions?.keepalive),
             method,
-            timeoutMs,
+            timeoutMs:
+                !hasExplicitTimeout && typeof requestOptions?.minTimeoutMs === "number"
+                    ? Math.max(timeoutMs, requestOptions.minTimeoutMs)
+                    : timeoutMs,
             url: `${normalizedBaseUrl}${routePath}`,
         });
 
@@ -111,6 +116,13 @@ export function createHttpTransport(configuration) {
         },
         async pickFolder() {
             return null;
+        },
+        async pluginImportVaultFile() {
+            throw new TransportError(
+                "external_open_unsupported",
+                "Importing host filesystem paths is not supported in browser mode.",
+                "http"
+            );
         },
         async pluginSystemFsGetCapabilities() {
             return { ...BROWSER_SYSTEM_FS_CAPABILITIES };
@@ -164,7 +176,7 @@ export function createHttpTransport(configuration) {
 
 /**
  * Maps every shared RPC method name onto its HTTP JSON endpoint invocation.
- * @param {(method: string, routePath: string, body?: object, requestOptions?: { keepalive?: boolean } | null) => Promise<unknown>} sendJson Bound JSON request helper.
+ * @param {(method: string, routePath: string, body?: object, requestOptions?: { keepalive?: boolean, minTimeoutMs?: number } | null) => Promise<unknown>} sendJson Bound JSON request helper.
  * @returns {Record<string, (args: any, requestOptions: { keepalive?: boolean } | null) => Promise<unknown>>}
  */
 function createHttpCoreExecutors(sendJson) {
@@ -177,6 +189,10 @@ function createHttpCoreExecutors(sendJson) {
         closeVault: () => sendJson("POST", "/api/vault/close", {}),
         configureWebdavSync: (args) => sendJson("POST", "/api/sync/webdav/config/set", args),
         copyVaultFile: (args) => sendJson("POST", "/api/files/copy", args),
+        createBinaryVaultFile: (args) =>
+            sendJson("POST", "/api/files/create-binary", args, {
+                minTimeoutMs: BINARY_UPLOAD_DEFAULT_TIMEOUT_MS,
+            }),
         createEntity: (args) => sendJson("POST", "/api/entities/create", args),
         createFolder: (args) => sendJson("POST", "/api/folders/create", args),
         createRawTextFile: (args) => sendJson("POST", "/api/files/create-raw-text", args),
@@ -227,6 +243,10 @@ function createHttpCoreExecutors(sendJson) {
         pluginClearWorkspaceState: (args) =>
             sendJson("POST", "/api/plugins/workspace-state/clear", args),
         pluginCopyVaultFile: (args) => sendJson("POST", "/api/plugins/files/copy", args),
+        pluginCreateBinaryVaultFile: (args) =>
+            sendJson("POST", "/api/plugins/files/create-binary", args, {
+                minTimeoutMs: BINARY_UPLOAD_DEFAULT_TIMEOUT_MS,
+            }),
         pluginCreateRawTextFile: (args) =>
             sendJson("POST", "/api/plugins/files/create-raw-text", args),
         pluginDeleteFolder: (args) => sendJson("POST", "/api/plugins/folders/delete", args),
@@ -312,7 +332,11 @@ async function parseJsonSafely(response) {
  */
 async function requestHttpJson(request) {
     const controller = new AbortController();
-    const timerId = setTimeout(() => controller.abort(), request.timeoutMs);
+    let timedOut = false;
+    const timerId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, request.timeoutMs);
 
     try {
         /** @type {RequestInit} */
@@ -339,12 +363,43 @@ async function requestHttpJson(request) {
         const response = await fetchFunction(request.url, init);
         const payload = await parseJsonSafely(response);
         if (!response.ok) {
-            throw normalizeTransportError(payload, "http");
+            throw normalizeHttpStatusError(payload, response.status);
         }
         return payload;
     } catch (error) {
+        if (timedOut || (typeof error === "object" && error !== null && error.name === "AbortError")) {
+            throw new TransportError("request_timeout", "HTTP request timed out.", "http");
+        }
         throw normalizeTransportError(error, "http");
     } finally {
         clearTimeout(timerId);
     }
+}
+
+/**
+ * Normalizes a non-2xx HTTP response payload while preserving standard status-code fallbacks
+ * when an intermediate response body is non-JSON or lacks a structured `code`.
+ * @param {unknown} payload Parsed JSON body or null.
+ * @param {number} status HTTP status code.
+ * @returns {TransportError}
+ */
+function normalizeHttpStatusError(payload, status) {
+    if (
+        typeof payload === "object" &&
+        payload !== null &&
+        typeof (/** @type {Record<string, unknown>} */ (payload).code) === "string" &&
+        /** @type {string} */ (/** @type {Record<string, unknown>} */ (payload).code).length > 0
+    ) {
+        return normalizeTransportError(payload, "http");
+    }
+    if (status === 413) {
+        return new TransportError("payload_too_large", "HTTP request payload is too large.", "http");
+    }
+    if (status === 408) {
+        return new TransportError("request_timeout", "HTTP request timed out.", "http");
+    }
+    if (status === 400) {
+        return new TransportError("invalid_request", "HTTP request was rejected.", "http");
+    }
+    return normalizeTransportError(payload, "http");
 }

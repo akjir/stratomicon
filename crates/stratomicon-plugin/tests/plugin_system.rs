@@ -745,9 +745,9 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
     use stratomicon_plugin::{SlotPlacement, UiRegion, WindowCapability, WindowMode};
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
-    let loaded = registry
-        .load_core_plugins_dir(&core_plugins_dir())
-        .expect("core plugins dir with app-docs, app-log, app-sync, image, mermaid, pdf must load");
+    let loaded = registry.load_core_plugins_dir(&core_plugins_dir()).expect(
+        "core plugins dir with app-docs, app-images, app-log, app-sync, mermaid, pdf must load",
+    );
     assert!(loaded >= 6, "expected all 6 bundled core plugins");
 
     let plugins = registry.list_plugins();
@@ -830,14 +830,87 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .iter()
         .any(|slot| slot.region == UiRegion::Settings && slot.id == "sync"));
 
-    let image_plugin = plugins
+    let app_images = plugins
         .iter()
-        .find(|entry| entry.id == "image")
-        .expect("bundled optional core image plugin must be discovered");
-    assert!(!image_plugin.required);
+        .find(|entry| entry.id == "app-images")
+        .expect("bundled mandatory core app-images plugin must be discovered");
+    assert_eq!(app_images.name, "Images");
+    assert_eq!(app_images.version, "0.10.0");
+    assert_eq!(app_images.origin, PluginOrigin::Core);
+    assert!(app_images.required, "app-images must be marked required");
+    assert!(!app_images.wasm_declared, "app-images must have zero WASM");
+    assert!(app_images
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::Window
+            && slot.id == "images"
+            && slot.window_mode == Some(WindowMode::Multi)));
+    assert!(app_images
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::Settings && slot.id == "images-settings"));
+    assert!(app_images.block_handlers.iter().any(
+        |handler| handler.directive == "image" && handler.tag_name == "stratomicon-image-block"
+    ));
     assert!(registry
         .resolve_file_handler("diagram.png", Some("image/png"))
-        .is_some_and(|handler| handler.plugin_id == "image"));
+        .is_some_and(|handler| handler.plugin_id == "app-images"));
+    assert!(registry
+        .resolve_file_handler("hero.avif", Some("image/avif"))
+        .is_some_and(|handler| handler.plugin_id == "app-images"));
+    assert!(registry
+        .resolve_file_handler("icon.ico", Some("image/x-icon"))
+        .is_some_and(|handler| handler.plugin_id == "app-images"));
+    assert_eq!(
+        registry.plugin_config_tier_policy("app-images", "config"),
+        stratomicon_plugin::ConfigTierPolicy::DeviceOnly,
+        "app-images config section must enforce device_only tier policy"
+    );
+}
+
+#[test]
+fn classifier_enforces_avif_ftyp_box_bounds_and_ico_image_count() {
+    use stratomicon_plugin::detect_binary_label;
+
+    // HEIC container whose `ftyp` box ends at byte 20 followed by `avif` payload bytes must NOT
+    // be misclassified as AVIF.
+    let mut heic_with_trailing_avif = Vec::new();
+    heic_with_trailing_avif.extend_from_slice(&20u32.to_be_bytes());
+    heic_with_trailing_avif.extend_from_slice(b"ftypheic\x00\x00\x00\x00heic");
+    heic_with_trailing_avif.extend_from_slice(b"mdatavif");
+    assert_ne!(
+        detect_binary_label("photo.bin", None, &heic_with_trailing_avif),
+        "AVIF image (image/avif)"
+    );
+
+    // Truncated 12-byte `ftypavif` header lacks the mandatory 16-byte ISO BMFF ftyp minimum.
+    assert_ne!(
+        detect_binary_label("truncated.bin", None, b"\x00\x00\x00\x10ftypavif"),
+        "AVIF image (image/avif)"
+    );
+
+    // Valid `miaf` / `msf1` major brand with `avif` / `avis` compatible brand inside `ftyp` bounds.
+    let mut miaf_avif = Vec::new();
+    miaf_avif.extend_from_slice(&24u32.to_be_bytes());
+    miaf_avif.extend_from_slice(b"ftypmiaf\x00\x00\x00\x00mif1avif");
+    assert_eq!(
+        detect_binary_label("photo.bin", None, &miaf_avif),
+        "AVIF image (image/avif)"
+    );
+
+    // ICO requires >= 6 bytes and a non-zero `idCount` at bytes 4..6.
+    assert_ne!(
+        detect_binary_label("short.bin", None, b"\x00\x00\x01\x00"),
+        "ICO icon (image/x-icon)"
+    );
+    assert_ne!(
+        detect_binary_label("zero.bin", None, b"\x00\x00\x01\x00\x00\x00"),
+        "ICO icon (image/x-icon)"
+    );
+    assert_eq!(
+        detect_binary_label("favicon.bin", None, b"\x00\x00\x01\x00\x01\x00"),
+        "ICO icon (image/x-icon)"
+    );
 }
 
 #[test]
@@ -885,8 +958,8 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
         .expect("excluding @required must still load optional core plugins");
     assert!(
-        loaded >= 3,
-        "expected optional core plugins (image, mermaid, pdf) to load"
+        loaded >= 2,
+        "expected optional core plugins (mermaid, pdf) to load"
     );
 
     let plugins = registry.list_plugins();
@@ -895,6 +968,7 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
         "all required core plugins must be excluded by @required"
     );
     assert!(registry.is_known_core_plugin("app-docs"));
+    assert!(registry.is_known_core_plugin("app-images"));
     assert!(registry.is_known_core_plugin("app-log"));
     assert!(registry.is_known_core_plugin("app-sync"));
     assert!(
@@ -916,8 +990,8 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
         .expect("unknown excluded ID must not fail loading");
     assert_eq!(
         full_count,
-        loaded + 3,
-        "excluding only an unknown plugin ID must load all 3 required core plugins as well"
+        loaded + 4,
+        "excluding only an unknown plugin ID must load all 4 required core plugins as well"
     );
 }
 
@@ -1286,8 +1360,8 @@ fn disabling_core_pdf_plugin_unloads_runtime_access_while_required_plugins_stay_
         .load_core_plugins_dir(&core_plugins_dir())
         .expect("core plugins must load");
 
-    // Required core plugins (app-docs, app-log, app-sync) cannot be disabled.
-    for required_id in ["app-docs", "app-log", "app-sync"] {
+    // Required core plugins (app-docs, app-images, app-log, app-sync) cannot be disabled.
+    for required_id in ["app-docs", "app-images", "app-log", "app-sync"] {
         assert!(
             matches!(
                 registry.set_plugin_enabled(required_id, false),
@@ -1471,6 +1545,19 @@ fn known_extension_tables_and_normalization_enforce_bounds_and_sorting() {
             "KNOWN_HANDLED_EXTENSIONS must be strictly sorted ASCII: `{}` vs `{}`",
             window[0],
             window[1]
+        );
+    }
+
+    for image_binary in [
+        ".avif", ".bmp", ".gif", ".ico", ".jpeg", ".jpg", ".png", ".webp",
+    ] {
+        assert!(
+            is_known_binary_extension(image_binary),
+            "{image_binary} must be classified as known binary"
+        );
+        assert!(
+            KNOWN_HANDLED_EXTENSIONS.contains(&image_binary),
+            "{image_binary} must appear in KNOWN_HANDLED_EXTENSIONS"
         );
     }
 
@@ -2096,6 +2183,50 @@ fn detect_binary_label_sanitizes_and_clamps_untrusted_mime_hints() {
         clamped.len() <= 128,
         "clamped MIME label exceeded 128 bytes: {}",
         clamped.len()
+    );
+}
+
+#[test]
+fn detect_binary_label_recognizes_all_modern_image_magic_headers() {
+    assert_eq!(
+        detect_binary_label("files/anim", None, b"GIF89a\x01\x00\x01\x00"),
+        "GIF image (image/gif)"
+    );
+    assert_eq!(
+        detect_binary_label("files/old", None, b"GIF87a\x01\x00\x01\x00"),
+        "GIF image (image/gif)"
+    );
+    assert_eq!(
+        detect_binary_label("files/pic", None, b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+        "WebP image (image/webp)"
+    );
+    assert_eq!(
+        detect_binary_label(
+            "files/raw",
+            None,
+            b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00"
+        ),
+        "BMP image (image/bmp)"
+    );
+    assert_eq!(
+        detect_binary_label("files/fav", None, b"\x00\x00\x01\x00\x01\x00\x10\x10"),
+        "ICO icon (image/x-icon)"
+    );
+    assert_eq!(
+        detect_binary_label(
+            "files/hero",
+            None,
+            b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00"
+        ),
+        "AVIF image (image/avif)"
+    );
+    assert_eq!(
+        detect_binary_label(
+            "files/mif1",
+            None,
+            b"\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00mif1avif"
+        ),
+        "AVIF image (image/avif)"
     );
 }
 

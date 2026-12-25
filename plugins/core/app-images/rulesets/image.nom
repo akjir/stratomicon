@@ -1,0 +1,75 @@
+NOM 1.0.0
+
+ruleset 6iMgRs0100 2026-12-25T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace core
+    description "Core image embed block schema provided by app-images."
+
+    block_rule blk-image 2026-12-25T00:00:00Z {
+        directive image
+        applies_to *
+        description "Embedded vault image block."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 16
+        field src {
+            name src
+            cardinality 1 1
+            description "Vault-relative image path."
+            arg 1 {
+                type string
+                length 0 512
+                default ""
+            }
+        }
+        field alt {
+            name alt
+            cardinality 0 1
+            description "Alternative text."
+            arg 1 {
+                type string
+                length 0 512
+            }
+        }
+        field caption {
+            name caption
+            cardinality 0 1
+            description "Optional caption."
+            arg 1 {
+                type string
+                length 0 512
+            }
+        }
+        field align {
+            name align
+            cardinality 0 1
+            description "Horizontal alignment."
+            arg 1 {
+                type enum
+                values left center right
+                default center
+            }
+        }
+        field width {
+            name width
+            cardinality 0 1
+            description "Width preset."
+            arg 1 {
+                type enum
+                values auto small medium full
+                default auto
+            }
+        }
+        field backdrop {
+            name backdrop
+            cardinality 0 1
+            description "Preview backdrop surface."
+            arg 1 {
+                type enum
+                values auto checkerboard dark light
+                default auto
+            }
+        }
+    }
+}

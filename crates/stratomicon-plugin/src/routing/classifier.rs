@@ -23,12 +23,12 @@ pub use crate::routing::file::{
 
 /// Sorted lowercase dot-prefixed non-`.nom` extensions configurable in File handling by default.
 pub const KNOWN_HANDLED_EXTENSIONS: &[&str] = &[
-    ".7z", ".avi", ".bin", ".bmp", ".class", ".csv", ".dat", ".db", ".dll", ".doc", ".docx",
-    ".dylib", ".eot", ".epub", ".exe", ".flac", ".gif", ".gz", ".ico", ".jar", ".jpeg", ".jpg",
-    ".json", ".md", ".mkv", ".mov", ".mp3", ".mp4", ".o", ".ods", ".odt", ".ogg", ".otf", ".pdf",
-    ".png", ".ppt", ".pptx", ".pyc", ".rar", ".rtf", ".so", ".sqlite", ".sqlite3", ".svg", ".tar",
-    ".ttf", ".txt", ".wasm", ".wav", ".webm", ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xml",
-    ".xz", ".yaml", ".yml", ".zip",
+    ".7z", ".avi", ".avif", ".bin", ".bmp", ".class", ".csv", ".dat", ".db", ".dll", ".doc",
+    ".docx", ".dylib", ".eot", ".epub", ".exe", ".flac", ".gif", ".gz", ".ico", ".jar", ".jpeg",
+    ".jpg", ".json", ".md", ".mkv", ".mov", ".mp3", ".mp4", ".o", ".ods", ".odt", ".ogg", ".otf",
+    ".pdf", ".png", ".ppt", ".pptx", ".pyc", ".rar", ".rtf", ".so", ".sqlite", ".sqlite3", ".svg",
+    ".tar", ".ttf", ".txt", ".wasm", ".wav", ".webm", ".webp", ".woff", ".woff2", ".xls", ".xlsx",
+    ".xml", ".xz", ".yaml", ".yml", ".zip",
 ];
 
 /// Maximum file size permitted for plain-text raw editing in the UI (2 MiB).
@@ -39,11 +39,11 @@ pub const TEXT_SNIFF_BYTES: usize = 8_192;
 
 /// File extensions treated as binary even when empty or when a prefix sample happens to be UTF-8.
 const KNOWN_BINARY_EXTENSIONS: &[&str] = &[
-    ".7z", ".avi", ".bin", ".bmp", ".class", ".dat", ".db", ".dll", ".doc", ".docx", ".dylib",
-    ".eot", ".epub", ".exe", ".flac", ".gif", ".gz", ".ico", ".jar", ".jpeg", ".jpg", ".mkv",
-    ".mov", ".mp3", ".mp4", ".o", ".ods", ".odt", ".ogg", ".otf", ".pdf", ".png", ".ppt", ".pptx",
-    ".pyc", ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".ttf", ".wasm", ".wav", ".webm",
-    ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xz", ".zip",
+    ".7z", ".avi", ".avif", ".bin", ".bmp", ".class", ".dat", ".db", ".dll", ".doc", ".docx",
+    ".dylib", ".eot", ".epub", ".exe", ".flac", ".gif", ".gz", ".ico", ".jar", ".jpeg", ".jpg",
+    ".mkv", ".mov", ".mp3", ".mp4", ".o", ".ods", ".odt", ".ogg", ".otf", ".pdf", ".png", ".ppt",
+    ".pptx", ".pyc", ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".ttf", ".wasm", ".wav",
+    ".webm", ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xz", ".zip",
 ];
 
 /// Maximum byte length retained for caller-supplied MIME hints in binary fallback labels.
@@ -166,11 +166,8 @@ pub fn detect_binary_label(
     if sample_bytes.starts_with(b"%PDF-") {
         return "PDF document (application/pdf)".to_owned();
     }
-    if sample_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return "PNG image (image/png)".to_owned();
-    }
-    if sample_bytes.starts_with(b"\xFF\xD8\xFF") {
-        return "JPEG image (image/jpeg)".to_owned();
+    if let Some(image_label) = detect_image_magic_label(sample_bytes) {
+        return image_label.to_owned();
     }
     if sample_bytes.starts_with(b"PK\x03\x04") {
         return "ZIP archive (application/zip)".to_owned();
@@ -245,6 +242,78 @@ pub fn is_probably_utf8_text(relative_path: &str, sample_bytes: &[u8], size_byte
         Ok(_) => true,
         Err(error) => is_truncated && error.error_len().is_none(),
     }
+}
+
+/// Detects image container formats from leading magic headers without unchecked indexing.
+fn detect_image_magic_label(sample_bytes: &[u8]) -> Option<&'static str> {
+    if sample_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("PNG image (image/png)");
+    }
+    if sample_bytes.starts_with(b"\xFF\xD8\xFF") {
+        return Some("JPEG image (image/jpeg)");
+    }
+    if sample_bytes.starts_with(b"GIF87a") || sample_bytes.starts_with(b"GIF89a") {
+        return Some("GIF image (image/gif)");
+    }
+    if sample_bytes.starts_with(b"RIFF") && sample_bytes.get(8..12) == Some(b"WEBP") {
+        return Some("WebP image (image/webp)");
+    }
+    if sample_bytes.len() >= 14
+        && sample_bytes.starts_with(b"BM")
+        && sample_bytes.get(6..10) == Some(b"\0\0\0\0")
+    {
+        return Some("BMP image (image/bmp)");
+    }
+    if sample_bytes.len() >= 6
+        && sample_bytes.starts_with(b"\x00\x00\x01\x00")
+        && sample_bytes.get(4..6) != Some(b"\x00\x00")
+    {
+        return Some("ICO icon (image/x-icon)");
+    }
+    if is_avif_magic(sample_bytes) {
+        return Some("AVIF image (image/avif)");
+    }
+    None
+}
+
+/// Returns true when `sample_bytes` starts with an ISO BMFF `ftyp` box declaring AVIF brands.
+fn is_avif_magic(sample_bytes: &[u8]) -> bool {
+    let Some(size_bytes) = sample_bytes
+        .get(0..4)
+        .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
+    else {
+        return false;
+    };
+    if sample_bytes.len() < 16 || sample_bytes.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let box_size = u32::from_be_bytes(size_bytes);
+    if box_size != 0 && box_size < 16 {
+        return false;
+    }
+    let Some(major_brand) = sample_bytes.get(8..12) else {
+        return false;
+    };
+    if matches!(major_brand, b"avif" | b"avis") {
+        return true;
+    }
+    if !matches!(major_brand, b"mif1" | b"msf1" | b"miaf") {
+        return false;
+    }
+    let ftyp_end = if box_size == 0 {
+        sample_bytes.len()
+    } else {
+        usize::try_from(box_size)
+            .unwrap_or(sample_bytes.len())
+            .min(sample_bytes.len())
+    };
+    sample_bytes.get(16..ftyp_end).is_some_and(|rest| {
+        rest.as_chunks::<4>()
+            .0
+            .iter()
+            .take(16)
+            .any(|brand| brand == b"avif" || brand == b"avis")
+    })
 }
 
 /// Returns true for non-whitespace ASCII control bytes that signal binary payloads.

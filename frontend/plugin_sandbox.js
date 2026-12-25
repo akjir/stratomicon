@@ -198,6 +198,8 @@ export function createScopedPluginFilesApi(scopedTransport, plugin) {
     return Object.freeze({
         copyVaultFile: (sourceRelativePath, targetRelativePath) =>
             scopedTransport.pluginCopyVaultFile(pluginId, sourceRelativePath, targetRelativePath),
+        createBinaryVaultFile: (relativePath, bytesBase64) =>
+            scopedTransport.pluginCreateBinaryVaultFile(pluginId, relativePath, bytesBase64),
         createRawTextFile: (relativePath, content = "") =>
             scopedTransport.pluginCreateRawTextFile(pluginId, relativePath, content),
         deleteFolder: (relativePath, deleteOptions = {}) =>
@@ -210,6 +212,8 @@ export function createScopedPluginFilesApi(scopedTransport, plugin) {
             ),
         deleteVaultFile: (relativePath, expectedRevision = null) =>
             scopedTransport.pluginDeleteVaultFile(pluginId, relativePath, expectedRevision),
+        importVaultFile: (sourcePath, targetRelativePath) =>
+            scopedTransport.pluginImportVaultFile(pluginId, sourcePath, targetRelativePath),
         moveFolder: (oldRelativePath, newRelativePath) =>
             scopedTransport.pluginMoveFolder(pluginId, oldRelativePath, newRelativePath),
         moveVaultFile: (oldRelativePath, newRelativePath, expectedRevision = null) =>
@@ -361,6 +365,11 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
         () => requirePermission("file:write")
     );
 
+    if (typeof rawTransport?.pluginCreateBinaryVaultFile === "function" || hasCall) {
+        scoped.createBinaryVaultFile = async (relativePath, bytesBase64) =>
+            scoped.pluginCreateBinaryVaultFile(pluginId, relativePath, bytesBase64);
+    }
+
     if (
         typeof rawTransport?.pluginCreateRawTextFile === "function" ||
         typeof rawTransport?.createRawTextFile === "function" ||
@@ -474,6 +483,15 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 { pluginId, sourceRelativePath, targetRelativePath }
             );
         },
+        async pluginCreateBinaryVaultFile(_ignoredPluginId, relativePath, bytesBase64 = "") {
+            requirePermission("file:write");
+            return invokeOptionalRaw(
+                "pluginCreateBinaryVaultFile",
+                [pluginId, relativePath, bytesBase64],
+                "plugin_create_binary_vault_file",
+                { bytesBase64, pluginId, relativePath }
+            );
+        },
         async pluginCreateRawTextFile(_ignoredPluginId, relativePath, content = "") {
             requirePermission("file:write");
             if (typeof rawTransport?.pluginCreateRawTextFile === "function") {
@@ -539,6 +557,14 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 "plugin_get_workspace_state",
                 { pluginId }
             );
+        },
+        async pluginImportVaultFile(_ignoredPluginId, sourcePath, targetRelativePath) {
+            requireCorePermission("file:write");
+            return invokeOptionalRaw("pluginImportVaultFile", [
+                pluginId,
+                sourcePath,
+                targetRelativePath,
+            ]);
         },
         async pluginLogEvent(_ignoredPluginId, level, event, fields = {}, message = null) {
             return invokeOptionalRaw(

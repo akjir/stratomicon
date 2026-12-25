@@ -3192,4 +3192,143 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
         );
         drop(stalled);
     }
+
+    #[tokio::test]
+    async fn http_create_binary_vault_file_endpoints_enforce_base64_permissions_and_mime() {
+        let workspace = unique_temp_dir("create-binary-http");
+        let vault_dir = workspace.join("vault");
+        let (router, vault_str) = setup_seeded_router(&vault_dir);
+
+        let (open_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": false })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+
+        let (create_status, created) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/create-binary",
+            Some(json!({
+                "relativePath": "assets/photo.webp",
+                "bytesBase64": "UklGRg=="
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(create_status, StatusCode::OK);
+        assert_eq!(created["relativePath"], json!("assets/photo.webp"));
+        assert_eq!(created["mimeType"], json!("image/webp"));
+        assert_eq!(created["sizeBytes"], json!(4));
+
+        let (dup_status, dup_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/create-binary",
+            Some(json!({
+                "relativePath": "assets/photo.webp",
+                "bytesBase64": "UklGRg=="
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(dup_status, StatusCode::CONFLICT);
+        assert_eq!(dup_body["code"], json!("target_path_exists"));
+
+        let (bad_b64_status, bad_b64_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/create-binary",
+            Some(json!({
+                "relativePath": "assets/bad.png",
+                "bytesBase64": "bad!"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(bad_b64_status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_b64_body["code"], json!("invalid_binary_content"));
+
+        let (plugin_ok_status, plugin_created) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/files/create-binary",
+            Some(json!({
+                "pluginId": "app-docs",
+                "relativePath": "assets/clip.avif",
+                "bytesBase64": "AAAA"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_ok_status, StatusCode::OK);
+        assert_eq!(plugin_created["mimeType"], json!("image/avif"));
+
+        let (plugin_denied_status, plugin_denied) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/files/create-binary",
+            Some(json!({
+                "pluginId": "pdf",
+                "relativePath": "assets/denied.png",
+                "bytesBase64": "AAAA"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_denied_status, StatusCode::FORBIDDEN);
+        assert_eq!(plugin_denied["code"], json!("plugin_permission_denied"));
+
+        // Uploads larger than the 4 MiB standard JSON cap (e.g. 3.5 MiB raw -> ~4.67 MiB Base64)
+        // must succeed on dedicated binary endpoints while regular JSON routes remain capped at 4 MiB.
+        let large_raw = vec![0x42u8; 3_670_016];
+        let large_base64 = stratomicon_library::encode_base64(&large_raw);
+        assert!(large_base64.len() > 4 * 1024 * 1024);
+
+        let (large_status, large_created) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/create-binary",
+            Some(json!({
+                "relativePath": "assets/large.png",
+                "bytesBase64": large_base64
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(large_status, StatusCode::OK);
+        assert_eq!(large_created["sizeBytes"], json!(3_670_016));
+
+        let (large_plugin_status, large_plugin_created) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/files/create-binary",
+            Some(json!({
+                "pluginId": "app-images",
+                "relativePath": "assets/large-plugin.png",
+                "bytesBase64": large_base64
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(large_plugin_status, StatusCode::OK);
+        assert_eq!(large_plugin_created["sizeBytes"], json!(3_670_016));
+
+        let (regular_too_large_status, regular_too_large_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/entities/list",
+            Some(json!({ "searchQuery": large_base64 })),
+            &[],
+        )
+        .await;
+        assert_eq!(regular_too_large_status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(regular_too_large_body["code"], json!("payload_too_large"));
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
 }

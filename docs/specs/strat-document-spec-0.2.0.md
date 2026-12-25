@@ -25,6 +25,7 @@ This specification extends **Stratomicon Document (`STRAT-DOC 0.1.0`)** with the
   - [3.4 `checklist` Block](#34-checklist-block)
   - [3.5 `callout` Block](#35-callout-block)
   - [3.6 `code` Block](#36-code-block)
+  - [3.7 `image` Block (`app-images`)](#37-image-block-app-images)
 - [4. Lossless Preservation, Inline Syntax, and Instantiation](#4-lossless-preservation-inline-syntax-and-instantiation)
   - [4.1 Lossless Preservation and External Plugin Extension (`STRAT-DOC-006`)](#41-lossless-preservation-and-external-plugin-extension-strat-doc-006)
   - [4.2 Minimal Inline Formatting and `NOM-ADDR-001` Interlinks (`STRAT-DOC-007`)](#42-minimal-inline-formatting-and-nom-addr-001-interlinks-strat-doc-007)
@@ -169,6 +170,21 @@ Verbatim monospace code snippet block with an optional language label (`unknown_
 Authoring UIs MUST render `code.body` strictly verbatim in monospace (`<pre><code>` via `textContent`) without applying `STRAT-DOC-007` inline formatting or `[[...]]` interlink parsing, MUST display `language` only when non-empty, MUST reject Layer-1-invalid string values (`MAX_TOKEN_BYTES = 65_536` serialized bytes including surrounding quotes and escapes, C0/C1 controls, BOM, BiDi overrides, or unpaired UTF-16 surrogates per `NOM-LEX-001` and `NOM-VAL-002`) before autosaving, and SHOULD present resting `code` blocks using the Framed Block Card layout (`nom.onRegisterCardChrome("framed")`, single outer border, flush `--surface` header strip, `--surface-alt` verbatim code surface) with a copy-to-clipboard button (disabled when `body` is empty; invoking `shell.copyText` in both Display and Edit resting states without opening inline edit mode, showing transient `"Copied"` feedback cleared on component disconnect).
 
 The mandatory Core plugin `app-docs` registers eight vanilla Web Component handlers under `STRAT-PLUGIN 0.4.0`: `stratomicon-document-view` and `stratomicon-template-view` (`entity_handler`), plus `stratomicon-text-block`, `stratomicon-heading-block`, `stratomicon-properties-block`, `stratomicon-checklist-block`, `stratomicon-callout-block`, and `stratomicon-code-block` (`block_handler`).
+
+### 3.7 `image` Block (`app-images`)
+
+Embedded vault image block provided by the mandatory Core plugin `app-images` (`plugins/core/app-images/rulesets/image.nom`, `namespace core`, `applies_to *`, `sub_blocks closed`, `unknown_fields preserve`, `max_stmts 16`):
+
+| Field Name | Cardinality | Argument Form | Normative Rule |
+| :--- | :--- | :--- | :--- |
+| `src` | `1..=1` (Required) | 1 `QuotedString` (`string`, `length 0 512`, default `""`) | Vault-relative path to the embedded image file (empty string permitted while selecting an image). |
+| `alt` | `0..=1` (Optional) | 1 `QuotedString` (`string`, `length 0 512`, default `""`) | Optional alternative text for accessibility. Authoring writers SHOULD omit when blank. |
+| `caption` | `0..=1` (Optional) | 1 `QuotedString` (`string`, `length 0 512`, default `""`) | Optional figure caption displayed below the image. Authoring writers SHOULD omit when blank. |
+| `align` | `0..=1` (Optional) | 1 `BareWord` (`enum`: `left` \| `center` \| `right`, default `center`) | Horizontal alignment inside the block frame. |
+| `width` | `0..=1` (Optional) | 1 `BareWord` (`enum`: `auto` \| `small` \| `medium` \| `full`, default `auto`) | Rendered width preset inside the block frame. |
+| `backdrop` | `0..=1` (Optional) | 1 `BareWord` (`enum`: `auto` \| `checkerboard` \| `dark` \| `light`, default `auto`) | Preview backdrop surface behind transparent images. |
+
+The mandatory Core plugin `app-images` registers `<stratomicon-image-block>` (`block_handler` for directive `image`, `applies_to *`), rendering images strictly through an `<img>` element (never raw inline SVG DOM injection), using the Framed Block Card layout (`nom.onRegisterCardChrome("framed")`) at rest and preserving all unrecognized fields (`NOM-EXT-001`) across edits.
 
 ## 4. Lossless Preservation, Inline Syntax, and Instantiation
 

@@ -10,7 +10,7 @@ use stratomicon_core::CoreError;
 use stratomicon_protocol::{CoreBridgeError, EntityFilterDto, OpenedVaultFileDto};
 
 use crate::error::{McpRpcError, ServerError, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS};
-use crate::mcp::protocol::build_complete_result;
+use crate::mcp::protocol::{build_complete_result, compact_mcp_json};
 use crate::security::{percent_decode_relative_path, percent_decode_single_segment};
 use crate::state::ServerState;
 
@@ -139,7 +139,7 @@ pub(crate) fn read_resource(state: &ServerState, uri: &str) -> Result<Vec<JsonVa
         let schema = state.core().get_active_schema().map_err(|error| {
             McpRpcError::from_resource_error(&ServerError::from(error), Some(uri))
         })?;
-        return ok_json_resource(uri, &schema);
+        return ok_compact_json_resource(uri, &schema);
     }
 
     if remainder == "runtime/status" {
@@ -153,7 +153,7 @@ pub(crate) fn read_resource(state: &ServerState, uri: &str) -> Result<Vec<JsonVa
         let plugins = state.core().list_plugins().map_err(|error| {
             McpRpcError::from_resource_error(&ServerError::from(error), Some(uri))
         })?;
-        return ok_json_resource(uri, &plugins);
+        return ok_compact_json_resource(uri, &plugins);
     }
 
     if let Some(entity_part) = remainder.strip_prefix("entities/") {
@@ -245,6 +245,24 @@ fn get_string_argument<'a>(
         .filter(|value| !value.is_empty())
 }
 
+/// Formats a serializable value as a compact `application/json` MCP resource entry omitting
+/// redundant `null` values and empty `[]` arrays for token efficiency.
+fn ok_compact_json_resource<T: serde::Serialize>(
+    uri: &str,
+    value: &T,
+) -> Result<Vec<JsonValue>, McpRpcError> {
+    let mut encoded = serde_json::to_value(value)
+        .map_err(|_| McpRpcError::new(JSONRPC_INTERNAL_ERROR, "Resource serialization failed."))?;
+    compact_mcp_json(&mut encoded);
+    let text = serde_json::to_string(&encoded)
+        .map_err(|_| McpRpcError::new(JSONRPC_INTERNAL_ERROR, "Resource serialization failed."))?;
+    Ok(vec![json!({
+        "uri": uri,
+        "mimeType": "application/json",
+        "text": text
+    })])
+}
+
 /// Formats a serializable value as a compact `application/json` MCP resource entry.
 fn ok_json_resource<T: serde::Serialize>(
     uri: &str,
@@ -278,7 +296,7 @@ fn read_entity_resource(
         .map_err(|error| McpRpcError::from_resource_error(&ServerError::from(error), Some(uri)))?;
 
     if as_detail {
-        ok_json_resource(uri, &detail)
+        ok_compact_json_resource(uri, &detail)
     } else {
         Ok(vec![json!({
             "uri": uri,

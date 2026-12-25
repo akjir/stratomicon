@@ -874,3 +874,110 @@ fn symlink_parent_checks_precede_target_metadata_probes_without_existence_oracle
 
     let _ = fs::remove_dir_all(&workspace);
 }
+
+#[test]
+fn create_binary_vault_file_enforces_base64_paths_permissions_and_non_overwrite() {
+    let vault_dir = common::unique_temp_vault("create-binary-vault-file");
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let png_base64 = "iVBORw0KGgo=";
+    let created = core
+        .create_binary_vault_file("assets/images/logo.png", png_base64)
+        .expect("create binary PNG file");
+    assert_eq!(created.relative_path, "assets/images/logo.png");
+    assert_eq!(created.file_name, "logo.png");
+    assert_eq!(created.mime_type, "image/png");
+    assert_eq!(created.size_bytes, 8);
+    assert!(!created.is_nom);
+    assert_eq!(
+        fs::read(vault_dir.join("assets").join("images").join("logo.png")).expect("read png"),
+        b"\x89PNG\r\n\x1a\n"
+    );
+
+    assert!(matches!(
+        core.create_binary_vault_file("assets/images/logo.png", png_base64),
+        Err(CoreError::TargetPathExists)
+    ));
+    assert!(matches!(
+        core.create_binary_vault_file("notes/bypass.nom", png_base64),
+        Err(CoreError::InvalidRelativeVaultPath)
+    ));
+    assert!(matches!(
+        core.create_binary_vault_file("notes/bypass.nom.", png_base64),
+        Err(CoreError::InvalidRelativeVaultPath)
+    ));
+    assert!(matches!(
+        core.create_binary_vault_file("assets/CON.png", png_base64),
+        Err(CoreError::InvalidRelativeVaultPath)
+    ));
+    assert!(matches!(
+        core.create_binary_vault_file("assets/ photo.png", png_base64),
+        Err(CoreError::InvalidRelativeVaultPath)
+    ));
+    assert!(matches!(
+        core.create_binary_vault_file("../escape.png", png_base64),
+        Err(CoreError::InvalidRelativeVaultPath)
+    ));
+    assert!(matches!(
+        core.create_binary_vault_file("assets/bad.png", "not-valid-base64!"),
+        Err(CoreError::InvalidBinaryContent)
+    ));
+
+    // Padded Base64 two bytes over MAX_VAULT_BINARY_BYTES (`==` padding) must report exact decoded
+    // length subtracting padding, not the padded 3-byte ceiling.
+    let oversized_len = stratomicon_core::MAX_VAULT_BINARY_BYTES + 2;
+    let oversized_bytes = vec![0xAAu8; oversized_len];
+    let oversized_base64 = stratomicon_library::encode_base64(&oversized_bytes);
+    assert!(
+        oversized_base64.ends_with("=="),
+        "MAX_VAULT_BINARY_BYTES + 2 must produce == padding"
+    );
+    assert!(matches!(
+        CoreApi::decode_vault_binary_base64(&oversized_base64),
+        Err(CoreError::BinaryFileTooLarge {
+            length,
+            max_length
+        }) if length == oversized_len
+            && max_length == stratomicon_core::MAX_VAULT_BINARY_BYTES
+    ));
+
+    // Epoch-guarded commit must reject writes after vault switch / reopen advances vault_epoch.
+    let stale_epoch = core
+        .preflight_binary_vault_file("assets/images/epoch.png")
+        .expect("preflight valid binary path");
+    core.close_vault();
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("reopen vault advances vault_epoch");
+    assert!(matches!(
+        core.create_binary_vault_file_bytes_for_epoch(
+            stale_epoch,
+            "assets/images/epoch.png",
+            b"\x89PNG\r\n\x1a\n"
+        ),
+        Err(CoreError::StaleVaultEpoch)
+    ));
+
+    let plugin_created = core
+        .plugin_create_binary_vault_file("app-docs", "assets/images/pasted.webp", "UklGRg==")
+        .expect("app-docs holds file:write");
+    assert_eq!(plugin_created.mime_type, "image/webp");
+    assert_eq!(plugin_created.size_bytes, 4);
+
+    assert!(matches!(
+        core.plugin_create_binary_vault_file("pdf", "assets/images/denied.png", png_base64),
+        Err(CoreError::Plugin(PluginError::PermissionDenied { .. }))
+    ));
+    assert!(core
+        .require_core_plugin_permission("app-docs", stratomicon_core::PluginPermission::FileWrite)
+        .is_ok());
+    assert!(matches!(
+        core.require_core_plugin_permission("pdf", stratomicon_core::PluginPermission::FileWrite),
+        Err(CoreError::Plugin(PluginError::PermissionDenied { .. }))
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

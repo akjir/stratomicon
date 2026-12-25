@@ -127,7 +127,7 @@
   <text x="646" y="278" class="title-sm">2. Layer 2: Declarative Semantics (STRAT-RULESET 0.5.0)</text>
   <text x="646" y="296" class="mono-purple">crates/stratomicon-ruleset/  (compiled from active plugins only)</text>
   <line x1="646" y1="306" x2="1156" y2="306" stroke="#4c386e" />
-  <text x="646" y="326" class="label-muted">• Compiles rulesets (app-docs, mermaid, task-tracker) into immutable Arc&lt;CompiledRegistry&gt;.</text>
+  <text x="646" y="326" class="label-muted">• Compiles rulesets (app-docs, app-images, mermaid) into immutable Arc&lt;CompiledRegistry&gt;.</text>
   <text x="646" y="344" class="label-muted">• 13 regex-free O(L) primitives + namespace isolation + Schema Introspection for generic UI/MCP.</text>
   <text x="646" y="362" class="label-muted">• Structured write-gate blocks Matched-entity Error diagnostics (schema_validation_failed).</text>
   <text x="646" y="382" class="mono-purple">Reads, raw .nom saves, SQLite indexing, and NOM Sync stay strictly non-blocking.</text>

@@ -1268,6 +1268,7 @@ interface PluginFilesApi {
         sourceRelativePath: string,
         targetRelativePath: string
     ) => Promise<VaultFileEntry>;
+    createBinaryVaultFile: (relativePath: string, bytesBase64: string) => Promise<VaultFileEntry>;
     createRawTextFile: (relativePath: string, content?: string) => Promise<RawTextFileDetail>;
     deleteFolder: (
         relativePath: string,
@@ -1277,6 +1278,7 @@ interface PluginFilesApi {
         relativePath: string,
         expectedRevision?: string | null
     ) => Promise<IndexStats>;
+    importVaultFile?: (sourcePath: string, targetRelativePath: string) => Promise<VaultFileEntry>;
     moveFolder: (oldRelativePath: string, newRelativePath: string) => Promise<RenamedFolder>;
     moveVaultFile: (
         oldRelativePath: string,

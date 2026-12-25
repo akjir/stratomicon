@@ -383,6 +383,50 @@
       }
     },
     {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "create_binary_vault_file"
+      },
+      "errorCodes": [
+        "binary_file_too_large",
+        "invalid_binary_content",
+        "invalid_relative_vault_path",
+        "io_error",
+        "payload_too_large",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "createBinaryVaultFile",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "create_binary_vault_file",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string, bytesBase64: string }",
+      "responseType": "VaultFileEntryDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/create-binary"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "create_binary_vault_file",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "entities",
       "coreBridge": {
         "exposed": true,
@@ -2578,6 +2622,53 @@
       "category": "files",
       "coreBridge": {
         "exposed": true,
+        "method": "plugin_create_binary_vault_file"
+      },
+      "errorCodes": [
+        "binary_file_too_large",
+        "invalid_binary_content",
+        "invalid_relative_vault_path",
+        "io_error",
+        "payload_too_large",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "target_path_exists",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginCreateBinaryVaultFile",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_create_binary_vault_file",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, relativePath: string, bytesBase64: string }",
+      "responseType": "VaultFileEntryDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/files/create-binary"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_create_binary_vault_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
         "method": "plugin_create_raw_text_file"
       },
       "errorCodes": [
@@ -2866,6 +2957,55 @@
         },
         "tauri": {
           "command": "plugin_get_workspace_state",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "binary_file_too_large",
+        "invalid_relative_vault_path",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_origin_mismatch",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "target_path_exists",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginImportVaultFile",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_import_vault_file",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, sourcePath: string, targetRelativePath: string }",
+      "responseType": "VaultFileEntryDto",
+      "securityBoundary": "core_plugin_native_import",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_import_vault_file",
           "enabled": true
         }
       }
@@ -6292,6 +6432,12 @@
   "contractVersion": "0.3.0",
   "errorCodes": [
     {
+      "code": "binary_file_too_large",
+      "description": "Binary vault file payload exceeded the maximum permitted byte limit.",
+      "httpStatus": 413,
+      "source": "core"
+    },
+    {
       "code": "block_not_found",
       "description": "Target block ID was not found in the entity.",
       "httpStatus": 404,
@@ -6576,6 +6722,12 @@
     {
       "code": "internal_core_error",
       "description": "Fallback sanitized core error code.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_binary_content",
+      "description": "Binary vault file payload failed strict RFC 4648 base64 validation.",
       "httpStatus": 400,
       "source": "core"
     },

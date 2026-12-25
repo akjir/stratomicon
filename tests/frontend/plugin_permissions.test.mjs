@@ -7,18 +7,20 @@
  */
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
 import { mountPluginHostView } from "../../frontend/file_views.js";
 import {
+    createScopedPluginConfigApi,
+    createScopedPluginFilesApi,
     createScopedPluginTransport,
     dispatchScopedPluginCall,
 } from "../../frontend/plugin_sandbox.js";
 import { createPluginBridgeRpcDispatcher } from "../../frontend/plugin_iframe_rpc.js";
 import { PLUGIN_BRIDGE_PROTOCOL } from "../../frontend/plugin_sandbox_bootstrap.js";
 import { createPluginLogApi } from "../../frontend/shell_dom.js";
-import { createScopedPluginConfigApi } from "../../frontend/plugin_sandbox.js";
 import { createHttpTransport, createTauriTransport } from "../../frontend/transport.js";
 import { TransportError } from "../../frontend/transport_normalizers.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
@@ -895,4 +897,129 @@ test("openFileExternally and file.openExternally require os:launch for external 
 
     rpcDispatcher.dispose();
     unapprovedDispatcher.dispose();
+});
+
+test("createBinaryVaultFile enforces file:write and pluginId pinning while importVaultFile is restricted to verified Core plugins", async () => {
+    const calls = [];
+    const rawTransport = {
+        kind: "tauri",
+        async pluginCreateBinaryVaultFile(pluginId, relativePath, bytesBase64) {
+            calls.push({ bytesBase64, method: "createBinary", pluginId, relativePath });
+            return {
+                createdAtMs: null,
+                entityDirective: null,
+                entityId: null,
+                fileName: "clip.png",
+                isHidden: false,
+                isNom: false,
+                mimeType: "image/png",
+                modifiedAtMs: null,
+                relativePath,
+                sizeBytes: 8,
+            };
+        },
+        async pluginImportVaultFile(pluginId, sourcePath, targetRelativePath) {
+            calls.push({ method: "importFile", pluginId, sourcePath, targetRelativePath });
+            return {
+                createdAtMs: null,
+                entityDirective: null,
+                entityId: null,
+                fileName: "drop.png",
+                isHidden: false,
+                isNom: false,
+                mimeType: "image/png",
+                modifiedAtMs: null,
+                relativePath: targetRelativePath,
+                sizeBytes: 8,
+            };
+        },
+        async pluginLogEvent() {
+            return { recorded: true };
+        },
+        resolvePluginAssetUrl: () => null,
+    };
+
+    const coreImagesPlugin = {
+        id: "app-images",
+        origin: "core",
+        permissions: ["file:read", "file:write"],
+    };
+    const coreScoped = createScopedPluginTransport(rawTransport, coreImagesPlugin);
+    const coreFiles = createScopedPluginFilesApi(coreScoped, coreImagesPlugin);
+
+    await coreFiles.createBinaryVaultFile("assets/clip.png", "iVBORw0KGgo=");
+    await coreFiles.importVaultFile("/tmp/drop.png", "assets/drop.png");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].pluginId, "app-images");
+    assert.equal(calls[1].pluginId, "app-images");
+
+    const externalWritePlugin = {
+        id: "ext-writer",
+        origin: "external",
+        permissions: ["file:read", "file:write"],
+    };
+    const externalScoped = createScopedPluginTransport(rawTransport, externalWritePlugin);
+    const externalFiles = createScopedPluginFilesApi(externalScoped, externalWritePlugin);
+
+    // External plugins with file:write may create binary files with pinned pluginId...
+    await externalScoped.pluginCreateBinaryVaultFile("app-images", "assets/ext.png", "iVBORw0KGgo=");
+    assert.equal(calls[2].pluginId, "ext-writer");
+
+    // ...but MUST NEVER import arbitrary host filesystem paths.
+    await assert.rejects(
+        () => externalFiles.importVaultFile("/etc/passwd", "assets/stolen.txt"),
+        (error) => error instanceof TransportError && error.code === "origin_mismatch"
+    );
+
+    // Read-only plugins cannot create binary files.
+    const readOnlyPlugin = {
+        id: "ext-readonly",
+        origin: "external",
+        permissions: ["file:read"],
+    };
+    const readOnlyScoped = createScopedPluginTransport(rawTransport, readOnlyPlugin);
+    await assert.rejects(
+        () => readOnlyScoped.createBinaryVaultFile("assets/denied.png", "iVBORw0KGgo="),
+        (error) => error instanceof TransportError && error.code === "permission_denied"
+    );
+
+    // `call`-only rawTransport MUST pin `plugin_create_binary_vault_file` with the plugin's own ID
+    // (never falling back to unscoped `create_binary_vault_file`).
+    const rawCallInvocations = [];
+    const callOnlyTransport = {
+        kind: "http",
+        async call(command, args) {
+            rawCallInvocations.push({ args, command });
+            return {
+                createdAtMs: null,
+                entityDirective: null,
+                entityId: null,
+                fileName: "pinned.png",
+                isHidden: false,
+                isNom: false,
+                mimeType: "image/png",
+                modifiedAtMs: null,
+                relativePath: args.relativePath,
+                sizeBytes: 8,
+            };
+        },
+        resolvePluginAssetUrl: () => null,
+    };
+    const callOnlyScoped = createScopedPluginTransport(callOnlyTransport, externalWritePlugin);
+    await callOnlyScoped.createBinaryVaultFile("assets/pinned.png", "iVBORw0KGgo=");
+    assert.equal(rawCallInvocations.length, 1);
+    assert.equal(rawCallInvocations[0].command, "plugin_create_binary_vault_file");
+    assert.equal(rawCallInvocations[0].args.pluginId, "ext-writer");
+    assert.equal(rawCallInvocations[0].args.relativePath, "assets/pinned.png");
+
+    // External iframe bootstrap script must expose `transport.createBinaryVaultFile`.
+    const bootstrapSource = fs.readFileSync(
+        new URL("../../frontend/plugin_sandbox_bootstrap.js", import.meta.url),
+        "utf8"
+    );
+    assert.ok(
+        bootstrapSource.includes("createBinaryVaultFile: (relativePath, bytesBase64 = \"\") =>") &&
+            bootstrapSource.includes('"transport.createBinaryVaultFile"'),
+        "plugin_sandbox_bootstrap.js must expose transport.createBinaryVaultFile"
+    );
 });

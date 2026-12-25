@@ -1,0 +1,67 @@
+NOM 1.0.0
+
+plugin 6iMgApP100 2026-12-25T00:00:00Z {
+    plugin_spec 0.4.0
+    id app-images
+    name "Images"
+    version 0.10.0
+    description "Mandatory core multi-window image workspace, standalone image viewer, and .nom image embed block."
+    origin core
+    required true
+    permissions config:read config:write file:read file:write
+
+    file_handler fh-images 2026-12-25T00:00:00Z {
+        extensions ".png" ".jpg" ".jpeg" ".webp" ".gif" ".bmp" ".avif" ".ico" ".svg"
+        mime_types "image/png" "image/jpeg" "image/webp" "image/gif" "image/bmp" "image/avif" "image/x-icon" "image/svg+xml"
+        priority 100
+        mode view
+    }
+
+    ui ui-main 2026-12-25T00:00:00Z {
+        entry "ui/app-images.js"
+        tag_name stratomicon-image-viewer
+        styles "ui/app-images.css"
+    }
+
+    ui_slot slot-images 2026-12-25T00:00:00Z {
+        id images
+        region window
+        title "Images"
+        icon image
+        window_mode multi
+        min_width 360
+        min_height 260
+        order 20
+    }
+
+    ui_slot slot-images-settings 2026-12-25T00:00:00Z {
+        id images-settings
+        region settings
+        title "Images"
+        order 25
+    }
+
+    ruleset_file rs-image 2026-12-25T00:00:00Z {
+        path "rulesets/image.nom"
+    }
+
+    block_handler bh-image 2026-12-25T00:00:00Z {
+        directive image
+        applies_to *
+        tag_name stratomicon-image-block
+        priority 100
+    }
+
+    config_section cfg-config 2026-12-25T00:00:00Z {
+        section config
+        tier_policy device_only
+        description "Device-local image viewer, gallery layout, and import folder preferences."
+    }
+
+    sync sync-main 2026-12-25T00:00:00Z {
+        strategy binary_atomic
+        on_conflict keep_both
+        watch_external_changes reload
+        memory_authority disk_first
+    }
+}

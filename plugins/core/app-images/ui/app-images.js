@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Mandatory Core `app-images` (`0.10.0`) plugin entry point for Stratomicon.
+ *
+ * Provides:
+ * - Multi-window `Images` Tile Window workspace (`app-images:images`, `window_mode multi`)
+ * - `Settings -> Images` preference section (`images-settings`)
+ * - Standalone `<stratomicon-image-viewer>` `file_handler` custom element
+ * - `.nom` `image` `<stratomicon-image-block>` `block_handler` custom element
+ * - Unified `trimPluginMemory()` and `disposePluginRuntime()` lifecycle hooks
+ */
+
+import {
+    registerImageBlockElement,
+    setBlockActiveShellHandle,
+} from "./image_block_element.js";
+import { createImagesWorkspaceController } from "./image_gallery_view.js";
+import {
+    APP_IMAGES_PLUGIN_ID,
+    APP_IMAGES_SETTINGS_SECTION_ID,
+    APP_IMAGES_WINDOW_TYPE_ID,
+    DEFAULT_IMAGE_PREFERENCES,
+    DEFAULT_ZOOM_PERCENT,
+    MAX_ZOOM_PERCENT,
+    MIN_ZOOM_PERCENT,
+    formatByteSize,
+    normalizeImagePreferences,
+    normalizeZoomPercent,
+    readPluginPreferences,
+} from "./image_model.js";
+import { createImagesSettingsController } from "./image_settings_view.js";
+import { disposeAllImageLoaders, trimAllImageMemory } from "./image_source_loader.js";
+import {
+    StratomiconImageViewer,
+    registerImageViewerElement,
+    setViewerActiveShellHandle,
+} from "./image_viewer_element.js";
+
+registerImageViewerElement(globalThis);
+registerImageBlockElement(globalThis);
+
+let activeActivationCount = 0;
+
+export {
+    APP_IMAGES_PLUGIN_ID,
+    APP_IMAGES_SETTINGS_SECTION_ID,
+    APP_IMAGES_WINDOW_TYPE_ID,
+    DEFAULT_ZOOM_PERCENT,
+    MAX_ZOOM_PERCENT,
+    MIN_ZOOM_PERCENT,
+    StratomiconImageViewer,
+    formatByteSize,
+    normalizeZoomPercent,
+};
+
+/**
+ * Activates the mandatory Core `app-images` plugin inside the Stratomicon Tile App Shell.
+ * @param {ShellPluginContext} context Host-supplied plugin context.
+ * @returns {Promise<{ dispose: () => void }>}
+ */
+export async function activate(context) {
+    if (context.signal?.aborted) {
+        return { dispose() {} };
+    }
+
+    const documentObject = context.documentObject ?? globalThis.document;
+    const globalObject = context.globalObject ?? globalThis;
+    const shell = context.shell;
+    registerNomComponents(globalObject);
+
+    let disposed = false;
+    let preferencesGeneration = 0;
+    /** @type {import("./image_model.js").ImagePreferences} */
+    let preferences = { ...DEFAULT_IMAGE_PREFERENCES };
+    /** @type {Array<() => void>} */
+    const disposers = [];
+
+    activeActivationCount += 1;
+    setViewerActiveShellHandle(shell);
+    setBlockActiveShellHandle(shell);
+
+    const workspaceController = createImagesWorkspaceController({
+        context,
+        documentObject,
+        getPreferences: () => preferences,
+        globalObject,
+        onStateChanged: () => {
+            if (!disposed) {
+                context.state?.markDirty();
+            }
+        },
+    });
+
+    const settingsController = createImagesSettingsController({
+        documentObject,
+        getPreferences: () => preferences,
+        onInvalidInput: (message) => {
+            if (!disposed) {
+                shell.notify(message, "warn");
+            }
+        },
+        onOpenImages: () => {
+            if (!disposed) {
+                shell.closeSettings();
+                shell.spawnWindow(APP_IMAGES_WINDOW_TYPE_ID);
+            }
+        },
+        onUpdatePreference: async (key, value, successMessage) => {
+            if (disposed || typeof context.config?.setOption !== "function") {
+                return;
+            }
+            preferencesGeneration += 1;
+            const requestGeneration = preferencesGeneration;
+            try {
+                const updatedSection = await context.config.setOption(key, value, {
+                    kind: "plugin",
+                    name: APP_IMAGES_PLUGIN_ID,
+                });
+                if (disposed || requestGeneration !== preferencesGeneration) {
+                    return;
+                }
+                if (updatedSection && typeof updatedSection === "object") {
+                    preferences = normalizeImagePreferences(
+                        /** @type {Record<string, unknown>} */ (updatedSection)
+                    );
+                } else {
+                    preferences = normalizeImagePreferences({
+                        ...preferences,
+                        [key]: value,
+                    });
+                }
+                workspaceController.applyPreferences(preferences);
+                settingsController.sync();
+                shell.notify(successMessage, "success");
+            } catch (error) {
+                if (!disposed) {
+                    settingsController.sync();
+                    shell.notify(
+                        typeof error?.message === "string" && error.message.length > 0
+                            ? error.message
+                            : "Could not save image preference.",
+                        "error"
+                    );
+                }
+            }
+        },
+    });
+
+    const refreshPreferences = async () => {
+        if (disposed || typeof context.config?.get !== "function") {
+            return;
+        }
+        preferencesGeneration += 1;
+        const requestGeneration = preferencesGeneration;
+        const loaded = await readPluginPreferences(context.config);
+        if (disposed || requestGeneration !== preferencesGeneration || loaded === null) {
+            return;
+        }
+        preferences = loaded;
+        workspaceController.applyPreferences(preferences);
+        settingsController.sync();
+    };
+
+    if (typeof shell.registerSettingsSection === "function") {
+        disposers.push(
+            shell.registerSettingsSection({
+                id: APP_IMAGES_SETTINGS_SECTION_ID,
+                mount: (container) => settingsController.mount(container),
+                onActivate: () => {
+                    void refreshPreferences();
+                },
+                order: 25,
+                title: "Images",
+            })
+        );
+    }
+
+    disposers.push(
+        shell.registerWindowType({
+            default: false,
+            description: "Browse, import, organize, and inspect vault images.",
+            icon: "image",
+            id: APP_IMAGES_WINDOW_TYPE_ID,
+            minHeight: 260,
+            minWidth: 360,
+            mount: (windowContext) => workspaceController.mount(windowContext),
+            order: 20,
+            placement: "top",
+            title: "Images",
+            windowMode: "multi",
+        })
+    );
+
+    if (typeof context.state?.registerProvider === "function") {
+        disposers.push(
+            context.state.registerProvider({
+                capture: () => workspaceController.captureState(),
+                resetToDefault: () => workspaceController.resetState(),
+                restore: (saved) => workspaceController.applySavedState(saved),
+                version: 1,
+            })
+        );
+    }
+
+    if (typeof shell.on === "function") {
+        disposers.push(
+            shell.on("core:file:changed", (event) => workspaceController.handleVaultFileEvent(event)),
+            shell.on("core:file:moved", (event) => workspaceController.handleVaultFileEvent(event)),
+            shell.on("core:vault:opened", () => void workspaceController.refreshVaultImages()),
+            shell.on("core:vault:closed", () => workspaceController.handleVaultClosed()),
+            shell.on("core:config:changed", (envelope) => {
+                if (isRelevantConfigChangeEvent(envelope)) {
+                    void refreshPreferences();
+                }
+            })
+        );
+    }
+
+    const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        activeActivationCount = Math.max(0, activeActivationCount - 1);
+        if (activeActivationCount === 0) {
+            setViewerActiveShellHandle(null);
+            setBlockActiveShellHandle(null);
+        }
+        workspaceController.dispose();
+        for (const runDisposer of disposers) {
+            if (typeof runDisposer === "function") {
+                runDisposer();
+            }
+        }
+        disposers.length = 0;
+    };
+
+    if (context.signal && typeof context.signal.addEventListener === "function") {
+        context.signal.addEventListener("abort", dispose, { once: true });
+        disposers.push(() => context.signal.removeEventListener("abort", dispose));
+    }
+
+    await refreshPreferences();
+    return { dispose };
+}
+
+/**
+ * Tears down lazy managed image loaders on lazy-module unload, preserving live `Images`
+ * Tile Windows and shell handles whenever an `activate()` session remains active.
+ */
+export function disposePluginRuntime() {
+    if (activeActivationCount > 0) {
+        disposeAllImageLoaders("lazy");
+        return;
+    }
+    setViewerActiveShellHandle(null);
+    setBlockActiveShellHandle(null);
+    disposeAllImageLoaders(null);
+}
+
+/**
+ * Registers `<stratomicon-image-viewer>` and `<stratomicon-image-block>` on `globalObject`.
+ * @param {StratomiconGlobalObject} [globalObject] Target window or test global scope.
+ */
+export function registerNomComponents(globalObject = globalThis) {
+    registerImageViewerElement(globalObject);
+    registerImageBlockElement(globalObject);
+}
+
+/**
+ * Reclaims active Blob URLs and image decode buffers while preserving paths for visibility restore.
+ */
+export function trimPluginMemory() {
+    trimAllImageMemory();
+}
+
+/**
+ * Returns true when a `core:config:changed` event may affect `app-images` plugin preferences.
+ * @param {any} envelope Raw `CoreEventEnvelope` or unwrapped config-changed event.
+ * @returns {boolean}
+ */
+function isRelevantConfigChangeEvent(envelope) {
+    const payload =
+        envelope && typeof envelope === "object" && envelope.event ? envelope.event : envelope;
+    if (!payload || typeof payload !== "object") {
+        return true;
+    }
+    const scope = payload.scope;
+    if (!scope || typeof scope !== "object") {
+        return true;
+    }
+    if (scope.kind === "plugin" && scope.name === APP_IMAGES_PLUGIN_ID) {
+        return true;
+    }
+    return Array.isArray(payload.keys) && payload.keys.length === 0;
+}

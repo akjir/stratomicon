@@ -4041,6 +4041,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
         const files = Object.freeze({
             copyVaultFile: (sourceRelativePath, targetRelativePath) =>
                 sendRpcRequest("files.copyVaultFile", { sourceRelativePath, targetRelativePath }),
+            createBinaryVaultFile: (relativePath, bytesBase64 = "") =>
+                sendRpcRequest("files.createBinaryVaultFile", { bytesBase64, relativePath }),
             createRawTextFile: (relativePath, content = "") =>
                 sendRpcRequest("files.createRawTextFile", { content, relativePath }),
             deleteFolder: (relativePath, deleteOptions = {}) =>
@@ -4191,6 +4193,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             call: (command, args = {}) => sendRpcRequest("transport.call", { args, command }),
             cancelChangeGroup: (changeGroupId, reason = null) =>
                 sendRpcRequest("transport.cancelChangeGroup", { changeGroupId, reason }),
+            createBinaryVaultFile: (relativePath, bytesBase64 = "") =>
+                sendRpcRequest("transport.createBinaryVaultFile", { bytesBase64, relativePath }),
             createEntity: (request) => sendRpcRequest("transport.createEntity", { request }),
             createFolder: (relativePath) =>
                 sendRpcRequest("transport.createFolder", { relativePath }),

@@ -340,6 +340,34 @@ pub(crate) fn build_discover_result() -> JsonValue {
     build_cacheable_result(fields, STATIC_CACHE_TTL_MS, CacheScope::Public)
 }
 
+/// Recursively strips redundant `null` values (preserving explicit `"currentRevision": null`)
+/// and empty `[]` arrays from object entries in compact MCP structured payloads.
+pub(crate) fn compact_mcp_json(value: &mut JsonValue) {
+    match value {
+        JsonValue::Object(map) => {
+            map.retain(|key, entry| {
+                if key == "currentRevision" {
+                    return true;
+                }
+                match entry {
+                    JsonValue::Null => false,
+                    JsonValue::Array(items) => !items.is_empty(),
+                    _ => true,
+                }
+            });
+            for entry in map.values_mut() {
+                compact_mcp_json(entry);
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                compact_mcp_json(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Appends an actionable MCP `2026-07-28` notice whenever legacy `initialize` fails validation.
 #[must_use]
 pub(crate) fn format_initialize_diagnostic<'a>(method: &str, message: &'a str) -> Cow<'a, str> {

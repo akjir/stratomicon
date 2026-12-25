@@ -16,7 +16,7 @@ Stratomicon's App Shell (`frontend/`) provides a domain-neutral three-region win
 
 ![Stratomicon Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
 
-Every plugin (including mandatory Core `app-docs`, `app-sync`, and `app-log`) interacts with Stratomicon strictly through frozen abstractions and libraries, never touching Shell DOM, `fetch()`, or Tauri IPC directly:
+Every plugin (including mandatory Core `app-docs`, `app-images`, `app-sync`, and `app-log`) interacts with Stratomicon strictly through frozen abstractions and libraries, never touching Shell DOM, `fetch()`, or Tauri IPC directly:
 
 ![Plugin isolation architecture and uniform abstraction layers](../assets/plugin-isolation-architecture.svg)
 
@@ -27,7 +27,7 @@ Every plugin (including mandatory Core `app-docs`, `app-sync`, and `app-log`) in
 | **Declarative-Only** | `task-tracker` | Host built-in renderer (0 JS, 0 WASM) | `DataModelOnly` (`Low` risk) | Multi-window (`table`, `list`, `board`) |
 | **External JS UI** | `mock-external` | Dedicated `<iframe sandbox="allow-scripts">` per window | `IframeSandbox` (`Medium (Sandboxed UI)`): opaque `"null"` origin, SHA-256 CSP, `connect-src 'none'`, `plugin-bridge/1` RPC | `window_mode single` or `multi` + in-frame `windowShell` drawers + all 7 `context.ui` namespaces |
 | **Sandboxed WASM** | `pdf` / external compute | Pure-Rust `wasmi` ABI v2 interpreter | `WasmSandbox` (`High (WASM)`): fuel + 16 MiB RAM cap + streaming file slices; hash-pinned user approval for External | Invoked by file/UI handlers or sync hooks |
-| **Verified Core** | `app-docs`, `app-sync`, `app-log`, `image`, `mermaid` | App Shell realm (compile-time SHA-256 whitelisted) | `CoreIntegrated` (first-party verified); uses the **exact same public plugin APIs** with zero Shell hardcodes | `app-docs` (`multi`), `app-sync` (`top_bar` + `settings`), `app-log` (`single`), `image` (lazy file handler), `mermaid` (lazy `.nom` block handler) |
+| **Verified Core** | `app-docs`, `app-images`, `app-sync`, `app-log`, `mermaid`, `pdf` | App Shell realm (compile-time SHA-256 whitelisted) | `CoreIntegrated` (first-party verified); uses the **exact same public plugin APIs** with zero Shell hardcodes | `app-docs` (`multi`), `app-images` (`multi` + file/block handlers), `app-sync` (`top_bar` + `settings`), `app-log` (`single`), `mermaid` (lazy `.nom` block handler), `pdf` (lazy file handler) |
 
 ### Window Cardinality, Drag Zones, and Entity-Blind Routing
 
@@ -317,7 +317,7 @@ Call `context.state.markDirty()` on restorable UI changes (debounced `450 ms` an
 
 Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when adding custom `.nom` building blocks without extending `STRAT-DOC`:
 
-1. **Three-Tier Naming:** Only mandatory Core `app-docs` owns unprefixed `STRAT-DOC` directives (`document`, `template`, `text`, `heading`, `properties`, `checklist`, `callout`, `code`). Every Optional Core (`image`, `mermaid`, `pdf`) and External plugin MUST use `<plugin_id>_<noun>` directive names in its own `rulesets/<domain>.nom` (`STRAT-RULESET 0.5.0`).
+1. **Three-Tier Naming:** Only mandatory Core plugins own unprefixed `STRAT-DOC` directives (`app-docs`: `document`, `template`, `text`, `heading`, `properties`, `checklist`, `callout`, `code`; `app-images`: `image`). Every Optional Core (`mermaid`, `pdf`) and External plugin MUST use `<plugin_id>_<noun>` directive names in its own `rulesets/<domain>.nom` (`STRAT-RULESET 0.5.0`).
 2. **Offline Vendored Assets (`vendor/`):** Place verbatim upstream ESM chunks under `<plugin-root>/vendor/` with upstream license files and `vendor/THIRD_PARTY_NOTICES.json` pinning lowercase SHA-256 digests and GPL-3.0-compatible SPDX licenses (`0BSD`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MIT`, `MPL-2.0`), checked automatically by `python3 scripts/check-rules.py`.
 3. **Zero-Footprint Heavy Runtime Isolation:** Keep libraries `> 100 KiB` out of the main App Shell ES Module Map by running them inside an on-demand hidden sandboxed `<iframe>`, exporting `disposePluginRuntime()` and `trimPluginMemory()`, sanitizing returned SVG/CSS to a bounded fixed point, and mounting output inside an open `ShadowRoot`.
 4. **Framed Block Card Parity (`STRAT-UI-014`):** Call `context.nom.onRegisterCardChrome("framed")` at rest and `"default"` while editing, propagate `theme:changed` in place via `updateNomContext`, and rely on `app-docs`'s `schema_fallback_cards.js` for lossless disabled/uninstalled notices.
@@ -329,6 +329,11 @@ Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when 
 - **100% pure plugin:** Declares `version 0.10.0`, `required true`, `region window` (`id documents`, `window_mode multi`, `capabilities nom_entity_host vault_file_host`, `default true`), `config_modules editor history`, and `region settings` (`editor`). Zero hardcoded references in `frontend/`.
 - **Shared vault services + independent window instances:** Maintains shared `CatalogStore`, `DocumentStore`, and `SaveQueue` once per activation. Each tiled `app-docs` window hosts one active document or vault file view with Back/Forward history (no internal document tabs), Left drawers (`Files` with full `PluginFilesApi` CRUD, `Search`), and Right drawers (`Backlinks`, `Outgoing links`, `Outline`, `History` with diff/source preview and OCC restore). Editing uses granular block/field patching and Core ChangeGroups for multi-action Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`), and opening the same `.nom` file in two tiled `app-docs` windows stays synchronized live through `DocumentStore.retain(windowId)`.
 
+### Mandatory Core Multi-Window Images Workspace: `app-images` (`plugins/core/app-images/`)
+
+- Declares `version 0.10.0`, `required true`, `permissions config:read config:write file:read file:write`, zero WASM, `region window` (`id images`, `window_mode multi`), `region settings` (`id images-settings`, title `"Images"`), `file_handler` (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.avif`, `.ico`, `.svg`), `ruleset_file` (`rulesets/image.nom`), `block_handler` (directive `image`, `applies_to *`), `config_section` (`config`, `device_only`), and `sync` (`binary_atomic`).
+- Provides the multi-window **Images** gallery and lightbox workspace (Left `Folders & filters` drawer, Right `Details` drawer with CRUD actions, clipboard paste and OS drag-and-drop binary import, per-window `context.state`), the standalone `<stratomicon-image-viewer>` file handler (zoom `10%..1600%`, fit/width/100%, cursor wheel zoom, drag pan, rotate, flip, 4 backdrops, pixelated mode, keyboard shortcuts, sibling navigation, `bytesBase64` Blob fallback, `trimPluginMemory`), and the `.nom` `<stratomicon-image-block>` Framed Block Card handler.
+
 ### Mandatory Core Sync & Conflict Center: `app-sync` (`plugins/core/app-sync/`)
 
 - Declares `version 0.1.0`, `required true`, `permissions config:read config:write file:read file:write sync:manage`, `config_modules sync`, `region top_bar` (`sync-conflicts`), and `region settings` (`sync-settings`).
@@ -338,11 +343,6 @@ Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when 
 
 - Declares `config_modules logging`, `region window` (`id log-viewer`, `window_mode single`, `placement bottom`), and `region settings` (`diagnostics-settings`).
 - Mounts its virtualized diagnostic console in the central surface, a Left filter drawer (`Filter`), and a Bottom event detail drawer (`Event detail`). Clicking the bottom Ribbon button focuses the single live instance across all workspaces.
-
-### Optional Core Image Viewer: `image` (`plugins/core/image/`)
-
-- Declares `version 0.1.0`, `required false`, `permissions file:read`, zero WASM, and `file_handler` for `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.ico`, and `.avif`.
-- Mounts `<stratomicon-image-viewer>` rendering images through a safe `<img>` element (with zoom in/out, fit-to-pane, 100%, checkerboard background toggle, and natural dimension/size metadata).
 
 ### Optional Core `.nom` Block Handler: `mermaid` (`plugins/core/mermaid/`)
 

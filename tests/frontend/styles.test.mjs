@@ -15,7 +15,7 @@ const APP_BASE_CSS_URL = new URL("../../plugins/core/app-docs/ui/app-docs.css", 
 const APP_BASE_DOM_URL = new URL("../../plugins/core/app-docs/ui/workspace_dom.js", import.meta.url);
 const APP_LOG_CSS_URL = new URL("../../plugins/core/app-log/ui/app-log.css", import.meta.url);
 const APP_SYNC_CSS_URL = new URL("../../plugins/core/app-sync/ui/app-sync.css", import.meta.url);
-const IMAGE_VIEWER_CSS_URL = new URL("../../plugins/core/image/ui/image-viewer.css", import.meta.url);
+const APP_IMAGES_CSS_URL = new URL("../../plugins/core/app-images/ui/app-images.css", import.meta.url);
 const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
 const SANDBOX_BOOTSTRAP_URL = new URL("../../frontend/plugin_sandbox_bootstrap.js", import.meta.url);
 
@@ -1432,10 +1432,10 @@ test("WCAG 2.1 AA theme tokens stay synchronized between shell tokens.css and sa
     );
 });
 
-test("app-docs.css, app-sync.css, and image-viewer.css define responsive container queries, reduced motion, and clean plugin ownership", () => {
+test("app-docs.css, app-sync.css, and app-images.css define responsive container queries, reduced motion, and clean plugin ownership", () => {
     const appDocsStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
     const appSyncStyles = readFileSync(APP_SYNC_CSS_URL, "utf8");
-    const imageViewerStyles = readFileSync(IMAGE_VIEWER_CSS_URL, "utf8");
+    const appImagesStyles = readFileSync(APP_IMAGES_CSS_URL, "utf8");
 
     assert.ok(
         appDocsStyles.includes(".app-docs-viewport"),
@@ -1484,13 +1484,25 @@ test("app-docs.css, app-sync.css, and image-viewer.css define responsive contain
     for (const imageSelector of [
         ".image-viewer-shell",
         ".image-viewer-toolbar",
+        ".image-viewer-canvas",
         '.image-viewer-stage[data-checkerboard="true"]',
         ".image-viewer-img-fit",
+        ".app-images-grid",
+        "--app-images-grid-min",
+        ".app-images-drop-active",
+        ".image-block-resting",
+        ".image-block-field-group",
+        "@container tile-window-body (max-width: 560px)",
         "@media (prefers-reduced-motion: reduce)",
     ]) {
         assert.ok(
-            imageViewerStyles.includes(imageSelector),
-            `image-viewer.css must define ${imageSelector}`
+            appImagesStyles.includes(imageSelector),
+            `app-images.css must define ${imageSelector}`
         );
     }
+    assert.equal(
+        appImagesStyles.includes(".is-drop-active"),
+        false,
+        "app-images.css must scope drop-active state to .app-images-drop-active"
+    );
 });

@@ -115,7 +115,7 @@
   <!-- Multi Card -->
   <rect x="628" y="116" width="258" height="302" rx="7" class="card-multi" />
   <text x="642" y="140" class="title-sm">window_mode multi (Default)</text>
-  <text x="642" y="158" class="mono">app-docs, task-tracker, mock-external</text>
+  <text x="642" y="158" class="mono">app-docs, app-images, task-tracker</text>
   <line x1="642" y1="168" x2="872" y2="168" stroke="#2c4461" />
 
   <rect x="642" y="180" width="230" height="34" rx="5" class="sub-card" />
@@ -191,6 +191,6 @@
 
   <!-- Bare shell guarantee -->
   <rect x="628" y="632" width="528" height="44" rx="6" class="sub-card" />
-  <text x="642" y="650" class="mono">STRATOMICON_DISABLE_APP_PLUGINS=1 removes app-docs, app-sync &amp; app-log:</text>
+  <text x="642" y="650" class="mono">STRATOMICON_DISABLE_APP_PLUGINS=1 removes app-docs/images/sync/log:</text>
   <text x="642" y="666" class="label-muted">bare Tile Shell still operates Workspaces 1..9, Settings, Vaults, and External plugins.</text>
 </svg>

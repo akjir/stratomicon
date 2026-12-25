@@ -16,6 +16,7 @@ import {
     sanitizeFilePickerOptions,
 } from "./transport_errors.js";
 import { normalizePlatformCapabilities, normalizeWindowState } from "./transport_norm_platform.js";
+import { normalizeVaultFileEntry } from "./transport_norm_vault_files.js";
 import {
     assertValidClipboardText,
     bindSharedRpcMethods,
@@ -101,6 +102,14 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             });
             return normalizePickedPath(payload);
         },
+        async pluginImportVaultFile(pluginId, sourcePath, targetRelativePath) {
+            const payload = await invoke("plugin_import_vault_file", {
+                pluginId,
+                sourcePath,
+                targetRelativePath,
+            });
+            return normalizeVaultFileEntry(payload, "tauri");
+        },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return resolvePluginAssetUrl(
                 `${protocolOrigin}/plugins`,
@@ -181,6 +190,7 @@ function createTauriCoreExecutors(invoke) {
         closeVault: () => invoke("close_vault"),
         configureWebdavSync: (args) => invoke("configure_webdav_sync", args),
         copyVaultFile: (args) => invoke("copy_vault_file", args),
+        createBinaryVaultFile: (args) => invoke("create_binary_vault_file", args),
         createEntity: (args) => invoke("create_entity", args),
         createFolder: (args) => invoke("create_folder", args),
         createRawTextFile: (args) => invoke("create_raw_text_file", args),
@@ -229,6 +239,7 @@ function createTauriCoreExecutors(invoke) {
         pluginClearLogs: (args) => invoke("plugin_clear_logs", args),
         pluginClearWorkspaceState: (args) => invoke("plugin_clear_workspace_state", args),
         pluginCopyVaultFile: (args) => invoke("plugin_copy_vault_file", args),
+        pluginCreateBinaryVaultFile: (args) => invoke("plugin_create_binary_vault_file", args),
         pluginCreateRawTextFile: (args) => invoke("plugin_create_raw_text_file", args),
         pluginDeleteFolder: (args) => invoke("plugin_delete_folder", args),
         pluginDeleteVaultFile: (args) => invoke("plugin_delete_vault_file", args),

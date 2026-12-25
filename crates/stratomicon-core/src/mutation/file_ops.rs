@@ -94,6 +94,16 @@ impl WithIndexStatus for CopiedFileOutput {
     fn set_index_status(&mut self, _status: IndexHealthStatus) {}
 }
 
+/// Completed Stage 4 output for creating a new non-`.nom` binary vault file.
+struct CreatedBinaryOutput {
+    entry: VaultFileEntry,
+    revision: String,
+}
+
+impl WithIndexStatus for CreatedBinaryOutput {
+    fn set_index_status(&mut self, _status: IndexHealthStatus) {}
+}
+
 /// Validated Stage 1 plan for moving an unindexed `.nom` or non-`.nom` vault file.
 enum PreparedFileMove {
     MissingOnDisk,
@@ -375,6 +385,80 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     change_kind: VaultFileChangeKind::Created,
                     relative_path: output.entry.relative_path.clone(),
                     revision: Some(output.revision.clone()),
+                });
+            },
+        )?;
+        Ok(output.entry)
+    }
+
+    /// Creates a brand-new non-`.nom` binary vault file atomically through the five-stage
+    /// pipeline without overwriting existing targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when targeting `.nom`, exceeding [`MAX_VAULT_BINARY_BYTES`],
+    /// colliding with an existing file, or failing on I/O.
+    pub(crate) fn create_binary_vault_file(
+        &mut self,
+        relative_path: &str,
+        bytes: &[u8],
+    ) -> Result<VaultFileEntry, CoreError> {
+        let check = RevisionCheck::MustNotExist;
+        let output = self.run_five_stage_pipeline(
+            MutationKind::StructuralPathOperation,
+            &check,
+            |files, _index, _rulesets| {
+                let validated = RelativeVaultPath::parse(relative_path)?;
+                if has_nom_extension(validated.as_str()) {
+                    return Err(CoreError::InvalidRelativeVaultPath);
+                }
+                if bytes.len() > MAX_VAULT_BINARY_BYTES {
+                    return Err(CoreError::BinaryFileTooLarge {
+                        length: bytes.len(),
+                        max_length: MAX_VAULT_BINARY_BYTES,
+                    });
+                }
+                let target_exists =
+                    files.verify_create_target_parent_and_exists(validated.as_str())?;
+                let observed = if target_exists {
+                    ObservedRevision::UncheckedExisting
+                } else {
+                    ObservedRevision::absent()
+                };
+                Ok(PreparedStage::new(
+                    validated.as_str().to_owned(),
+                    observed,
+                    validated,
+                ))
+            },
+            |files, validated| {
+                let target_absolute = files.prepare_create_target_for_write(validated.as_str())?;
+                files.write_copied_bytes_atomically_new(&target_absolute, bytes)?;
+                let revision = Revision::from_bytes(bytes).into_string();
+                let entry =
+                    FileStore::build_file_entry(&target_absolute, validated.as_str(), None, None)?;
+                Ok(PersistedStage::committed(CreatedBinaryOutput {
+                    entry,
+                    revision: revision.clone(),
+                })
+                .with_resulting_revision(Some(revision)))
+            },
+            |_files, _index, _rulesets, persisted| Stage4Outcome::Synced(persisted),
+            |sink, created| {
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "vault_file.create_binary",
+                    None,
+                    |fields| {
+                        fields.insert("path".to_owned(), created.entry.relative_path.clone());
+                        fields.insert("bytes".to_owned(), created.entry.size_bytes.to_string());
+                    },
+                );
+                sink.emit(CoreEvent::VaultFileChanged {
+                    change_kind: VaultFileChangeKind::Created,
+                    relative_path: created.entry.relative_path.clone(),
+                    revision: Some(created.revision.clone()),
                 });
             },
         )?;

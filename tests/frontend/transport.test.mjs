@@ -1492,6 +1492,11 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
     assert.ok(appBaseFiles.includes("views.js"));
     assert.ok(appBaseFiles.includes("workspace_model.js"));
 
+    const appImagesDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-images", "ui");
+    const appImagesFiles = fs
+        .readdirSync(appImagesDirectory)
+        .filter((fileName) => fileName.endsWith(".js"));
+
     const allCheckedScripts = [
         ...javascriptFiles.map((fileName) => ({
             allowTauri: fileName === "transport.js" || fileName === "transport_tauri.js",
@@ -1507,6 +1512,11 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
             allowTauri: false,
             label: `plugins/core/app-docs/ui/${fileName}`,
             path: path.join(appBaseDirectory, fileName),
+        })),
+        ...appImagesFiles.map((fileName) => ({
+            allowTauri: false,
+            label: `plugins/core/app-images/ui/${fileName}`,
+            path: path.join(appImagesDirectory, fileName),
         })),
         ...mermaidFiles.map((fileName) => ({
             allowTauri: false,
@@ -3995,4 +4005,149 @@ test("plugin trust profile fields preserve Tauri IPC and HTTP parity and derive 
     assert.equal(tauriPlugins[2].isolationLevel, "iframe_sandbox");
     assert.equal(tauriPlugins[2].codeAuditability, "mixed_script_and_opaque_wasm");
     assert.equal(tauriPlugins[2].trustRequirement, "explicit_user_trust");
+});
+
+test("transport parity: createBinaryVaultFile, pluginCreateBinaryVaultFile, and Tauri-only pluginImportVaultFile", async () => {
+    const sampleEntry = {
+        createdAtMs: 1_700_000_000_000,
+        entityDirective: null,
+        entityId: null,
+        fileName: "logo.webp",
+        isHidden: false,
+        isNom: false,
+        mimeType: "image/webp",
+        modifiedAtMs: 1_700_000_000_000,
+        relativePath: "assets/images/logo.webp",
+        sizeBytes: 4,
+    };
+    const tauriCalls = [];
+    const httpCalls = [];
+
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                tauriCalls.push({ args, command });
+                return sampleEntry;
+            },
+        },
+    });
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url, init) {
+            httpCalls.push({
+                body: init?.body ? JSON.parse(String(init.body)) : null,
+                method: init?.method ?? "GET",
+                pathname: new URL(String(url)).pathname,
+            });
+            return { ok: true, async json() { return sampleEntry; } };
+        },
+    });
+
+    const tauriCreated = await tauriAdapter.createBinaryVaultFile("assets/images/logo.webp", "UklGRg==");
+    const httpCreated = await httpAdapter.createBinaryVaultFile("assets/images/logo.webp", "UklGRg==");
+    assert.deepEqual(tauriCreated, httpCreated);
+
+    const tauriPluginCreated = await tauriAdapter.pluginCreateBinaryVaultFile(
+        "app-images",
+        "assets/images/logo.webp",
+        "UklGRg=="
+    );
+    const httpPluginCreated = await httpAdapter.pluginCreateBinaryVaultFile(
+        "app-images",
+        "assets/images/logo.webp",
+        "UklGRg=="
+    );
+    assert.deepEqual(tauriPluginCreated, httpPluginCreated);
+
+    const tauriCallCreated = await tauriAdapter.call("plugin_create_binary_vault_file", {
+        bytesBase64: "UklGRg==",
+        pluginId: "app-images",
+        relativePath: "assets/images/logo.webp",
+    });
+    assert.equal(tauriCallCreated.relativePath, "assets/images/logo.webp");
+
+    const tauriImported = await tauriAdapter.pluginImportVaultFile(
+        "app-images",
+        "/tmp/photo.webp",
+        "assets/images/logo.webp"
+    );
+    assert.equal(tauriImported.mimeType, "image/webp");
+    assert.equal(tauriCalls.at(-1).command, "plugin_import_vault_file");
+
+    await assert.rejects(
+        () => httpAdapter.pluginImportVaultFile("app-images", "/tmp/photo.webp", "assets/images/logo.webp"),
+        (error) => error instanceof TransportError && error.code === "external_open_unsupported"
+    );
+    await assert.rejects(
+        () => tauriAdapter.call("plugin_import_vault_file", {
+            pluginId: "app-images",
+            sourcePath: "/tmp/photo.webp",
+            targetRelativePath: "assets/images/logo.webp",
+        }),
+        (error) => error instanceof TransportError && error.code === "unknown_command"
+    );
+    assert.equal(httpCalls[0].pathname, "/api/files/create-binary");
+    assert.equal(httpCalls[1].pathname, "/api/plugins/files/create-binary");
+
+    // HTTP non-JSON error status codes (413, 408, 400) and AbortError timeouts must preserve
+    // specific structured TransportError codes instead of collapsing into `http_error`.
+    for (const [status, expectedCode] of [
+        [413, "payload_too_large"],
+        [408, "request_timeout"],
+        [400, "invalid_request"],
+    ]) {
+        const statusAdapter = createHttpTransport({
+            baseUrl: "http://127.0.0.1:3847",
+            async fetchImpl() {
+                return {
+                    ok: false,
+                    status,
+                    statusText: "Error",
+                    async json() {
+                        throw new SyntaxError("non-JSON response body");
+                    },
+                };
+            },
+        });
+        await assert.rejects(
+            () => statusAdapter.createBinaryVaultFile("assets/fail.png", "UklGRg=="),
+            (error) => error instanceof TransportError && error.code === expectedCode
+        );
+    }
+
+    const abortAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        timeoutMs: 1000,
+        async fetchImpl() {
+            const abortError = new Error("The operation was aborted.");
+            abortError.name = "AbortError";
+            throw abortError;
+        },
+    });
+    await assert.rejects(
+        () => abortAdapter.createBinaryVaultFile("assets/timeout.png", "UklGRg=="),
+        (error) => error instanceof TransportError && error.code === "request_timeout"
+    );
+
+    // Explicit caller `timeoutMs` must still cap binary upload requests when abort fires.
+    let explicitTimedOut = false;
+    const shortTimeoutAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        timeoutMs: 25,
+        fetchImpl(_url, init) {
+            return new Promise((_resolve, reject) => {
+                init.signal.addEventListener("abort", () => {
+                    explicitTimedOut = true;
+                    const err = new Error("Aborted");
+                    err.name = "AbortError";
+                    reject(err);
+                });
+            });
+        },
+    });
+    await assert.rejects(
+        () => shortTimeoutAdapter.createBinaryVaultFile("assets/slow.png", "UklGRg=="),
+        (error) => error instanceof TransportError && error.code === "request_timeout"
+    );
+    assert.equal(explicitTimedOut, true);
 });

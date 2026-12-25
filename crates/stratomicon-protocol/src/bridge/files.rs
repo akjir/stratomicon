@@ -35,6 +35,28 @@ impl CoreBridge {
         .map(VaultFileEntryDto::from)
     }
 
+    /// Creates a brand-new non-`.nom` binary vault file from strict RFC 4648 base64 bytes
+    /// without overwriting existing targets, decoding base64 off the `CoreApi` mutex lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, path targets `.nom` or collides,
+    /// base64 or bounds fail, the vault switches mid-flight, or I/O fails.
+    pub fn create_binary_vault_file(
+        &self,
+        relative_path: &str,
+        bytes_base64: &str,
+    ) -> Result<VaultFileEntryDto, CoreBridgeError> {
+        let expected_epoch = self.read_core("create_binary_vault_file_preflight", |api| {
+            api.preflight_binary_vault_file(relative_path)
+        })?;
+        let bytes = CoreApi::decode_vault_binary_base64(bytes_base64)?;
+        self.mutate_core("create_binary_vault_file", |api| {
+            api.create_binary_vault_file_bytes_for_epoch(expected_epoch, relative_path, &bytes)
+        })
+        .map(VaultFileEntryDto::from)
+    }
+
     /// Creates a brand-new non-`.nom` plain-text vault file without overwriting existing targets.
     ///
     /// # Errors
@@ -238,6 +260,80 @@ impl CoreBridge {
             api.plugin_copy_vault_file(plugin_id, source_relative_path, target_relative_path)
         })
         .map(VaultFileEntryDto::from)
+    }
+
+    /// Creates a new non-`.nom` binary vault file from strict RFC 4648 base64 bytes on behalf of
+    /// an active plugin holding `file:write`, decoding base64 off the `CoreApi` mutex lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin lacks `file:write`, base64 or bounds fail,
+    /// path collides, the vault switches mid-flight, or I/O fails.
+    pub fn plugin_create_binary_vault_file(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+        bytes_base64: &str,
+    ) -> Result<VaultFileEntryDto, CoreBridgeError> {
+        let expected_epoch = self
+            .read_core("plugin_create_binary_vault_file_preflight", |api| {
+                api.preflight_plugin_binary_vault_file(plugin_id, relative_path, false)
+            })?;
+        let bytes = CoreApi::decode_vault_binary_base64(bytes_base64)?;
+        self.mutate_core("plugin_create_binary_vault_file", |api| {
+            api.plugin_create_binary_vault_file_bytes_for_epoch(
+                expected_epoch,
+                plugin_id,
+                false,
+                relative_path,
+                &bytes,
+            )
+        })
+        .map(VaultFileEntryDto::from)
+    }
+
+    /// Creates a new non-`.nom` binary vault file from raw bytes on behalf of an active plugin
+    /// holding `file:write`, enforcing an unchanged `expected_vault_epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin lacks permission, the vault switched, size
+    /// exceeds bounds, path collides, or I/O fails.
+    pub fn plugin_create_binary_vault_file_bytes_for_epoch(
+        &self,
+        expected_vault_epoch: u64,
+        plugin_id: &str,
+        require_core_origin: bool,
+        relative_path: &str,
+        bytes: &[u8],
+    ) -> Result<VaultFileEntryDto, CoreBridgeError> {
+        self.mutate_core("plugin_create_binary_vault_file_bytes", |api| {
+            api.plugin_create_binary_vault_file_bytes_for_epoch(
+                expected_vault_epoch,
+                plugin_id,
+                require_core_origin,
+                relative_path,
+                bytes,
+            )
+        })
+        .map(VaultFileEntryDto::from)
+    }
+
+    /// Validates verified Core `file:write` permission, open vault state, and a safe non-`.nom`
+    /// binary target path before an off-lock host OS file read, returning the captured `vault_epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when origin/permission checks fail, no vault is open, or
+    /// `target_relative_path` is unsafe or targets `.nom`.
+    pub fn preflight_core_plugin_binary_import(
+        &self,
+        plugin_id: &str,
+        target_relative_path: &str,
+    ) -> Result<u64, CoreBridgeError> {
+        self.read_core("preflight_core_plugin_binary_import", |api| {
+            api.preflight_plugin_binary_vault_file(plugin_id, target_relative_path, true)
+        })
     }
 
     /// Creates a new non-`.nom` plain-text vault file on behalf of an active plugin holding `file:write`.

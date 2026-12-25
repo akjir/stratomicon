@@ -49,6 +49,10 @@ mod tests {
     fn sample_core_error_codes() -> Vec<&'static str> {
         let nom_error = NomBaseError::new(NomBaseErrorCode::MissingVersionHeader, 1, 1);
         let variants = vec![
+            CoreError::BinaryFileTooLarge {
+                length: 2,
+                max_length: 1,
+            },
             CoreError::BlockNotFound,
             CoreError::ChangeGroupAlreadyFinished,
             CoreError::ChangeGroupCancelled,
@@ -90,6 +94,7 @@ mod tests {
             CoreError::HistorySnapshotCorrupt,
             CoreError::IndexDegraded,
             CoreError::IndexFailure(Box::new(IoError::other("index"))),
+            CoreError::InvalidBinaryContent,
             CoreError::InvalidBlockPatch,
             CoreError::InvalidBlockPosition,
             CoreError::InvalidFileHandlerSelection,

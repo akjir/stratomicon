@@ -69,6 +69,13 @@ const MSG_VAULT_LIMIT: &str = "Registered vault list exceeds the maximum support
 /// Represents a domain validation, parsing, or storage failure inside `stratomicon-core`.
 #[derive(Debug)]
 pub enum CoreError {
+    /// Binary vault file payload exceeded the maximum permitted byte limit.
+    BinaryFileTooLarge {
+        /// Byte length of the rejected binary file or decoded payload.
+        length: usize,
+        /// Maximum permitted byte length.
+        max_length: usize,
+    },
     /// Target Top-Level `<block_id>` was not found in the entity.
     BlockNotFound,
     /// Change group already finished and cannot accept further mutations.
@@ -176,6 +183,8 @@ pub enum CoreError {
     IndexDegraded,
     /// `SQLite` index operation failed with a wrapped cause.
     IndexFailure(Box<dyn Error + Send + Sync>),
+    /// Binary vault file payload failed strict RFC 4648 base64 validation.
+    InvalidBinaryContent,
     /// Block update patch specified no valid changes.
     InvalidBlockPatch,
     /// Target block move position was invalid or out of range.
@@ -379,7 +388,8 @@ impl Display for CoreError {
                     self.public_message()
                 ),
             },
-            Self::ConfigFileTooLarge { length, max_length }
+            Self::BinaryFileTooLarge { length, max_length }
+            | Self::ConfigFileTooLarge { length, max_length }
             | Self::NomFileTooLarge { length, max_length }
             | Self::RawTextFileTooLarge { length, max_length }
             | Self::VaultPathTooLong { length, max_length } => {
@@ -729,6 +739,10 @@ const fn nom_base_public_message(code: NomBaseErrorCode) -> &'static str {
 /// Resolves wire metadata for vault, folder, file, path, and raw-text errors.
 const fn vault_and_file_error_presentation(error: &CoreError) -> Option<ErrorPresentation> {
     let presentation = match error {
+        CoreError::BinaryFileTooLarge { .. } => ErrorPresentation::new(
+            "binary_file_too_large",
+            "Binary file exceeds the maximum allowed size.",
+        ),
         CoreError::EmptyVaultPath => {
             ErrorPresentation::new("empty_vault_path", "Vault path must not be empty.")
         }
@@ -749,6 +763,10 @@ const fn vault_and_file_error_presentation(error: &CoreError) -> Option<ErrorPre
         CoreError::FolderNotFound => {
             ErrorPresentation::new("folder_not_found", "Requested vault folder was not found.")
         }
+        CoreError::InvalidBinaryContent => ErrorPresentation::new(
+            "invalid_binary_content",
+            "Binary file payload must be valid RFC 4648 base64.",
+        ),
         CoreError::InvalidFolderName => ErrorPresentation::new(
             "invalid_folder_name",
             "Folder name must be a single valid folder name.",
@@ -847,6 +865,7 @@ mod tests {
 
     fn expected_code_exhaustive(error: &CoreError) -> &'static str {
         match error {
+            CoreError::BinaryFileTooLarge { .. } => "binary_file_too_large",
             CoreError::BlockNotFound => "block_not_found",
             CoreError::ChangeGroupAlreadyFinished => "change_group_already_finished",
             CoreError::ChangeGroupCancelled => "change_group_cancelled",
@@ -882,6 +901,7 @@ mod tests {
             CoreError::HistorySnapshotCorrupt => "history_snapshot_corrupt",
             CoreError::IndexDegraded => "index_degraded",
             CoreError::IndexFailure(_) => "index_failure",
+            CoreError::InvalidBinaryContent => "invalid_binary_content",
             CoreError::InvalidBlockPatch => "invalid_block_patch",
             CoreError::InvalidBlockPosition => "invalid_block_position",
             CoreError::InvalidFileHandlerSelection => "invalid_file_handler_selection",
@@ -933,6 +953,9 @@ mod tests {
 
     fn expected_message_exhaustive(error: &CoreError) -> &'static str {
         match error {
+            CoreError::BinaryFileTooLarge { .. } => {
+                "Binary file exceeds the maximum allowed size."
+            }
             CoreError::BlockNotFound => "Target block was not found in the entity.",
             CoreError::ChangeGroupAlreadyFinished => {
                 "Change group has already finished and cannot accept mutations."
@@ -984,6 +1007,9 @@ mod tests {
             }
             CoreError::IndexDegraded => "SQLite index is degraded and requires repair or rebuild.",
             CoreError::IndexFailure(_) => "SQLite index operation failed.",
+            CoreError::InvalidBinaryContent => {
+                "Binary file payload must be valid RFC 4648 base64."
+            }
             CoreError::InvalidBlockPatch => {
                 "Block update patch must specify at least one valid change."
             }
@@ -1072,6 +1098,10 @@ mod tests {
     #[test]
     fn all_core_error_variants_map_to_expected_codes_and_messages_without_fallback() {
         let all_variants = vec![
+            CoreError::BinaryFileTooLarge {
+                length: 2,
+                max_length: 1,
+            },
             CoreError::BlockNotFound,
             CoreError::ChangeGroupAlreadyFinished,
             CoreError::ChangeGroupCancelled,
@@ -1115,6 +1145,7 @@ mod tests {
             CoreError::HistorySnapshotCorrupt,
             CoreError::IndexDegraded,
             CoreError::IndexFailure(Box::new(IoError::other("raw sql text"))),
+            CoreError::InvalidBinaryContent,
             CoreError::InvalidBlockPatch,
             CoreError::InvalidBlockPosition,
             CoreError::InvalidFileHandlerSelection,

@@ -19,6 +19,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use stratomicon_core::MAX_VAULT_BINARY_BYTES;
 use tokio::sync::watch;
 
 use crate::config::LOG_LEVEL_ENV_VAR;
@@ -29,11 +30,38 @@ use crate::state::ServerState;
 /// Maximum time allowed to read an incoming HTTP `/api/*` or `/mcp` request body before aborting.
 pub(super) const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum permitted HTTP JSON request body size for binary vault uploads (32 MiB base64 + framing).
+pub(super) const MAX_BINARY_HTTP_BODY_BYTES: usize =
+    MAX_VAULT_BINARY_BYTES.div_ceil(3) * 4 + 64 * 1024;
+
 /// Maximum permitted HTTP JSON request body size (4 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Cached flag indicating whether `STRATOMICON_LOG=debug` was enabled at process start.
 static DEBUG_LOG_ENABLED: OnceLock<bool> = OnceLock::new();
+
+/// Axum extractor reading a bounded binary-upload JSON request body up to [`MAX_BINARY_HTTP_BODY_BYTES`].
+pub(super) struct BoundedBinaryJson<T>(pub(super) T);
+
+impl<T> FromRequest<ServerState> for BoundedBinaryJson<T>
+where
+    T: DeserializeOwned,
+{
+    type Rejection = ServerError;
+
+    async fn from_request(request: Request, state: &ServerState) -> Result<Self, Self::Rejection> {
+        let mut shutdown_receiver = state.subscribe_shutdown();
+        let bytes = read_bounded_body_with_timeout_and_limit(
+            request,
+            &mut shutdown_receiver,
+            HTTP_BODY_READ_TIMEOUT,
+            MAX_BINARY_HTTP_BODY_BYTES,
+        )
+        .await?;
+        let parsed = serde_json::from_slice(&bytes).map_err(|_| ServerError::InvalidJsonPayload)?;
+        Ok(Self(parsed))
+    }
+}
 
 /// Axum extractor reading a bounded required JSON request body up to [`MAX_HTTP_BODY_BYTES`].
 pub(super) struct BoundedJson<T>(pub(super) T);
@@ -172,12 +200,15 @@ fn build_unauthorized_response(error: ServerError, origin: Option<&str>) -> Resp
     unauthorized
 }
 
-/// Rejects requests whose declared `Content-Length` already exceeds [`MAX_HTTP_BODY_BYTES`].
-fn check_declared_content_length(headers: &HeaderMap) -> Result<(), ServerError> {
+/// Rejects requests whose declared `Content-Length` already exceeds `limit_bytes`.
+fn check_declared_content_length(
+    headers: &HeaderMap,
+    limit_bytes: usize,
+) -> Result<(), ServerError> {
     let Some(raw_length) = headers.get(CONTENT_LENGTH) else {
         return Ok(());
     };
-    let max_bytes = u64::try_from(MAX_HTTP_BODY_BYTES).unwrap_or(u64::MAX);
+    let max_bytes = u64::try_from(limit_bytes).unwrap_or(u64::MAX);
     if let Ok(text) = raw_length.to_str() {
         if let Ok(declared_bytes) = text.trim().parse::<u64>() {
             if declared_bytes > max_bytes {
@@ -220,7 +251,23 @@ async fn read_bounded_body_with_timeout(
     shutdown_receiver: &mut watch::Receiver<bool>,
     timeout: Duration,
 ) -> Result<Bytes, ServerError> {
-    check_declared_content_length(request.headers())?;
+    read_bounded_body_with_timeout_and_limit(
+        request,
+        shutdown_receiver,
+        timeout,
+        MAX_HTTP_BODY_BYTES,
+    )
+    .await
+}
+
+/// Reads at most `limit_bytes` from `request` under `timeout` and shutdown watch.
+async fn read_bounded_body_with_timeout_and_limit(
+    request: Request,
+    shutdown_receiver: &mut watch::Receiver<bool>,
+    timeout: Duration,
+    limit_bytes: usize,
+) -> Result<Bytes, ServerError> {
+    check_declared_content_length(request.headers(), limit_bytes)?;
     let bytes = tokio::select! {
         biased;
         () = wait_for_shutdown(shutdown_receiver) => {
@@ -228,13 +275,13 @@ async fn read_bounded_body_with_timeout(
         }
         read_result = tokio::time::timeout(
             timeout,
-            to_bytes(request.into_body(), MAX_HTTP_BODY_BYTES.saturating_add(1)),
+            to_bytes(request.into_body(), limit_bytes.saturating_add(1)),
         ) => {
             let inner = read_result.map_err(|_| ServerError::RequestTimeout)?;
             inner.map_err(|error| classify_body_read_error(&error))?
         }
     };
-    if bytes.len() > MAX_HTTP_BODY_BYTES {
+    if bytes.len() > limit_bytes {
         return Err(ServerError::PayloadTooLarge);
     }
     Ok(bytes)

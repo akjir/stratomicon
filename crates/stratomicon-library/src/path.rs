@@ -132,11 +132,17 @@ pub fn is_valid_folder_name(name: &str) -> bool {
     !is_windows_reserved_name(name)
 }
 
-/// Validates a single relative path segment against traversal, hidden dot prefixes,
-/// control/`BiDi` characters, and cross-platform forbidden filename characters.
+/// Validates a single relative path segment against traversal, hidden dot prefixes, trailing dots,
+/// untrimmed whitespace, Windows reserved DOS device names, control/`BiDi` characters, and
+/// cross-platform forbidden filename characters.
 #[must_use]
 pub fn is_valid_relative_path_segment(segment: &str) -> bool {
-    if segment.trim().is_empty() || segment.starts_with('.') {
+    if segment.is_empty()
+        || segment.trim() != segment
+        || segment.starts_with('.')
+        || segment.ends_with('.')
+        || is_windows_reserved_name(segment)
+    {
         return false;
     }
 
@@ -179,6 +185,14 @@ pub fn mime_type_for_path(relative_path: &str) -> &'static str {
         "image/png"
     } else if extension.eq_ignore_ascii_case(".jpg") || extension.eq_ignore_ascii_case(".jpeg") {
         "image/jpeg"
+    } else if extension.eq_ignore_ascii_case(".webp") {
+        "image/webp"
+    } else if extension.eq_ignore_ascii_case(".gif") {
+        "image/gif"
+    } else if extension.eq_ignore_ascii_case(".bmp") {
+        "image/bmp"
+    } else if extension.eq_ignore_ascii_case(".avif") {
+        "image/avif"
     } else if extension.eq_ignore_ascii_case(".ico") {
         "image/x-icon"
     } else if extension.eq_ignore_ascii_case(".txt")
@@ -252,9 +266,10 @@ fn is_unsafe_relative_segment(segment: &str) -> bool {
         })
 }
 
-/// Returns true when `segment` matches a Windows reserved DOS device name (with or without extension).
+/// Returns true when `segment` matches a Windows reserved DOS device name (with or without extension
+/// or space-before-dot suffix such as `CON .png`).
 fn is_windows_reserved_name(segment: &str) -> bool {
-    let base = segment.split('.').next().unwrap_or(segment);
+    let base = segment.split('.').next().unwrap_or(segment).trim_end();
     if base.eq_ignore_ascii_case("CON")
         || base.eq_ignore_ascii_case("PRN")
         || base.eq_ignore_ascii_case("AUX")
@@ -311,6 +326,18 @@ mod tests {
             "bad\x7fdel",
             "bad\u{0085}c1",
             "bad\u{202E}bidi",
+            "bypass.nom.",
+            "trailing.",
+            " photo.png",
+            "photo.png ",
+            "CON",
+            "CON.png",
+            "CON .png",
+            "NUL.txt",
+            "PRN",
+            "AUX.webp",
+            "COM1.png",
+            "LPT9.avif",
         ] {
             assert!(
                 !is_valid_relative_path_segment(invalid),
@@ -558,6 +585,13 @@ mod tests {
         assert_eq!(mime_type_for_path("icon.svg"), "image/svg+xml");
         assert_eq!(mime_type_for_path("photo.png"), "image/png");
         assert_eq!(mime_type_for_path("photo.jpg"), "image/jpeg");
+        assert_eq!(mime_type_for_path("photo.JPEG"), "image/jpeg");
+        assert_eq!(mime_type_for_path("photo.webp"), "image/webp");
+        assert_eq!(mime_type_for_path("photo.WEBP"), "image/webp");
+        assert_eq!(mime_type_for_path("anim.gif"), "image/gif");
+        assert_eq!(mime_type_for_path("bitmap.bmp"), "image/bmp");
+        assert_eq!(mime_type_for_path("hero.avif"), "image/avif");
+        assert_eq!(mime_type_for_path("hero.AVIF"), "image/avif");
         assert_eq!(mime_type_for_path("favicon.ico"), "image/x-icon");
         assert_eq!(
             mime_type_for_path("notes/readme.nom"),

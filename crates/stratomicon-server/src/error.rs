@@ -357,7 +357,8 @@ const fn core_error_access_or_resource_status(error: &CoreError) -> Option<Statu
 /// Maps size-limit, runtime, and delegated plugin [`CoreError`] variants to HTTP status codes.
 const fn core_error_limit_or_runtime_status(error: &CoreError) -> Option<StatusCode> {
     match error {
-        CoreError::ConfigFileTooLarge { .. }
+        CoreError::BinaryFileTooLarge { .. }
+        | CoreError::ConfigFileTooLarge { .. }
         | CoreError::ConfigValueTooLarge { .. }
         | CoreError::NomFileTooLarge { .. }
         | CoreError::RawTextFileTooLarge { .. }
@@ -473,7 +474,8 @@ mod tests {
             | CoreError::SyncPublishConflict
             | CoreError::TargetPathExists
             | CoreError::TargetPathIsFile => StatusCode::CONFLICT,
-            CoreError::ConfigFileTooLarge { .. }
+            CoreError::BinaryFileTooLarge { .. }
+            | CoreError::ConfigFileTooLarge { .. }
             | CoreError::ConfigValueTooLarge { .. }
             | CoreError::NomFileTooLarge { .. }
             | CoreError::RawTextFileTooLarge { .. }
@@ -508,6 +510,7 @@ mod tests {
             | CoreError::EntityIdMismatch
             | CoreError::FolderMoveIntoSelf
             | CoreError::HistoryInvalidInput
+            | CoreError::InvalidBinaryContent
             | CoreError::InvalidBlockPatch
             | CoreError::InvalidBlockPosition
             | CoreError::InvalidFileHandlerSelection

@@ -16,7 +16,7 @@ use stratomicon_protocol::{
 };
 
 use crate::error::ServerError;
-use crate::mcp::protocol::build_complete_result;
+use crate::mcp::protocol::{build_complete_result, compact_mcp_json};
 use crate::state::ServerState;
 
 /// Default page size applied when MCP `list_entities` omits `limit` (matches `query_vault`).
@@ -309,7 +309,7 @@ pub(super) fn execute_get_entity(
 ) -> Result<JsonValue, ServerError> {
     let parsed: EntityIdArguments = decode_tool_arguments(arguments)?;
     let detail = state.core().get_entity(&parsed.entity_id)?;
-    to_json_value(detail)
+    to_compact_json_value(detail)
 }
 
 /// Executes `get_history_snapshot`, omitting redundant `bytesBase64` when `isUtf8` is true.
@@ -489,7 +489,7 @@ pub(super) fn execute_list_plugins(
     ensure_empty_arguments(arguments)?;
     let plugins = state.core().list_plugins()?;
     let mut payload = JsonMap::with_capacity(1);
-    payload.insert("plugins".to_owned(), to_json_value(plugins)?);
+    payload.insert("plugins".to_owned(), to_compact_json_value(plugins)?);
     Ok(JsonValue::Object(payload))
 }
 
@@ -524,7 +524,7 @@ pub(super) fn execute_list_vault_files(
         let files = state.core().list_vault_files()?;
         let total_count = files.len();
         let mut payload = JsonMap::with_capacity(5);
-        payload.insert("files".to_owned(), to_json_value(files)?);
+        payload.insert("files".to_owned(), to_compact_json_value(files)?);
         payload.insert("totalCount".to_owned(), json!(total_count));
         payload.insert("hasMore".to_owned(), json!(false));
         payload.insert("nextOffset".to_owned(), JsonValue::Null);
@@ -534,7 +534,7 @@ pub(super) fn execute_list_vault_files(
 
     let page = state.core().list_vault_files_page(filter)?;
     let mut payload = JsonMap::with_capacity(7);
-    payload.insert("files".to_owned(), to_json_value(page.items)?);
+    payload.insert("files".to_owned(), to_compact_json_value(page.items)?);
     payload.insert("totalCount".to_owned(), json!(page.total_count));
     payload.insert("limit".to_owned(), json!(page.limit));
     payload.insert("offset".to_owned(), json!(page.offset));
@@ -840,34 +840,6 @@ pub(super) fn tool_success(tool_name: &str, structured: JsonValue) -> JsonValue 
     fields.insert("structuredContent".to_owned(), structured);
     fields.insert("isError".to_owned(), JsonValue::Bool(false));
     build_complete_result(fields)
-}
-
-/// Recursively strips redundant `null` values (preserving explicit `"currentRevision": null`)
-/// and empty `[]` arrays from object entries in compact MCP structured payloads.
-fn compact_mcp_json(value: &mut JsonValue) {
-    match value {
-        JsonValue::Object(map) => {
-            map.retain(|key, entry| {
-                if key == "currentRevision" {
-                    return true;
-                }
-                match entry {
-                    JsonValue::Null => false,
-                    JsonValue::Array(items) => !items.is_empty(),
-                    _ => true,
-                }
-            });
-            for entry in map.values_mut() {
-                compact_mcp_json(entry);
-            }
-        }
-        JsonValue::Array(items) => {
-            for item in items {
-                compact_mcp_json(item);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Deserializes tool arguments into `T`, returning a sanitized [`ServerError`] on schema mismatch.

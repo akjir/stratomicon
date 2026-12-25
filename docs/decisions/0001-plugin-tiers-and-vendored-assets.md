@@ -19,11 +19,11 @@ Every Stratomicon plugin belongs to exactly one of three tiers:
 
 | Tier | Manifest Provenance | Toggleable | Spec Ownership | Third-Party `vendor/` |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 1: Mandatory Core (`app-*`)** | `origin core`, `required true` | No (`RequiredPluginCannotBeDisabled`) | Owns baseline specs (`STRAT-DOC`, `logging`, workspace shell) | Forbidden |
+| **Tier 1: Mandatory Core (`app-*`)** | `origin core`, `required true` | No (`RequiredPluginCannotBeDisabled`) | Owns baseline specs (`STRAT-DOC` via `app-docs` and `app-images`, `logging` via `app-log`, sync via `app-sync`, workspace shell) | Forbidden |
 | **Tier 2: Optional Core** | `origin core`, `required false` | Yes (Settings -> Plugins) | Excluded from `STRAT-DOC`; documented in `plugins/core/<id>/README.md` and `docs/guides/plugins.md` | Permitted with explicit user approval and `vendor/` manifest |
 | **Tier 3: External** | `origin external` | Yes (opt-in trust policy) | Self-contained outside Stratomicon core specs | Permitted (`vendor/` convention recommended) |
 
-Optional Core plugins (`image`, `pdf`, `mermaid`, and future first-party integrations) MUST NOT add domain entities or blocks to `STRAT-DOC` or `plugins/core/app-docs/`.
+Optional Core plugins (`pdf`, `mermaid`, and future first-party integrations) MUST NOT add domain entities or blocks to `STRAT-DOC` or `plugins/core/app-docs/`. Mandatory Core `app-images` owns the core `image` embed block (`plugins/core/app-images/rulesets/image.nom`) under `namespace core`.
 
 ### 1.1 Separation of Code Auditability and Technical Runtime Isolation
 

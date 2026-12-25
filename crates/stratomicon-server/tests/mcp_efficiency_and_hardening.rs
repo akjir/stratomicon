@@ -395,18 +395,37 @@ mod tests {
             json!("AP8C")
         );
 
+        let mut plugins_res_params = JsonMap::new();
+        plugins_res_params.insert("uri".to_owned(), json!("stratomicon://plugins"));
+        let plugins_resource = call_mcp_sync(&state, 15, "resources/read", plugins_res_params);
+        let plugins_resource_text = plugins_resource["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("plugins resource text");
+        let plugins_resource_bytes = plugins_resource_text.len();
+        let schema_parsed: Value =
+            serde_json::from_str(schema_resource_text).expect("parse compact schema resource");
+        let plugins_parsed: Value =
+            serde_json::from_str(plugins_resource_text).expect("parse compact plugins resource");
+        assert_no_null_or_empty_array_values(&schema_parsed, "stratomicon://schema");
+        assert_no_null_or_empty_array_values(&plugins_parsed, "stratomicon://plugins");
+
         // T1-T5: Byte-budget regression guards against MCP token bloat.
+        // Compact schema resource covers all 8 bundled Core block rules (6 app-docs + image + mermaid_diagram).
         assert!(
             tools_list_bytes < 21_000,
             "expected compact tools/list (< 21000 bytes), got {tools_list_bytes}"
         );
         assert!(
-            schema_resource_bytes < 15_000,
-            "expected compact stratomicon://schema (< 15000 bytes), got {schema_resource_bytes}"
+            schema_resource_bytes < 12_500,
+            "expected compact stratomicon://schema (< 12500 bytes), got {schema_resource_bytes}"
         );
         assert!(
-            get_schema_bytes < 12_000,
-            "expected compact get_active_schema (< 12000 bytes), got {get_schema_bytes}"
+            plugins_resource_bytes < 9_500,
+            "expected compact stratomicon://plugins (< 9500 bytes), got {plugins_resource_bytes}"
+        );
+        assert!(
+            get_schema_bytes < 12_500,
+            "expected compact get_active_schema (< 12500 bytes), got {get_schema_bytes}"
         );
         assert!(
             get_entity_bytes < 7_500,

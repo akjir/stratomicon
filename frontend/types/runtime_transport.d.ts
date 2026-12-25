@@ -247,6 +247,7 @@ interface StratomiconTransport {
         sourceRelativePath: string,
         targetRelativePath: string
     ) => Promise<VaultFileEntry>;
+    createBinaryVaultFile?: (relativePath: string, bytesBase64: string) => Promise<VaultFileEntry>;
     createEntity: (request: CreateEntityRequest) => Promise<EntityDetail>;
     createFolder: (relativePath: string) => Promise<string[]>;
     createRawTextFile?: (relativePath: string, content?: string) => Promise<RawTextFileDetail>;
@@ -338,6 +339,11 @@ interface StratomiconTransport {
         sourceRelativePath: string,
         targetRelativePath: string
     ) => Promise<VaultFileEntry>;
+    pluginCreateBinaryVaultFile?: (
+        pluginId: string,
+        relativePath: string,
+        bytesBase64: string
+    ) => Promise<VaultFileEntry>;
     pluginCreateRawTextFile?: (
         pluginId: string,
         relativePath: string,
@@ -361,6 +367,11 @@ interface StratomiconTransport {
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
     pluginGetWorkspaceState?: (pluginId: string) => Promise<WorkspaceStateEntry | null>;
+    pluginImportVaultFile?: (
+        pluginId: string,
+        sourcePath: string,
+        targetRelativePath: string
+    ) => Promise<VaultFileEntry>;
     pluginLogEvent: (
         pluginId: string,
         level: string,
@@ -589,6 +600,7 @@ interface ScopedPluginTransport {
         reason?: string | null
     ) => Promise<ChangeGroupSummary>;
     configureWebdavSync?: (request: ConfigureWebDavSyncRequest) => Promise<WebDavSyncConfig>;
+    createBinaryVaultFile?: (relativePath: string, bytesBase64: string) => Promise<VaultFileEntry>;
     createEntity?: (request: CreateEntityRequest) => Promise<EntityDetail>;
     createFolder?: (relativePath: string) => Promise<string[]>;
     createRawTextFile?: (relativePath: string, content?: string) => Promise<RawTextFileDetail>;
@@ -642,6 +654,11 @@ interface ScopedPluginTransport {
         sourceRelativePath: string,
         targetRelativePath: string
     ) => Promise<VaultFileEntry>;
+    pluginCreateBinaryVaultFile?: (
+        pluginId: string,
+        relativePath: string,
+        bytesBase64?: string
+    ) => Promise<VaultFileEntry>;
     pluginCreateRawTextFile: (
         pluginId: string,
         relativePath: string,
@@ -665,6 +682,11 @@ interface ScopedPluginTransport {
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
     pluginGetWorkspaceState?: (pluginId: string) => Promise<WorkspaceStateEntry | null>;
+    pluginImportVaultFile?: (
+        pluginId: string,
+        sourcePath: string,
+        targetRelativePath: string
+    ) => Promise<VaultFileEntry>;
     pluginLogEvent: (
         pluginId: string,
         level: string,

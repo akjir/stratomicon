@@ -106,6 +106,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         }),
         normalize: normalizeVaultFileEntry,
     },
+    createBinaryVaultFile: {
+        buildArgs: (relativePath, bytesBase64) => ({ bytesBase64, relativePath }),
+        normalize: normalizeVaultFileEntry,
+    },
     createEntity: {
         buildArgs: (request) => ({ request }),
         normalize: normalizeEntityDetail,
@@ -278,6 +282,14 @@ const SHARED_RPC_SPECS = Object.freeze({
             pluginId,
             sourceRelativePath,
             targetRelativePath,
+        }),
+        normalize: normalizeVaultFileEntry,
+    },
+    pluginCreateBinaryVaultFile: {
+        buildArgs: (pluginId, relativePath, bytesBase64) => ({
+            bytesBase64,
+            pluginId,
+            relativePath,
         }),
         normalize: normalizeVaultFileEntry,
     },

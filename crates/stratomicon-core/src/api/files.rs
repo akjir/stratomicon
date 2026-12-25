@@ -6,7 +6,8 @@
 
 use std::path::PathBuf;
 
-use stratomicon_plugin::{PluginPermission, ResolvedSyncRules};
+use stratomicon_library::{decode_base64_strict, Base64DecodeError};
+use stratomicon_plugin::{has_nom_extension, PluginError, PluginPermission, ResolvedSyncRules};
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
@@ -17,7 +18,7 @@ use crate::runtime::RelativeVaultPath;
 use crate::services::{DocumentService, QueryService, ResolvedVaultFileHandle};
 use crate::storage::files::{
     MovedVaultFile, OpenedVaultFile, RawTextFileDetail, VaultBinaryFile, VaultFileEntry,
-    VaultFileFilter, VaultFilePage,
+    VaultFileFilter, VaultFilePage, MAX_VAULT_BINARY_BYTES,
 };
 
 impl CoreApi {
@@ -42,6 +43,68 @@ impl CoreApi {
             target_relative_path,
             tab_width,
         )
+    }
+
+    /// Creates a new non-`.nom` binary file atomically inside the open vault from strict RFC 4648
+    /// base64 bytes without overwriting existing targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path targets `.nom` or is unsafe,
+    /// base64 decoding fails, size exceeds [`MAX_VAULT_BINARY_BYTES`], the target exists, or I/O fails.
+    pub fn create_binary_vault_file(
+        &mut self,
+        relative_path: &str,
+        bytes_base64: &str,
+    ) -> Result<VaultFileEntry, CoreError> {
+        let _ = self.preflight_binary_vault_file(relative_path)?;
+        let bytes = Self::decode_vault_binary_base64(bytes_base64)?;
+        self.create_binary_vault_file_bytes(relative_path, &bytes)
+    }
+
+    /// Creates a new non-`.nom` binary file atomically from raw bytes inside the open vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path targets `.nom` or is unsafe,
+    /// size exceeds [`MAX_VAULT_BINARY_BYTES`], the target exists, or I/O fails.
+    pub fn create_binary_vault_file_bytes(
+        &mut self,
+        relative_path: &str,
+        bytes: &[u8],
+    ) -> Result<VaultFileEntry, CoreError> {
+        let origin = MutationOrigin::from_active_source(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::create_binary_vault_file(&mut coordinator, relative_path, bytes)
+    }
+
+    /// Creates a new non-`.nom` binary file atomically from raw bytes only when the active vault
+    /// epoch still equals `expected_vault_epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`] if the vault closed or switched after preflight, or
+    /// any [`CoreError`] from binary creation.
+    pub fn create_binary_vault_file_bytes_for_epoch(
+        &mut self,
+        expected_vault_epoch: u64,
+        relative_path: &str,
+        bytes: &[u8],
+    ) -> Result<VaultFileEntry, CoreError> {
+        if self.vault_epoch() != expected_vault_epoch {
+            return Err(CoreError::StaleVaultEpoch);
+        }
+        self.create_binary_vault_file_bytes(relative_path, bytes)
+    }
+
+    /// Decodes strict RFC 4648 base64 binary vault payloads while enforcing [`MAX_VAULT_BINARY_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::BinaryFileTooLarge`] when decoded length exceeds [`MAX_VAULT_BINARY_BYTES`]
+    /// or [`CoreError::InvalidBinaryContent`] when base64 input is malformed.
+    pub fn decode_vault_binary_base64(bytes_base64: &str) -> Result<Vec<u8>, CoreError> {
+        decode_vault_binary_base64(bytes_base64)
     }
 
     /// Creates a new non-`.nom` UTF-8 plain-text file atomically inside the open vault without
@@ -199,6 +262,110 @@ impl CoreApi {
             target_relative_path,
             tab_width,
         )
+    }
+
+    /// Creates a new non-`.nom` binary file on behalf of `plugin_id` from strict RFC 4648 base64
+    /// bytes after enforcing `file:write`, without overwriting existing targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`,
+    /// base64 decoding or bounds fail, the path is invalid or exists, or creation fails.
+    pub fn plugin_create_binary_vault_file(
+        &mut self,
+        plugin_id: &str,
+        relative_path: &str,
+        bytes_base64: &str,
+    ) -> Result<VaultFileEntry, CoreError> {
+        let _ = self.preflight_plugin_binary_vault_file(plugin_id, relative_path, false)?;
+        let bytes = Self::decode_vault_binary_base64(bytes_base64)?;
+        self.plugin_create_binary_vault_file_bytes(plugin_id, relative_path, &bytes)
+    }
+
+    /// Creates a new non-`.nom` binary file from raw bytes on behalf of `plugin_id` after enforcing
+    /// `file:write`, without overwriting existing targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`,
+    /// size exceeds bounds, the path is invalid or exists, or creation fails.
+    pub fn plugin_create_binary_vault_file_bytes(
+        &mut self,
+        plugin_id: &str,
+        relative_path: &str,
+        bytes: &[u8],
+    ) -> Result<VaultFileEntry, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        let origin = MutationOrigin::plugin(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::create_binary_vault_file(&mut coordinator, relative_path, bytes)
+    }
+
+    /// Creates a new non-`.nom` binary file from raw bytes on behalf of `plugin_id` only when the
+    /// active vault epoch still matches `expected_vault_epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`] when the vault closed or switched after preflight,
+    /// [`CoreError::Plugin`] when permission or Core-origin checks fail, or creation errors.
+    pub fn plugin_create_binary_vault_file_bytes_for_epoch(
+        &mut self,
+        expected_vault_epoch: u64,
+        plugin_id: &str,
+        require_core_origin: bool,
+        relative_path: &str,
+        bytes: &[u8],
+    ) -> Result<VaultFileEntry, CoreError> {
+        if require_core_origin {
+            self.require_core_plugin_permission(plugin_id, PluginPermission::FileWrite)?;
+        } else {
+            self.plugins
+                .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        }
+        if self.vault_epoch() != expected_vault_epoch {
+            return Err(CoreError::StaleVaultEpoch);
+        }
+        let origin = MutationOrigin::plugin(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::create_binary_vault_file(&mut coordinator, relative_path, bytes)
+    }
+
+    /// Validates that a vault is open and `relative_path` is a safe non-`.nom` binary target,
+    /// returning the current `vault_epoch` for off-lock decode/import staging.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] or [`CoreError::InvalidRelativeVaultPath`].
+    pub fn preflight_binary_vault_file(&self, relative_path: &str) -> Result<u64, CoreError> {
+        let _ = self.vault_session.open_vault_ref()?;
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        if has_nom_extension(validated.as_str()) {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        Ok(self.vault_epoch())
+    }
+
+    /// Validates plugin `file:write` (and optional verified Core origin), open vault state, and a
+    /// safe non-`.nom` target path, returning the current `vault_epoch` before off-lock work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Plugin`], [`CoreError::VaultNotOpen`], or
+    /// [`CoreError::InvalidRelativeVaultPath`].
+    pub fn preflight_plugin_binary_vault_file(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+        require_core_origin: bool,
+    ) -> Result<u64, CoreError> {
+        if require_core_origin {
+            self.require_core_plugin_permission(plugin_id, PluginPermission::FileWrite)?;
+        } else {
+            self.plugins
+                .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        }
+        self.preflight_binary_vault_file(relative_path)
     }
 
     /// Creates a new non-`.nom` UTF-8 plain-text file on behalf of `plugin_id` after enforcing
@@ -379,6 +546,24 @@ impl CoreApi {
         Ok((bytes, handle.content_type()))
     }
 
+    /// Enforces that `plugin_id` is an active verified Core plugin declaring `permission`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Plugin`] when the plugin is missing, disabled, lacks `permission`,
+    /// or does not have verified `core` origin.
+    pub fn require_core_plugin_permission(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> Result<(), CoreError> {
+        self.plugins.require_permission(plugin_id, permission)?;
+        if !self.plugins.registry().is_core_plugin(plugin_id) {
+            return Err(CoreError::Plugin(PluginError::OriginMismatch));
+        }
+        Ok(())
+    }
+
     /// Resolves and verifies a self-contained handle to an existing contained vault file for off-lock I/O.
     ///
     /// # Errors
@@ -428,4 +613,30 @@ impl CoreApi {
             sync_rules,
         )
     }
+}
+
+/// Decodes strict RFC 4648 base64 binary vault payloads while enforcing [`MAX_VAULT_BINARY_BYTES`].
+fn decode_vault_binary_base64(bytes_base64: &str) -> Result<Vec<u8>, CoreError> {
+    decode_base64_strict(bytes_base64, MAX_VAULT_BINARY_BYTES).map_err(|error| match error {
+        Base64DecodeError::OutputTooLarge => {
+            let padding = bytes_base64
+                .as_bytes()
+                .iter()
+                .rev()
+                .take(2)
+                .filter(|&&byte| byte == b'=')
+                .count();
+            let decoded_len = (bytes_base64.len() / 4)
+                .saturating_mul(3)
+                .saturating_sub(padding);
+            CoreError::BinaryFileTooLarge {
+                length: decoded_len,
+                max_length: MAX_VAULT_BINARY_BYTES,
+            }
+        }
+        Base64DecodeError::InvalidCharacter
+        | Base64DecodeError::InvalidLength
+        | Base64DecodeError::InvalidPadding
+        | Base64DecodeError::NonCanonicalPadding => CoreError::InvalidBinaryContent,
+    })
 }

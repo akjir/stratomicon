@@ -12,6 +12,15 @@ import { TransportError } from "./transport_errors.js";
 const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
     /** @type {Array<[string, ScopedPluginCallHandler]>} */ ([
     [
+        "create_binary_vault_file",
+        (scoped, parameters) =>
+            scoped.pluginCreateBinaryVaultFile(
+                null,
+                parameters.relativePath,
+                parameters.bytesBase64 ?? ""
+            ),
+    ],
+    [
         "create_raw_text_file",
         (scoped, parameters) =>
             scoped.pluginCreateRawTextFile(null, parameters.relativePath, parameters.content ?? ""),
@@ -113,6 +122,15 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
                 null,
                 parameters.sourceRelativePath,
                 parameters.targetRelativePath
+            ),
+    ],
+    [
+        "plugin_create_binary_vault_file",
+        (scoped, parameters) =>
+            scoped.pluginCreateBinaryVaultFile(
+                null,
+                parameters.relativePath,
+                parameters.bytesBase64 ?? ""
             ),
     ],
     [

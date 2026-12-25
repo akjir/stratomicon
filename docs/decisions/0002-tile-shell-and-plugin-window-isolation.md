@@ -34,8 +34,8 @@ On branch `tile-ui`, Stratomicon discards the legacy seven-region App Shell comp
 4. **Explicit Single-Window vs Multi-Window Plugins (`1A`):**
    - `STRAT-PLUGIN 0.4.0` (`plugin_spec 0.4.0`) replaces legacy 7-region slots with four Tile Shell regions (`window`, `top_bar`, `ribbon_action`, `settings`).
    - `window` slots declare `window_mode multi` (default; Ribbon click spawns a new independent tiled window) or `window_mode single` (hard cap of 1 live instance across all workspaces; Ribbon click or `spawnWindow` focuses the existing instance and switches workspace if needed).
-5. **100% Pure Mandatory Core Plugins (`app-docs`, `app-sync`, `app-log`) with Zero Shell Hardcodes:**
-   - `app-docs` (`window_mode multi`, `capabilities nom_entity_host vault_file_host`, `config_modules editor history`), `app-sync` (`top_bar` + `settings`, `permissions config:read config:write sync:manage`, `config_modules sync`), and `app-log` (`window_mode single`, `placement bottom`, `config_modules logging`) interact with the Shell exclusively through the public plugin abstractions (`context.shell`, `windowContext.windowShell`, `context.ui`, `context.transport`, `context.config`, `context.files`, `context.state`, `context.log`, `context.signal`).
+5. **100% Pure Mandatory Core Plugins (`app-docs`, `app-images`, `app-sync`, `app-log`) with Zero Shell Hardcodes:**
+   - `app-docs` (`window_mode multi`, `capabilities nom_entity_host vault_file_host`, `config_modules editor history`), `app-images` (`window_mode multi`, gallery/lightbox, `image` block, file viewer), `app-sync` (`top_bar` + `settings`, `permissions config:read config:write sync:manage`, `config_modules sync`), and `app-log` (`window_mode single`, `placement bottom`, `config_modules logging`) interact with the Shell exclusively through the public plugin abstractions (`context.shell`, `windowContext.windowShell`, `context.ui`, `context.transport`, `context.config`, `context.files`, `context.state`, `context.log`, `context.signal`).
    - All Core-only DOM ID injection (`paneElementId`, `tabElementId`, `elementId`) and hardcoded `"nom-workspace"` references are removed from `frontend/`. Declarative views and plugins open `.nom` entities via entity-blind `shell.openEntity(entityId, blockId)` routed to any active window type declaring capability `nom_entity_host`, and open vault files via `shell.openVaultFile(relativePath)` routed to `vault_file_host`.
    - `app-docs` drops its legacy 2-pane split controller and internal document tabs; each spawned `app-docs` window hosts one active document or vault file view with per-window Back/Forward history and Left/Right drawers (including Version history) while sharing vault-level `DocumentStore` synchronization.
 6. **Isolation with Freedom ("As Isolated as Necessary, As Free as Possible"):**
@@ -47,7 +47,7 @@ On branch `tile-ui`, Stratomicon discards the legacy seven-region App Shell comp
 
 ### Positive
 - Arbitrary cross-plugin tiling (`app-docs` beside `task-tracker`, `app-log`, or external sandboxed windows) across up to 9 workspaces with zero iframe reloads.
-- True architectural symmetry: `app-docs`, `app-sync`, and `app-log` have zero privileged UI backdoors in `frontend/` and can be replaced or disabled cleanly (`STRATOMICON_DISABLE_APP_PLUGINS=1`).
+- True architectural symmetry: `app-docs`, `app-images`, `app-sync`, and `app-log` have zero privileged UI backdoors in `frontend/` and can be replaced or disabled cleanly (`STRATOMICON_DISABLE_APP_PLUGINS=1`).
 - Dramatically smaller, cleaner plugin manifest (`4` regions instead of `11`) and uniform per-window drawer ergonomics across Core and External plugins.
 - Full mobile usability (`< 640px` bottom navigation bar, touch-bar headers, overflow `⋮` window menu, automatic Maximum Mode below `720px`).
 

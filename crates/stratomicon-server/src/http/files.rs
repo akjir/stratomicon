@@ -17,7 +17,9 @@ use crate::security;
 use crate::state::{run_blocking, ServerState};
 
 use super::binary;
-use super::middleware::{self, BoundedJson, BoundedOptionalJson, RelativePathBody};
+use super::middleware::{
+    self, BoundedBinaryJson, BoundedJson, BoundedOptionalJson, RelativePathBody,
+};
 
 /// Request wrapper for `POST /api/files/copy`.
 #[derive(Deserialize)]
@@ -25,6 +27,14 @@ use super::middleware::{self, BoundedJson, BoundedOptionalJson, RelativePathBody
 struct CopyVaultFileBody {
     source_relative_path: String,
     target_relative_path: String,
+}
+
+/// Request wrapper for `POST /api/files/create-binary`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateBinaryVaultFileBody {
+    bytes_base64: String,
+    relative_path: String,
 }
 
 /// Request wrapper for `POST /api/files/create-raw-text`.
@@ -78,6 +88,15 @@ struct PluginCopyVaultFileBody {
     plugin_id: String,
     source_relative_path: String,
     target_relative_path: String,
+}
+
+/// Request wrapper for `POST /api/plugins/files/create-binary`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginCreateBinaryVaultFileBody {
+    bytes_base64: String,
+    plugin_id: String,
+    relative_path: String,
 }
 
 /// Request wrapper for `POST /api/plugins/files/create-raw-text`.
@@ -162,6 +181,10 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/file-handlers", get(handle_list_file_handlers))
         .route("/api/file-handlers/set", post(handle_set_file_handler))
         .route("/api/files/copy", post(handle_copy_vault_file))
+        .route(
+            "/api/files/create-binary",
+            post(handle_create_binary_vault_file),
+        )
         .route("/api/files/create-raw-text", post(handle_create_raw_text))
         .route("/api/files/delete", post(handle_delete_vault_file))
         .route("/api/files/move", post(handle_move_vault_file))
@@ -183,6 +206,10 @@ pub(super) fn router() -> Router<ServerState> {
         .route(
             "/api/plugins/files/copy",
             post(handle_plugin_copy_vault_file),
+        )
+        .route(
+            "/api/plugins/files/create-binary",
+            post(handle_plugin_create_binary_vault_file),
         )
         .route(
             "/api/plugins/files/create-raw-text",
@@ -220,6 +247,21 @@ async fn handle_copy_vault_file(
     .await?;
     middleware::log_debug("transport", "Handled POST /api/files/copy.");
     Ok(Json(copied).into_response())
+}
+
+/// Handles `POST /api/files/create-binary`.
+async fn handle_create_binary_vault_file(
+    State(state): State<ServerState>,
+    BoundedBinaryJson(payload): BoundedBinaryJson<CreateBinaryVaultFileBody>,
+) -> Result<Response, ServerError> {
+    let created = run_blocking(move || {
+        Ok(state
+            .core()
+            .create_binary_vault_file(&payload.relative_path, &payload.bytes_base64)?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/files/create-binary.");
+    Ok(Json(created).into_response())
 }
 
 /// Handles `POST /api/files/create-raw-text`.
@@ -358,6 +400,26 @@ async fn handle_plugin_copy_vault_file(
     .await?;
     middleware::log_debug("transport", "Handled POST /api/plugins/files/copy.");
     Ok(Json(copied).into_response())
+}
+
+/// Handles `POST /api/plugins/files/create-binary`, enforcing plugin `file:write` permission.
+async fn handle_plugin_create_binary_vault_file(
+    State(state): State<ServerState>,
+    BoundedBinaryJson(payload): BoundedBinaryJson<PluginCreateBinaryVaultFileBody>,
+) -> Result<Response, ServerError> {
+    let created = run_blocking(move || {
+        Ok(state.core().plugin_create_binary_vault_file(
+            &payload.plugin_id,
+            &payload.relative_path,
+            &payload.bytes_base64,
+        )?)
+    })
+    .await?;
+    middleware::log_debug(
+        "transport",
+        "Handled POST /api/plugins/files/create-binary.",
+    );
+    Ok(Json(created).into_response())
 }
 
 /// Handles `POST /api/plugins/files/create-raw-text`, enforcing plugin `file:write` permission.

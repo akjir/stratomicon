@@ -913,6 +913,15 @@ function buildRpcMethodTable(options, activeModalReleasers) {
                 ]),
         ],
         [
+            "transport.createBinaryVaultFile",
+            (params) =>
+                scopedTransport.pluginCreateBinaryVaultFile(
+                    pluginId,
+                    params.relativePath,
+                    params.bytesBase64 ?? ""
+                ),
+        ],
+        [
             "transport.createEntity",
             (params) => invokeOptionalTransport("createEntity", [params.request]),
         ],
@@ -1096,6 +1105,9 @@ function buildRpcMethodTable(options, activeModalReleasers) {
     if (scopedFiles !== null) {
         table.set("files.copyVaultFile", (params) =>
             scopedFiles.copyVaultFile(params.sourceRelativePath, params.targetRelativePath)
+        );
+        table.set("files.createBinaryVaultFile", (params) =>
+            scopedFiles.createBinaryVaultFile(params.relativePath, params.bytesBase64 ?? "")
         );
         table.set("files.createRawTextFile", (params) =>
             scopedFiles.createRawTextFile(params.relativePath, params.content ?? "")

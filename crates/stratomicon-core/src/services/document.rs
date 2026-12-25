@@ -410,6 +410,19 @@ impl DocumentService {
         coordinator.save_raw_nom_file(relative_path, raw_source, expected_revision, format_options)
     }
 
+    /// Creates a new non-`.nom` binary vault file through [`MutationCoordinator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on path, bound, collision, or persistence failure.
+    pub(crate) fn create_binary_vault_file(
+        coordinator: &mut MutationCoordinator<'_>,
+        relative_path: &str,
+        bytes: &[u8],
+    ) -> Result<VaultFileEntry, CoreError> {
+        coordinator.create_binary_vault_file(relative_path, bytes)
+    }
+
     /// Creates a new non-`.nom` UTF-8 text file through [`MutationCoordinator`].
     ///
     /// # Errors

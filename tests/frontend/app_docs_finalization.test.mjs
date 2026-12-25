@@ -284,7 +284,7 @@ test("optional Core image plugin renders safe <img> with zoom, fit, 100%, checke
 
     try {
         const { StratomiconImageViewer } = await import(
-            "../../plugins/core/image/ui/image-viewer.js?mock-element=1"
+            "../../plugins/core/app-images/ui/app-images.js?mock-element=1"
         );
         const viewer = new StratomiconImageViewer();
         viewer.tagName = "STRATOMICON-IMAGE-VIEWER";
@@ -301,14 +301,15 @@ test("optional Core image plugin renders safe <img> with zoom, fit, 100%, checke
                 relativePath: "assets/diagram.svg",
                 sizeBytes: 2048,
             },
-            openExternally: async () => {
-                externalOpenedCount += 1;
-            },
-            pluginId: "image",
+            pluginId: "app-images",
             signal: abortController.signal,
             transport: {
+                openFileExternally: async () => {
+                    externalOpenedCount += 1;
+                    return null;
+                },
                 readVaultFileBase64: async () => ({
-                    base64Content: pngBase64,
+                    bytesBase64: pngBase64,
                     mimeType: "image/svg+xml",
                     relativePath: "assets/diagram.svg",
                     sizeBytes: 2048,
@@ -327,29 +328,29 @@ test("optional Core image plugin renders safe <img> with zoom, fit, 100%, checke
         img.naturalWidth = 640;
         img.naturalHeight = 480;
         img.dispatchEvent({ type: "load" });
-        const meta = viewer.querySelector(".image-viewer-meta");
+        const meta = viewer.querySelector(".image-viewer-meta-bar");
         assert.ok(meta.textContent.includes("640 × 480"), "meta readout must include natural dimensions");
 
-        // Zoom controls, 100%, fit, and checkerboard toggle.
-        viewer.querySelector('[data-image-action="actual-size"]').dispatchEvent({ type: "click" });
+        // Zoom controls, 100%, fit, and backdrop cycle.
+        viewer.querySelector('[data-action="actual"]').dispatchEvent({ type: "click" });
         assert.equal(viewer.querySelector(".image-viewer-zoom-readout").textContent, "100%");
         assert.equal(img.style.width, "640px");
 
-        viewer.querySelector('[data-image-action="zoom-in"]').dispatchEvent({ type: "click" });
+        viewer.querySelector('[data-action="zoom-in"]').dispatchEvent({ type: "click" });
         assert.equal(viewer.querySelector(".image-viewer-zoom-readout").textContent, "125%");
         assert.equal(img.style.width, "800px");
 
-        viewer.querySelector('[data-image-action="fit"]').dispatchEvent({ type: "click" });
+        viewer.querySelector('[data-action="fit"]').dispatchEvent({ type: "click" });
         assert.equal(viewer.querySelector(".image-viewer-zoom-readout").textContent, "Fit");
 
-        const checkerboardBtn = viewer.querySelector('[data-image-action="toggle-checkerboard"]');
-        checkerboardBtn.dispatchEvent({ type: "click" });
+        const backdropBtn = viewer.querySelector('[data-action="backdrop"]');
+        backdropBtn.dispatchEvent({ type: "click" });
         assert.equal(viewer.querySelector(".image-viewer-stage").dataset.checkerboard, "true");
-        assert.equal(checkerboardBtn.getAttribute("aria-pressed"), "true");
+        assert.equal(backdropBtn.getAttribute("aria-pressed"), "true");
 
-        viewer.querySelector('[data-image-action="open-external"]').dispatchEvent({ type: "click" });
+        viewer.querySelector('[data-action="open-external"]').dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(externalOpenedCount, 1, "Open externally button must invoke context.openExternally()");
+        assert.equal(externalOpenedCount, 1, "Open externally button must invoke transport.openFileExternally()");
 
         // Disposal via AbortSignal must revoke the Blob URL cleanly.
         abortController.abort();

@@ -23,8 +23,14 @@ use stratomicon_library::{
 };
 
 /// Static allowlist of first-party Core plugin identifiers authorized to run with Core privileges.
-const ALLOWED_CORE_PLUGIN_IDS: &[&str] =
-    &["app-docs", "app-log", "app-sync", "image", "mermaid", "pdf"];
+const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &[
+    "app-docs",
+    "app-images",
+    "app-log",
+    "app-sync",
+    "mermaid",
+    "pdf",
+];
 
 /// Relative path from this crate root to the bundled Core plugins workspace directory.
 const CORE_PLUGINS_DIRECTORY: &str = "../../plugins/core";
@@ -255,15 +261,15 @@ fn process_runtime_plugin_entry(
     if entry_name.starts_with('.') {
         return Ok(());
     }
+    if prefix.is_empty() && PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&entry_name) {
+        return Ok(());
+    }
     let relative = if prefix.is_empty() {
         entry_name.to_owned()
     } else {
         format!("{prefix}/{entry_name}")
     };
     if file_type.is_dir() {
-        if prefix.is_empty() && PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&entry_name) {
-            return Ok(());
-        }
         pending.push((relative, entry.path()));
     } else if file_type.is_file() && !has_nomp_extension(entry_name) {
         collected.push((relative, entry.path()));

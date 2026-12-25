@@ -102,7 +102,7 @@
   <g transform="translate(902, 96)">
     <rect x="0" y="0" width="270" height="206" rx="8" class="tier-core" />
     <text x="14" y="24" class="title-sm">D. Verified Core Plugin</text>
-    <text x="14" y="42" class="mono">app-docs/sync/log, image, mermaid, pdf</text>
+    <text x="14" y="42" class="mono">app-docs/images/sync/log, mermaid, pdf</text>
     <line x1="14" y1="52" x2="256" y2="52" stroke="#2c4360" />
     <text x="14" y="72" class="label-md">Compile-time SHA-256 Whitelist</text>
     <text x="14" y="92" class="label-muted">• Runs in Shell realm for zero-</text>

@@ -286,15 +286,15 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     let plugins = core.list_plugins();
     assert!(
         !plugins.iter().any(|entry| entry.required),
-        "mandatory Core plugins (app-docs, app-log, app-sync) must be absent from CoreApi plugin list"
+        "mandatory Core plugins (app-docs, app-images, app-log, app-sync) must be absent from CoreApi plugin list"
     );
     assert!(
         plugins.iter().any(|entry| entry.id == "pdf"),
         "pdf core plugin must remain available"
     );
     assert!(
-        plugins.iter().any(|entry| entry.id == "image"),
-        "image core plugin must remain available"
+        plugins.iter().any(|entry| entry.id == "mermaid"),
+        "mermaid core plugin must remain available"
     );
     assert!(
         plugins.iter().any(|entry| entry.id == "custom-note-tool"),
@@ -302,6 +302,10 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     );
     assert!(matches!(
         core.read_plugin_asset("app-docs", "ui/app-docs.js"),
+        Err(CoreError::Plugin(PluginError::PluginNotFound))
+    ));
+    assert!(matches!(
+        core.read_plugin_asset("app-images", "ui/app-images.js"),
         Err(CoreError::Plugin(PluginError::PluginNotFound))
     ));
     assert!(matches!(
@@ -316,11 +320,15 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     let restored_count = core
         .configure_core_plugins_dir(&core_plugins_dir)
         .expect("reloading core plugins without exclusions must restore mandatory plugins");
-    assert_eq!(restored_count, core_count + 3);
+    assert_eq!(restored_count, core_count + 4);
     assert!(core
         .list_plugins()
         .iter()
         .any(|entry| entry.id == "app-docs"));
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-images"));
     assert!(core
         .list_plugins()
         .iter()
@@ -372,7 +380,7 @@ fn core_api_persists_plugin_enablement_external_policy_and_wasm_mode_in_config_n
         .open_vault(vault_dir.to_str().expect("utf8 path"), true)
         .expect("vault must open");
 
-    for required_id in ["app-docs", "app-log", "app-sync"] {
+    for required_id in ["app-docs", "app-images", "app-log", "app-sync"] {
         assert!(matches!(
             core.set_plugin_enabled(required_id, false),
             Err(CoreError::Plugin(
@@ -624,9 +632,9 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
 
     let manifest_paths = [
         repo_root.join("plugins/core/app-docs/plugin.nom"),
+        repo_root.join("plugins/core/app-images/plugin.nom"),
         repo_root.join("plugins/core/app-log/plugin.nom"),
         repo_root.join("plugins/core/app-sync/plugin.nom"),
-        repo_root.join("plugins/core/image/plugin.nom"),
         repo_root.join("plugins/core/mermaid/plugin.nom"),
         repo_root.join("plugins/core/pdf/plugin.nom"),
         repo_root.join("plugins/examples/mock-external/plugin.nom"),

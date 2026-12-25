@@ -188,8 +188,8 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     core.configure_core_plugins_dir(&core_plugins_dir())
         .expect("core plugins must load");
 
-    // Verify Schema Introspection exposes app-base's document, template, 6 STRAT-DOC blocks,
-    // plus optional Core mermaid's mermaid_diagram block.
+    // Verify Schema Introspection exposes app-docs's document, template, 6 STRAT-DOC blocks,
+    // mandatory Core app-images's image block, plus optional Core mermaid's mermaid_diagram block.
     let registry = core.ruleset_registry();
     assert!(registry.entity_rule("document").is_some());
     assert!(registry.entity_rule("template").is_some());
@@ -205,6 +205,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
             "checklist",
             "code",
             "heading",
+            "image",
             "mermaid_diagram",
             "properties",
             "text"
@@ -217,7 +218,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         .collect();
     assert_eq!(doc_blocks, tpl_blocks);
 
-    // Excluding optional Core plugins proves app-base owns strictly the 6 STRAT-DOC blocks.
+    // Excluding optional Core plugins proves mandatory Core owns the 6 STRAT-DOC blocks plus image.
     let mut base_only_core = CoreApi::new(RuntimeMode::LocalVault);
     base_only_core
         .configure_core_plugins_dir_excluding(&core_plugins_dir(), &["mermaid"])
@@ -235,6 +236,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
             "checklist",
             "code",
             "heading",
+            "image",
             "properties",
             "text"
         ]
@@ -748,6 +750,115 @@ fn code_block_enforces_unicode_scalar_bounds_crlf_and_layer1_forbidden_scalars()
             "forbidden NOM scalar must be rejected in code.body"
         );
     }
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() {
+    let vault_dir = unique_temp_dir("image-block-conformance");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins must load");
+    core.open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open empty vault");
+
+    let created = core
+        .create_entity(&CreateEntityRequest {
+            blocks: vec![BlockNode {
+                children: vec![
+                    BlockMember::Field(FieldNode {
+                        argument_spans: Vec::new(),
+                        arguments: vec![ArgumentToken::QuotedString("assets/diagram.png".into())],
+                        name: "src".into(),
+                        span: None,
+                    }),
+                    BlockMember::Field(FieldNode {
+                        argument_spans: Vec::new(),
+                        arguments: vec![ArgumentToken::QuotedString("Architecture diagram".into())],
+                        name: "alt".into(),
+                        span: None,
+                    }),
+                    BlockMember::Field(FieldNode {
+                        argument_spans: Vec::new(),
+                        arguments: vec![ArgumentToken::QuotedString("System layout".into())],
+                        name: "caption".into(),
+                        span: None,
+                    }),
+                    BlockMember::Field(FieldNode {
+                        argument_spans: Vec::new(),
+                        arguments: vec![ArgumentToken::BareWord("left".into())],
+                        name: "align".into(),
+                        span: None,
+                    }),
+                    BlockMember::Field(FieldNode {
+                        argument_spans: Vec::new(),
+                        arguments: vec![ArgumentToken::BareWord("medium".into())],
+                        name: "width".into(),
+                        span: None,
+                    }),
+                    BlockMember::Field(FieldNode {
+                        argument_spans: Vec::new(),
+                        arguments: vec![ArgumentToken::BareWord("checkerboard".into())],
+                        name: "backdrop".into(),
+                        span: None,
+                    }),
+                    BlockMember::Field(FieldNode {
+                        argument_spans: Vec::new(),
+                        arguments: vec![ArgumentToken::QuotedString("custom-tag".into())],
+                        name: "x_custom".into(),
+                        span: None,
+                    }),
+                ],
+                directive: "image".into(),
+                id: "imgBlk0001".into(),
+                modified: None,
+                span: None,
+            }],
+            directive: "document".into(),
+            fields: vec![FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord("0.1.0".into())],
+                name: "doc_spec".into(),
+                span: None,
+            }],
+            relative_path: Some("Gallery Notes.nom".into()),
+            title: "Gallery Notes".into(),
+        })
+        .expect("valid image block with unknown NOM-EXT-001 field must save");
+    assert!(created.validation.is_conformant());
+
+    let mut invalid_width = created.file.clone();
+    invalid_width.entity.blocks[0].children[4] = BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::BareWord("gigantic".into())],
+        name: "width".into(),
+        span: None,
+    });
+    assert!(
+        matches!(
+            core.save_entity(&invalid_width, &created.revision),
+            Err(CoreError::SchemaValidationFailed { .. })
+        ),
+        "invalid width enum value must be rejected by rulesets/image.nom"
+    );
+
+    core.rebuild_index().expect("rebuild index");
+    let reloaded = core
+        .get_entity(&created.file.entity.id)
+        .expect("reload image document after rebuild");
+    let field_names: Vec<&str> = reloaded.file.entity.blocks[0]
+        .children
+        .iter()
+        .filter_map(|member| match member {
+            BlockMember::Field(field) => Some(field.name.as_str()),
+            BlockMember::SubBlock(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        field_names,
+        vec!["src", "alt", "caption", "align", "width", "backdrop", "x_custom"]
+    );
 
     let _ = fs::remove_dir_all(&vault_dir);
 }
