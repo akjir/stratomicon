@@ -43,3 +43,8 @@ panic = "deny"
 struct_excessive_bools = "allow"
 too_many_lines = "allow"
 unwrap_used = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = "symbols"

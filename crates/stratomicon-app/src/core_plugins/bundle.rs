@@ -8,13 +8,14 @@
 //! app-local storage without depending on workspace paths or Android virtual `AssetManager` URIs.
 
 use std::fs::{self, File, FileType};
-use std::io::{Error as IoError, ErrorKind, Read};
+use std::io::{self, Error as IoError, ErrorKind, Read};
 #[cfg(windows)]
 use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flate2::read::DeflateDecoder;
 use stratomicon_library::{has_unsafe_relative_path_pattern, is_valid_plugin_id};
 
 /// Prefix for temporary sibling backup directories created during atomic bundle refreshes.
@@ -35,8 +36,8 @@ const STAGING_DIR_PREFIX: &str = ".staging-";
 /// Single runtime asset belonging to a compile-time embedded Core plugin package.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EmbeddedCorePluginFile {
-    /// Raw file content embedded directly into the compiled binary.
-    pub bytes: &'static [u8],
+    /// Exact uncompressed byte length stored in `EMBEDDED_CORE_PLUGINS_DEFLATE`.
+    pub byte_len: usize,
     /// Canonical lowercase Core plugin identifier (`app-base`, `app-log`, `mermaid`, `pdf`).
     pub plugin_id: &'static str,
     /// Normalized forward-slash relative path inside the plugin package root.
@@ -108,6 +109,44 @@ fn build_sibling_temp_directory_path(bundle_root: &Path, prefix: &str) -> PathBu
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
     bundle_root.join(format!("{prefix}{digest_prefix}-{}-{nanos}", process::id()))
+}
+
+/// Stream-decompresses `compressed_stream` into `staging_root`, validating exact entry bounds.
+fn extract_deflate_bundle_entries(
+    staging_root: &Path,
+    compressed_stream: &[u8],
+    entries: &[EmbeddedCorePluginFile],
+    expected_total_bytes: usize,
+) -> Result<(), IoError> {
+    let mut declared_total: usize = 0;
+    for entry in entries {
+        declared_total = declared_total.checked_add(entry.byte_len).ok_or_else(|| {
+            IoError::new(
+                ErrorKind::InvalidData,
+                "Embedded Core plugin bundle size overflow.",
+            )
+        })?;
+    }
+    if declared_total != expected_total_bytes {
+        return Err(IoError::new(
+            ErrorKind::InvalidData,
+            "Embedded Core plugin bundle length mismatch.",
+        ));
+    }
+
+    let mut decoder = DeflateDecoder::new(compressed_stream);
+    for entry in entries {
+        write_embedded_file(staging_root, entry, &mut decoder)?;
+    }
+
+    let mut trailing = [0_u8; 1];
+    if decoder.read(&mut trailing)? != 0 {
+        return Err(IoError::new(
+            ErrorKind::InvalidData,
+            "Unexpected trailing bytes in embedded Core plugin deflate payload.",
+        ));
+    }
+    Ok(())
 }
 
 /// Returns true when `target_directory` exists and carries a valid bounded readiness marker.
@@ -268,25 +307,49 @@ fn remove_path_if_exists(path: &Path) -> Result<(), IoError> {
 }
 
 /// Writes one embedded asset file beneath `staging_root/<plugin_id>/<relative_path>`.
-fn write_embedded_file(staging_root: &Path, entry: &EmbeddedCorePluginFile) -> Result<(), IoError> {
+fn write_embedded_file<R: Read>(
+    staging_root: &Path,
+    entry: &EmbeddedCorePluginFile,
+    reader: &mut R,
+) -> Result<(), IoError> {
     if !is_safe_plugin_id(entry.plugin_id) || !is_safe_relative_asset_path(entry.relative_path) {
         return Err(IoError::new(
             ErrorKind::InvalidInput,
             "Invalid embedded Core plugin path.",
         ));
     }
+    let expected_bytes = u64::try_from(entry.byte_len).map_err(|_| {
+        IoError::new(
+            ErrorKind::InvalidData,
+            "Embedded Core plugin file exceeds length bound.",
+        )
+    })?;
     let destination = staging_root.join(entry.plugin_id).join(entry.relative_path);
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&destination, entry.bytes)
+    let mut destination_file = File::create(&destination)?;
+    let copied = io::copy(
+        &mut reader.by_ref().take(expected_bytes),
+        &mut destination_file,
+    )?;
+    if copied != expected_bytes {
+        return Err(IoError::new(
+            ErrorKind::UnexpectedEof,
+            "Truncated embedded Core plugin deflate stream.",
+        ));
+    }
+    Ok(())
 }
 
 /// Populates `staging_directory` with all embedded Core plugin files and the completion marker.
 fn write_staged_bundle(staging_directory: &Path) -> Result<(), IoError> {
-    for entry in EMBEDDED_CORE_PLUGIN_FILES {
-        write_embedded_file(staging_directory, entry)?;
-    }
+    extract_deflate_bundle_entries(
+        staging_directory,
+        EMBEDDED_CORE_PLUGINS_DEFLATE,
+        EMBEDDED_CORE_PLUGIN_FILES,
+        EMBEDDED_CORE_PLUGINS_UNCOMPRESSED_BYTES,
+    )?;
     let marker = format!("{EMBEDDED_CORE_PLUGINS_DIGEST}\n");
     fs::write(staging_directory.join(BUNDLE_READY_MARKER_FILE), marker)
 }
@@ -295,8 +358,11 @@ fn write_staged_bundle(staging_directory: &Path) -> Result<(), IoError> {
 mod tests {
     use std::collections::BTreeSet;
     use std::fs;
+    use std::io::Write as _;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
     use stratomicon_core::RuntimeMode;
 
     use crate::core_plugins::build_core_plugin_whitelist;
@@ -333,6 +399,17 @@ mod tests {
         assert!(
             !files.is_empty(),
             "embedded bundle must contain Core plugin assets"
+        );
+        let summed_bytes: usize = files.iter().map(|entry| entry.byte_len).sum();
+        assert_eq!(
+            summed_bytes, EMBEDDED_CORE_PLUGINS_UNCOMPRESSED_BYTES,
+            "entry lengths must sum to total uncompressed bundle length"
+        );
+        assert!(
+            EMBEDDED_CORE_PLUGINS_DEFLATE.len() < EMBEDDED_CORE_PLUGINS_UNCOMPRESSED_BYTES,
+            "compressed Core plugin bundle ({} bytes) must be smaller than uncompressed ({} bytes)",
+            EMBEDDED_CORE_PLUGINS_DEFLATE.len(),
+            EMBEDDED_CORE_PLUGINS_UNCOMPRESSED_BYTES
         );
 
         let plugin_ids: BTreeSet<&str> = files.iter().map(|entry| entry.plugin_id).collect();
@@ -455,6 +532,79 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&storage_root);
+    }
+
+    #[test]
+    fn extract_deflate_bundle_entries_rejects_corrupt_truncated_trailing_and_mismatched_streams() {
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(b"alpha-data").expect("encode first");
+        encoder.write_all(b"beta-payload").expect("encode second");
+        let valid_stream = encoder.finish().expect("finish valid deflate");
+
+        let entries = [
+            EmbeddedCorePluginFile {
+                byte_len: 10,
+                plugin_id: "app-base",
+                relative_path: "a.txt",
+            },
+            EmbeddedCorePluginFile {
+                byte_len: 12,
+                plugin_id: "app-log",
+                relative_path: "nested/b.txt",
+            },
+        ];
+
+        let ok_dir = unique_temp_dir("deflate-ok");
+        extract_deflate_bundle_entries(&ok_dir, &valid_stream, &entries, 22)
+            .expect("valid solid deflate bundle must extract cleanly");
+        assert_eq!(
+            fs::read(ok_dir.join("app-base/a.txt")).expect("read a.txt"),
+            b"alpha-data"
+        );
+        assert_eq!(
+            fs::read(ok_dir.join("app-log/nested/b.txt")).expect("read b.txt"),
+            b"beta-payload"
+        );
+
+        let mismatch_dir = unique_temp_dir("deflate-mismatch");
+        let mismatch_err =
+            extract_deflate_bundle_entries(&mismatch_dir, &valid_stream, &entries, 21)
+                .expect_err("declared total mismatch must fail");
+        assert_eq!(mismatch_err.kind(), ErrorKind::InvalidData);
+
+        let trailing_dir = unique_temp_dir("deflate-trailing");
+        let trailing_entries = [EmbeddedCorePluginFile {
+            byte_len: 10,
+            plugin_id: "app-base",
+            relative_path: "a.txt",
+        }];
+        let trailing_err =
+            extract_deflate_bundle_entries(&trailing_dir, &valid_stream, &trailing_entries, 10)
+                .expect_err("extra uncompressed trailing bytes must fail");
+        assert_eq!(trailing_err.kind(), ErrorKind::InvalidData);
+
+        let truncated_dir = unique_temp_dir("deflate-truncated");
+        let truncated_entries = [EmbeddedCorePluginFile {
+            byte_len: 30,
+            plugin_id: "app-base",
+            relative_path: "a.txt",
+        }];
+        let truncated_err =
+            extract_deflate_bundle_entries(&truncated_dir, &valid_stream, &truncated_entries, 30)
+                .expect_err("short deflate stream must fail with UnexpectedEof");
+        assert_eq!(truncated_err.kind(), ErrorKind::UnexpectedEof);
+
+        let corrupt_dir = unique_temp_dir("deflate-corrupt");
+        let corrupt_err =
+            extract_deflate_bundle_entries(&corrupt_dir, b"not-deflate-stream", &entries, 22)
+                .expect_err("corrupt deflate payload must fail");
+        assert_ne!(corrupt_err.to_string(), "");
+
+        let _ = fs::remove_dir_all(&ok_dir);
+        let _ = fs::remove_dir_all(&mismatch_dir);
+        let _ = fs::remove_dir_all(&trailing_dir);
+        let _ = fs::remove_dir_all(&truncated_dir);
+        let _ = fs::remove_dir_all(&corrupt_dir);
     }
 
     #[test]

@@ -12,10 +12,12 @@
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, DirEntry};
-use std::io::Error as IoError;
+use std::io::{Error as IoError, Write as _};
 use std::path::{Path, PathBuf};
 use std::process;
 
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
 use stratomicon_library::{
     CanonicalDigestHasher, PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS, PLUGIN_PACKAGE_HASH_DOMAIN,
 };
@@ -29,37 +31,24 @@ const CORE_PLUGINS_DIRECTORY: &str = "../../plugins/core";
 /// Relative path from this crate root to the vanilla frontend directory.
 const FRONTEND_DIRECTORY: &str = "../../frontend";
 
-/// Appends one embedded Core plugin file entry as an `include_bytes!` Rust literal.
+/// Appends one embedded Core plugin file metadata entry to the generated Rust manifest array.
 fn append_embedded_file_entry(
     generated: &mut String,
     plugin_id: &str,
     relative_path: &str,
+    byte_len: usize,
 ) -> Result<(), IoError> {
     if !is_safe_embedded_literal_path(relative_path) {
         return Err(IoError::other(format!(
             "Unsafe relative path in Core plugin `{plugin_id}`: {relative_path}"
         )));
     }
+    let formatted_len = format_usize_literal(byte_len);
     let _ = writeln!(generated, "    EmbeddedCorePluginFile {{");
-    let _ = writeln!(
-        generated,
-        "        bytes: include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../plugins/core/{plugin_id}/{relative_path}\")),"
-    );
+    let _ = writeln!(generated, "        byte_len: {formatted_len},");
     let _ = writeln!(generated, "        plugin_id: \"{plugin_id}\",");
     let _ = writeln!(generated, "        relative_path: \"{relative_path}\",");
     let _ = writeln!(generated, "    }},");
-    Ok(())
-}
-
-/// Appends all sorted runtime files for one Core plugin to the embedded bundle array.
-fn append_plugin_embedded_entries(
-    generated: &mut String,
-    plugin_id: &str,
-    files: &[(String, PathBuf)],
-) -> Result<(), IoError> {
-    for (relative_path, _) in files {
-        append_embedded_file_entry(generated, plugin_id, relative_path)?;
-    }
     Ok(())
 }
 
@@ -98,6 +87,20 @@ fn collect_sorted_runtime_plugin_files(
     Ok(collected)
 }
 
+/// Formats a non-negative integer literal with `_` thousands separators for Clippy compliance.
+fn format_usize_literal(value: usize) -> String {
+    let raw = value.to_string();
+    let len = raw.len();
+    let mut formatted = String::with_capacity(len + len / 3);
+    for (index, ch) in raw.chars().enumerate() {
+        if index > 0 && (len - index).is_multiple_of(3) {
+            formatted.push('_');
+        }
+        formatted.push(ch);
+    }
+    formatted
+}
+
 /// Computes SHA-256 digests and embedded asset entries for all allowlisted Core plugins.
 fn generate_core_plugin_artifacts() -> Result<(), IoError> {
     let output_directory = env::var("OUT_DIR").map_err(|_| IoError::other("OUT_DIR is unset"))?;
@@ -119,17 +122,25 @@ fn generate_core_plugin_artifacts() -> Result<(), IoError> {
 
     let mut embedded_entries = String::new();
     let mut bundle_hasher = CanonicalDigestHasher::new(PLUGIN_PACKAGE_HASH_DOMAIN);
+    let mut deflate_encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    let mut uncompressed_bytes: usize = 0;
 
     for plugin_id in ALLOWED_CORE_PLUGIN_IDS {
         let plugin_directory = core_root.join(plugin_id);
         let files = collect_sorted_runtime_plugin_files(&plugin_directory)?;
-        let sha256 = hash_runtime_plugin_files(&files)?;
+        let sha256 = hash_and_pack_runtime_plugin_files(
+            plugin_id,
+            &files,
+            &mut embedded_entries,
+            &mut deflate_encoder,
+            &mut uncompressed_bytes,
+        )?;
         bundle_hasher.add_entry(plugin_id, sha256.as_bytes());
         let _ = writeln!(whitelist_code, "    (\"{plugin_id}\", \"{sha256}\"),");
-        append_plugin_embedded_entries(&mut embedded_entries, plugin_id, &files)?;
     }
     whitelist_code.push_str("];\n");
 
+    let compressed_bundle = deflate_encoder.finish()?;
     let bundle_digest = bundle_hasher.finalize_hex();
     let mut embedded_code = String::from(
         "/// Canonical SHA-256 digest covering all compile-time embedded Core plugin packages.\n",
@@ -138,21 +149,39 @@ fn generate_core_plugin_artifacts() -> Result<(), IoError> {
         embedded_code,
         "pub const EMBEDDED_CORE_PLUGINS_DIGEST: &str = \"{bundle_digest}\";"
     );
+    embedded_code.push_str(
+        "\n/// Total uncompressed byte length of the solid deflate Core plugin bundle.\n",
+    );
+    let formatted_total = format_usize_literal(uncompressed_bytes);
+    let _ = writeln!(
+        embedded_code,
+        "pub const EMBEDDED_CORE_PLUGINS_UNCOMPRESSED_BYTES: usize = {formatted_total};"
+    );
+    embedded_code.push_str(
+        "\n/// Raw deflate stream packing all verified Core plugin runtime files in manifest order.\n",
+    );
+    embedded_code.push_str(
+        "pub const EMBEDDED_CORE_PLUGINS_DEFLATE: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded_core_plugins.deflate\"));\n",
+    );
     embedded_code
-        .push_str("\n/// Compile-time embedded runtime assets for verified Core plugins.\n");
+        .push_str("\n/// Compile-time embedded runtime asset index for verified Core plugins.\n");
     embedded_code
         .push_str("pub const EMBEDDED_CORE_PLUGIN_FILES: &[EmbeddedCorePluginFile] = &[\n");
     embedded_code.push_str(&embedded_entries);
     embedded_code.push_str("];\n");
 
     let output_path = Path::new(&output_directory);
-    write_if_changed(
-        &output_path.join("core_plugin_whitelist.rs"),
-        &whitelist_code,
+    write_bytes_if_changed(
+        &output_path.join("embedded_core_plugins.deflate"),
+        &compressed_bundle,
     )?;
-    write_if_changed(
+    write_bytes_if_changed(
+        &output_path.join("core_plugin_whitelist.rs"),
+        whitelist_code.as_bytes(),
+    )?;
+    write_bytes_if_changed(
         &output_path.join("embedded_core_plugins.rs"),
-        &embedded_code,
+        embedded_code.as_bytes(),
     )
 }
 
@@ -165,13 +194,24 @@ fn has_nomp_extension(file_name: &str) -> bool {
             .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".nomp"))
 }
 
-/// Computes the canonical SHA-256 hex digest of pre-collected runtime plugin files.
-fn hash_runtime_plugin_files(files: &[(String, PathBuf)]) -> Result<String, IoError> {
+/// Hashes pre-collected runtime plugin files and appends their bytes into the solid deflate bundle.
+fn hash_and_pack_runtime_plugin_files(
+    plugin_id: &str,
+    files: &[(String, PathBuf)],
+    embedded_entries: &mut String,
+    deflate_encoder: &mut DeflateEncoder<Vec<u8>>,
+    uncompressed_bytes: &mut usize,
+) -> Result<String, IoError> {
     let mut hasher = CanonicalDigestHasher::new(PLUGIN_PACKAGE_HASH_DOMAIN);
     for (relative_path, absolute_path) in files {
         println!("cargo:rerun-if-changed={}", absolute_path.display());
         let bytes = fs::read(absolute_path)?;
         hasher.add_entry(relative_path, &bytes);
+        deflate_encoder.write_all(&bytes)?;
+        *uncompressed_bytes = uncompressed_bytes
+            .checked_add(bytes.len())
+            .ok_or_else(|| IoError::other("Embedded Core plugin bundle size overflow"))?;
+        append_embedded_file_entry(embedded_entries, plugin_id, relative_path, bytes.len())?;
     }
     Ok(hasher.finalize_hex())
 }
@@ -255,8 +295,8 @@ fn watch_directory_tree(root: &Path) {
 }
 
 /// Writes `contents` to `target_file` only when the existing file differs or is absent.
-fn write_if_changed(target_file: &Path, contents: &str) -> Result<(), IoError> {
-    if let Ok(existing) = fs::read_to_string(target_file) {
+fn write_bytes_if_changed(target_file: &Path, contents: &[u8]) -> Result<(), IoError> {
+    if let Ok(existing) = fs::read(target_file) {
         if existing == contents {
             return Ok(());
         }

@@ -14,10 +14,12 @@ name = "stratomicon"
 path = "src/main.rs"
 
 [build-dependencies]
+flate2.workspace = true
 stratomicon-library.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 stratomicon-core.workspace = true
@@ -29,7 +31,6 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-flate2.workspace = true
 notify = "8"
 stratomicon-server.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
