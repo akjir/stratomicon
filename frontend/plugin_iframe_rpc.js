@@ -833,6 +833,36 @@ function buildRpcMethodTable(options, activeModalReleasers) {
             (params) => scopedConfig.setOption(params.key, params.value, params.scope ?? null),
         ],
         [
+            "log.batch",
+            (params) => {
+                if (!Array.isArray(params.entries)) {
+                    throw new TransportError(
+                        "invalid_params",
+                        "log.batch requires an array of log entries.",
+                        "plugin-bridge/1"
+                    );
+                }
+                const sanitizedEntries = [];
+                const limit = Math.min(params.entries.length, 32);
+                for (let index = 0; index < limit; index += 1) {
+                    const entry = params.entries[index];
+                    if (!isPlainObject(entry)) {
+                        continue;
+                    }
+                    sanitizedEntries.push({
+                        event: String(entry.event ?? "plugin.event"),
+                        fields: isPlainObject(entry.fields) ? entry.fields : {},
+                        level: String(entry.level ?? "info"),
+                        message: typeof entry.message === "string" ? entry.message : null,
+                    });
+                }
+                if (typeof scopedLog.batch === "function") {
+                    return scopedLog.batch(sanitizedEntries);
+                }
+                return Promise.resolve({ droppedCount: sanitizedEntries.length, recordedCount: 0 });
+            },
+        ],
+        [
             "log.event",
             (params) =>
                 scopedLog.event(

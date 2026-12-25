@@ -2,29 +2,85 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Tile App Shell slot registrations (Diagnostics settings section, single-window Diagnostic logs
- * window type with conditional bottom Ribbon visibility, and session-state provider) for `app-log`.
+ * Tile App Shell slot registrations (Diagnostics settings section, conditional Top Bar
+ * error/crash alert status pill, single-window Diagnostic logs type with mobileLabel, and
+ * session-state provider) for `app-log` (`0.10.0`).
  */
 
 export const APP_LOG_WINDOW_TYPE_ID = "app-log:log-viewer";
 
 /**
- * Registers the Diagnostics settings pane, single-window Diagnostic logs type, and filter state
- * provider, returning a single disposer that tears down all registrations and mounted views.
- * @param {{ context: ShellPluginContext, isLoggingEnabled: () => boolean, onActivateSettings: () => void, settingsController: { mount: (container: HTMLElement) => () => void }, viewerController: { applyFilterState: (saved: { data: unknown, version: number }) => boolean, getFilterState: () => Record<string, unknown>, mount: (windowContext: Readonly<WindowMountContext>) => () => void, resetFilterState: () => void }, windowTypeId: string }} options Registration dependencies.
- * @returns {() => void}
+ * Registers the Diagnostics settings pane, conditional Top Bar alert pill, single-window
+ * Diagnostic logs type, and filter state provider, returning a handle to sync the alert pill
+ * and dispose all registrations and mounted views.
+ * @param {{
+ *   context: ShellPluginContext,
+ *   documentObject: Document,
+ *   getAlertCounts: () => { crashCount: number, errorCount: number, warningCount: number },
+ *   isLoggingEnabled: () => boolean,
+ *   onActivateSettings: () => void,
+ *   onOpenErrorAlerts: () => void,
+ *   settingsController: { mount: (container: HTMLElement) => () => void },
+ *   viewerController: {
+ *     applyFilterState: (saved: { data: unknown, version: number }) => boolean,
+ *     getFilterState: () => Record<string, unknown>,
+ *     mount: (windowContext: Readonly<WindowMountContext>) => () => void,
+ *     resetFilterState: () => void,
+ *   },
+ *   windowTypeId: string,
+ * }} options Registration dependencies.
+ * @returns {{ dispose: () => void, syncAlertPill: () => void }}
  */
 export function registerAppLogSlots(options) {
-    const { context, settingsController, viewerController, windowTypeId } = options;
+    const { context, documentObject, settingsController, viewerController, windowTypeId } = options;
     const shell = context.shell;
     /** @type {Array<() => void>} */
     const slotDisposers = [];
+    /** @type {HTMLButtonElement | null} */
+    let alertPillButton = null;
+
     const trackedSettingsMount = createTrackedMountTracker((container) =>
         settingsController.mount(container)
     );
     const trackedWindowMount = createTrackedMountTracker((windowContext) =>
         viewerController.mount(windowContext)
     );
+
+    const syncAlertPill = () => {
+        if (!alertPillButton) {
+            return;
+        }
+        if (!options.isLoggingEnabled()) {
+            alertPillButton.hidden = true;
+            alertPillButton.textContent = "";
+            alertPillButton.dataset.logTone = "idle";
+            return;
+        }
+        const counts = options.getAlertCounts();
+        const crashCount = Number(counts?.crashCount ?? 0);
+        const errorCount = Number(counts?.errorCount ?? 0);
+        if (crashCount > 0) {
+            const label = crashCount === 1 ? "1 crash" : `${crashCount} crashes`;
+            alertPillButton.hidden = false;
+            alertPillButton.dataset.logTone = "crash";
+            alertPillButton.textContent = label;
+            alertPillButton.title = `Open diagnostic logs (${label})`;
+            alertPillButton.setAttribute("aria-label", `Open diagnostic logs, ${label}`);
+            return;
+        }
+        if (errorCount > 0) {
+            const label = errorCount === 1 ? "1 error" : `${errorCount} errors`;
+            alertPillButton.hidden = false;
+            alertPillButton.dataset.logTone = "error";
+            alertPillButton.textContent = label;
+            alertPillButton.title = `Open diagnostic logs (${label})`;
+            alertPillButton.setAttribute("aria-label", `Open diagnostic logs, ${label}`);
+            return;
+        }
+        alertPillButton.hidden = true;
+        alertPillButton.textContent = "";
+        alertPillButton.dataset.logTone = "idle";
+    };
 
     if (typeof shell.registerSettingsSection === "function") {
         slotDisposers.push(
@@ -38,6 +94,35 @@ export function registerAppLogSlots(options) {
         );
     }
 
+    if (typeof shell.registerTopBarStatusItem === "function") {
+        slotDisposers.push(
+            shell.registerTopBarStatusItem({
+                id: "log-alerts",
+                mount(container) {
+                    const button = documentObject.createElement("button");
+                    button.type = "button";
+                    button.id = "log-alerts-status-button";
+                    button.className = "btn btn-xs log-alerts-pill";
+                    button.hidden = true;
+                    button.dataset.logTone = "idle";
+                    const handleClick = () => options.onOpenErrorAlerts();
+                    button.addEventListener("click", handleClick);
+                    container.replaceChildren(button);
+                    alertPillButton = button;
+                    syncAlertPill();
+                    return () => {
+                        button.removeEventListener("click", handleClick);
+                        if (alertPillButton === button) {
+                            alertPillButton = null;
+                        }
+                        container.replaceChildren();
+                    };
+                },
+                order: 20,
+            })
+        );
+    }
+
     slotDisposers.push(
         shell.registerWindowType({
             canRestore: options.isLoggingEnabled,
@@ -47,6 +132,7 @@ export function registerAppLogSlots(options) {
             id: windowTypeId,
             minHeight: 240,
             minWidth: 360,
+            mobileLabel: "Logs",
             mount: trackedWindowMount.mount,
             order: 90,
             placement: "bottom",
@@ -67,15 +153,19 @@ export function registerAppLogSlots(options) {
         );
     }
 
-    return () => {
-        for (const dispose of slotDisposers) {
-            if (typeof dispose === "function") {
-                dispose();
+    return {
+        dispose() {
+            for (const dispose of slotDisposers) {
+                if (typeof dispose === "function") {
+                    dispose();
+                }
             }
-        }
-        slotDisposers.length = 0;
-        trackedWindowMount.unmountActive();
-        trackedSettingsMount.unmountActive();
+            slotDisposers.length = 0;
+            alertPillButton = null;
+            trackedWindowMount.unmountActive();
+            trackedSettingsMount.unmountActive();
+        },
+        syncAlertPill,
     };
 }
 

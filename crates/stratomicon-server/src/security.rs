@@ -351,19 +351,11 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn static_file_resolver_rejects_symlink_segments_and_directories() {
-        use std::os::unix::fs::symlink;
-
-        let root = unique_temp_dir("symlink-check");
-        let outside = unique_temp_dir("symlink-outside");
+    fn static_file_resolver_serves_regular_files_and_rejects_directories_and_traversal() {
+        let root = unique_temp_dir("regular-check");
         fs::create_dir_all(root.join("nested")).expect("nested dir");
-        fs::create_dir_all(&outside).expect("outside dir");
         fs::write(root.join("nested").join("ok.js"), "console.warn('ok');").expect("ok asset");
-        fs::write(outside.join("secret.txt"), "top secret").expect("outside file");
-        symlink(outside.join("secret.txt"), root.join("link.js")).expect("file symlink");
-        symlink(&outside, root.join("dirlink")).expect("dir symlink");
 
         let (bytes, content_type) =
             resolve_contained_static_file(&root, "nested/ok.js").expect("regular file allowed");
@@ -371,15 +363,40 @@ mod tests {
         assert_eq!(content_type, "text/javascript; charset=utf-8");
 
         assert!(matches!(
+            resolve_contained_static_file(&root, "nested"),
+            Err(ServerError::InvalidPathSegment)
+        ));
+        assert!(matches!(
+            resolve_contained_static_file(&root, "nested/missing.js"),
+            Err(ServerError::StaticAssetNotFound)
+        ));
+        assert!(matches!(
+            resolve_contained_static_file(&root, "../escape.js"),
+            Err(ServerError::InvalidPathSegment)
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn static_file_resolver_rejects_symlink_segments() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("symlink-check");
+        let outside = unique_temp_dir("symlink-outside");
+        fs::create_dir_all(&root).expect("root dir");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(outside.join("secret.txt"), "top secret").expect("outside file");
+        symlink(outside.join("secret.txt"), root.join("link.js")).expect("file symlink");
+        symlink(&outside, root.join("dirlink")).expect("dir symlink");
+
+        assert!(matches!(
             resolve_contained_static_file(&root, "link.js"),
             Err(ServerError::InvalidPathSegment)
         ));
         assert!(matches!(
             resolve_contained_static_file(&root, "dirlink/secret.txt"),
-            Err(ServerError::InvalidPathSegment)
-        ));
-        assert!(matches!(
-            resolve_contained_static_file(&root, "nested"),
             Err(ServerError::InvalidPathSegment)
         ));
 

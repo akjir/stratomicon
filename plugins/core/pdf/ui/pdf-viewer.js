@@ -241,6 +241,7 @@ export class StratomiconPdfViewer extends BASE_HTML_ELEMENT {
                 error instanceof Error && error.message.trim().length > 0
                     ? error.message.trim()
                     : "Could not open file externally.";
+            void context.log?.warn?.("pdf.open_externally_failed", { reason: detail });
             this._showStatusError(statusBanner, detail);
         };
         try {
@@ -298,10 +299,13 @@ export class StratomiconPdfViewer extends BASE_HTML_ELEMENT {
                 return;
             }
             this._renderMetadataChips(documentObject, targetNode, metadata);
-        } catch {
+        } catch (error) {
             if (this._isRenderStale(context, generation)) {
                 return;
             }
+            void context.log?.warn?.("pdf.wasm_metadata_failed", {
+                reason: error instanceof Error && error.message ? error.message : "wasm_failed",
+            });
             this._renderMetadataNote(
                 documentObject,
                 targetNode,
@@ -491,10 +495,13 @@ export class StratomiconPdfViewer extends BASE_HTML_ELEMENT {
             this._revokeBlobUrl();
             this._blobUrl = createdUrl;
             return createdUrl;
-        } catch {
+        } catch (error) {
             if (this._isRenderStale(context, generation)) {
                 return null;
             }
+            void context.log?.warn?.("pdf.source_resolve_failed", {
+                reason: error instanceof Error && error.message ? error.message : "source_unavailable",
+            });
             return null;
         }
     }

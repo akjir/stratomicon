@@ -110,8 +110,8 @@
   <text x="510" y="284" class="label-muted">160..360px</text>
   <text x="510" y="300" class="label-muted">resizable</text>
   <text x="510" y="326" class="label-muted">e.g. Backlinks,</text>
-  <text x="510" y="342" class="label-muted">Outgoing,</text>
-  <text x="510" y="358" class="label-muted">Outline, History</text>
+  <text x="510" y="342" class="label-muted">Outline, History,</text>
+  <text x="510" y="358" class="label-muted">Diagnostics</text>
 
   <!-- Bottom Drawer -->
   <rect x="56" y="504" width="558" height="68" rx="5" class="drawer-box" />

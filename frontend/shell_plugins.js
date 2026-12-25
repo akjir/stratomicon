@@ -280,11 +280,24 @@ export function createShellPluginManager(context) {
     const reconcileUiPlugins = (plugins, reconcileOptions = {}) =>
         enqueuePluginPass("reconcile", plugins, reconcileOptions);
 
+    const trimAllPluginRuntimes = () => {
+        trimLazyPluginRuntimes();
+        for (const handle of state.loadedPlugins.values()) {
+            if (typeof handle.trimMemory === "function") {
+                try {
+                    handle.trimMemory();
+                } catch {
+                    // Isolate plugin memory trim failures during idle cleanup.
+                }
+            }
+        }
+    };
+
     return {
         createShellApiForPlugin,
         loadUiPlugins,
         reconcileUiPlugins,
-        trimLazyPluginRuntimes,
+        trimLazyPluginRuntimes: trimAllPluginRuntimes,
         unloadAllPlugins,
         unloadExternalUiPlugins,
         unloadPluginById,
@@ -623,14 +636,21 @@ async function loadSingleUiPlugin(
                         styleLink
                     );
                 } else {
+                    const activatedRecord = /** @type {Record<string, any> | null | undefined} */ (
+                        activated
+                    );
                     state.loadedPlugins.set(plugin.id, {
                         abortController,
-                        dispose: activated?.dispose ?? null,
+                        dispose: activatedRecord?.dispose ?? null,
                         hostPermissionsKey: captured.initialHostPermissionsKey,
                         origin: plugin.origin ?? "core",
                         packageSha256: plugin.packageSha256 ?? null,
                         registrationDisposers,
                         styleLink,
+                        trimMemory:
+                            typeof activatedRecord?.trimMemory === "function"
+                                ? activatedRecord.trimMemory
+                                : null,
                     });
                 }
             }
@@ -645,6 +665,17 @@ async function loadSingleUiPlugin(
             registrationDisposers,
             styleLink
         );
+        if (typeof state.transport?.logEvent === "function") {
+            void state.transport
+                .logEvent(
+                    "error",
+                    "plugin",
+                    "plugin.ui.load_failed",
+                    { pluginId: plugin.id },
+                    formatShellError(error)
+                )
+                .catch(() => {});
+        }
         if (!runtimeState.disposed) {
             notify(`Failed to load UI plugin ${plugin.id}: ${formatShellError(error)}`, "error");
         }

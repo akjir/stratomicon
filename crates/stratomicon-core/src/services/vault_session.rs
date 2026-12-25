@@ -154,7 +154,7 @@ impl VaultSession {
         deps.workspace.detach_vault();
         deps.change_groups.clear_for_vault_close();
         self.session.mark_vault_closed();
-        deps.logging.set_vault_context(None);
+        let stream_switched = deps.logging.set_vault_context_with_id(None, None);
 
         let closed_epoch = self.session.vault_epoch();
         let mut sink = EventLogSink::new(
@@ -163,6 +163,9 @@ impl VaultSession {
             closed_epoch,
             deps.active_source,
         );
+        if stream_switched {
+            sink.emit_log_update_if_recorded(true);
+        }
         sink.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
@@ -443,7 +446,9 @@ impl VaultSession {
             .and_then(Path::parent)
             .unwrap_or(internal_dir.as_path());
         deps.logging.configure_default_directory_under(log_root);
-        deps.logging.set_vault_context(Some(validated.as_str()));
+        let _ = deps
+            .logging
+            .set_vault_context_with_id(Some(validated.as_str()), Some(registered.id.as_str()));
         deps.logging.sync_from_config(deps.config.document());
 
         let (snapshot, external_count, recovery) =
@@ -968,8 +973,9 @@ impl VaultSession {
             };
         let snapshot = QueryService::new(&opened).snapshot()?;
         let opened_vault_path = opened.files().vault_path().clone();
-        deps.logging
-            .set_vault_context(Some(opened_vault_path.as_str()));
+        let _ = deps
+            .logging
+            .set_vault_context_with_id(Some(opened_vault_path.as_str()), vault_id);
         let files_arc = opened.files_arc();
         let read_pool_arc = opened.index().read_pool_arc();
         self.active = Some(opened);
@@ -1016,7 +1022,9 @@ impl VaultSession {
             .and_then(Path::parent)
             .unwrap_or(internal_dir.as_path());
         deps.logging.configure_default_directory_under(log_root);
-        deps.logging.set_vault_context(Some(validated.as_str()));
+        let _ = deps
+            .logging
+            .set_vault_context_with_id(Some(validated.as_str()), vault_id.as_deref());
 
         let (snapshot, _, recovery) =
             self.mount_vault_subsystems(&validated, vault_id.as_deref(), false, deps)?;
@@ -1129,5 +1137,5 @@ fn rollback_failed_vault_open(deps: &mut VaultLifecycleDeps<'_>, vault_epoch: u6
         deps.active_source,
     );
     deps.plugins.sync_active_rulesets(None, &mut sink);
-    deps.logging.set_vault_context(None);
+    let _ = deps.logging.set_vault_context_with_id(None, None);
 }

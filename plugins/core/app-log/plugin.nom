@@ -1,29 +1,37 @@
 NOM 1.0.0
 
-plugin 5lOgV2nK8q 2026-12-25T00:00:00Z {
+plugin 5lOgV2nK8q 2026-12-26T00:00:00Z {
     plugin_spec 0.4.0
     id app-log
     name "Diagnostic logs"
-    version 0.1.0
-    description "Core single-window diagnostic log viewer rendering core subsystem and plugin logs with filter and event detail drawers when diagnostic logging is enabled."
+    version 0.10.0
+    description "Mandatory core single-window diagnostic log viewer, Top Bar error alert pill, retained log browser, and lock/index diagnostics inspector."
     origin core
     required true
     permissions config:read config:write log:read log:manage
     config_modules logging
 
-    ui ui-main 2026-12-06T00:00:00Z {
+    ui ui-main 2026-12-26T00:00:00Z {
         entry "ui/app-log.js"
         styles "ui/app-log.css"
     }
 
-    ui_slot slot-diagnostics-settings 2026-12-25T00:00:00Z {
+    ui_slot slot-diagnostics-settings 2026-12-26T00:00:00Z {
         id diagnostics
         region settings
         title "Diagnostics"
         order 10
     }
 
-    ui_slot slot-log-viewer 2026-12-25T00:00:00Z {
+    ui_slot slot-log-alerts 2026-12-26T00:00:00Z {
+        id log-alerts
+        region top_bar
+        title "Diagnostic alerts"
+        icon logs
+        order 20
+    }
+
+    ui_slot slot-log-viewer 2026-12-26T00:00:00Z {
         id log-viewer
         region window
         title "Diagnostic logs"
@@ -33,5 +41,11 @@ plugin 5lOgV2nK8q 2026-12-25T00:00:00Z {
         min_width 360
         min_height 240
         order 90
+    }
+
+    config_section cfg-config 2026-12-26T00:00:00Z {
+        section config
+        tier_policy device_only
+        description "Device-local diagnostic log viewer timestamp, line-wrap, and clear confirmation preferences."
     }
 }

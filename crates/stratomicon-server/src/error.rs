@@ -342,6 +342,7 @@ const fn core_error_access_or_resource_status(error: &CoreError) -> Option<Statu
         | CoreError::DuplicateEntityId
         | CoreError::FolderAlreadyExists
         | CoreError::FolderNotEmpty
+        | CoreError::LogDirectoryNotConfigured
         | CoreError::RevisionConflict { .. }
         | CoreError::StaleVaultEpoch
         | CoreError::SyncConflictPayloadUnavailable
@@ -466,6 +467,7 @@ mod tests {
             | CoreError::DuplicateEntityId
             | CoreError::FolderAlreadyExists
             | CoreError::FolderNotEmpty
+            | CoreError::LogDirectoryNotConfigured
             | CoreError::RevisionConflict { .. }
             | CoreError::StaleVaultEpoch
             | CoreError::SyncConflictPayloadUnavailable
@@ -516,6 +518,7 @@ mod tests {
             | CoreError::InvalidFileHandlerSelection
             | CoreError::InvalidFolderName
             | CoreError::InvalidIdentifier
+            | CoreError::InvalidLogFileName
             | CoreError::InvalidLogLevel
             | CoreError::InvalidLogSubsystem
             | CoreError::InvalidQuery { .. }

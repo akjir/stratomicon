@@ -132,8 +132,10 @@ interface LockTelemetrySnapshot {
     operationWindowCapacity: number;
     operations: LockOperationStats[];
     overall: LockStats;
+    parallelReads?: LockStats;
     reads: LockStats;
     windowCapacity: number;
+    writerLockedReads?: LockStats;
     writes: LockStats;
 }
 
@@ -364,7 +366,9 @@ interface StratomiconTransport {
         scope: ConfigScope,
         key?: string | null
     ) => Promise<unknown>;
+    pluginGetLockTelemetry?: (pluginId: string) => Promise<LockTelemetrySnapshot>;
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginGetLogsSince?: (pluginId: string, afterSeq?: number) => Promise<LogDeltaSnapshot>;
     pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
     pluginGetWorkspaceState?: (pluginId: string) => Promise<WorkspaceStateEntry | null>;
     pluginImportVaultFile?: (
@@ -372,6 +376,11 @@ interface StratomiconTransport {
         sourcePath: string,
         targetRelativePath: string
     ) => Promise<VaultFileEntry>;
+    pluginListLogFiles?: (pluginId: string) => Promise<LogFileSummary[]>;
+    pluginLogBatch?: (
+        pluginId: string,
+        entries: PluginLogBatchEntry[]
+    ) => Promise<LogBatchRecordResponse>;
     pluginLogEvent: (
         pluginId: string,
         level: string,
@@ -390,6 +399,7 @@ interface StratomiconTransport {
         newRelativePath: string,
         expectedRevision?: string | null
     ) => Promise<MovedVaultFile>;
+    pluginReadLogFile?: (pluginId: string, fileName: string) => Promise<LogFileContent>;
     pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
     pluginRemoveConfigOption: (
         pluginId: string,
@@ -401,6 +411,8 @@ interface StratomiconTransport {
         oldRelativePath: string,
         newName: string
     ) => Promise<RenamedFolder>;
+    pluginResetLockTelemetry?: (pluginId: string) => Promise<LockTelemetrySnapshot>;
+    pluginRevealLogsDirectory?: (pluginId: string) => Promise<null>;
     pluginSaveRawTextFile: (
         pluginId: string,
         relativePath: string,
@@ -615,6 +627,7 @@ interface ScopedPluginTransport {
     getChangeGroup?: (changeGroupId: string) => Promise<ChangeGroupSummary>;
     getEntity?: (entityId: string) => Promise<EntityDetail>;
     getHistorySnapshot?: (entryId: string) => Promise<HistorySnapshot>;
+    getIndexHealth?: () => Promise<IndexHealthSnapshot>;
     getSyncConflict?: (conflictId: string) => Promise<SyncConflictDetail>;
     getSyncRulesFor?: (relativePath: string) => Promise<ResolvedSyncRules>;
     getSyncStatus?: () => Promise<SyncStatus>;
@@ -679,7 +692,9 @@ interface ScopedPluginTransport {
         scope: ConfigScope,
         key?: string | null
     ) => Promise<unknown>;
+    pluginGetLockTelemetry?: (pluginId: string) => Promise<LockTelemetrySnapshot>;
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginGetLogsSince?: (pluginId: string, afterSeq?: number) => Promise<LogDeltaSnapshot>;
     pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
     pluginGetWorkspaceState?: (pluginId: string) => Promise<WorkspaceStateEntry | null>;
     pluginImportVaultFile?: (
@@ -687,6 +702,11 @@ interface ScopedPluginTransport {
         sourcePath: string,
         targetRelativePath: string
     ) => Promise<VaultFileEntry>;
+    pluginListLogFiles?: (pluginId: string) => Promise<LogFileSummary[]>;
+    pluginLogBatch?: (
+        pluginId: string,
+        entries: PluginLogBatchEntry[]
+    ) => Promise<LogBatchRecordResponse>;
     pluginLogEvent: (
         pluginId: string,
         level: string,
@@ -705,6 +725,7 @@ interface ScopedPluginTransport {
         newRelativePath: string,
         expectedRevision?: string | null
     ) => Promise<MovedVaultFile>;
+    pluginReadLogFile?: (pluginId: string, fileName: string) => Promise<LogFileContent>;
     pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
     pluginRemoveConfigOption: (
         pluginId: string,
@@ -716,6 +737,8 @@ interface ScopedPluginTransport {
         oldRelativePath: string,
         newName: string
     ) => Promise<RenamedFolder>;
+    pluginResetLockTelemetry?: (pluginId: string) => Promise<LockTelemetrySnapshot>;
+    pluginRevealLogsDirectory?: (pluginId: string) => Promise<null>;
     pluginSaveRawTextFile: (
         pluginId: string,
         relativePath: string,

@@ -151,6 +151,17 @@ impl CoreBridge {
             .is_none_or(|gate| gate.allows_core(level))
     }
 
+    /// Returns true when plugin diagnostic logging currently accepts `level`, reading the shared
+    /// atomic filter gate without blocking on [`CoreApi`].
+    #[must_use]
+    pub fn should_log_plugin(&self, level: LogLevel, allow_crash_bypass: bool) -> bool {
+        if self.core.is_poisoned() {
+            return false;
+        }
+        self.log_filter_gate()
+            .is_none_or(|gate| gate.allows_plugin(level, allow_crash_bypass))
+    }
+
     /// Returns the [`MutationSource`] attributed to mutating calls executed through this bridge.
     #[must_use]
     pub const fn source(&self) -> MutationSource {

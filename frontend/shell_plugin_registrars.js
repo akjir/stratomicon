@@ -222,6 +222,10 @@ export function createWindowTypeRegistrar(context, plugin, registrarOptions = {}
             icon,
             minHeightPx: spec.minHeight,
             minWidthPx: spec.minWidth,
+            mobileLabel:
+                typeof spec.mobileLabel === "string" && spec.mobileLabel.trim().length > 0
+                    ? sanitizeLabelText(spec.mobileLabel, "").slice(0, 24)
+                    : null,
             mount: spec.mount,
             onOpenEntity: typeof spec.onOpenEntity === "function" ? spec.onOpenEntity : null,
             onOpenVaultFile:

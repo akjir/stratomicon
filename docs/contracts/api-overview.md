@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `149` |
-| Tauri IPC commands (`tauri.enabled`) | `149` |
-| HTTP RPC commands (`http.enabled`) | `113` |
+| Total public RPC commands | `156` |
+| Tauri IPC commands (`tauri.enabled`) | `156` |
+| HTTP RPC commands (`http.enabled`) | `120` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `42` |
 | Auxiliary HTTP/streaming endpoints | `5` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
-| Registered wire error codes | `188` |
+| Registered wire error codes | `190` |
 
 ## 2. Auxiliary Endpoints
 
@@ -100,16 +100,23 @@
 | `plugin_delete_folder` | `folders` | `write` | `none` | `plugin_delete_folder` | `POST /api/plugins/folders/delete` | off | `pluginDeleteFolder` | `DeletedFolderDto` | `plugin_capability_gated` |
 | `plugin_delete_vault_file` | `files` | `write` | `optional` | `plugin_delete_vault_file` | `POST /api/plugins/files/delete` | off | `pluginDeleteVaultFile` | `IndexStatsDto` | `plugin_capability_gated` |
 | `plugin_get_config` | `config` | `read` | `none` | `plugin_get_config` | `POST /api/plugins/config/get` | off | `pluginGetConfig` | `JsonValue` | `plugin_capability_gated` |
+| `plugin_get_lock_telemetry` | `diagnostics` | `read` | `none` | `plugin_get_lock_telemetry` | `POST /api/plugins/diagnostics/lock-telemetry` | off | `pluginGetLockTelemetry` | `LockTelemetrySnapshotDto` | `plugin_capability_gated` |
 | `plugin_get_logs` | `logging` | `read` | `none` | `plugin_get_logs` | `POST /api/plugins/logs/get` | off | `pluginGetLogs` | `LogSnapshotDto` | `plugin_capability_gated` |
+| `plugin_get_logs_since` | `logging` | `read` | `none` | `plugin_get_logs_since` | `POST /api/plugins/logs/since` | off | `pluginGetLogsSince` | `LogDeltaSnapshotDto` | `plugin_capability_gated` |
 | `plugin_get_sync_rules_for` | `files` | `read` | `none` | `plugin_get_sync_rules_for` | `POST /api/plugins/sync-rules` | off | `pluginGetSyncRulesFor` | `ResolvedSyncRules` | `plugin_capability_gated` |
 | `plugin_get_workspace_state` | `workspace` | `read` | `none` | `plugin_get_workspace_state` | `POST /api/plugins/workspace-state/get` | off | `pluginGetWorkspaceState` | `Option<WorkspaceStateEntryDto>` | `workspace_session_only` |
 | `plugin_import_vault_file` | `files` | `write` | `none` | `plugin_import_vault_file` | off | off | `pluginImportVaultFile` | `VaultFileEntryDto` | `core_plugin_native_import` |
+| `plugin_list_log_files` | `logging` | `read` | `none` | `plugin_list_log_files` | `POST /api/plugins/logs/files` | off | `pluginListLogFiles` | `Vec<LogFileSummaryDto>` | `plugin_capability_gated` |
+| `plugin_log_batch` | `logging` | `write` | `none` | `plugin_log_batch` | `POST /api/plugins/logs/batch` | off | `pluginLogBatch` | `LogBatchRecordResponseDto` | `plugin_capability_gated` |
 | `plugin_log_event` | `logging` | `write` | `none` | `plugin_log_event` | `POST /api/plugins/logs/emit` | off | `pluginLogEvent` | `LogRecordResponseDto` | `plugin_capability_gated` |
 | `plugin_move_folder` | `folders` | `write` | `none` | `plugin_move_folder` | `POST /api/plugins/folders/move` | off | `pluginMoveFolder` | `RenamedFolderDto` | `plugin_capability_gated` |
 | `plugin_move_vault_file` | `files` | `write` | `optional` | `plugin_move_vault_file` | `POST /api/plugins/files/move` | off | `pluginMoveVaultFile` | `MovedVaultFileDto` | `plugin_capability_gated` |
+| `plugin_read_log_file` | `logging` | `read` | `none` | `plugin_read_log_file` | `POST /api/plugins/logs/read-file` | off | `pluginReadLogFile` | `LogFileContentDto` | `plugin_capability_gated` |
 | `plugin_read_vault_file_base64` | `files` | `read` | `none` | `plugin_read_vault_file_base64` | `POST /api/plugins/files/read-base64` | off | `pluginReadVaultFileBase64` | `VaultBinaryFileDto` | `plugin_capability_gated` |
 | `plugin_remove_config_option` | `config` | `write` | `none` | `plugin_remove_config_option` | `POST /api/plugins/config/remove` | off | `pluginRemoveConfigOption` | `JsonValue` | `plugin_capability_gated` |
 | `plugin_rename_folder` | `folders` | `write` | `none` | `plugin_rename_folder` | `POST /api/plugins/folders/rename` | off | `pluginRenameFolder` | `RenamedFolderDto` | `plugin_capability_gated` |
+| `plugin_reset_lock_telemetry` | `diagnostics` | `write` | `none` | `plugin_reset_lock_telemetry` | `POST /api/plugins/diagnostics/lock-telemetry/reset` | off | `pluginResetLockTelemetry` | `LockTelemetrySnapshotDto` | `plugin_capability_gated` |
+| `plugin_reveal_logs_directory` | `logging` | `read` | `none` | `plugin_reveal_logs_directory` | `POST /api/plugins/logs/reveal-dir` | off | `pluginRevealLogsDirectory` | `null` | `plugin_capability_gated` |
 | `plugin_save_raw_text_file` | `files` | `write` | `required` | `plugin_save_raw_text_file` | `POST /api/plugins/files/save-raw-text` | off | `pluginSaveRawTextFile` | `RawTextFileDetailDto` | `plugin_capability_gated` |
 | `plugin_save_workspace_state` | `workspace` | `write` | `none` | `plugin_save_workspace_state` | `POST /api/plugins/workspace-state/save` | off | `pluginSaveWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `plugin_set_config_option` | `config` | `write` | `none` | `plugin_set_config_option` | `POST /api/plugins/config/set` | off | `pluginSetConfigOption` | `JsonValue` | `plugin_capability_gated` |

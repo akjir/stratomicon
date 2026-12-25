@@ -4066,18 +4066,110 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             renameFolder: (oldRelativePath, newName) =>
                 sendRpcRequest("files.renameFolder", { newName, oldRelativePath }),
         });
-        const log = Object.freeze({
-            debug: (event, fields = {}, message = null) =>
-                sendRpcRequest("log.event", { event, fields, level: "debug", message }),
-            error: (event, fields = {}, message = null) =>
-                sendRpcRequest("log.event", { event, fields, level: "error", message }),
-            event: (level, event, fields = {}, message = null) =>
-                sendRpcRequest("log.event", { event, fields, level, message }),
-            info: (event, fields = {}, message = null) =>
-                sendRpcRequest("log.event", { event, fields, level: "info", message }),
-            warn: (event, fields = {}, message = null) =>
-                sendRpcRequest("log.event", { event, fields, level: "warn", message }),
-        });
+        const normalizeSandboxLogFields = (rawFields, baseFields = null) => {
+            const merged = {};
+            const sources = [];
+            if (baseFields && typeof baseFields === "object" && !Array.isArray(baseFields)) {
+                sources.push(baseFields);
+            }
+            if (rawFields && typeof rawFields === "object" && !Array.isArray(rawFields)) {
+                sources.push(rawFields);
+            }
+            let count = 0;
+            for (const source of sources) {
+                for (const key of Object.keys(source)) {
+                    const trimmed = String(key).trim();
+                    if (
+                        trimmed.length === 0 ||
+                        trimmed === "__proto__" ||
+                        trimmed === "constructor" ||
+                        trimmed === "prototype"
+                    ) {
+                        continue;
+                    }
+                    const value = source[key];
+                    if (
+                        value === undefined ||
+                        typeof value === "function" ||
+                        typeof value === "symbol"
+                    ) {
+                        continue;
+                    }
+                    const boundedKey = trimmed.length > 64 ? trimmed.slice(0, 64) : trimmed;
+                    if (!Object.hasOwn(merged, boundedKey)) {
+                        if (count >= 24) {
+                            continue;
+                        }
+                        count += 1;
+                    }
+                    if (value === null) {
+                        merged[boundedKey] = "null";
+                    } else if (typeof value === "boolean") {
+                        merged[boundedKey] = value ? "true" : "false";
+                    } else if (typeof value === "number") {
+                        merged[boundedKey] = Number.isFinite(value) ? String(value) : "null";
+                    } else if (typeof value === "string") {
+                        merged[boundedKey] = value.length > 512 ? value.slice(0, 512) : value;
+                    } else if (Array.isArray(value)) {
+                        merged[boundedKey] = `[array len=${value.length}]`;
+                    } else if (typeof value === "object") {
+                        merged[boundedKey] = `{object keys=${Object.keys(value).length}}`;
+                    }
+                }
+            }
+            return merged;
+        };
+        const buildSandboxLogApi = (baseFields = null) => {
+            const frozenBase = baseFields !== null ? normalizeSandboxLogFields(baseFields) : null;
+            const emitLog = (level, event, fields = {}, message = null) =>
+                sendRpcRequest("log.event", {
+                    event: String(event ?? "plugin.event"),
+                    fields: normalizeSandboxLogFields(fields, frozenBase),
+                    level: String(level ?? "info"),
+                    message: typeof message === "string" ? message : null,
+                }).catch(() => ({ recorded: false }));
+            const emitBatch = (entries) => {
+                if (!Array.isArray(entries) || entries.length === 0) {
+                    return Promise.resolve({ droppedCount: 0, recordedCount: 0 });
+                }
+                const normalizedEntries = [];
+                const limit = Math.min(entries.length, 32);
+                for (let index = 0; index < limit; index += 1) {
+                    const entry = entries[index];
+                    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+                        continue;
+                    }
+                    normalizedEntries.push({
+                        event: String(entry.event ?? "plugin.event"),
+                        fields: normalizeSandboxLogFields(entry.fields, frozenBase),
+                        level: String(entry.level ?? "info"),
+                        message: typeof entry.message === "string" ? entry.message : null,
+                    });
+                }
+                if (normalizedEntries.length === 0) {
+                    return Promise.resolve({ droppedCount: 0, recordedCount: 0 });
+                }
+                return sendRpcRequest("log.batch", { entries: normalizedEntries }).catch(() => ({
+                    droppedCount: normalizedEntries.length,
+                    recordedCount: 0,
+                }));
+            };
+            return Object.freeze({
+                batch: emitBatch,
+                debug: (event, fields = {}, message = null) =>
+                    emitLog("debug", event, fields, message),
+                error: (event, fields = {}, message = null) =>
+                    emitLog("error", event, fields, message),
+                event: emitLog,
+                info: (event, fields = {}, message = null) =>
+                    emitLog("info", event, fields, message),
+                warn: (event, fields = {}, message = null) =>
+                    emitLog("warn", event, fields, message),
+                withContext: (extraFields) =>
+                    buildSandboxLogApi(normalizeSandboxLogFields(extraFields, frozenBase)),
+            });
+        };
+        const log = buildSandboxLogApi(null);
         const state = Object.freeze({
             clear: (expectedVaultEpoch = undefined) => {
                 stateDirty = false;
@@ -4250,8 +4342,14 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
             pluginGetConfig: (_ignored, scope, key = null) =>
                 sendRpcRequest("config.get", { key, scope }),
             pluginGetWorkspaceState: () => sendRpcRequest("state.load", {}),
+            pluginLogBatch: (_ignored, entries = []) => log.batch(entries),
             pluginLogEvent: (_ignored, level, event, fields = {}, message = null) =>
-                sendRpcRequest("log.event", { event, fields, level, message }),
+                sendRpcRequest("log.event", {
+                    event,
+                    fields: normalizeSandboxLogFields(fields),
+                    level,
+                    message,
+                }),
             pluginRemoveConfigOption: (_ignored, key, scope = null) =>
                 sendRpcRequest("config.removeOption", { key, scope }),
             pluginSaveWorkspaceState: (_ignored, version, data, expectedVaultEpoch = null) =>

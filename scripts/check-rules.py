@@ -133,7 +133,24 @@ SVG_MATRIX_ROW_RE = re.compile(
 BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
 RUST_TOOLCHAIN_FILENAME = "rust-toolchain.toml"
 CI_WORKFLOW_REL_PATH = ".github/workflows/ci.yml"
+VERIFY_SCRIPT_REL_PATH = "scripts/verify.sh"
 SEMVER_EXACT_RE = re.compile(r"^\d+\.\d+\.\d+$")
+RUST_PRIVATE_FREE_FN_RE = re.compile(
+    r"^(?:(?:async|const|unsafe)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+RUST_SEMICOLON_ITEM_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?(?:use|type|static|extern\s+crate)\b"
+)
+RUST_CONST_VALUE_ITEM_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?const\s+(?!fn\b|unsafe\s+fn\b)[A-Za-z_][A-Za-z0-9_]*\b"
+)
+RUST_TEST_ATTR_RE = re.compile(
+    r"^#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\([^)]*\))?\s*\]$"
+)
+RUST_CFG_ATTR_RE = re.compile(r"^#\[\s*cfg\s*\((.*)\)\s*\]$", re.DOTALL)
+RUST_DEAD_CODE_ALLOW_RE = re.compile(r"^#\[\s*(?:allow|expect)\s*\([^)]*\bdead_code\b[^)]*\)\s*\]$")
+RUST_TOP_LEVEL_TEST_RE = re.compile(r"(?m)^#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test\b")
+RUST_IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
 CI_FLOATING_RUST_RE = re.compile(r"dtolnay/rust-toolchain@(?:stable|beta|nightly)\b")
 CI_UNPINNED_TYPESCRIPT_RE = re.compile(r"\bnpm\s+install\s+-g\s+typescript(?:\s|$)")
 CI_DEPRECATED_NODE20_ACTIONS_RE = re.compile(
@@ -442,6 +459,472 @@ def check_rust_rules(files: list[pathlib.Path], errors: list[str], advisories: l
                     errors.append(f"{rel}:{idx}: forbidden lint suppression {stripped}")
 
     check_rust_module_cycles(files, errors)
+    check_rust_platform_gated_test_helpers(files, errors)
+
+
+def mask_rust_non_code(text: str) -> str:
+    """Replaces Rust comments, strings, and char literals with spaces while preserving line offsets."""
+    length = len(text)
+    output = list(text)
+    index = 0
+    while index < length:
+        character = text[index]
+        next_character = text[index + 1] if index + 1 < length else ""
+
+        if character == "/" and next_character == "/":
+            while index < length and text[index] != "\n":
+                output[index] = " "
+                index += 1
+            continue
+
+        if character == "/" and next_character == "*":
+            output[index] = " "
+            output[index + 1] = " "
+            index += 2
+            depth = 1
+            while index < length and depth > 0:
+                if text[index] == "/" and index + 1 < length and text[index + 1] == "*":
+                    output[index] = " "
+                    output[index + 1] = " "
+                    index += 2
+                    depth += 1
+                elif text[index] == "*" and index + 1 < length and text[index + 1] == "/":
+                    output[index] = " "
+                    output[index + 1] = " "
+                    index += 2
+                    depth -= 1
+                else:
+                    if text[index] != "\n":
+                        output[index] = " "
+                    index += 1
+            continue
+
+        raw_start = _match_rust_raw_string_start(text, index)
+        if raw_start is not None:
+            quote_index, hash_count = raw_start
+            for fill in range(index, quote_index + 1):
+                if output[fill] != "\n":
+                    output[fill] = " "
+            index = quote_index + 1
+            closing = '"' + ("#" * hash_count)
+            close_index = text.find(closing, index)
+            end_index = length if close_index < 0 else close_index + len(closing)
+            for fill in range(index, end_index):
+                if output[fill] != "\n":
+                    output[fill] = " "
+            index = end_index
+            continue
+
+        if character == '"':
+            output[index] = " "
+            index += 1
+            while index < length:
+                current = text[index]
+                if current == "\\" and index + 1 < length:
+                    output[index] = " "
+                    if text[index + 1] != "\n":
+                        output[index + 1] = " "
+                    index += 2
+                    continue
+                if current != "\n":
+                    output[index] = " "
+                index += 1
+                if current == '"':
+                    break
+            continue
+
+        if character == "'":
+            if next_character == "\\":
+                output[index] = " "
+                output[index + 1] = " "
+                index += 2
+                while index < length:
+                    current = text[index]
+                    if current != "\n":
+                        output[index] = " "
+                    index += 1
+                    if current == "'":
+                        break
+                continue
+            if index + 2 < length and text[index + 2] == "'" and next_character != "\n":
+                output[index] = " "
+                output[index + 1] = " "
+                output[index + 2] = " "
+                index += 3
+                continue
+
+        index += 1
+
+    return "".join(output)
+
+
+def _match_rust_raw_string_start(text: str, index: int) -> tuple[int, int] | None:
+    """Returns `(quote_index, hash_count)` when `index` begins a Rust raw string literal."""
+    if index > 0 and RUST_IDENT_CHAR_RE.match(text[index - 1]):
+        return None
+    length = len(text)
+    cursor = index
+    if text[cursor] in {"b", "c"}:
+        if cursor + 1 >= length or text[cursor + 1] != "r":
+            return None
+        cursor += 1
+    elif text[cursor] != "r":
+        return None
+    cursor += 1
+    hash_count = 0
+    while cursor < length and text[cursor] == "#":
+        hash_count += 1
+        cursor += 1
+    if cursor < length and text[cursor] == '"':
+        return (cursor, hash_count)
+    return None
+
+
+def _split_cfg_arguments(argument_text: str) -> list[str]:
+    """Splits a Rust `cfg(...)` argument list on top-level commas."""
+    parts: list[str] = []
+    depth = 0
+    in_string = False
+    start = 0
+    for index, character in enumerate(argument_text):
+        if character == '"' and (index == 0 or argument_text[index - 1] != "\\"):
+            in_string = not in_string
+        elif not in_string:
+            if character == "(":
+                depth += 1
+            elif character == ")":
+                depth -= 1
+            elif character == "," and depth == 0:
+                piece = argument_text[start:index].strip()
+                if piece:
+                    parts.append(piece)
+                start = index + 1
+    tail = argument_text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def eval_rust_cfg_predicate(expression: str, target_os: str) -> bool | None:
+    """Evaluates a Rust `cfg(...)` predicate for `linux` or `windows`; returns None if unknown."""
+    trimmed = expression.strip()
+    if not trimmed:
+        return None
+    for operator in ("not", "all", "any"):
+        prefix = f"{operator}("
+        if trimmed.startswith(prefix) and trimmed.endswith(")"):
+            inner = trimmed[len(prefix) : -1]
+            operands = [
+                eval_rust_cfg_predicate(part, target_os) for part in _split_cfg_arguments(inner)
+            ]
+            if operator == "not":
+                if len(operands) != 1 or operands[0] is None:
+                    return None
+                return not operands[0]
+            if operator == "all":
+                if any(value is False for value in operands):
+                    return False
+                if all(value is True for value in operands):
+                    return True
+                return None
+            if any(value is True for value in operands):
+                return True
+            if all(value is False for value in operands):
+                return False
+            return None
+
+    if trimmed == "test":
+        return True
+    if trimmed == "unix":
+        return target_os == "linux"
+    if trimmed == "windows":
+        return target_os == "windows"
+
+    key_value = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]*)"$', trimmed)
+    if key_value:
+        key, value = key_value.group(1), key_value.group(2)
+        if key == "target_os":
+            return value == target_os
+        if key == "target_family":
+            if value == "unix":
+                return target_os == "linux"
+            if value == "windows":
+                return target_os == "windows"
+            return False
+    return None
+
+
+def _scan_balanced_delimiter(masked: str, open_index: int, open_char: str, close_char: str) -> int:
+    """Returns the index right after the matching `close_char`, or `len(masked)` if unbalanced."""
+    length = len(masked)
+    depth = 0
+    index = open_index
+    while index < length:
+        character = masked[index]
+        if character == open_char:
+            depth += 1
+        elif character == close_char:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return length
+
+
+def _extract_rust_test_regions(text: str, masked: str, rel_path: str) -> list[tuple[int, int]]:
+    """Returns `(start, end)` character spans for cross-platform test modules or test files."""
+    if "/tests/" in f"/{rel_path}":
+        return [(0, len(text))]
+
+    regions: list[tuple[int, int]] = []
+    cfg_test_pattern = re.compile(
+        r"#\[\s*cfg\s*\(\s*(test|all\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]"
+    )
+    length = len(masked)
+    for match in cfg_test_pattern.finditer(masked):
+        cfg_expression = text[match.start(1) : match.end(1)]
+        if (
+            eval_rust_cfg_predicate(cfg_expression, "linux") is False
+            or eval_rust_cfg_predicate(cfg_expression, "windows") is False
+        ):
+            continue
+        cursor = match.end()
+        extra_attributes: list[str] = []
+        while cursor < length:
+            while cursor < length and masked[cursor].isspace():
+                cursor += 1
+            if masked.startswith("#[", cursor):
+                attr_end = _scan_balanced_delimiter(masked, cursor + 1, "[", "]")
+                extra_attributes.append(text[cursor:attr_end].strip())
+                cursor = attr_end
+                continue
+            break
+        skip_region = False
+        for attribute in extra_attributes:
+            cfg_match = RUST_CFG_ATTR_RE.match(attribute)
+            if cfg_match:
+                extra_expr = cfg_match.group(1)
+                if (
+                    eval_rust_cfg_predicate(extra_expr, "linux") is False
+                    or eval_rust_cfg_predicate(extra_expr, "windows") is False
+                ):
+                    skip_region = True
+                    break
+        if skip_region:
+            continue
+        mod_match = re.match(
+            r"(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{",
+            masked[cursor:],
+        )
+        if not mod_match:
+            continue
+        brace_open = cursor + mod_match.end() - 1
+        brace_close_after = _scan_balanced_delimiter(masked, brace_open, "{", "}")
+        if brace_close_after > brace_open + 1:
+            regions.append((brace_open + 1, brace_close_after - 1))
+
+    if regions:
+        return regions
+    if RUST_TOP_LEVEL_TEST_RE.search(masked):
+        return [(0, len(text))]
+    return []
+
+
+def _parse_rust_top_level_items(
+    raw_text: str,
+    masked_text: str,
+    region_start: int,
+    region_end: int,
+) -> list[dict[str, object]]:
+    """Splits a Rust module or file span into top-level items with platform cfg metadata."""
+    items: list[dict[str, object]] = []
+    cursor = region_start
+    while cursor < region_end:
+        while cursor < region_end and masked_text[cursor].isspace():
+            cursor += 1
+        if cursor >= region_end:
+            break
+
+        if masked_text.startswith("#![", cursor):
+            cursor = _scan_balanced_delimiter(masked_text, cursor + 2, "[", "]")
+            continue
+
+        attributes: list[str] = []
+        while cursor < region_end:
+            while cursor < region_end and masked_text[cursor].isspace():
+                cursor += 1
+            if masked_text.startswith("#[", cursor) and not masked_text.startswith("#![", cursor):
+                attr_end = _scan_balanced_delimiter(masked_text, cursor + 1, "[", "]")
+                attributes.append(raw_text[cursor:attr_end].strip())
+                cursor = attr_end
+                continue
+            break
+
+        if cursor >= region_end:
+            break
+
+        item_start = cursor
+        probe_slice = masked_text[item_start:region_end]
+        semicolon_terminated = bool(
+            RUST_SEMICOLON_ITEM_RE.match(probe_slice)
+            or RUST_CONST_VALUE_ITEM_RE.match(probe_slice)
+        )
+        brace_depth = 0
+        paren_depth = 0
+        bracket_depth = 0
+        item_end = region_end
+        while cursor < region_end:
+            character = masked_text[cursor]
+            if character == "{":
+                brace_depth += 1
+            elif character == "}":
+                brace_depth -= 1
+                if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                    if not semicolon_terminated:
+                        item_end = cursor + 1
+                        cursor += 1
+                        break
+            elif character == "(":
+                paren_depth += 1
+            elif character == ")":
+                paren_depth -= 1
+            elif character == "[":
+                bracket_depth += 1
+            elif character == "]":
+                bracket_depth -= 1
+            elif (
+                character == ";"
+                and brace_depth == 0
+                and paren_depth == 0
+                and bracket_depth == 0
+            ):
+                item_end = cursor + 1
+                cursor += 1
+                break
+            cursor += 1
+
+        masked_item = masked_text[item_start:item_end]
+        active_linux = True
+        active_windows = True
+        is_test = False
+        allows_dead_code = False
+        for attribute in attributes:
+            if RUST_TEST_ATTR_RE.match(attribute):
+                is_test = True
+            if RUST_DEAD_CODE_ALLOW_RE.match(attribute):
+                allows_dead_code = True
+            cfg_match = RUST_CFG_ATTR_RE.match(attribute)
+            if cfg_match:
+                cfg_body = cfg_match.group(1)
+                if eval_rust_cfg_predicate(cfg_body, "linux") is False:
+                    active_linux = False
+                if eval_rust_cfg_predicate(cfg_body, "windows") is False:
+                    active_windows = False
+
+        fn_match = RUST_PRIVATE_FREE_FN_RE.match(masked_item)
+        if fn_match and not is_test and not allows_dead_code:
+            kind = "helper"
+            name = fn_match.group(1)
+            scan_code = masked_item[fn_match.end() :]
+        elif masked_item.startswith("use "):
+            kind = "use"
+            name = ""
+            scan_code = ""
+        else:
+            kind = "root"
+            name = ""
+            scan_code = masked_item
+
+        items.append(
+            {
+                "kind": kind,
+                "name": name,
+                "line": raw_text.count("\n", 0, item_start) + 1,
+                "active_linux": active_linux,
+                "active_windows": active_windows,
+                "scan_code": scan_code,
+            }
+        )
+    return items
+
+
+def check_rust_platform_gated_test_helpers(
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+) -> None:
+    """Detects ungated private Rust test helpers reachable on only one desktop OS (Linux vs Windows)."""
+    for path in files:
+        if path.suffix != ".rs":
+            continue
+        rel_path = path.relative_to(root).as_posix()
+        if not rel_path.startswith(("crates/", "plugins/")):
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "#[cfg(" not in text:
+            continue
+        masked = mask_rust_non_code(text)
+        regions = _extract_rust_test_regions(text, masked, rel_path)
+        for region_start, region_end in regions:
+            items = _parse_rust_top_level_items(text, masked, region_start, region_end)
+            if not any(item["active_linux"] != item["active_windows"] for item in items):
+                continue
+            helpers = [item for item in items if item["kind"] == "helper"]
+            ungated_helpers = [
+                helper
+                for helper in helpers
+                if helper["active_linux"] and helper["active_windows"]
+            ]
+            if not ungated_helpers:
+                continue
+
+            helper_patterns = {
+                str(helper["name"]): re.compile(rf"(?<!\.)\b{re.escape(str(helper['name']))}\b")
+                for helper in helpers
+            }
+            reachable_by_os: dict[str, set[str]] = {}
+            for os_name, active_key in (("linux", "active_linux"), ("windows", "active_windows")):
+                active_helpers = {
+                    str(helper["name"]): str(helper["scan_code"])
+                    for helper in helpers
+                    if helper[active_key]
+                }
+                reachable: set[str] = set()
+                for item in items:
+                    if item["kind"] != "root" or not item[active_key]:
+                        continue
+                    code = str(item["scan_code"])
+                    for helper_name in active_helpers:
+                        if helper_patterns[helper_name].search(code):
+                            reachable.add(helper_name)
+                frontier = list(reachable)
+                while frontier:
+                    current_name = frontier.pop()
+                    body_code = active_helpers.get(current_name, "")
+                    for candidate_name in active_helpers:
+                        if candidate_name not in reachable and helper_patterns[candidate_name].search(
+                            body_code
+                        ):
+                            reachable.add(candidate_name)
+                            frontier.append(candidate_name)
+                reachable_by_os[os_name] = reachable
+
+            for helper in ungated_helpers:
+                helper_name = str(helper["name"])
+                on_linux = helper_name in reachable_by_os["linux"]
+                on_windows = helper_name in reachable_by_os["windows"]
+                if on_linux and not on_windows:
+                    errors.append(
+                        f"{rel_path}:{helper['line']}: ungated test helper '{helper_name}' is only "
+                        "reachable on Unix/Linux (triggers dead_code on Windows under -D warnings); "
+                        "gate it with matching #[cfg(...)] or add a cross-platform test caller"
+                    )
+                elif on_windows and not on_linux:
+                    errors.append(
+                        f"{rel_path}:{helper['line']}: ungated test helper '{helper_name}' is only "
+                        "reachable on Windows (triggers dead_code on Unix/Linux under -D warnings); "
+                        "gate it with matching #[cfg(...)] or add a cross-platform test caller"
+                    )
 
 
 def resolve_rust_import_target(
@@ -1892,6 +2375,78 @@ def check_ci_workflow_pinning(
         errors.append(f"{CI_WORKFLOW_REL_PATH}: must execute './scripts/verify.sh --full'")
 
 
+def _extract_shell_commands(function_body: str, command_prefix: str) -> list[str]:
+    """Joins backslash-continued lines in a shell function and returns commands matching prefix."""
+    logical_lines: list[str] = []
+    buffer = ""
+    for raw_line in function_body.splitlines():
+        stripped = raw_line.strip()
+        if not buffer and (not stripped or stripped.startswith("#")):
+            continue
+        if stripped.endswith("\\"):
+            buffer = f"{buffer} {stripped[:-1].strip()}".strip()
+        else:
+            combined = f"{buffer} {stripped}".strip()
+            buffer = ""
+            if combined:
+                logical_lines.append(combined)
+    if buffer:
+        logical_lines.append(buffer)
+    return [line for line in logical_lines if line.startswith(command_prefix)]
+
+
+def check_verify_script_parity(
+    root: pathlib.Path,
+    errors: list[str],
+) -> None:
+    """Verifies scripts/verify.sh enforces --all-targets and -D warnings on host and cross Clippy."""
+    verify_path = root / VERIFY_SCRIPT_REL_PATH
+    if not verify_path.is_file():
+        errors.append(f"{VERIFY_SCRIPT_REL_PATH}: missing verification gate runner")
+        return
+    text = verify_path.read_text(encoding="utf-8")
+
+    host_body = extract_brace_block(text, "run_clippy_checks()")
+    if not host_body:
+        errors.append(f"{VERIFY_SCRIPT_REL_PATH}: missing run_clippy_checks() function")
+    else:
+        host_commands = _extract_shell_commands(host_body, "cargo clippy")
+        if not host_commands:
+            errors.append(f"{VERIFY_SCRIPT_REL_PATH}: run_clippy_checks() contains no cargo clippy call")
+        for command in host_commands:
+            if "-- -D warnings" not in command:
+                errors.append(
+                    f"{VERIFY_SCRIPT_REL_PATH}: run_clippy_checks() command missing '-- -D warnings': {command}"
+                )
+            if "--target wasm32-unknown-unknown" not in command and "--all-targets" not in command:
+                errors.append(
+                    f"{VERIFY_SCRIPT_REL_PATH}: run_clippy_checks() command missing '--all-targets': {command}"
+                )
+
+    cross_body = extract_brace_block(text, "run_cross_clippy_checks()")
+    if not cross_body:
+        errors.append(f"{VERIFY_SCRIPT_REL_PATH}: missing run_cross_clippy_checks() function")
+    else:
+        cross_commands = _extract_shell_commands(cross_body, "cargo clippy")
+        if not cross_commands:
+            errors.append(
+                f"{VERIFY_SCRIPT_REL_PATH}: run_cross_clippy_checks() contains no cargo clippy call"
+            )
+        for command in cross_commands:
+            if "--all-targets" not in command:
+                errors.append(
+                    f"{VERIFY_SCRIPT_REL_PATH}: run_cross_clippy_checks() command missing '--all-targets': {command}"
+                )
+            if "--target" not in command:
+                errors.append(
+                    f"{VERIFY_SCRIPT_REL_PATH}: run_cross_clippy_checks() command missing '--target': {command}"
+                )
+            if "-- -D warnings" not in command:
+                errors.append(
+                    f"{VERIFY_SCRIPT_REL_PATH}: run_cross_clippy_checks() command missing '-- -D warnings': {command}"
+                )
+
+
 def check_toolchain_and_ci_parity(
     errors: list[str],
     root: pathlib.Path = ROOT,
@@ -1900,6 +2455,7 @@ def check_toolchain_and_ci_parity(
     expected_channel = parse_pinned_rust_toolchain(root, errors)
     check_cargo_toolchain_and_lint_parity(root, expected_channel, errors)
     check_ci_workflow_pinning(root, expected_channel, errors)
+    check_verify_script_parity(root, errors)
 
 
 def main() -> int:

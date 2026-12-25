@@ -341,8 +341,8 @@ Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when 
 
 ### Mandatory Core Single-Window Diagnostics: `app-log` (`plugins/core/app-log/`)
 
-- Declares `config_modules logging`, `region window` (`id log-viewer`, `window_mode single`, `placement bottom`), and `region settings` (`diagnostics-settings`).
-- Mounts its virtualized diagnostic console in the central surface, a Left filter drawer (`Filter`), and a Bottom event detail drawer (`Event detail`). Clicking the bottom Ribbon button focuses the single live instance across all workspaces.
+- Declares `version 0.10.0`, `required true`, `config_modules logging`, `config_section cfg-config` (`tier_policy device_only`), `region window` (`id log-viewer`, `window_mode single`, `placement bottom`, `mobileLabel "Logs"`), `region top_bar` (`id log-alerts`), and `region settings` (`id diagnostics`).
+- Mounts its virtualized diagnostic console in the central surface (with incremental delta updates, retained file switching, Prev/Next error jumps, and `.log`/JSON export), a Left filter drawer (`Filter` with structured `event:`/`source:`/`level:`/`-exclude` search), a Bottom event detail drawer (`Event detail` with structured fields and copy actions), and a Right diagnostics drawer (`Diagnostics` with logger runtime telemetry, SQLite index health, and `CoreBridge` lock metrics). Clicking the bottom Ribbon button or Top Bar alert pill focuses the single live instance across all workspaces.
 
 ### Optional Core `.nom` Block Handler: `mermaid` (`plugins/core/mermaid/`)
 

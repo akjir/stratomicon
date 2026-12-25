@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Single-pass `O(N)` secret sanitizer, control-character scanner, diagnostic line formatter,
-//! `@meta` header serializer, and line parser (zero disk I/O).
+//! `@meta` header serializer, and structured line parser (zero disk I/O).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -30,7 +30,7 @@ const MIN_AUTH_TOKEN_BYTES: usize = 6;
 /// Redaction placeholder replacing sensitive credential and token substrings.
 const REDACTED_MARKER: &str = "[REDACTED]";
 
-/// Lowercase field keys whose values are unconditionally redacted (`strat-logging-spec-0.1.0.md`).
+/// Lowercase field keys whose values are unconditionally redacted.
 const SECRET_FIELD_KEYS: &[&str] = &[
     "api_key",
     "apikey",
@@ -68,25 +68,31 @@ enum ControlScanState {
     Normal,
 }
 
-/// Builds the canonical dated log filename `stratomicon_<YYYY-MM-DD>_<platform>_<vault>.log`.
-#[must_use]
-pub(super) fn format_log_file_name(utc_date: &str, platform: &str, vault_id: &str) -> String {
-    let safe_platform = sanitize_slug_token(platform, "unknown", 24);
-    let safe_vault = sanitize_slug_token(vault_id, "app", 48);
-    format!("{LOG_FILE_PREFIX}{utc_date}_{safe_platform}_{safe_vault}{LOG_FILE_SUFFIX}")
+/// Borrowed parameters describing one diagnostic event formatted by [`build_formatted_log_entry`].
+pub(super) struct LogEntryFormatInput<'a> {
+    pub(super) event: &'a str,
+    pub(super) fields: &'a BTreeMap<String, String>,
+    pub(super) level: LogLevel,
+    pub(super) message: Option<&'a str>,
+    pub(super) secrets: &'a [String],
+    pub(super) seq: u64,
+    pub(super) source: &'a LogSource,
+    pub(super) timestamp_iso: &'a str,
 }
 
-/// Formats one structured single-line diagnostic entry with secret redaction and delimiter safety.
+/// Formats and builds a pre-parsed [`LogLineEntry`] directly without a second parse pass.
 #[must_use]
-pub(super) fn format_log_line(
-    timestamp_iso: &str,
-    level: LogLevel,
-    source: &LogSource,
-    event: &str,
-    fields: &BTreeMap<String, String>,
-    message: Option<&str>,
-    secrets: &[String],
-) -> String {
+pub(super) fn build_formatted_log_entry(input: &LogEntryFormatInput<'_>) -> LogLineEntry {
+    let LogEntryFormatInput {
+        event,
+        fields,
+        level,
+        message,
+        secrets,
+        seq,
+        source,
+        timestamp_iso,
+    } = *input;
     let safe_event = sanitize_event_token(event, secrets);
     let mut line = String::with_capacity(INITIAL_LOG_LINE_CAPACITY);
     line.push_str(timestamp_iso);
@@ -98,17 +104,21 @@ pub(super) fn format_log_line(
     line.push_str(&safe_event);
 
     let mut has_payload = false;
+    let mut sanitized_message = None;
     if let Some(raw_message) = message {
         let trimmed_message = raw_message.trim();
         if !trimmed_message.is_empty() {
             let truncated = truncate_utf8(trimmed_message, MAX_LOG_MESSAGE_BYTES);
-            let formatted = format_field_value(truncated, secrets, true);
+            let cleaned_message = collapse_control_chars(&sanitize_log_text(truncated, secrets));
+            let formatted = quote_cleaned_value(&cleaned_message, true);
             line.push_str(" | message=");
             line.push_str(&formatted);
+            sanitized_message = Some(cleaned_message);
             has_payload = true;
         }
     }
 
+    let mut sanitized_fields = BTreeMap::new();
     for (key, value) in fields.iter().take(MAX_LOG_FIELD_COUNT) {
         let safe_key = sanitize_field_key(key);
         if safe_key.is_empty() {
@@ -120,13 +130,34 @@ pub(super) fn format_log_line(
         line.push('=');
         if is_secret_field_key(&safe_key) {
             line.push_str(REDACTED_MARKER);
+            sanitized_fields.insert(safe_key, REDACTED_MARKER.to_owned());
         } else {
             let truncated = truncate_utf8(value, MAX_LOG_FIELD_VALUE_BYTES);
-            line.push_str(&format_field_value(truncated, secrets, false));
+            let cleaned_value = collapse_control_chars(&sanitize_log_text(truncated, secrets));
+            line.push_str(&quote_cleaned_value(&cleaned_value, false));
+            sanitized_fields.insert(safe_key, cleaned_value);
         }
     }
 
-    line
+    LogLineEntry {
+        event: Some(safe_event),
+        fields: sanitized_fields,
+        is_header: false,
+        level: Some(level),
+        message: sanitized_message,
+        seq,
+        source_label: Some(source.canonical_label()),
+        text: line,
+        timestamp_utc: Some(timestamp_iso.to_owned()),
+    }
+}
+
+/// Builds the canonical dated log filename `stratomicon_<YYYY-MM-DD>_<platform>_<vault>.log`.
+#[must_use]
+pub(super) fn format_log_file_name(utc_date: &str, platform: &str, vault_id: &str) -> String {
+    let safe_platform = sanitize_slug_token(platform, "unknown", 24);
+    let safe_vault = sanitize_slug_token(vault_id, "app", 48);
+    format!("{LOG_FILE_PREFIX}{utc_date}_{safe_platform}_{safe_vault}{LOG_FILE_SUFFIX}")
 }
 
 /// Formats the `@meta` header lines written at the top of every diagnostic log file.
@@ -152,30 +183,52 @@ pub(super) fn format_meta_header_lines(metadata: &LogMetadata, file_name: &str) 
     ]
 }
 
-/// Parses a single formatted diagnostic line into a pre-classified [`LogLineEntry`].
+/// Parses a single formatted diagnostic line into a pre-classified structured [`LogLineEntry`].
 #[must_use]
-pub(super) fn parse_log_line_entry(line: &str) -> LogLineEntry {
+pub(super) fn parse_log_line_entry(line: &str, seq: u64) -> LogLineEntry {
     if is_header_line(line) {
         return LogLineEntry {
+            event: None,
+            fields: BTreeMap::new(),
             is_header: true,
             level: None,
+            message: None,
+            seq,
             source_label: None,
             text: line.to_owned(),
+            timestamp_utc: None,
         };
     }
 
-    let (level, after_level) = extract_bracket_token(line).map_or((None, line), |(token, rest)| {
-        (LogLevel::from_str_name(token), rest)
-    });
-    let source_label = extract_bracket_token(after_level)
-        .map(|(token, _)| token.trim().to_owned())
-        .filter(|token| !token.is_empty());
+    let (timestamp_utc, level, after_level) = match extract_bracket_token_with_prefix(line) {
+        Some((prefix, token, rest)) => {
+            let trimmed_prefix = prefix.trim();
+            let timestamp = (!trimmed_prefix.is_empty()).then(|| trimmed_prefix.to_owned());
+            (timestamp, LogLevel::from_str_name(token), rest)
+        }
+        None => (None, None, line),
+    };
+    let (source_label, after_source) = match extract_bracket_token(after_level) {
+        Some((token, rest)) => {
+            let trimmed = token.trim();
+            let source = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            (source, rest)
+        }
+        None => (None, after_level),
+    };
+
+    let (event, message, fields) = parse_event_and_payload(after_source);
 
     LogLineEntry {
+        event,
+        fields,
         is_header: false,
         level,
+        message,
+        seq,
         source_label,
         text: line.to_owned(),
+        timestamp_utc,
     }
 }
 
@@ -210,36 +263,25 @@ fn collapse_control_chars(input: &str) -> String {
 
 /// Extracts the first `[TOKEN]` bracketed slice and returns `(inner_token, remainder)`.
 fn extract_bracket_token(input: &str) -> Option<(&str, &str)> {
+    let (_, token, remainder) = extract_bracket_token_with_prefix(input)?;
+    Some((token, remainder))
+}
+
+/// Extracts `(prefix_before_bracket, inner_token, remainder_after_bracket)` for the first `[TOKEN]`.
+fn extract_bracket_token_with_prefix(input: &str) -> Option<(&str, &str, &str)> {
     let open = input.find('[')?;
+    let prefix = &input[..open];
     let after_open = &input[open + 1..];
     let close = after_open.find(']')?;
     let token = &after_open[..close];
     let remainder = &after_open[close + 1..];
-    Some((token, remainder))
+    Some((prefix, token, remainder))
 }
 
 /// Formats and optionally quotes a sanitized structured field value.
 fn format_field_value(raw: &str, secrets: &[String], always_quote: bool) -> String {
     let cleaned = collapse_control_chars(&sanitize_log_text(raw, secrets));
-    let needs_quotes = always_quote
-        || cleaned.is_empty()
-        || cleaned
-            .bytes()
-            .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'"' | b'=' | b'|' | b'\\'));
-    if !needs_quotes {
-        return cleaned;
-    }
-
-    let mut quoted = String::with_capacity(cleaned.len() + 2);
-    quoted.push('"');
-    for character in cleaned.chars() {
-        if character == '"' || character == '\\' {
-            quoted.push('\\');
-        }
-        quoted.push(character);
-    }
-    quoted.push('"');
-    quoted
+    quote_cleaned_value(&cleaned, always_quote)
 }
 
 /// Returns true when `byte` is permitted inside an RFC 3986 URI scheme after the initial letter.
@@ -499,6 +541,99 @@ fn match_url_userinfo(input: &str, cursor: usize, output: &mut String) -> Option
     Some(authority_start + at_index + 1)
 }
 
+/// Parses `<event>[ | [message="..."] [key=value ...]]` after the `[SOURCE]` bracket.
+fn parse_event_and_payload(
+    after_source: &str,
+) -> (Option<String>, Option<String>, BTreeMap<String, String>) {
+    let trimmed = after_source.trim();
+    if trimmed.is_empty() {
+        return (None, None, BTreeMap::new());
+    }
+    let (event_part, payload_part) = match trimmed.split_once(" | ") {
+        Some((left, right)) => (left.trim(), Some(right.trim())),
+        None => match trimmed.split_once(' ') {
+            Some((left, right)) if right.contains('=') => (left.trim(), Some(right.trim())),
+            _ => (trimmed, None),
+        },
+    };
+    let event = (!event_part.is_empty()).then(|| event_part.to_owned());
+    let Some(payload) = payload_part.filter(|slice| !slice.is_empty()) else {
+        return (event, None, BTreeMap::new());
+    };
+
+    let mut message = None;
+    let mut fields = BTreeMap::new();
+    let bytes = payload.as_bytes();
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() && fields.len() < MAX_LOG_FIELD_COUNT + 1 {
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() {
+            break;
+        }
+        let key_start = cursor;
+        while cursor < bytes.len() && bytes[cursor] != b'=' && !bytes[cursor].is_ascii_whitespace()
+        {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'=' {
+            while cursor < bytes.len() && !bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            continue;
+        }
+        let key = &payload[key_start..cursor];
+        cursor += 1; // skip '='
+        let (value, next_cursor) = parse_payload_value(payload, cursor);
+        cursor = next_cursor;
+        if key == "message" && message.is_none() {
+            message = Some(value);
+        } else if !key.is_empty() && fields.len() < MAX_LOG_FIELD_COUNT {
+            fields.insert(key.to_owned(), value);
+        }
+    }
+
+    (event, message, fields)
+}
+
+/// Parses either a double-quoted escaped string or an unquoted space-delimited value from `payload`.
+fn parse_payload_value(payload: &str, start: usize) -> (String, usize) {
+    let bytes = payload.as_bytes();
+    if bytes.get(start) == Some(&b'"') {
+        let mut cursor = start + 1;
+        let mut value = String::new();
+        let mut escaped = false;
+        while cursor < payload.len() {
+            let Some(character) = payload[cursor..].chars().next() else {
+                break;
+            };
+            cursor += character.len_utf8();
+            if escaped {
+                value.push(character);
+                escaped = false;
+                continue;
+            }
+            if character == '\\' {
+                escaped = true;
+                continue;
+            }
+            if character == '"' {
+                break;
+            }
+            value.push(character);
+        }
+        return (value, cursor);
+    }
+
+    let mut cursor = start;
+    while cursor < bytes.len() && !bytes[cursor].is_ascii_whitespace() {
+        cursor += 1;
+    }
+    (payload[start..cursor].to_owned(), cursor)
+}
+
 /// Advances [`collapse_control_chars`] by one Unicode scalar value and returns the next scan state.
 fn process_control_char(
     character: char,
@@ -534,6 +669,29 @@ fn process_control_char(
     output.push(character);
     *previous_was_space = character == ' ';
     ControlScanState::Normal
+}
+
+/// Quotes and escapes an already sanitized single-line field value when delimiters are present.
+fn quote_cleaned_value(cleaned: &str, always_quote: bool) -> String {
+    let needs_quotes = always_quote
+        || cleaned.is_empty()
+        || cleaned
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'"' | b'=' | b'|' | b'\\'));
+    if !needs_quotes {
+        return cleaned.to_owned();
+    }
+
+    let mut quoted = String::with_capacity(cleaned.len() + 2);
+    quoted.push('"');
+    for character in cleaned.chars() {
+        if character == '"' || character == '\\' {
+            quoted.push('\\');
+        }
+        quoted.push(character);
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Scans `input` once in `O(N)` time, redacting URL userinfo, auth headers/tokens, and secret keys.
@@ -625,15 +783,17 @@ mod tests {
             "note".to_owned(),
             "line1\n2026-01-01T00:00:00.000Z [ERROR] forged".to_owned(),
         );
-        let line = format_log_line(
-            "2026-11-28T10:20:44.123Z",
-            LogLevel::Info,
-            &LogSource::Plugin("pdf".to_owned()),
-            "inspect.done",
-            &fields,
-            Some("hello\r\nworld"),
-            &secrets,
-        );
+        let entry = build_formatted_log_entry(&LogEntryFormatInput {
+            event: "inspect.done",
+            fields: &fields,
+            level: LogLevel::Info,
+            message: Some("hello\r\nworld"),
+            secrets: &secrets,
+            seq: 1,
+            source: &LogSource::Plugin("pdf".to_owned()),
+            timestamp_iso: "2026-11-28T10:20:44.123Z",
+        });
+        let line = &entry.text;
         assert!(!line.contains('\n') && !line.contains('\r'));
         assert!(!line.contains("do-not-leak"));
         assert!(!line.contains("session-99"));
@@ -642,10 +802,26 @@ mod tests {
         assert!(line.contains("password=[REDACTED]"));
         assert!(line.contains("cookie=[REDACTED]"));
         assert!(line.contains("private_key=[REDACTED]"));
+        assert_eq!(entry.event.as_deref(), Some("inspect.done"));
+        assert_eq!(entry.message.as_deref(), Some("hello world"));
+        assert_eq!(
+            entry.fields.get("password").map(String::as_str),
+            Some("[REDACTED]")
+        );
 
-        let parsed = parse_log_line_entry(&line);
+        let parsed = parse_log_line_entry(line, 1);
         assert_eq!(parsed.level, Some(LogLevel::Info));
         assert_eq!(parsed.source_label.as_deref(), Some("PLUGIN:pdf"));
+        assert_eq!(
+            parsed.timestamp_utc.as_deref(),
+            Some("2026-11-28T10:20:44.123Z")
+        );
+        assert_eq!(parsed.event.as_deref(), Some("inspect.done"));
+        assert_eq!(parsed.message.as_deref(), Some("hello world"));
+        assert_eq!(
+            parsed.fields.get("password").map(String::as_str),
+            Some("[REDACTED]")
+        );
         assert!(!parsed.is_header);
     }
 
@@ -745,15 +921,19 @@ mod tests {
 
     #[test]
     fn collapse_strips_c1_ansi_csi_and_bidi_while_preserving_utf8() {
-        let line = format_log_line(
-            "2026-11-28T10:20:44.123Z",
-            LogLevel::Warn,
-            &LogSource::CoreSubsystem(LogSubsystem::Core),
-            "audit.check",
-            &BTreeMap::new(),
-            Some("projects/Übersicht \x1b[31mRED\x1b[0m \u{009B}31mCSI\u{009B}0m file\u{202E}gpj.exe"),
-            &[],
-        );
+        let entry = build_formatted_log_entry(&LogEntryFormatInput {
+            event: "audit.check",
+            fields: &BTreeMap::new(),
+            level: LogLevel::Warn,
+            message: Some(
+                "projects/Übersicht \x1b[31mRED\x1b[0m \u{009B}31mCSI\u{009B}0m file\u{202E}gpj.exe",
+            ),
+            secrets: &[],
+            seq: 1,
+            source: &LogSource::CoreSubsystem(LogSubsystem::Core),
+            timestamp_iso: "2026-11-28T10:20:44.123Z",
+        });
+        let line = &entry.text;
         assert!(
             line.contains("projects/Übersicht RED CSI filegpj.exe"),
             "expected stripped ANSI/C1/BiDi with preserved UTF-8, got `{line}`"

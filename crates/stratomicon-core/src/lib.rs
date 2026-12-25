@@ -129,8 +129,10 @@ pub use crate::index_health::{
     MAX_RECOVERY_LEDGER_BYTES, MAX_RECOVERY_LEDGER_ENTRIES,
 };
 pub use crate::logging::{
-    LogFilterGate, LogLevel, LogLineEntry, LogMetadata, LogSnapshot, LogSource, LogSubsystem,
-    MAX_LOG_FILE_BYTES, MAX_LOG_LINES, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
+    LogBatchRecordResult, LogDeltaSnapshot, LogFileContent, LogFileSummary, LogFilterGate,
+    LogLevel, LogLineEntry, LogMetadata, LogSnapshot, LogSource, LogSubsystem, PluginLogBatchEntry,
+    MAX_LOG_FIELD_COUNT, MAX_LOG_FIELD_VALUE_BYTES, MAX_LOG_FILES_LISTED, MAX_LOG_FILE_BYTES,
+    MAX_LOG_LINES, MAX_PLUGIN_LOG_BATCH_SIZE, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
 };
 pub use crate::nom::{
     AppendBlockRequest, ArgumentToken, BacklinkEntry, BlockMember, BlockMoveTarget, BlockNode,

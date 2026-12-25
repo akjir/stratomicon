@@ -137,8 +137,11 @@ export async function activate(context) {
             currentStatus = nextStatus;
             syncAllIndicators();
             return nextStatus;
-        } catch {
+        } catch (error) {
             if (!disposed && getVaultEpoch() === capturedEpoch) {
+                void context.log?.warn?.("sync.status_fetch_failed", {
+                    reason: formatSyncError(error, "Sync status unavailable."),
+                });
                 currentStatus = null;
                 syncAllIndicators();
             }
@@ -165,6 +168,9 @@ export async function activate(context) {
                 return null;
             }
             const conflictCount = Array.isArray(summary?.conflicts) ? summary.conflicts.length : 0;
+            if (conflictCount > 0) {
+                void context.log?.warn?.("sync.conflicts_present", { conflictCount });
+            }
             shell.notify(
                 formatSyncCycleSummary(summary),
                 conflictCount > 0 ? "warn" : "success"
@@ -173,7 +179,9 @@ export async function activate(context) {
             return summary;
         } catch (error) {
             if (!disposed && getVaultEpoch() === capturedEpoch) {
-                shell.notify(formatSyncError(error, "Sync failed."), "error");
+                const reason = formatSyncError(error, "Sync failed.");
+                void context.log?.error?.("sync.manual_trigger_failed", { reason });
+                shell.notify(reason, "error");
                 await refreshAll();
             }
             throw error;

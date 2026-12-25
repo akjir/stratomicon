@@ -1023,3 +1023,124 @@ test("createBinaryVaultFile enforces file:write and pluginId pinning while impor
         "plugin_sandbox_bootstrap.js must expose transport.createBinaryVaultFile"
     );
 });
+
+test("app-log 0.10.0 permissions: Core-only log/telemetry/reveal routes stay blocked for external plugins and context.log supports batch + withContext safely", async () => {
+    const rawCalls = [];
+    const rawTransport = {
+        kind: "tauri",
+        async getIndexHealth() {
+            rawCalls.push({ op: "getIndexHealth" });
+            return { status: "current" };
+        },
+        async pluginGetLockTelemetry(pluginId) {
+            rawCalls.push({ op: "pluginGetLockTelemetry", pluginId });
+            return { overall: { count: 1 } };
+        },
+        async pluginGetLogsSince(pluginId, afterSeq) {
+            rawCalls.push({ afterSeq, op: "pluginGetLogsSince", pluginId });
+            return { fromSeq: afterSeq, lines: [], reset: false };
+        },
+        async pluginListLogFiles(pluginId) {
+            rawCalls.push({ op: "pluginListLogFiles", pluginId });
+            return [];
+        },
+        async pluginLogBatch(pluginId, entries) {
+            rawCalls.push({ entries, op: "pluginLogBatch", pluginId });
+            return { droppedCount: 0, recordedCount: entries.length };
+        },
+        async pluginLogEvent(pluginId, level, event, fields, message) {
+            rawCalls.push({ event, fields, level, message, op: "pluginLogEvent", pluginId });
+            return { recorded: true };
+        },
+        async pluginReadLogFile(pluginId, fileName) {
+            rawCalls.push({ fileName, op: "pluginReadLogFile", pluginId });
+            return { fileName, lines: [] };
+        },
+        async pluginResetLockTelemetry(pluginId) {
+            rawCalls.push({ op: "pluginResetLockTelemetry", pluginId });
+            return { overall: { count: 0 } };
+        },
+        async pluginRevealLogsDirectory(pluginId) {
+            rawCalls.push({ op: "pluginRevealLogsDirectory", pluginId });
+            return null;
+        },
+    };
+
+    const appLogScoped = createScopedPluginTransport(rawTransport, {
+        id: "app-log",
+        origin: "core",
+        permissions: ["config:read", "config:write", "log:read", "log:manage"],
+    });
+    const externalScoped = createScopedPluginTransport(rawTransport, {
+        id: "ext-demo",
+        origin: "external",
+        permissions: ["log:read", "log:manage"],
+    });
+
+    await appLogScoped.pluginGetLogsSince("spoof", 5);
+    await appLogScoped.pluginListLogFiles("spoof");
+    await appLogScoped.pluginReadLogFile("spoof", "stratomicon_2026-12-26_linux_app.log");
+    await appLogScoped.pluginGetLockTelemetry("spoof");
+    await appLogScoped.pluginResetLockTelemetry("spoof");
+    await appLogScoped.pluginRevealLogsDirectory("spoof");
+    await appLogScoped.getIndexHealth();
+    assert.deepEqual(
+        rawCalls.map((entry) => `${entry.op}:${entry.pluginId ?? "core"}`),
+        [
+            "pluginGetLogsSince:app-log",
+            "pluginListLogFiles:app-log",
+            "pluginReadLogFile:app-log",
+            "pluginGetLockTelemetry:app-log",
+            "pluginResetLockTelemetry:app-log",
+            "pluginRevealLogsDirectory:app-log",
+            "getIndexHealth:core",
+        ]
+    );
+
+    for (const command of [
+        "plugin_get_logs_since",
+        "plugin_list_log_files",
+        "plugin_read_log_file",
+        "plugin_get_lock_telemetry",
+        "plugin_reset_lock_telemetry",
+        "plugin_reveal_logs_directory",
+    ]) {
+        await assert.rejects(
+            () => externalScoped.call(command, { afterSeq: 0, fileName: "a.log" }),
+            (error) => error instanceof TransportError && error.code === "origin_mismatch"
+        );
+    }
+    await assert.rejects(
+        () => externalScoped.getIndexHealth(),
+        (error) => error instanceof TransportError && error.code === "origin_mismatch"
+    );
+
+    // External plugins can still emit attributed batches with strict pluginId pinning.
+    const batchResult = await externalScoped.pluginLogBatch("app-log", [
+        { event: "ext.batch", fields: { step: 1 }, level: "info", message: "ok" },
+    ]);
+    assert.deepEqual(batchResult, { droppedCount: 0, recordedCount: 1 });
+    assert.equal(rawCalls[rawCalls.length - 1].pluginId, "ext-demo");
+
+    // createPluginLogApi supports withContext, batch, field coercion, and never rejects on transport failure.
+    const { createPluginLogApi } = await import("../../frontend/shell_dom.js");
+    const logApi = createPluginLogApi(externalScoped, "ext-demo");
+    const childLog = logApi.withContext({ component: "editor", retry: 2 });
+    await childLog.info("ext.child", { ok: true }, "done");
+    const lastCall = rawCalls[rawCalls.length - 1];
+    assert.equal(lastCall.pluginId, "ext-demo");
+    assert.deepEqual(lastCall.fields, { component: "editor", ok: "true", retry: "2" });
+
+    const failingLog = createPluginLogApi(
+        {
+            pluginLogBatch: () => Promise.reject(new Error("disposed")),
+            pluginLogEvent: () => Promise.reject(new Error("disposed")),
+        },
+        "ext-demo"
+    );
+    assert.deepEqual(await failingLog.error("ext.fail"), { recorded: false });
+    assert.deepEqual(
+        await failingLog.batch([{ event: "ext.fail", level: "warn" }]),
+        { droppedCount: 1, recordedCount: 0 }
+    );
+});

@@ -6,14 +6,17 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value as JsonValue;
+use stratomicon_protocol::normalize_json_log_fields;
 use tauri::{AppHandle, State};
 
 use crate::commands::{self, platform_window};
 use crate::dto::{
-    ConfigScopeDto, ConfigSnapshotDto, LockTelemetrySnapshotDto, LogRecordResponseDto,
-    LogSnapshotDto,
+    ConfigScopeDto, ConfigSnapshotDto, LockTelemetrySnapshotDto, LogBatchRecordResponseDto,
+    LogDeltaSnapshotDto, LogFileContentDto, LogFileSummaryDto, LogRecordResponseDto,
+    LogSnapshotDto, PluginLogBatchEntryDto,
 };
 use crate::ipc::{AppState, IpcError};
+use crate::platform_os;
 
 /// Handles the `clear_logs` IPC command.
 #[tauri::command]
@@ -73,11 +76,11 @@ pub(crate) async fn log_event(
     level: String,
     subsystem: String,
     event: String,
-    fields: Option<BTreeMap<String, String>>,
+    fields: Option<BTreeMap<String, JsonValue>>,
     message: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<LogRecordResponseDto, IpcError> {
-    let resolved_fields = fields.unwrap_or_default();
+    let resolved_fields = normalize_json_log_fields(fields.as_ref());
     commands::run_blocking_ipc(state.inner(), "core", "", move |app_state| {
         app_state.core().log_event(
             &level,
@@ -123,6 +126,18 @@ pub(crate) async fn plugin_get_config(
     .await
 }
 
+/// Handles the `plugin_get_lock_telemetry` IPC command enforcing verified Core origin and `log:read`.
+#[tauri::command]
+pub(crate) async fn plugin_get_lock_telemetry(
+    plugin_id: String,
+    state: State<'_, AppState>,
+) -> Result<LockTelemetrySnapshotDto, IpcError> {
+    commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
+        app_state.core().plugin_get_lock_telemetry(&plugin_id)
+    })
+    .await
+}
+
 /// Handles the `plugin_get_logs` IPC command enforcing verified Core origin and `log:read`.
 #[tauri::command]
 pub(crate) async fn plugin_get_logs(
@@ -135,17 +150,57 @@ pub(crate) async fn plugin_get_logs(
     .await
 }
 
+/// Handles the `plugin_get_logs_since` IPC command enforcing verified Core origin and `log:read`.
+#[tauri::command]
+pub(crate) async fn plugin_get_logs_since(
+    plugin_id: String,
+    after_seq: u64,
+    state: State<'_, AppState>,
+) -> Result<LogDeltaSnapshotDto, IpcError> {
+    commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
+        app_state
+            .core()
+            .plugin_get_logs_since(&plugin_id, after_seq)
+    })
+    .await
+}
+
+/// Handles the `plugin_list_log_files` IPC command enforcing verified Core origin and `log:read`.
+#[tauri::command]
+pub(crate) async fn plugin_list_log_files(
+    plugin_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<LogFileSummaryDto>, IpcError> {
+    commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
+        app_state.core().plugin_list_log_files(&plugin_id)
+    })
+    .await
+}
+
+/// Handles the `plugin_log_batch` IPC command attributing entries strictly to `plugin_id`.
+#[tauri::command]
+pub(crate) async fn plugin_log_batch(
+    plugin_id: String,
+    entries: Vec<PluginLogBatchEntryDto>,
+    state: State<'_, AppState>,
+) -> Result<LogBatchRecordResponseDto, IpcError> {
+    commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
+        app_state.core().plugin_log_batch(&plugin_id, &entries)
+    })
+    .await
+}
+
 /// Handles the `plugin_log_event` IPC command attributing entries strictly to `plugin_id`.
 #[tauri::command]
 pub(crate) async fn plugin_log_event(
     plugin_id: String,
     level: String,
     event: String,
-    fields: Option<BTreeMap<String, String>>,
+    fields: Option<BTreeMap<String, JsonValue>>,
     message: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<LogRecordResponseDto, IpcError> {
-    let resolved_fields = fields.unwrap_or_default();
+    let resolved_fields = normalize_json_log_fields(fields.as_ref());
     commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
         app_state.core().plugin_log_event(
             &plugin_id,
@@ -154,6 +209,47 @@ pub(crate) async fn plugin_log_event(
             &resolved_fields,
             message.as_deref(),
         )
+    })
+    .await
+}
+
+/// Handles the `plugin_read_log_file` IPC command enforcing verified Core origin and `log:read`.
+#[tauri::command]
+pub(crate) async fn plugin_read_log_file(
+    plugin_id: String,
+    file_name: String,
+    state: State<'_, AppState>,
+) -> Result<LogFileContentDto, IpcError> {
+    commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
+        app_state
+            .core()
+            .plugin_read_log_file(&plugin_id, &file_name)
+    })
+    .await
+}
+
+/// Handles the `plugin_reset_lock_telemetry` IPC command enforcing verified Core origin and `log:manage`.
+#[tauri::command]
+pub(crate) async fn plugin_reset_lock_telemetry(
+    plugin_id: String,
+    state: State<'_, AppState>,
+) -> Result<LockTelemetrySnapshotDto, IpcError> {
+    commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
+        app_state.core().plugin_reset_lock_telemetry(&plugin_id)
+    })
+    .await
+}
+
+/// Handles the `plugin_reveal_logs_directory` IPC command opening the local logs directory on desktop.
+#[tauri::command]
+pub(crate) async fn plugin_reveal_logs_directory(
+    plugin_id: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), IpcError> {
+    commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
+        let directory = app_state.core().plugin_resolve_log_directory(&plugin_id)?;
+        platform_os::reveal_directory_in_explorer(&app_handle, &directory)
     })
     .await
 }

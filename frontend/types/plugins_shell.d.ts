@@ -240,10 +240,15 @@ interface PluginDescriptor {
 
 /** Single diagnostic log line DTO. */
 interface LogLineEntry {
+    event?: string | null;
+    fields?: Record<string, string>;
     isHeader: boolean;
     level: string | null;
+    message?: string | null;
+    seq?: number;
     sourceLabel: string | null;
     text: string;
+    timestampUtc?: string | null;
 }
 
 /** Diagnostic log session metadata DTO. */
@@ -261,21 +266,72 @@ interface LogRecordResponse {
     recorded: boolean;
 }
 
+/** Diagnostic plugin batch log emission outcome DTO. */
+interface LogBatchRecordResponse {
+    droppedCount: number;
+    recordedCount: number;
+}
+
+/** Input item accepted by `context.log.batch(...)` and `pluginLogBatch(...)`. */
+interface PluginLogBatchEntry {
+    event: string;
+    fields?: Record<string, unknown>;
+    level: string;
+    message?: string | null;
+}
+
+/** Retained local diagnostic log file summary DTO. */
+interface LogFileSummary {
+    dateUtc: string;
+    fileName: string;
+    isActive: boolean;
+    platform: string;
+    sizeBytes: number;
+    vaultSlug: string;
+}
+
+/** Parsed retained diagnostic log file content DTO. */
+interface LogFileContent {
+    crashCount: number;
+    errorCount: number;
+    fileName: string;
+    lines: LogLineEntry[];
+    pluginSources: string[];
+    sizeBytes: number;
+    totalEntries: number;
+    truncated: boolean;
+    warningCount: number;
+}
+
 /** Complete diagnostic log snapshot DTO. */
 interface LogSnapshot {
     activeFileName: string;
     activeFilePath: string | null;
+    bufferBytes?: number;
+    crashCount?: number;
+    droppedRateLimitedCount?: number;
     enabled: boolean;
     errorCount: number;
     headerSummary: string;
     includePlugins: boolean;
+    latestSeq?: number;
     lines: LogLineEntry[];
+    maxFileBytes?: number;
+    maxLines?: number;
     metadata: LogMetadata;
     minimumLevel: string;
     pluginSources: string[];
+    prunedCount?: number;
+    rateLimitedPlugins?: Record<string, number>;
     revision: number;
     totalEntries: number;
     warningCount: number;
+}
+
+/** Incremental diagnostic log delta DTO returned by `pluginGetLogsSince`. */
+interface LogDeltaSnapshot extends LogSnapshot {
+    fromSeq: number;
+    reset: boolean;
 }
 
 /** Tagged core domain event payload delivered inside `CoreEventEnvelope`. */
@@ -705,6 +761,7 @@ interface TileWindowTypeRegistration {
     icon: string;
     minHeightPx: number;
     minWidthPx: number;
+    mobileLabel?: string | null;
     mount: ((context: Readonly<WindowMountContext>) => (() => void) | { dispose: () => void } | void) | null;
     onOpenEntity:
         | ((payload: {
@@ -1290,6 +1347,7 @@ interface PluginFilesApi {
 
 /** Plugin-attributed diagnostic logging helper attached to `pluginContext.log`. */
 interface PluginLogApi {
+    batch: (entries: PluginLogBatchEntry[]) => Promise<LogBatchRecordResponse>;
     debug: (
         event: string,
         fields?: Record<string, unknown>,
@@ -1316,6 +1374,7 @@ interface PluginLogApi {
         fields?: Record<string, unknown>,
         message?: string | null
     ) => Promise<LogRecordResponse>;
+    withContext: (defaultFields: Record<string, unknown>) => Readonly<PluginLogApi>;
 }
 
 /** Uniform Tile Shell capability API granted to every UI plugin via `context.shell`. */
@@ -1389,6 +1448,7 @@ interface ShellPluginApi {
         id: string;
         minHeight?: number;
         minWidth?: number;
+        mobileLabel?: string;
         mount: (
             context: Readonly<WindowMountContext>
         ) => (() => void) | { dispose: () => void } | void;
@@ -1484,6 +1544,7 @@ interface ShellLoadedPluginHandle {
     packageSha256?: string | null;
     registrationDisposers?: Set<(() => void) & { isRevocation?: boolean }>;
     styleLink: HTMLLinkElement | null;
+    trimMemory?: (() => void) | null;
 }
 
 /** Monomorphic mutable state object owned by `createShellHost`. */

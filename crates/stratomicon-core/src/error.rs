@@ -195,6 +195,8 @@ pub enum CoreError {
     InvalidFolderName,
     /// Entity, block, or directive identifier failed syntax or length validation.
     InvalidIdentifier,
+    /// Diagnostic log filename failed strict canonical filename validation.
+    InvalidLogFileName,
     /// Diagnostic log level token was not one of `debug`, `info`, `warn`, `error`, or `crash`.
     InvalidLogLevel,
     /// Diagnostic log subsystem token did not match a recognized core subsystem.
@@ -220,6 +222,8 @@ pub enum CoreError {
     InvalidVaultPathSegment,
     /// Filesystem I/O failed with a wrapped OS error.
     Io(IoError),
+    /// Diagnostic log directory has not been configured for this session.
+    LogDirectoryNotConfigured,
     /// Layer 1 `NOM Base 1.0.0` decoding or canonical serialization error.
     NomBase(NomBaseError),
     /// Raw `.nom` input exceeded the maximum permitted byte length.
@@ -594,6 +598,10 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::InvalidIdentifier => {
             ErrorPresentation::new("invalid_identifier", MSG_INVALID_IDENTIFIER)
         }
+        CoreError::InvalidLogFileName => ErrorPresentation::new(
+            "invalid_log_file_name",
+            "Diagnostic log filename is invalid.",
+        ),
         CoreError::InvalidLogLevel => ErrorPresentation::new(
             "invalid_log_level",
             "Log level must be one of debug, info, warn, error, or crash.",
@@ -612,6 +620,10 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::Io(_) => {
             ErrorPresentation::new("io_error", "Local vault file operation failed.")
         }
+        CoreError::LogDirectoryNotConfigured => ErrorPresentation::new(
+            "log_directory_not_configured",
+            "Diagnostic log directory is not configured.",
+        ),
         CoreError::NomBase(nom_error) => ErrorPresentation::new(
             nom_base_code_str(nom_error.code),
             nom_base_public_message(nom_error.code),
@@ -907,6 +919,7 @@ mod tests {
             CoreError::InvalidFileHandlerSelection => "invalid_file_handler_selection",
             CoreError::InvalidFolderName => "invalid_folder_name",
             CoreError::InvalidIdentifier => "invalid_identifier",
+            CoreError::InvalidLogFileName => "invalid_log_file_name",
             CoreError::InvalidLogLevel => "invalid_log_level",
             CoreError::InvalidLogSubsystem => "invalid_log_subsystem",
             CoreError::InvalidQuery { .. } => "invalid_query",
@@ -918,6 +931,7 @@ mod tests {
             CoreError::InvalidVaultName => "invalid_vault_name",
             CoreError::InvalidVaultPathSegment => "invalid_vault_path_segment",
             CoreError::Io(_) => "io_error",
+            CoreError::LogDirectoryNotConfigured => "log_directory_not_configured",
             CoreError::NomBase(nom_error) => nom_base_code_str(nom_error.code),
             CoreError::NomFileTooLarge { .. } => "nom_file_too_large",
             CoreError::NullByteInVaultPath => "null_byte_in_vault_path",
@@ -1017,6 +1031,7 @@ mod tests {
             CoreError::InvalidFileHandlerSelection => MSG_INVALID_FILE_HANDLER,
             CoreError::InvalidFolderName => "Folder name must be a single valid folder name.",
             CoreError::InvalidIdentifier => MSG_INVALID_IDENTIFIER,
+            CoreError::InvalidLogFileName => "Diagnostic log filename is invalid.",
             CoreError::InvalidLogLevel => {
                 "Log level must be one of debug, info, warn, error, or crash."
             }
@@ -1036,6 +1051,7 @@ mod tests {
             CoreError::InvalidVaultName => "Vault name must be a single valid folder name.",
             CoreError::InvalidVaultPathSegment => "Vault path contains an invalid segment.",
             CoreError::Io(_) => "Local vault file operation failed.",
+            CoreError::LogDirectoryNotConfigured => "Diagnostic log directory is not configured.",
             CoreError::NomBase(nom_error) => nom_base_public_message(nom_error.code),
             CoreError::NomFileTooLarge { .. } => "NOM file exceeds the maximum allowed size.",
             CoreError::NullByteInVaultPath => "Vault path must not contain null bytes.",
@@ -1151,6 +1167,7 @@ mod tests {
             CoreError::InvalidFileHandlerSelection,
             CoreError::InvalidFolderName,
             CoreError::InvalidIdentifier,
+            CoreError::InvalidLogFileName,
             CoreError::InvalidLogLevel,
             CoreError::InvalidLogSubsystem,
             CoreError::InvalidQuery {
@@ -1164,6 +1181,7 @@ mod tests {
             CoreError::InvalidVaultName,
             CoreError::InvalidVaultPathSegment,
             CoreError::Io(IoError::new(ErrorKind::NotFound, "/secret/path")),
+            CoreError::LogDirectoryNotConfigured,
             CoreError::NomBase(NomBaseError::new(
                 NomBaseErrorCode::MissingVersionHeader,
                 1,

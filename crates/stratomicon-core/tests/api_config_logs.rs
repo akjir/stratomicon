@@ -816,3 +816,129 @@ fn raw_config_save_validates_core_constraints_and_remove_option_handles_file_han
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn plugin_log_deltas_batches_retained_files_and_core_permissions_work_end_to_end() {
+    let (vault_dir, mut core) =
+        setup_plugin_permissions_vault("plugin-log-v010").expect("setup vault");
+    let logs_dir = vault_dir.join("custom-logs");
+    core.configure_log_directory(&logs_dir);
+
+    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let _ = core
+        .plugin_set_config_option(
+            "app-log",
+            &logging_scope,
+            "enabled",
+            ConfigValue::Bool(true),
+        )
+        .expect("app-log enables logging");
+    let _ = core
+        .plugin_set_config_option(
+            "app-log",
+            &logging_scope,
+            "level",
+            ConfigValue::String("debug".to_owned()),
+        )
+        .expect("app-log sets debug level");
+
+    let initial = core
+        .plugin_get_logs("app-log")
+        .expect("app-log reads snapshot");
+    assert!(initial.enabled);
+    assert!(initial.latest_seq >= 1);
+
+    let batch = vec![
+        stratomicon_core::PluginLogBatchEntry {
+            event: "batch.first".to_owned(),
+            fields: BTreeMap::from([("step".to_owned(), "1".to_owned())]),
+            level: LogLevel::Info,
+            message: Some("first batch line".to_owned()),
+        },
+        stratomicon_core::PluginLogBatchEntry {
+            event: "batch.crash_attempt".to_owned(),
+            fields: BTreeMap::new(),
+            level: LogLevel::Crash,
+            message: Some("external crash downgraded".to_owned()),
+        },
+    ];
+    let batch_result = core
+        .plugin_log_batch("mock-external", &batch)
+        .expect("external plugin batch log succeeds");
+    assert_eq!(batch_result.recorded_count, 2);
+    assert_eq!(batch_result.dropped_count, 0);
+
+    let delta = core
+        .plugin_get_logs_since("app-log", initial.latest_seq)
+        .expect("app-log reads incremental delta");
+    assert!(!delta.reset);
+    assert_eq!(delta.from_seq, initial.latest_seq);
+    assert_eq!(delta.lines.len(), 2);
+    assert_eq!(delta.lines[0].event.as_deref(), Some("batch.first"));
+    assert_eq!(delta.lines[1].level, Some(LogLevel::Error));
+    assert_eq!(delta.crash_count, 0);
+
+    // Retained file listing and safe reading.
+    let files = core
+        .plugin_list_log_files("app-log")
+        .expect("app-log lists log files");
+    assert_ne!(files.len(), 0);
+    let active_file = files
+        .iter()
+        .find(|entry| entry.is_active)
+        .expect("active file present in listing");
+    let content = core
+        .plugin_read_log_file("app-log", &active_file.file_name)
+        .expect("app-log reads active log file");
+    assert!(content
+        .lines
+        .iter()
+        .any(|line| line.event.as_deref() == Some("batch.first")));
+    assert!(matches!(
+        core.plugin_read_log_file("app-log", "../escape.log"),
+        Err(CoreError::InvalidLogFileName)
+    ));
+    assert_eq!(
+        core.plugin_resolve_log_directory("app-log")
+            .expect("app-log resolves logs dir"),
+        logs_dir
+    );
+
+    // Non-Core and unprivileged Core plugins must be rejected.
+    assert!(matches!(
+        core.plugin_get_logs_since("mock-external", 0),
+        Err(CoreError::Plugin(
+            PluginError::OriginMismatch | PluginError::PermissionDenied { .. }
+        ))
+    ));
+    assert!(matches!(
+        core.plugin_list_log_files("pdf"),
+        Err(CoreError::Plugin(PluginError::PermissionDenied { .. }))
+    ));
+    assert!(matches!(
+        core.plugin_require_log_permission("mock-external", false),
+        Err(CoreError::Plugin(
+            PluginError::OriginMismatch | PluginError::PermissionDenied { .. }
+        ))
+    ));
+    assert!(matches!(
+        core.plugin_require_log_permission("pdf", true),
+        Err(CoreError::Plugin(PluginError::PermissionDenied { .. }))
+    ));
+
+    // Disabling logging must delete all platform log files across vaults.
+    let _ = core
+        .plugin_set_config_option(
+            "app-log",
+            &logging_scope,
+            "enabled",
+            ConfigValue::Bool(false),
+        )
+        .expect("app-log disables logging");
+    let files_after_disable = core
+        .plugin_list_log_files("app-log")
+        .expect("listing empty dir succeeds");
+    assert_eq!(files_after_disable.len(), 0);
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

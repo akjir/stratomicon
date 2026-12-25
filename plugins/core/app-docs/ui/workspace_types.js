@@ -350,6 +350,7 @@
  *   getVisiblePanes: () => Array<AppBasePaneRuntime>,
  *   globalObject: StratomiconGlobalObject,
  *   importPluginModule: (url: string) => Promise<unknown>,
+ *   log?: Readonly<PluginLogApi> | null,
  *   markSessionStateDirty: () => void,
  *   ownedContainers: Set<HTMLElement>,
  *   pluginId: string,

@@ -1156,6 +1156,10 @@ function registerTypeInternal(map, registration) {
         icon: typeof registration.icon === "string" && registration.icon ? registration.icon : "plug",
         minHeightPx: clampFiniteNumber(registration.minHeightPx ?? registration.minHeight, 140, 1200, 180),
         minWidthPx: clampFiniteNumber(registration.minWidthPx ?? registration.minWidth, 180, 1600, 280),
+        mobileLabel:
+            typeof registration.mobileLabel === "string" && registration.mobileLabel.trim().length > 0
+                ? sanitizeLabel(registration.mobileLabel, 24, "")
+                : null,
         mount: typeof registration.mount === "function" ? registration.mount : null,
         onOpenEntity:
             typeof registration.onOpenEntity === "function" ? registration.onOpenEntity : null,

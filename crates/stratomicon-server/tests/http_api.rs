@@ -3331,4 +3331,181 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
 
         let _ = fs::remove_dir_all(&workspace);
     }
+
+    #[tokio::test]
+    async fn http_api_supports_plugin_log_deltas_batches_files_telemetry_and_typed_fields() {
+        let workspace = unique_temp_dir("http-app-log-v010");
+        let config_path = workspace.join(".stratomicon").join("config.nom");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins load");
+        let _ = state
+            .configure_config_path(&config_path)
+            .expect("config initializes");
+        let router = build_router(state);
+
+        let (enable_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/config/set",
+            Some(json!({
+                "scope": { "kind": "module", "name": "logging" },
+                "key": "enabled",
+                "value": true
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(enable_status, StatusCode::OK);
+
+        // Non-string JSON field values must serialize cleanly without 400 deserialization errors.
+        let (core_log_status, core_log_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/logs/event",
+            Some(json!({
+                "level": "info",
+                "subsystem": "ui",
+                "event": "ui.typed_fields",
+                "fields": { "count": 42, "ok": true, "tags": ["a", "b"] },
+                "message": "typed"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(core_log_status, StatusCode::OK);
+        assert_eq!(core_log_body["recorded"], json!(true));
+
+        let (snap_status, snap_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/logs/get",
+            Some(json!({ "pluginId": "app-log" })),
+            &[],
+        )
+        .await;
+        assert_eq!(snap_status, StatusCode::OK);
+        let initial_seq = snap_body["latestSeq"].as_u64().expect("latestSeq");
+        assert!(initial_seq >= 1);
+
+        let (batch_status, batch_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/logs/batch",
+            Some(json!({
+                "pluginId": "app-docs",
+                "entries": [
+                    {
+                        "level": "warn",
+                        "event": "docs.batch_warn",
+                        "fields": { "retries": 3, "recovered": false },
+                        "message": "batch entry"
+                    }
+                ]
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(batch_status, StatusCode::OK);
+        assert_eq!(batch_body["recordedCount"], json!(1));
+        assert_eq!(batch_body["droppedCount"], json!(0));
+
+        let (delta_status, delta_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/logs/since",
+            Some(json!({ "pluginId": "app-log", "afterSeq": initial_seq })),
+            &[],
+        )
+        .await;
+        assert_eq!(delta_status, StatusCode::OK);
+        assert_eq!(delta_body["reset"], json!(false));
+        let delta_lines = delta_body["lines"].as_array().expect("delta lines");
+        assert_eq!(delta_lines.len(), 1);
+        assert_eq!(delta_lines[0]["event"], json!("docs.batch_warn"));
+        assert_eq!(delta_lines[0]["fields"]["retries"], json!("3"));
+
+        let (files_status, files_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/logs/files",
+            Some(json!({ "pluginId": "app-log" })),
+            &[],
+        )
+        .await;
+        assert_eq!(files_status, StatusCode::OK);
+        let files_arr = files_body.as_array().expect("files list");
+        assert_ne!(files_arr.len(), 0);
+        let file_name = files_arr[0]["fileName"].as_str().expect("fileName");
+
+        let (read_status, read_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/logs/read-file",
+            Some(json!({ "pluginId": "app-log", "fileName": file_name })),
+            &[],
+        )
+        .await;
+        assert_eq!(read_status, StatusCode::OK);
+        assert_eq!(read_body["fileName"], json!(file_name));
+
+        let (bad_file_status, bad_file_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/logs/read-file",
+            Some(json!({ "pluginId": "app-log", "fileName": "../secret.log" })),
+            &[],
+        )
+        .await;
+        assert_eq!(bad_file_status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_file_body["code"], json!("invalid_log_file_name"));
+
+        let (reveal_status, reveal_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/logs/reveal-dir",
+            Some(json!({ "pluginId": "app-log" })),
+            &[],
+        )
+        .await;
+        assert_eq!(reveal_status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(reveal_body["code"], json!("external_open_unsupported"));
+
+        let (telem_status, telem_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/diagnostics/lock-telemetry",
+            Some(json!({ "pluginId": "app-log" })),
+            &[],
+        )
+        .await;
+        assert_eq!(telem_status, StatusCode::OK);
+        assert!(telem_body["overall"]["count"].as_u64().unwrap_or(0) >= 1);
+
+        let (reset_status, reset_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/diagnostics/lock-telemetry/reset",
+            Some(json!({ "pluginId": "app-log" })),
+            &[],
+        )
+        .await;
+        assert_eq!(reset_status, StatusCode::OK);
+        assert_eq!(reset_body["overall"]["count"], json!(0));
+
+        // Unprivileged plugin must receive 403 Forbidden.
+        let (denied_status, denied_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/diagnostics/lock-telemetry",
+            Some(json!({ "pluginId": "pdf" })),
+            &[],
+        )
+        .await;
+        assert_eq!(denied_status, StatusCode::FORBIDDEN);
+        assert_eq!(denied_body["code"], json!("plugin_permission_denied"));
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
 }

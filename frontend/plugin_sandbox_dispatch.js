@@ -157,12 +157,23 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
         (scoped, parameters) =>
             scoped.pluginGetConfig(null, parameters.scope, parameters.key ?? null),
     ],
+    ["plugin_get_lock_telemetry", (scoped) => scoped.pluginGetLockTelemetry()],
     ["plugin_get_logs", (scoped) => scoped.pluginGetLogs()],
+    [
+        "plugin_get_logs_since",
+        (scoped, parameters) => scoped.pluginGetLogsSince(null, Number(parameters.afterSeq ?? 0)),
+    ],
     [
         "plugin_get_sync_rules_for",
         (scoped, parameters) => scoped.pluginGetSyncRulesFor(null, parameters.relativePath),
     ],
     ["plugin_get_workspace_state", (scoped) => scoped.pluginGetWorkspaceState()],
+    ["plugin_list_log_files", (scoped) => scoped.pluginListLogFiles()],
+    [
+        "plugin_log_batch",
+        (scoped, parameters) =>
+            scoped.pluginLogBatch(null, Array.isArray(parameters.entries) ? parameters.entries : []),
+    ],
     [
         "plugin_log_event",
         (scoped, parameters) =>
@@ -194,6 +205,10 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
             ),
     ],
     [
+        "plugin_read_log_file",
+        (scoped, parameters) => scoped.pluginReadLogFile(null, String(parameters.fileName ?? "")),
+    ],
+    [
         "plugin_read_vault_file_base64",
         (scoped, parameters) => scoped.pluginReadVaultFileBase64(null, parameters.relativePath),
     ],
@@ -207,6 +222,8 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
         (scoped, parameters) =>
             scoped.pluginRenameFolder(null, parameters.oldRelativePath, parameters.newName),
     ],
+    ["plugin_reset_lock_telemetry", (scoped) => scoped.pluginResetLockTelemetry()],
+    ["plugin_reveal_logs_directory", (scoped) => scoped.pluginRevealLogsDirectory()],
     [
         "plugin_save_raw_text_file",
         (scoped, parameters) =>

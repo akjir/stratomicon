@@ -4430,3 +4430,100 @@ test("sandbox parity: onBeforeClose, onExternalFileDrop, declarative setHeaderAc
         abortController.abort();
     }
 });
+
+test("sandbox iframe context.log supports batch, withContext, scalar normalization, and blocks Core-only log inspection over RPC", async () => {
+    const batchCalls = [];
+    const eventCalls = [];
+    const plugin = {
+        approvedHostPermissions: [],
+        id: "ext-log-test",
+        name: "Ext Log Test",
+        origin: "external",
+        permissions: ["log:read", "log:manage"],
+    };
+    const rawTransport = {
+        kind: "tauri",
+        async pluginGetLogs() {
+            throw new Error("must never reach raw pluginGetLogs");
+        },
+        async pluginGetLogsSince() {
+            throw new Error("must never reach raw pluginGetLogsSince");
+        },
+        async pluginListLogFiles() {
+            throw new Error("must never reach raw pluginListLogFiles");
+        },
+        async pluginLogBatch(pluginId, entries) {
+            batchCalls.push({ entries, pluginId });
+            return { droppedCount: 0, recordedCount: entries.length };
+        },
+        async pluginLogEvent(pluginId, level, event, fields, message) {
+            eventCalls.push({ event, fields, level, message, pluginId });
+            return { recorded: true };
+        },
+    };
+    const scopedTransport = createScopedPluginTransport(rawTransport, plugin);
+    const { createPluginLogApi } = await import("../../frontend/shell_dom.js");
+    const scopedLog = createPluginLogApi(scopedTransport, plugin.id);
+
+    const dispatcher = createPluginBridgeRpcDispatcher({
+        isAlive: () => true,
+        isCurrentEpoch: () => true,
+        isPluginActive: () => true,
+        plugin,
+        scopedConfig: createScopedPluginConfigApi(scopedTransport, plugin),
+        scopedLog,
+        scopedTransport,
+    });
+
+    const batchResponse = await dispatcher.handleRequest({
+        id: 1,
+        method: "log.batch",
+        params: {
+            entries: [
+                {
+                    event: "sandbox.init",
+                    fields: { count: 3, ok: true },
+                    level: "info",
+                    message: "ready",
+                },
+            ],
+        },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(batchResponse.ok, true);
+    assert.deepEqual(batchResponse.result, { droppedCount: 0, recordedCount: 1 });
+    assert.equal(batchCalls.length, 1);
+    assert.equal(batchCalls[0].pluginId, "ext-log-test");
+    assert.deepEqual(batchCalls[0].entries[0].fields, { count: "3", ok: "true" });
+
+    // Non-array entries must fail validation cleanly.
+    const invalidBatch = await dispatcher.handleRequest({
+        id: 2,
+        method: "log.batch",
+        params: { entries: "not-an-array" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(invalidBatch.ok, false);
+    assert.equal(invalidBatch.error.code, "invalid_params");
+
+    // External iframe attempting Core-only log commands over transport.call must fail with origin_mismatch.
+    for (const command of ["plugin_get_logs_since", "plugin_list_log_files", "plugin_get_lock_telemetry"]) {
+        const denied = await dispatcher.handleRequest({
+            id: `denied-${command}`,
+            method: "transport.call",
+            params: { args: {}, command },
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "rpc:request",
+        });
+        assert.equal(denied.ok, false);
+        assert.equal(denied.error.code, "origin_mismatch");
+    }
+
+    // Verify sandbox bootstrap exposes batch + withContext inside the isolated iframe script.
+    const bootstrapDoc = buildSandboxFrameDocument();
+    assert.ok(bootstrapDoc.scriptSource.includes("withContext:"));
+    assert.ok(bootstrapDoc.scriptSource.includes('"log.batch"'));
+    assert.equal(eventCalls.length, 0);
+});

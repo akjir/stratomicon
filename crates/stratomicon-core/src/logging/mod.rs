@@ -12,6 +12,8 @@ pub(crate) use self::sanitize::sanitize_log_text;
 pub use self::store::LogFilterGate;
 pub(crate) use self::store::LogStore;
 pub use self::types::{
-    LogLevel, LogLineEntry, LogMetadata, LogSnapshot, LogSource, LogSubsystem, MAX_LOG_FILE_BYTES,
-    MAX_LOG_LINES, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
+    LogBatchRecordResult, LogDeltaSnapshot, LogFileContent, LogFileSummary, LogLevel, LogLineEntry,
+    LogMetadata, LogSnapshot, LogSource, LogSubsystem, PluginLogBatchEntry, MAX_LOG_FIELD_COUNT,
+    MAX_LOG_FIELD_VALUE_BYTES, MAX_LOG_FILES_LISTED, MAX_LOG_FILE_BYTES, MAX_LOG_LINES,
+    MAX_PLUGIN_LOG_BATCH_SIZE, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
 };

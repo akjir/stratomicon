@@ -1249,3 +1249,226 @@ test("stratomicon-image-block uses onDirtyChange without exiting edit mode, omit
     element.disconnectedCallback();
     disposePluginRuntime();
 });
+
+test("app-images gallery Import button and image-block picker snapshot live FileList before value reset and survive background gallery refreshes", async () => {
+    /**
+     * Emulates real Chromium/WebKit `<input type="file">` where assigning `input.value = ""`
+     * clears the owned `FileList` in place (`FileInputType::setValue("") -> m_fileList->clear()`).
+     */
+    const attachLiveFileList = (fileInput, selectedFiles) => {
+        const backing = [...selectedFiles];
+        const liveFileList = {
+            get length() {
+                return backing.length;
+            },
+            item(index) {
+                return backing[index] ?? null;
+            },
+            [Symbol.iterator]() {
+                return backing[Symbol.iterator]();
+            },
+        };
+        const syncSlots = () => {
+            for (let index = 0; index < selectedFiles.length; index += 1) {
+                if (index < backing.length) {
+                    liveFileList[index] = backing[index];
+                } else {
+                    delete liveFileList[index];
+                }
+            }
+        };
+        syncSlots();
+        let currentValue = selectedFiles.length > 0 ? `C:\\fakepath\\${selectedFiles[0].name}` : "";
+        Object.defineProperty(fileInput, "files", {
+            configurable: true,
+            get: () => liveFileList,
+        });
+        Object.defineProperty(fileInput, "value", {
+            configurable: true,
+            get: () => currentValue,
+            set: (nextValue) => {
+                currentValue = String(nextValue ?? "");
+                if (currentValue === "") {
+                    backing.length = 0;
+                    syncSlots();
+                }
+            },
+        });
+        return liveFileList;
+    };
+
+    const harness = createFakeImagesShellHarness([makeImageEntry("assets/existing.png", 1024, 1000)]);
+    const handle = await activateAppImages(harness.context);
+
+    try {
+        const windowContainer = harness.doc.createElement("div");
+        const winShell = harness.createWindowShell();
+        const unmountWindow = harness.getRegisteredWindowType().mount({
+            container: windowContainer,
+            launchParams: null,
+            restoredState: null,
+            windowId: "win-import-1",
+            windowShell: winShell.api,
+        });
+        await flushMicrotasks();
+
+        const importButton = windowContainer.querySelector('[data-action="import-images"]');
+        const fileInput = windowContainer.querySelector('input[type="file"]');
+        assert.ok(importButton, "gallery must render Import button");
+        assert.ok(fileInput, "gallery must render hidden file input");
+
+        let fileInputClicks = 0;
+        fileInput.addEventListener("click", () => {
+            fileInputClicks += 1;
+        });
+        importButton.click();
+        assert.equal(fileInputClicks, 1, "Import button must trigger file input click");
+
+        const pickedLiveList = attachLiveFileList(fileInput, [
+            {
+                arrayBuffer: async () => PNG_HEADER_BYTES.buffer,
+                name: "picked-shot.png",
+                size: PNG_HEADER_BYTES.length,
+                type: "image/png",
+            },
+            {
+                arrayBuffer: async () => PNG_HEADER_BYTES.buffer,
+                name: "diagram.webp",
+                size: PNG_HEADER_BYTES.length,
+                type: "image/webp",
+            },
+        ]);
+        fileInput.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+
+        assert.equal(
+            pickedLiveList.length,
+            0,
+            "file input reset must clear the live FileList after snapshotting so re-selecting works"
+        );
+        assert.equal(fileInput.value, "", "file input value must reset after change");
+        assert.ok(
+            harness.vaultFiles.some((entry) => entry.relativePath === "assets/images/picked-shot.png"),
+            "gallery Import must import first selected image from a live FileList"
+        );
+        assert.ok(
+            harness.vaultFiles.some((entry) => entry.relativePath === "assets/images/diagram.webp"),
+            "gallery Import must import all selected images from a live FileList"
+        );
+        assert.ok(
+            harness.notifications.some(
+                (entry) => entry.tone === "success" && entry.message.includes("Imported 2 images")
+            ),
+            "gallery Import must notify success after importing selected images"
+        );
+
+        // Background vault refresh while file dialog is open must preserve the mounted file input node.
+        const inputBeforeRefresh = windowContainer.querySelector('input[type="file"]');
+        harness.emitShellEvent("core:file:changed", {
+            event: { relativePath: "assets/existing.png", type: "vault_file_changed" },
+            seq: 10,
+            vaultEpoch: 1,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 160));
+        assert.equal(
+            windowContainer.querySelector('input[type="file"]'),
+            inputBeforeRefresh,
+            "gallery re-renders must preserve the same mounted file input element"
+        );
+
+        // Re-selecting the same filename imports with a collision-free suffix.
+        attachLiveFileList(inputBeforeRefresh, [
+            {
+                arrayBuffer: async () => PNG_HEADER_BYTES.buffer,
+                name: "picked-shot.png",
+                size: PNG_HEADER_BYTES.length,
+                type: "image/png",
+            },
+        ]);
+        inputBeforeRefresh.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.ok(
+            harness.vaultFiles.some((entry) => entry.relativePath === "assets/images/picked-shot-2.png"),
+            "re-importing the same filename must create a unique suffixed image"
+        );
+
+        // Verify <stratomicon-image-block> Import image picker also handles live FileList cleanly.
+        const doc = createMockDocument();
+        const definedElements = new Map();
+        const mockGlobal = {
+            customElements: {
+                define(name, ctor) {
+                    definedElements.set(name, ctor);
+                },
+                get(name) {
+                    return definedElements.get(name);
+                },
+            },
+            HTMLElement: MockElement,
+        };
+        registerNomComponents(mockGlobal);
+        const BlockCtor = definedElements.get("stratomicon-image-block");
+        const blockAst = {
+            children: [{ arguments: [{ kind: "quoted", value: "" }], kind: "field", name: "src" }],
+            directive: "image",
+            id: "img003",
+        };
+        const createdBlockImages = [];
+        const blockElement = new BlockCtor();
+        blockElement.ownerDocument = doc;
+        doc.body.appendChild(blockElement);
+        blockElement.setPluginContext({
+            config: { async get() { return {}; } },
+            log: { debug() {}, error() {}, info() {}, warn() {} },
+            nom: {
+                block: blockAst,
+                globalObject: mockGlobal,
+                isEditing: true,
+                onInputBlock() {},
+                onRegisterCardChrome() {},
+                readOnly: false,
+                theme: "dark",
+            },
+            pluginId: "app-images",
+            signal: new AbortController().signal,
+            transport: {
+                async createBinaryVaultFile(relativePath, bytesBase64) {
+                    createdBlockImages.push({ bytesBase64, relativePath });
+                    return makeImageEntry(relativePath, PNG_HEADER_BYTES.length);
+                },
+                async listVaultFiles() {
+                    return [];
+                },
+                resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+            },
+        });
+        await flushMicrotasks();
+
+        const blockFileInput = blockElement.querySelector('input[type="file"]');
+        assert.ok(blockFileInput, "image block editor must render file input");
+        const blockLiveList = attachLiveFileList(blockFileInput, [
+            {
+                arrayBuffer: async () => PNG_HEADER_BYTES.buffer,
+                name: "block-pick.png",
+                size: PNG_HEADER_BYTES.length,
+                type: "image/png",
+            },
+        ]);
+        blockFileInput.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+
+        assert.equal(blockLiveList.length, 0);
+        assert.equal(createdBlockImages.length, 1);
+        assert.equal(createdBlockImages[0].relativePath, "assets/images/block-pick.png");
+        assert.equal(
+            blockAst.children.find((field) => field.name === "src").arguments[0].value,
+            "assets/images/block-pick.png"
+        );
+
+        blockElement.disconnectedCallback();
+        unmountWindow();
+    } finally {
+        handle.dispose();
+        disposePluginRuntime();
+    }
+});

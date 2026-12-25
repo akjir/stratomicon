@@ -2,17 +2,20 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Pure structured diagnostic logging constants, severity/subsystem enums, rate-limiting
-//! primitives, and snapshot DTOs.
+//! primitives, and snapshot/delta/file DTOs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use stratomicon_library::{sanitize_slug_token, UtcTimestamp, SECONDS_PER_DAY};
 
-/// Maximum diagnostic log events accepted per plugin per UTC second (`strat-logging-spec-0.1.0.md`).
+/// Maximum diagnostic log events accepted per plugin per UTC second.
 pub(crate) const MAX_PLUGIN_LOG_EVENTS_PER_SECOND: usize = 128;
 
 /// Maximum distinct plugin rate-limiter buckets tracked simultaneously in memory.
 const MAX_TRACKED_PLUGIN_RATE_BUCKETS: usize = 128;
+
+/// Maximum length of the combined vault slug segment embedded in dated log filenames.
+const MAX_VAULT_SLUG_BYTES: usize = 48;
 
 /// Canonical filename prefix for daily diagnostic log files.
 pub const LOG_FILE_PREFIX: &str = "stratomicon_";
@@ -35,6 +38,9 @@ pub const MAX_LOG_FIELD_COUNT: usize = 24;
 /// Maximum permitted byte length of a single structured field value.
 pub const MAX_LOG_FIELD_VALUE_BYTES: usize = 512;
 
+/// Maximum number of retained local log files listed in one directory scan.
+pub const MAX_LOG_FILES_LISTED: usize = 128;
+
 /// Maximum permitted byte size of a single daily diagnostic log file (2 MiB).
 pub const MAX_LOG_FILE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -44,6 +50,9 @@ pub const MAX_LOG_LINES: usize = 5_000;
 /// Maximum permitted byte length of a single free-form log message.
 pub const MAX_LOG_MESSAGE_BYTES: usize = 1_024;
 
+/// Maximum structured log entries accepted in one `plugin_log_batch` call.
+pub const MAX_PLUGIN_LOG_BATCH_SIZE: usize = 32;
+
 /// Maximum number of dynamic secrets retained simultaneously for redaction.
 pub const MAX_REGISTERED_SECRETS: usize = 64;
 
@@ -52,6 +61,106 @@ pub const MAX_RETAINED_LOG_DAYS: i64 = 7;
 
 /// Maximum number of dated local log files retained per platform and vault stream.
 pub const MAX_RETAINED_LOG_FILES: usize = 5;
+
+/// Outcome returned when recording a bounded batch of plugin diagnostic log entries.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LogBatchRecordResult {
+    /// Number of entries dropped by filter thresholds, invalid payloads, or per-plugin rate limits.
+    pub dropped_count: usize,
+    /// Number of entries accepted and appended to the active diagnostic log stream.
+    pub recorded_count: usize,
+}
+
+/// Incremental diagnostic log delta returned by cursor-based polling (`get_logs_since`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogDeltaSnapshot {
+    /// Active dated log filename (`stratomicon_<YYYY-MM-DD>_<platform>_<vault>.log`).
+    pub active_file_name: String,
+    /// Full local filesystem path to the active log file when disk persistence is configured.
+    pub active_file_path: Option<String>,
+    /// Current serialized byte size of the in-memory log buffer.
+    pub buffer_bytes: usize,
+    /// Total `[CRASH]` entries across all buffered lines.
+    pub crash_count: usize,
+    /// Total plugin log events dropped by per-plugin rate limits in the current stream.
+    pub dropped_rate_limited_count: u64,
+    /// True when diagnostic logging is currently enabled in `config.nom`.
+    pub enabled: bool,
+    /// Total `[ERROR]` and `[CRASH]` entries across all buffered lines.
+    pub error_count: usize,
+    /// Cursor sequence requested by the caller (`0` on full reset).
+    pub from_seq: u64,
+    /// Compact metadata banner summary for UI display.
+    pub header_summary: String,
+    /// True when plugin log messages are currently accepted.
+    pub include_plugins: bool,
+    /// Latest monotonic line sequence present in the active buffer (`0` when empty).
+    pub latest_seq: u64,
+    /// Appended diagnostic lines since `from_seq`, or the complete buffer when `reset` is true.
+    pub lines: Vec<LogLineEntry>,
+    /// Configured maximum byte cap for the active buffer and daily log file.
+    pub max_file_bytes: usize,
+    /// Configured maximum line cap for the active buffer and daily log file.
+    pub max_lines: usize,
+    /// Current session metadata written to the `@meta` header block.
+    pub metadata: LogMetadata,
+    /// Active configured minimum severity level.
+    pub minimum_level: LogLevel,
+    /// Sorted unique plugin IDs observed in buffered log entries.
+    pub plugin_sources: Vec<String>,
+    /// Total non-header entries evicted by rolling 20% buffer pruning in this session.
+    pub pruned_count: u64,
+    /// Per-plugin counts of rate-limited dropped events in this session.
+    pub rate_limited_plugins: BTreeMap<String, u64>,
+    /// True when the consumer must replace its local buffer with `lines` instead of appending.
+    pub reset: bool,
+    /// Monotonic counter incremented on every log append, clear, or config change.
+    pub revision: u64,
+    /// Total non-header entries across all buffered lines.
+    pub total_entries: usize,
+    /// Total `[WARN]` entries across all buffered lines.
+    pub warning_count: usize,
+}
+
+/// Parsed content and summary counters of one retained local diagnostic log file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogFileContent {
+    /// Count of `[CRASH]` entries inside the loaded slice.
+    pub crash_count: usize,
+    /// Count of `[ERROR]` and `[CRASH]` entries inside the loaded slice.
+    pub error_count: usize,
+    /// Validated canonical filename (`stratomicon_<YYYY-MM-DD>_<platform>_<vault>.log`).
+    pub file_name: String,
+    /// Parsed structured lines loaded from the file (up to [`MAX_LOG_FILE_BYTES`]).
+    pub lines: Vec<LogLineEntry>,
+    /// Sorted unique plugin identifiers observed in the loaded file.
+    pub plugin_sources: Vec<String>,
+    /// Total on-disk file byte length.
+    pub size_bytes: u64,
+    /// Count of non-header entries inside the loaded slice.
+    pub total_entries: usize,
+    /// True when only the trailing [`MAX_LOG_FILE_BYTES`] bytes were read.
+    pub truncated: bool,
+    /// Count of `[WARN]` entries inside the loaded slice.
+    pub warning_count: usize,
+}
+
+/// Descriptor for one retained local daily diagnostic log file on disk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogFileSummary {
+    /// UTC calendar date parsed from the filename (`YYYY-MM-DD`).
+    pub date_utc: String,
+    /// Canonical filename (`stratomicon_<YYYY-MM-DD>_<platform>_<vault>.log`).
+    pub file_name: String,
+    /// True when this file corresponds to the currently active log stream file.
+    pub is_active: bool,
+    /// Platform slug parsed from the filename (`linux`, `windows`, `android`).
+    pub platform: String,
+    /// On-disk byte length of the log file.
+    pub size_bytes: u64,
+    /// Vault slug parsed from the filename (`app` or vault identifier slug).
+    pub vault_slug: String,
+}
 
 /// Severity level for structured diagnostic log entries.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -138,17 +247,27 @@ impl LogLevel {
     }
 }
 
-/// One pre-classified diagnostic log line included in [`LogSnapshot`].
+/// One pre-classified structured diagnostic log line included in snapshots and deltas.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LogLineEntry {
+    /// Sanitized event token (`<domain>.<action>`), when present.
+    pub event: Option<String>,
+    /// Sanitized structured `key=value` fields extracted from the payload.
+    pub fields: BTreeMap<String, String>,
     /// True when this line belongs to the `@meta` diagnostic session header block.
     pub is_header: bool,
     /// Parsed severity level of this line, when present.
     pub level: Option<LogLevel>,
+    /// Sanitized free-form message payload (`message="..."`), when present.
+    pub message: Option<String>,
+    /// Monotonic per-stream line sequence number (`>= 1` for buffered lines).
+    pub seq: u64,
     /// Canonical source label (`CORE`, `PLUGIN:pdf`, ...), when present.
     pub source_label: Option<String>,
     /// Exact single-line formatted diagnostic text.
     pub text: String,
+    /// UTC ISO-8601 timestamp prefix of this line, when present.
+    pub timestamp_utc: Option<String>,
 }
 
 /// Session and environment metadata written to the `@meta` diagnostic log header.
@@ -175,6 +294,12 @@ pub struct LogSnapshot {
     pub active_file_name: String,
     /// Full local filesystem path to the active log file when disk persistence is configured.
     pub active_file_path: Option<String>,
+    /// Current serialized byte size of the in-memory log buffer.
+    pub buffer_bytes: usize,
+    /// Total `[CRASH]` entries across all buffered lines.
+    pub crash_count: usize,
+    /// Total plugin log events dropped by per-plugin rate limits in the current stream.
+    pub dropped_rate_limited_count: u64,
     /// True when diagnostic logging is currently enabled in `config.nom`.
     pub enabled: bool,
     /// Total `[ERROR]` and `[CRASH]` entries across all buffered lines.
@@ -183,14 +308,24 @@ pub struct LogSnapshot {
     pub header_summary: String,
     /// True when plugin log messages are currently accepted.
     pub include_plugins: bool,
+    /// Latest monotonic line sequence present in the active buffer (`0` when empty).
+    pub latest_seq: u64,
     /// Ordered buffered diagnostic lines including `@meta` headers.
     pub lines: Vec<LogLineEntry>,
+    /// Configured maximum byte cap for the active buffer and daily log file.
+    pub max_file_bytes: usize,
+    /// Configured maximum line cap for the active buffer and daily log file.
+    pub max_lines: usize,
     /// Current session metadata written to the `@meta` header block.
     pub metadata: LogMetadata,
     /// Active configured minimum severity level.
     pub minimum_level: LogLevel,
     /// Sorted unique plugin IDs observed in buffered log entries.
     pub plugin_sources: Vec<String>,
+    /// Total non-header entries evicted by rolling 20% buffer pruning in this session.
+    pub pruned_count: u64,
+    /// Per-plugin counts of rate-limited dropped events in this session.
+    pub rate_limited_plugins: BTreeMap<String, u64>,
     /// Monotonic counter incremented on every log append, clear, or config change.
     pub revision: u64,
     /// Total non-header entries across all buffered lines.
@@ -209,6 +344,15 @@ pub enum LogSource {
 }
 
 impl LogSource {
+    /// Returns the unpadded canonical source token (`CORE`, `PLUGIN:pdf`, ...).
+    #[must_use]
+    pub fn canonical_label(&self) -> String {
+        match self {
+            Self::CoreSubsystem(subsystem) => subsystem.canonical_label().to_owned(),
+            Self::Plugin(plugin_id) => format!("PLUGIN:{plugin_id}"),
+        }
+    }
+
     /// Returns the bracket-padded source token aligning core subsystems to 9 characters.
     #[must_use]
     pub fn padded_label(&self) -> String {
@@ -241,6 +385,21 @@ pub enum LogSubsystem {
 }
 
 impl LogSubsystem {
+    /// Returns the unpadded uppercase subsystem token.
+    #[must_use]
+    pub const fn canonical_label(self) -> &'static str {
+        match self {
+            Self::Core => "CORE",
+            Self::Index => "INDEX",
+            Self::Mcp => "MCP",
+            Self::Nom => "NOM",
+            Self::Plugin => "PLUGIN",
+            Self::Sync => "SYNC",
+            Self::Transport => "TRANSPORT",
+            Self::Ui => "UI",
+        }
+    }
+
     /// Parses a case-insensitive subsystem identifier string.
     #[must_use]
     pub fn from_str_name(raw: &str) -> Option<Self> {
@@ -282,6 +441,19 @@ impl LogSubsystem {
     }
 }
 
+/// One validated diagnostic log item submitted inside a [`crate::CoreApi::plugin_log_batch`] call.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PluginLogBatchEntry {
+    /// Event token (`<domain>.<action>`).
+    pub event: String,
+    /// Structured stringified key-value fields.
+    pub fields: BTreeMap<String, String>,
+    /// Requested severity level (downgraded from `Crash` to `Error` for external plugins).
+    pub level: LogLevel,
+    /// Optional free-form message string.
+    pub message: Option<String>,
+}
+
 /// Compact zero-allocation counters describing the active [`super::LogStore`] buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LogSummaryCounts {
@@ -298,31 +470,53 @@ pub(crate) struct LogSummaryCounts {
 /// Zero-allocation counter contribution computed for one buffered diagnostic log line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct LineCountDelta {
+    pub(super) crashes: usize,
     pub(super) errors: usize,
     pub(super) total: usize,
     pub(super) warnings: usize,
 }
 
+/// Outcome of checking one plugin emission against the per-plugin 1-second rate limiter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RateLimitOutcome {
+    /// Event is within the plugin's per-second budget.
+    Allowed,
+    /// Event was dropped after an earlier warning already fired in the same UTC second.
+    Dropped,
+    /// First event dropped in the current UTC second (triggers one coalesced warning).
+    FirstDroppedInWindow,
+}
+
 /// Bounded per-plugin 1-second fixed-window rate limiter preventing infinite plugin log-spam loops.
 #[derive(Clone, Debug, Default)]
 pub(super) struct PluginRateLimiter {
+    dropped_by_plugin: BTreeMap<String, u64>,
+    total_dropped: u64,
     windows: BTreeMap<String, PluginRateWindow>,
 }
 
 impl PluginRateLimiter {
-    /// Returns true and increments the bucket when `plugin_id` has remaining budget in `current_second`.
-    pub(super) fn allow_event(&mut self, plugin_id: &str, current_second: i64) -> bool {
+    /// Checks `plugin_id`'s budget in `current_second`, recording drops deterministically.
+    pub(super) fn allow_event(&mut self, plugin_id: &str, current_second: i64) -> RateLimitOutcome {
         if let Some(window) = self.windows.get_mut(plugin_id) {
             if window.window_second == current_second {
                 if window.count >= MAX_PLUGIN_LOG_EVENTS_PER_SECOND {
-                    return false;
+                    let first_drop = !window.warned_in_window;
+                    window.warned_in_window = true;
+                    self.record_drop(plugin_id);
+                    return if first_drop {
+                        RateLimitOutcome::FirstDroppedInWindow
+                    } else {
+                        RateLimitOutcome::Dropped
+                    };
                 }
                 window.count += 1;
-                return true;
+                return RateLimitOutcome::Allowed;
             }
             window.window_second = current_second;
             window.count = 1;
-            return true;
+            window.warned_in_window = false;
+            return RateLimitOutcome::Allowed;
         }
 
         if self.windows.len() >= MAX_TRACKED_PLUGIN_RATE_BUCKETS {
@@ -336,15 +530,42 @@ impl PluginRateLimiter {
             plugin_id.to_owned(),
             PluginRateWindow {
                 count: 1,
+                warned_in_window: false,
                 window_second: current_second,
             },
         );
-        true
+        RateLimitOutcome::Allowed
     }
 
-    /// Clears all tracked per-plugin rate-limit windows.
+    /// Clears all tracked per-plugin rate-limit windows and drop statistics.
     pub(super) fn clear(&mut self) {
         self.windows.clear();
+        self.dropped_by_plugin.clear();
+        self.total_dropped = 0;
+    }
+
+    /// Returns a cloned map of per-plugin dropped event counts in this stream.
+    #[must_use]
+    pub(super) fn dropped_by_plugin(&self) -> BTreeMap<String, u64> {
+        self.dropped_by_plugin.clone()
+    }
+
+    /// Returns total rate-limited plugin log events dropped in this stream.
+    #[must_use]
+    pub(super) const fn total_dropped(&self) -> u64 {
+        self.total_dropped
+    }
+
+    fn record_drop(&mut self, plugin_id: &str) {
+        self.total_dropped = self.total_dropped.saturating_add(1);
+        if let Some(counter) = self.dropped_by_plugin.get_mut(plugin_id) {
+            *counter = counter.saturating_add(1);
+            return;
+        }
+        if self.dropped_by_plugin.len() >= MAX_TRACKED_PLUGIN_RATE_BUCKETS {
+            let _ = self.dropped_by_plugin.pop_first();
+        }
+        self.dropped_by_plugin.insert(plugin_id.to_owned(), 1);
     }
 }
 
@@ -352,6 +573,7 @@ impl PluginRateLimiter {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PluginRateWindow {
     count: usize,
+    warned_in_window: bool,
     window_second: i64,
 }
 
@@ -361,23 +583,27 @@ pub(super) fn is_header_line(line: &str) -> bool {
     line.starts_with("===") || line.starts_with("@meta ")
 }
 
-/// Classifies one formatted diagnostic line into entry, warning, and error counter deltas.
-pub(super) fn classify_line_counts(line: &str) -> LineCountDelta {
-    if is_header_line(line) {
+/// Classifies one pre-parsed [`LogLineEntry`] into entry, warning, error, and crash deltas.
+#[must_use]
+pub(super) const fn classify_entry_counts(entry: &LogLineEntry) -> LineCountDelta {
+    if entry.is_header {
         return LineCountDelta {
+            crashes: 0,
             errors: 0,
             total: 0,
             warnings: 0,
         };
     }
 
-    let (warnings, errors) = match parse_line_level(line) {
-        Some(LogLevel::Warn) => (1, 0),
-        Some(LogLevel::Error | LogLevel::Crash) => (0, 1),
-        Some(LogLevel::Debug | LogLevel::Info) | None => (0, 0),
+    let (warnings, errors, crashes) = match entry.level {
+        Some(LogLevel::Warn) => (1, 0, 0),
+        Some(LogLevel::Error) => (0, 1, 0),
+        Some(LogLevel::Crash) => (0, 1, 1),
+        Some(LogLevel::Debug | LogLevel::Info) | None => (0, 0, 0),
     };
 
     LineCountDelta {
+        crashes,
         errors,
         total: 1,
         warnings,
@@ -390,17 +616,14 @@ pub(super) fn count_parsed_entry(
     total_entries: &mut usize,
     warning_count: &mut usize,
     error_count: &mut usize,
+    crash_count: &mut usize,
     plugin_set: &mut BTreeSet<String>,
 ) {
-    if entry.is_header {
-        return;
-    }
-    *total_entries = total_entries.saturating_add(1);
-    match entry.level {
-        Some(LogLevel::Warn) => *warning_count = warning_count.saturating_add(1),
-        Some(LogLevel::Error | LogLevel::Crash) => *error_count = error_count.saturating_add(1),
-        Some(LogLevel::Debug | LogLevel::Info) | None => {}
-    }
+    let delta = classify_entry_counts(entry);
+    *total_entries = total_entries.saturating_add(delta.total);
+    *warning_count = warning_count.saturating_add(delta.warnings);
+    *error_count = error_count.saturating_add(delta.errors);
+    *crash_count = crash_count.saturating_add(delta.crashes);
     if let Some(source) = entry.source_label.as_deref() {
         if let Some(plugin_id) = source.strip_prefix("PLUGIN:") {
             if !plugin_id.is_empty() {
@@ -421,8 +644,11 @@ pub(super) const fn current_platform_slug() -> &'static str {
     }
 }
 
-/// Extracts a safe lowercase vault identifier slug from the last segment of `vault_path`.
-pub(super) fn derive_vault_slug(vault_path: Option<&str>) -> String {
+/// Extracts a safe lowercase vault identifier slug from `vault_path` and optional stable `vault_id`.
+///
+/// When `vault_id` is supplied alongside `vault_path`, appends a bounded suffix from `vault_id`
+/// so two vaults sharing the same folder name never collide in the same log filename.
+pub(super) fn derive_vault_slug(vault_path: Option<&str>, vault_id: Option<&str>) -> String {
     let Some(raw) = vault_path else {
         return "app".to_owned();
     };
@@ -431,14 +657,25 @@ pub(super) fn derive_vault_slug(vault_path: Option<&str>) -> String {
         return "app".to_owned();
     }
     let last_segment = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    sanitize_slug_token(last_segment, "app", 48)
-}
-
-/// Extracts the parsed [`LogLevel`] from the first `[LEVEL]` bracket token of a log line.
-pub(super) fn parse_line_level(line: &str) -> Option<LogLevel> {
-    line.split_once('[')
-        .and_then(|(_, remainder)| remainder.split_once(']'))
-        .and_then(|(token, _)| LogLevel::from_str_name(token))
+    let base_slug = sanitize_slug_token(last_segment, "app", MAX_VAULT_SLUG_BYTES);
+    let Some(raw_id) = vault_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return base_slug;
+    };
+    let safe_id = sanitize_slug_token(raw_id, "", 12);
+    if safe_id.is_empty() {
+        return base_slug;
+    }
+    let suffix = &safe_id[..safe_id.len().min(6)];
+    let max_base = MAX_VAULT_SLUG_BYTES.saturating_sub(suffix.len() + 1);
+    let truncated_base = base_slug
+        .get(..base_slug.len().min(max_base))
+        .unwrap_or(&base_slug)
+        .trim_end_matches('-');
+    if truncated_base.is_empty() {
+        format!("vault-{suffix}")
+    } else {
+        format!("{truncated_base}-{suffix}")
+    }
 }
 
 /// Computes uniform UTC epoch seconds for rate-limiting window checks.
@@ -487,5 +724,17 @@ mod tests {
             );
         }
         assert_eq!(LogSubsystem::from_str_name("bogus"), None);
+    }
+
+    #[test]
+    fn derive_vault_slug_disambiguates_identical_folder_names_with_vault_id() {
+        assert_eq!(derive_vault_slug(None, None), "app");
+        assert_eq!(derive_vault_slug(Some("/tmp/notes"), None), "notes");
+        let work_slug = derive_vault_slug(Some("/work/notes"), Some("4wElC0mE1a"));
+        let personal_slug = derive_vault_slug(Some("/personal/notes"), Some("9xYzAbCdEf"));
+        assert_ne!(work_slug, personal_slug);
+        assert!(work_slug.starts_with("notes-"));
+        assert!(personal_slug.starts_with("notes-"));
+        assert!(work_slug.len() <= MAX_VAULT_SLUG_BYTES);
     }
 }

@@ -3,7 +3,8 @@
 
 /**
  * Pure safe-DOM layout builders for the core `app-log` single-window Diagnostic logs console
- * (central live console surface, Left Filter drawer, and Bottom Event detail drawer).
+ * (central toolbar + metadata strip + live console surface, Left Filter drawer, and Bottom
+ * structured Event detail drawer).
  */
 
 const VIEWER_LEVEL_OPTIONS = Object.freeze([
@@ -20,8 +21,14 @@ const VIEWER_LEVEL_OPTIONS = Object.freeze([
  *   consoleBody: HTMLDivElement,
  *   copyAllButton: HTMLButtonElement,
  *   copyFilteredButton: HTMLButtonElement,
+ *   exportButton: HTMLButtonElement,
+ *   fileSelect: HTMLSelectElement,
+ *   followPillButton: HTMLButtonElement,
  *   metadataSummary: HTMLSpanElement,
+ *   nextErrorButton: HTMLButtonElement,
+ *   prevErrorButton: HTMLButtonElement,
  *   refreshButton: HTMLButtonElement,
+ *   revealFolderButton: HTMLButtonElement,
  *   root: HTMLElement,
  *   scrollBottomButton: HTMLButtonElement,
  *   statsCounter: HTMLSpanElement,
@@ -30,10 +37,12 @@ const VIEWER_LEVEL_OPTIONS = Object.freeze([
 
 /**
  * @typedef {{
+ *   caseSensitiveButton: HTMLButtonElement,
  *   levelSelect: HTMLSelectElement,
  *   pluginPills: HTMLDivElement,
  *   pluginsAllButton: HTMLButtonElement,
  *   pluginsNoneButton: HTMLButtonElement,
+ *   resetFiltersButton: HTMLButtonElement,
  *   root: HTMLDivElement,
  *   searchInput: HTMLInputElement,
  *   subsystemPills: HTMLDivElement,
@@ -44,7 +53,13 @@ const VIEWER_LEVEL_OPTIONS = Object.freeze([
 
 /**
  * @typedef {{
+ *   chipsRow: HTMLDivElement,
  *   copyButton: HTMLButtonElement,
+ *   copyJsonButton: HTMLButtonElement,
+ *   fieldsList: HTMLDivElement,
+ *   fieldsSection: HTMLDivElement,
+ *   filterEventButton: HTMLButtonElement,
+ *   filterSourceButton: HTMLButtonElement,
  *   metaLabel: HTMLSpanElement,
  *   pre: HTMLPreElement,
  *   root: HTMLDivElement,
@@ -63,27 +78,34 @@ export function buildLogViewerSurfaceDom(documentObject, shell) {
     root.id = "app-log-viewer";
     root.setAttribute("aria-label", "Diagnostic logs");
 
-    const headerParts = buildLogViewerHeader(documentObject, shell);
+    const toolbarParts = buildLogViewerToolbar(documentObject, shell);
     const metadataParts = buildMetadataStrip(documentObject);
     const consoleParts = buildConsolePanel(documentObject);
 
-    root.append(headerParts.header, metadataParts.metadataStrip, consoleParts.consolePanel);
+    root.append(toolbarParts.toolbar, metadataParts.metadataStrip, consoleParts.consolePanel);
 
     return {
-        clearButton: headerParts.clearButton,
+        clearButton: toolbarParts.clearButton,
         consoleBody: consoleParts.consoleBody,
-        copyAllButton: headerParts.copyAllButton,
-        copyFilteredButton: headerParts.copyFilteredButton,
+        copyAllButton: toolbarParts.copyAllButton,
+        copyFilteredButton: toolbarParts.copyFilteredButton,
+        exportButton: toolbarParts.exportButton,
+        fileSelect: toolbarParts.fileSelect,
+        followPillButton: toolbarParts.followPillButton,
         metadataSummary: metadataParts.metadataSummary,
-        refreshButton: headerParts.refreshButton,
+        nextErrorButton: toolbarParts.nextErrorButton,
+        prevErrorButton: toolbarParts.prevErrorButton,
+        refreshButton: toolbarParts.refreshButton,
+        revealFolderButton: toolbarParts.revealFolderButton,
         root,
-        scrollBottomButton: headerParts.scrollBottomButton,
+        scrollBottomButton: toolbarParts.scrollBottomButton,
         statsCounter: metadataParts.statsCounter,
     };
 }
 
 /**
- * Builds the Left Filter drawer DOM containing severity select, search input, and source pills.
+ * Builds the Left Filter drawer DOM containing severity select, structured search input,
+ * case sensitivity toggle, reset button, and source pills.
  * @param {Document} documentObject DOM factory.
  * @returns {LogFilterDrawerElements}
  */
@@ -107,17 +129,33 @@ export function buildLogFilterDrawerDom(documentObject) {
         levelSelect.appendChild(option);
     }
 
+    const searchHeader = documentObject.createElement("div");
+    searchHeader.className = "log-pill-header";
+
     const searchLabel = documentObject.createElement("label");
     searchLabel.className = "log-filter-label";
     searchLabel.setAttribute("for", "log-viewer-search-input");
     searchLabel.textContent = "Filter text";
 
+    const caseSensitiveButton = documentObject.createElement("button");
+    caseSensitiveButton.className = "btn btn-subtle btn-xs log-case-toggle";
+    caseSensitiveButton.id = "log-viewer-case-sensitive-button";
+    caseSensitiveButton.type = "button";
+    caseSensitiveButton.setAttribute("aria-pressed", "false");
+    caseSensitiveButton.title = "Match case";
+    caseSensitiveButton.textContent = "Aa";
+    searchHeader.append(searchLabel, caseSensitiveButton);
+
     const searchInput = documentObject.createElement("input");
     searchInput.className = "text-input";
     searchInput.id = "log-viewer-search-input";
     searchInput.type = "search";
-    searchInput.placeholder = "Filter event, message, or key=value";
+    searchInput.placeholder = "Filter event:, source:, level:, -exclude";
     searchInput.setAttribute("aria-label", "Filter log text");
+
+    const searchHint = documentObject.createElement("p");
+    searchHint.className = "muted-note log-search-hint";
+    searchHint.textContent = "Supports event:<name>, source:<tag>, level:<lvl>, -exclude";
 
     const subsystemSection = buildPillFilterSection(documentObject, {
         allButtonId: "log-filter-subsystems-all",
@@ -132,20 +170,33 @@ export function buildLogFilterDrawerDom(documentObject) {
         noneButtonId: "log-filter-plugins-none",
     });
 
+    const resetRow = documentObject.createElement("div");
+    resetRow.className = "log-filter-reset-row";
+    const resetFiltersButton = documentObject.createElement("button");
+    resetFiltersButton.className = "btn btn-subtle btn-xs";
+    resetFiltersButton.id = "log-viewer-reset-filters-button";
+    resetFiltersButton.type = "button";
+    resetFiltersButton.textContent = "Reset filters";
+    resetRow.appendChild(resetFiltersButton);
+
     root.append(
         levelLabel,
         levelSelect,
-        searchLabel,
+        searchHeader,
         searchInput,
+        searchHint,
         subsystemSection.section,
-        pluginSection.section
+        pluginSection.section,
+        resetRow
     );
 
     return {
+        caseSensitiveButton,
         levelSelect,
         pluginPills: pluginSection.pillsContainer,
         pluginsAllButton: pluginSection.allButton,
         pluginsNoneButton: pluginSection.noneButton,
+        resetFiltersButton,
         root,
         searchInput,
         subsystemPills: subsystemSection.pillsContainer,
@@ -155,7 +206,8 @@ export function buildLogFilterDrawerDom(documentObject) {
 }
 
 /**
- * Builds the Bottom Event detail drawer DOM displaying the full text of the selected log entry.
+ * Builds the Bottom Event detail drawer DOM displaying structured metadata chips,
+ * copyable key-value fields, quick filter actions, and the full canonical raw line.
  * @param {Document} documentObject DOM factory.
  * @returns {LogDetailDrawerElements}
  */
@@ -170,20 +222,70 @@ export function buildLogDetailDrawerDom(documentObject) {
     metaLabel.className = "log-detail-meta";
     metaLabel.textContent = "Click any log line to inspect its full payload.";
 
+    const actions = documentObject.createElement("div");
+    actions.className = "log-detail-actions";
+
+    const filterSourceButton = documentObject.createElement("button");
+    filterSourceButton.type = "button";
+    filterSourceButton.id = "log-detail-filter-source-button";
+    filterSourceButton.className = "btn btn-subtle btn-xs";
+    filterSourceButton.textContent = "Filter source";
+    filterSourceButton.disabled = true;
+
+    const filterEventButton = documentObject.createElement("button");
+    filterEventButton.type = "button";
+    filterEventButton.id = "log-detail-filter-event-button";
+    filterEventButton.className = "btn btn-subtle btn-xs";
+    filterEventButton.textContent = "Filter event";
+    filterEventButton.disabled = true;
+
     const copyButton = documentObject.createElement("button");
     copyButton.type = "button";
+    copyButton.id = "log-detail-copy-line-button";
     copyButton.className = "btn btn-subtle btn-xs";
     copyButton.textContent = "Copy line";
     copyButton.disabled = true;
 
-    bar.append(metaLabel, copyButton);
+    const copyJsonButton = documentObject.createElement("button");
+    copyJsonButton.type = "button";
+    copyJsonButton.id = "log-detail-copy-json-button";
+    copyJsonButton.className = "btn btn-subtle btn-xs";
+    copyJsonButton.textContent = "Copy JSON";
+    copyJsonButton.disabled = true;
+
+    actions.append(filterSourceButton, filterEventButton, copyButton, copyJsonButton);
+    bar.append(metaLabel, actions);
+
+    const chipsRow = documentObject.createElement("div");
+    chipsRow.className = "log-detail-chips";
+    chipsRow.hidden = true;
+
+    const fieldsSection = documentObject.createElement("div");
+    fieldsSection.className = "log-detail-fields-section";
+    fieldsSection.hidden = true;
+
+    const fieldsList = documentObject.createElement("div");
+    fieldsList.className = "log-detail-fields-grid";
+    fieldsList.id = "log-detail-fields-grid";
+    fieldsSection.appendChild(fieldsList);
 
     const pre = documentObject.createElement("pre");
     pre.className = "log-detail-pre";
     pre.textContent = "No event selected.";
 
-    root.append(bar, pre);
-    return { copyButton, metaLabel, pre, root };
+    root.append(bar, chipsRow, fieldsSection, pre);
+    return {
+        chipsRow,
+        copyButton,
+        copyJsonButton,
+        fieldsList,
+        fieldsSection,
+        filterEventButton,
+        filterSourceButton,
+        metaLabel,
+        pre,
+        root,
+    };
 }
 
 /**
@@ -233,7 +335,7 @@ export function buildPillFilterSection(documentObject, sectionConfiguration) {
  * Creates a compact toolbar button with optional SVG icon.
  * @param {Document} documentObject DOM factory.
  * @param {Readonly<ShellPluginApi>} shell Host shell API.
- * @param {{ className: string, icon?: string, id: string, label: string }} buttonDescriptor Button descriptor.
+ * @param {{ className: string, icon?: string, id: string, label: string, title?: string }} buttonDescriptor Button descriptor.
  * @returns {HTMLButtonElement}
  */
 export function createToolbarButton(documentObject, shell, buttonDescriptor) {
@@ -241,6 +343,9 @@ export function createToolbarButton(documentObject, shell, buttonDescriptor) {
     button.className = buttonDescriptor.className;
     button.id = buttonDescriptor.id;
     button.type = "button";
+    if (buttonDescriptor.title) {
+        button.title = buttonDescriptor.title;
+    }
     if (buttonDescriptor.icon && typeof shell.createIcon === "function") {
         button.appendChild(shell.createIcon(buttonDescriptor.icon, "ui-icon-xs"));
     }
@@ -251,14 +356,22 @@ export function createToolbarButton(documentObject, shell, buttonDescriptor) {
 }
 
 /**
- * Renders an interactive row of toggleable source filter pills.
+ * Renders an interactive row of toggleable source filter pills with optional abort signal cleanup.
  * @param {Document} documentObject DOM factory.
  * @param {HTMLElement} container Target container node.
  * @param {readonly string[]} items Ordered item identifiers.
  * @param {Set<string>} selectedSet Active selection set.
  * @param {(item: string) => void} onToggle Toggle callback.
+ * @param {AbortSignal | null} [signal] Optional abort signal to clean up listeners on rebuild/unmount.
  */
-export function renderTogglePillRow(documentObject, container, items, selectedSet, onToggle) {
+export function renderTogglePillRow(
+    documentObject,
+    container,
+    items,
+    selectedSet,
+    onToggle,
+    signal = null
+) {
     const fragment = documentObject.createDocumentFragment();
     for (const item of items) {
         const active = selectedSet.has(item);
@@ -268,7 +381,11 @@ export function renderTogglePillRow(documentObject, container, items, selectedSe
         button.setAttribute("aria-pressed", String(active));
         button.setAttribute("data-filter-token", item);
         button.textContent = item;
-        button.addEventListener("click", () => onToggle(item));
+        if (signal) {
+            button.addEventListener("click", () => onToggle(item), { signal });
+        } else {
+            button.addEventListener("click", () => onToggle(item));
+        }
         fragment.appendChild(button);
     }
     container.replaceChildren(fragment);
@@ -283,12 +400,53 @@ function buildConsolePanel(documentObject) {
     consoleBody.id = "log-viewer-console";
     consoleBody.setAttribute("role", "log");
     consoleBody.setAttribute("aria-live", "polite");
+    consoleBody.tabIndex = 0;
     consolePanel.appendChild(consoleBody);
 
     return { consoleBody, consolePanel };
 }
 
-function buildLogViewerActions(documentObject, shell) {
+function buildLogViewerToolbar(documentObject, shell) {
+    const toolbar = documentObject.createElement("header");
+    toolbar.className = "log-viewer-header";
+
+    const streamGroup = documentObject.createElement("div");
+    streamGroup.className = "log-viewer-stream-group";
+
+    const followPillButton = documentObject.createElement("button");
+    followPillButton.className = "btn btn-xs log-follow-pill";
+    followPillButton.id = "log-viewer-follow-pill";
+    followPillButton.type = "button";
+    followPillButton.dataset.followState = "live";
+    followPillButton.title = "Toggle live auto-follow (F)";
+    followPillButton.textContent = "Live";
+
+    const fileSelect = documentObject.createElement("select");
+    fileSelect.className = "select-input log-file-select";
+    fileSelect.id = "log-viewer-file-select";
+    fileSelect.setAttribute("aria-label", "Select log file");
+    const liveOption = documentObject.createElement("option");
+    liveOption.value = "";
+    liveOption.textContent = "Live stream";
+    fileSelect.appendChild(liveOption);
+
+    const prevErrorButton = createToolbarButton(documentObject, shell, {
+        className: "btn btn-subtle btn-xs",
+        icon: "chevron-up",
+        id: "log-viewer-prev-error-button",
+        label: "Prev error",
+        title: "Jump to previous error or crash",
+    });
+    const nextErrorButton = createToolbarButton(documentObject, shell, {
+        className: "btn btn-subtle btn-xs",
+        icon: "chevron-down",
+        id: "log-viewer-next-error-button",
+        label: "Next error",
+        title: "Jump to next error or crash",
+    });
+
+    streamGroup.append(followPillButton, fileSelect, prevErrorButton, nextErrorButton);
+
     const actions = documentObject.createElement("div");
     actions.className = "log-viewer-actions";
 
@@ -308,6 +466,22 @@ function buildLogViewerActions(documentObject, shell) {
         id: "log-viewer-copy-all-button",
         label: "Copy all",
     });
+    const exportButton = createToolbarButton(documentObject, shell, {
+        className: "btn btn-subtle btn-xs",
+        icon: "download",
+        id: "log-viewer-export-button",
+        label: "Export",
+        title: "Export filtered or complete logs as .log or JSON",
+    });
+    const revealFolderButton = createToolbarButton(documentObject, shell, {
+        className: "btn btn-subtle btn-xs",
+        icon: "folder-open",
+        id: "log-viewer-reveal-folder-button",
+        label: "Open folder",
+        title: "Open local diagnostic log directory",
+    });
+    revealFolderButton.hidden = true;
+
     const scrollBottomButton = createToolbarButton(documentObject, shell, {
         className: "btn btn-subtle btn-xs",
         id: "log-viewer-scroll-bottom-button",
@@ -322,41 +496,27 @@ function buildLogViewerActions(documentObject, shell) {
         refreshButton,
         copyFilteredButton,
         copyAllButton,
+        exportButton,
+        revealFolderButton,
         scrollBottomButton,
         clearButton
     );
 
+    toolbar.append(streamGroup, actions);
+
     return {
-        actions,
         clearButton,
         copyAllButton,
         copyFilteredButton,
+        exportButton,
+        fileSelect,
+        followPillButton,
+        nextErrorButton,
+        prevErrorButton,
         refreshButton,
+        revealFolderButton,
         scrollBottomButton,
-    };
-}
-
-function buildLogViewerHeader(documentObject, shell) {
-    const header = documentObject.createElement("header");
-    header.className = "log-viewer-header";
-
-    const titleGroup = documentObject.createElement("div");
-    titleGroup.className = "log-viewer-title-group";
-    const heading = documentObject.createElement("h1");
-    heading.className = "log-viewer-heading";
-    heading.textContent = "Diagnostic logs";
-    titleGroup.appendChild(heading);
-
-    const actionParts = buildLogViewerActions(documentObject, shell);
-    header.append(titleGroup, actionParts.actions);
-
-    return {
-        clearButton: actionParts.clearButton,
-        copyAllButton: actionParts.copyAllButton,
-        copyFilteredButton: actionParts.copyFilteredButton,
-        header,
-        refreshButton: actionParts.refreshButton,
-        scrollBottomButton: actionParts.scrollBottomButton,
+        toolbar,
     };
 }
 

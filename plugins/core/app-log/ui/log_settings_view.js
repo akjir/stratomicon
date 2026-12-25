@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM Diagnostics settings view builder and mount/sync controller for the core `app-log` plugin.
+ * Safe-DOM Diagnostics settings view builder and mount/sync controller for `app-log` (`0.10.0`),
+ * covering core `logging` module options and device-local `app-log` viewer preferences.
  */
 
 const ALLOWED_LOG_LEVELS = new Set(["debug", "info", "warn", "error"]);
@@ -14,10 +15,27 @@ const SETTINGS_LEVEL_OPTIONS = Object.freeze([
     ["error", "Error"],
 ]);
 
+const TIMESTAMP_MODE_OPTIONS = Object.freeze([
+    ["utc", "UTC (ISO-8601)"],
+    ["local", "Local time"],
+    ["relative", "Relative (ago)"],
+]);
+
 /**
  * Builds the safe-DOM Diagnostics settings pane owned by the `app-log` Core plugin.
  * @param {Document} documentObject DOM factory.
- * @returns {{ enabledCheckbox: HTMLInputElement, fileLabel: HTMLSpanElement, fragment: DocumentFragment, includePluginsCheckbox: HTMLInputElement, levelSelect: HTMLSelectElement, openLogsButton: HTMLButtonElement }}
+ * @returns {{
+ *   confirmClearCheckbox: HTMLInputElement,
+ *   enabledCheckbox: HTMLInputElement,
+ *   fileLabel: HTMLSpanElement,
+ *   fragment: DocumentFragment,
+ *   includePluginsCheckbox: HTMLInputElement,
+ *   levelSelect: HTMLSelectElement,
+ *   openLogsButton: HTMLButtonElement,
+ *   revealLogsButton: HTMLButtonElement,
+ *   timestampModeSelect: HTMLSelectElement,
+ *   wrapLinesCheckbox: HTMLInputElement,
+ * }}
  */
 export function buildDiagnosticsSettingsDom(documentObject) {
     const fragment = documentObject.createDocumentFragment();
@@ -29,7 +47,14 @@ export function buildDiagnosticsSettingsDom(documentObject) {
             "Record structured core and plugin events to local daily log files and show the log viewer icon above the vault switcher.",
         title: "Diagnostic logging",
     });
-    const levelRow = buildLevelSettingsRow(documentObject);
+    const levelRow = buildSelectSettingsRow(documentObject, {
+        ariaLabel: "Minimum log level",
+        description:
+            "Choose the lowest severity written to memory and local log files (saved in config.nom).",
+        options: SETTINGS_LEVEL_OPTIONS,
+        selectId: "settings-logging-level",
+        title: "Minimum log level",
+    });
     const pluginsRow = buildCheckboxSettingsRow(documentObject, {
         checkboxId: "settings-logging-include-plugins",
         checkboxLabel: "Include",
@@ -38,22 +63,69 @@ export function buildDiagnosticsSettingsDom(documentObject) {
             "Record sanitized diagnostic events emitted by core and external plugins.",
         title: "Include plugin logs",
     });
+    const timestampRow = buildSelectSettingsRow(documentObject, {
+        ariaLabel: "Timestamp display format",
+        description:
+            "Choose how timestamps render inside the Diagnostic logs console (device-local).",
+        options: TIMESTAMP_MODE_OPTIONS,
+        selectId: "settings-logging-timestamp-mode",
+        title: "Timestamp display",
+    });
+    const wrapLinesRow = buildCheckboxSettingsRow(documentObject, {
+        checkboxId: "settings-logging-wrap-lines",
+        checkboxLabel: "Wrap",
+        checked: false,
+        description:
+            "Wrap long log entries across multiple lines instead of horizontal scrolling (device-local).",
+        title: "Wrap long lines",
+    });
+    const confirmClearRow = buildCheckboxSettingsRow(documentObject, {
+        checkboxId: "settings-logging-confirm-clear",
+        checkboxLabel: "Confirm",
+        checked: false,
+        description:
+            "Ask for confirmation before deleting buffered and local daily log files (device-local).",
+        title: "Confirm before clearing logs",
+    });
     const footerRow = buildFooterSettingsRow(documentObject);
 
-    fragment.append(enabledRow.row, levelRow.row, pluginsRow.row, footerRow.row);
+    fragment.append(
+        enabledRow.row,
+        levelRow.row,
+        pluginsRow.row,
+        timestampRow.row,
+        wrapLinesRow.row,
+        confirmClearRow.row,
+        footerRow.row
+    );
     return {
+        confirmClearCheckbox: confirmClearRow.checkbox,
         enabledCheckbox: enabledRow.checkbox,
         fileLabel: footerRow.fileLabel,
         fragment,
         includePluginsCheckbox: pluginsRow.checkbox,
-        levelSelect: levelRow.levelSelect,
+        levelSelect: levelRow.select,
         openLogsButton: footerRow.openLogsButton,
+        revealLogsButton: footerRow.revealLogsButton,
+        timestampModeSelect: timestampRow.select,
+        wrapLinesCheckbox: wrapLinesRow.checkbox,
     };
 }
 
 /**
  * Creates the mount and sync controller for the Diagnostics settings section.
- * @param {{ documentObject: Document, getLoggingConfiguration: () => { enabled: boolean, includePlugins: boolean, level: string }, getSnapshot: () => LogSnapshot | null, onOpenLogs: () => void, onUpdateOption: (key: string, value: boolean | string, successMessage: string) => Promise<void> }} options Controller dependencies.
+ * @param {{
+ *   documentObject: Document,
+ *   getLoggingConfiguration: () => { enabled: boolean, includePlugins: boolean, level: string },
+ *   getRetainedFileCount?: () => number,
+ *   getSnapshot: () => LogSnapshot | null,
+ *   getViewerPreferences?: () => { confirmClear: boolean, timestampMode: "local" | "relative" | "utc", wrapLines: boolean },
+ *   isRevealSupported?: () => boolean,
+ *   onOpenLogs: () => void,
+ *   onRevealLogsDirectory?: () => Promise<void> | void,
+ *   onUpdateOption: (key: string, value: boolean | string, successMessage: string) => Promise<void>,
+ *   onUpdatePreference?: (key: string, value: boolean | string, successMessage: string) => Promise<void>,
+ * }} options Controller dependencies.
  * @returns {{ mount: (container: HTMLElement) => () => void, sync: () => void }}
  */
 export function createDiagnosticsSettingsController(options) {
@@ -64,14 +136,27 @@ export function createDiagnosticsSettingsController(options) {
             return;
         }
         const loggingConfiguration = options.getLoggingConfiguration();
+        const viewerPreferences = options.getViewerPreferences?.() ?? {
+            confirmClear: false,
+            timestampMode: "utc",
+            wrapLines: false,
+        };
         const snapshot = options.getSnapshot();
+        const retainedCount = options.getRetainedFileCount?.() ?? 0;
+
         settingsElements.enabledCheckbox.checked = loggingConfiguration.enabled;
         settingsElements.levelSelect.value = loggingConfiguration.level;
         settingsElements.includePluginsCheckbox.checked = loggingConfiguration.includePlugins;
+        settingsElements.timestampModeSelect.value = viewerPreferences.timestampMode;
+        settingsElements.wrapLinesCheckbox.checked = viewerPreferences.wrapLines;
+        settingsElements.confirmClearCheckbox.checked = viewerPreferences.confirmClear;
         settingsElements.openLogsButton.hidden = !loggingConfiguration.enabled;
+        settingsElements.revealLogsButton.hidden =
+            !loggingConfiguration.enabled || !options.isRevealSupported?.();
         settingsElements.fileLabel.textContent = resolveActiveLogFileLabel(
             loggingConfiguration.enabled,
-            snapshot
+            snapshot,
+            retainedCount
         );
     };
 
@@ -109,12 +194,6 @@ export function normalizeLoggingConfig(loggingSection) {
     };
 }
 
-/**
- * Registers change and click listeners for the mounted Diagnostics settings controls.
- * @param {Array<() => void>} disposers Listener disposer collection.
- * @param {{ enabledCheckbox: HTMLInputElement, includePluginsCheckbox: HTMLInputElement, levelSelect: HTMLSelectElement, openLogsButton: HTMLButtonElement }} elements Mounted settings elements.
- * @param {{ onOpenLogs: () => void, onUpdateOption: (key: string, value: boolean | string, successMessage: string) => Promise<void> }} callbacks Interaction callbacks.
- */
 function bindDiagnosticsSettingsListeners(disposers, elements, callbacks) {
     registerDomListener(disposers, elements.enabledCheckbox, "change", () => {
         const enabled = Boolean(elements.enabledCheckbox.checked);
@@ -144,17 +223,40 @@ function bindDiagnosticsSettingsListeners(disposers, elements, callbacks) {
                 : "Disabled plugin diagnostic log capture in config.nom."
         );
     });
+    registerDomListener(disposers, elements.timestampModeSelect, "change", () => {
+        const mode = elements.timestampModeSelect.value || "utc";
+        void callbacks.onUpdatePreference?.(
+            "timestamp_mode",
+            mode,
+            "Updated log timestamp display preference."
+        );
+    });
+    registerDomListener(disposers, elements.wrapLinesCheckbox, "change", () => {
+        const wrapLines = Boolean(elements.wrapLinesCheckbox.checked);
+        void callbacks.onUpdatePreference?.(
+            "wrap_lines",
+            wrapLines,
+            wrapLines ? "Enabled line wrapping in log viewer." : "Disabled line wrapping in log viewer."
+        );
+    });
+    registerDomListener(disposers, elements.confirmClearCheckbox, "change", () => {
+        const confirmClear = Boolean(elements.confirmClearCheckbox.checked);
+        void callbacks.onUpdatePreference?.(
+            "confirm_clear",
+            confirmClear,
+            confirmClear
+                ? "Enabled confirmation prompt before clearing logs."
+                : "Disabled confirmation prompt before clearing logs."
+        );
+    });
     registerDomListener(disposers, elements.openLogsButton, "click", () => {
         callbacks.onOpenLogs();
     });
+    registerDomListener(disposers, elements.revealLogsButton, "click", () => {
+        void callbacks.onRevealLogsDirectory?.();
+    });
 }
 
-/**
- * Builds one checkbox toggle row inside the Diagnostics settings pane.
- * @param {Document} documentObject DOM factory.
- * @param {{ checkboxId: string, checkboxLabel: string, checked: boolean, description: string, title: string }} descriptor Row metadata.
- * @returns {{ checkbox: HTMLInputElement, row: HTMLDivElement }}
- */
 function buildCheckboxSettingsRow(documentObject, descriptor) {
     const row = documentObject.createElement("div");
     row.className = "settings-row";
@@ -184,11 +286,6 @@ function buildCheckboxSettingsRow(documentObject, descriptor) {
     return { checkbox, row };
 }
 
-/**
- * Builds the active log file summary and open-viewer footer row.
- * @param {Document} documentObject DOM factory.
- * @returns {{ fileLabel: HTMLSpanElement, openLogsButton: HTMLButtonElement, row: HTMLDivElement }}
- */
 function buildFooterSettingsRow(documentObject) {
     const row = documentObject.createElement("div");
     row.className = "settings-row settings-diagnostics-footer";
@@ -206,56 +303,55 @@ function buildFooterSettingsRow(documentObject) {
     fileLabel.textContent = "Logging is disabled.";
     info.append(label, fileLabel);
 
+    const actions = documentObject.createElement("div");
+    actions.className = "log-settings-footer-actions";
+
+    const revealLogsButton = documentObject.createElement("button");
+    revealLogsButton.className = "btn btn-subtle btn-xs";
+    revealLogsButton.id = "settings-reveal-logs-button";
+    revealLogsButton.type = "button";
+    revealLogsButton.hidden = true;
+    revealLogsButton.textContent = "Open folder";
+
     const openLogsButton = documentObject.createElement("button");
     openLogsButton.className = "btn btn-subtle btn-xs";
     openLogsButton.id = "settings-open-logs-button";
     openLogsButton.type = "button";
     openLogsButton.hidden = true;
     openLogsButton.textContent = "Open log viewer";
-    row.append(info, openLogsButton);
 
-    return { fileLabel, openLogsButton, row };
+    actions.append(revealLogsButton, openLogsButton);
+    row.append(info, actions);
+
+    return { fileLabel, openLogsButton, revealLogsButton, row };
 }
 
-/**
- * Builds the minimum log severity selector row inside the Diagnostics settings pane.
- * @param {Document} documentObject DOM factory.
- * @returns {{ levelSelect: HTMLSelectElement, row: HTMLDivElement }}
- */
-function buildLevelSettingsRow(documentObject) {
+function buildSelectSettingsRow(documentObject, descriptor) {
     const row = documentObject.createElement("div");
     row.className = "settings-row";
 
     const info = buildSettingsRowInfo(
         documentObject,
-        "settings-logging-level",
-        "Minimum log level",
-        "Choose the lowest severity written to memory and local log files (saved in config.nom)."
+        descriptor.selectId,
+        descriptor.title,
+        descriptor.description
     );
 
-    const levelSelect = documentObject.createElement("select");
-    levelSelect.id = "settings-logging-level";
-    levelSelect.className = "select-input settings-select";
-    levelSelect.setAttribute("aria-label", "Minimum log level");
-    for (const [value, text] of SETTINGS_LEVEL_OPTIONS) {
+    const select = documentObject.createElement("select");
+    select.id = descriptor.selectId;
+    select.className = "select-input settings-select";
+    select.setAttribute("aria-label", descriptor.ariaLabel);
+    for (const [value, text] of descriptor.options) {
         const option = documentObject.createElement("option");
         option.value = value;
         option.textContent = text;
-        levelSelect.appendChild(option);
+        select.appendChild(option);
     }
-    row.append(info, levelSelect);
+    row.append(info, select);
 
-    return { levelSelect, row };
+    return { row, select };
 }
 
-/**
- * Builds the label and description block for a labeled Diagnostics settings row.
- * @param {Document} documentObject DOM factory.
- * @param {string} controlId Target form control ID.
- * @param {string} labelText Label text.
- * @param {string} noteText Explanatory description text.
- * @returns {HTMLDivElement}
- */
 function buildSettingsRowInfo(documentObject, controlId, labelText, noteText) {
     const info = documentObject.createElement("div");
     info.className = "settings-row-info";
@@ -273,10 +369,6 @@ function buildSettingsRowInfo(documentObject, controlId, labelText, noteText) {
     return info;
 }
 
-/**
- * Invokes and clears all listener disposers recorded during mount.
- * @param {Array<() => void>} disposers Recorded disposer callbacks.
- */
 function disposeListenerList(disposers) {
     for (const disposeListener of disposers) {
         disposeListener();
@@ -284,11 +376,6 @@ function disposeListenerList(disposers) {
     disposers.length = 0;
 }
 
-/**
- * Normalizes a candidate logging level to an allowed configured severity.
- * @param {unknown} rawLevel Candidate level value.
- * @returns {string}
- */
 function normalizeLoggingLevel(rawLevel) {
     if (typeof rawLevel !== "string") {
         return "info";
@@ -297,13 +384,6 @@ function normalizeLoggingLevel(rawLevel) {
     return ALLOWED_LOG_LEVELS.has(normalized) ? normalized : "info";
 }
 
-/**
- * Registers a DOM event listener and records its removal callback in `disposers`.
- * @param {Array<() => void>} disposers Disposer collection.
- * @param {EventTarget | null | undefined} target Target element.
- * @param {string} eventName DOM event name.
- * @param {(event: Event) => void} handler Event callback.
- */
 function registerDomListener(disposers, target, eventName, handler) {
     if (target && typeof target.addEventListener === "function") {
         target.addEventListener(eventName, handler);
@@ -311,21 +391,14 @@ function registerDomListener(disposers, target, eventName, handler) {
     }
 }
 
-/**
- * Resolves the status text describing the active diagnostic log file.
- * @param {boolean} enabled Whether diagnostic logging is enabled.
- * @param {{ activeFileName?: string | null, activeFilePath?: string | null } | null | undefined} snapshot Latest log snapshot.
- * @returns {string}
- */
-function resolveActiveLogFileLabel(enabled, snapshot) {
+function resolveActiveLogFileLabel(enabled, snapshot, retainedCount) {
     if (!enabled) {
         return "Logging is disabled.";
     }
-    if (snapshot?.activeFilePath) {
-        return snapshot.activeFilePath;
+    const baseLabel =
+        snapshot?.activeFilePath || snapshot?.activeFileName || "Diagnostic logging is active.";
+    if (retainedCount > 1) {
+        return `${baseLabel} (${retainedCount} retained files)`;
     }
-    if (snapshot?.activeFileName) {
-        return snapshot.activeFileName;
-    }
-    return "Diagnostic logging is active.";
+    return baseLabel;
 }

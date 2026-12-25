@@ -130,7 +130,10 @@ export function createRibbonBar(options) {
         const nextTitle = typeSpec.singleton
             ? `${typeSpec.title} (single window; click to focus or open)`
             : `${typeSpec.title} (click to open new window)`;
-        const nextLabel = String(typeSpec.title ?? "").split(" ")[0];
+        const nextLabel =
+            typeof typeSpec.mobileLabel === "string" && typeSpec.mobileLabel.length > 0
+                ? typeSpec.mobileLabel
+                : String(typeSpec.title ?? "").split(" ")[0];
         const nextShowBadge = countInWorkspace > 0 || totalCount > 0;
         const nextBadgeActive = countInWorkspace > 0;
         const nextBadgeText = nextShowBadge

@@ -10,6 +10,8 @@ import { validateClipboardText } from "./shell_clipboard.js";
 import {
     TransportError,
     encodeRelativePathSegments,
+    normalizeLogFields,
+    normalizePluginLogBatchEntries,
     validatePluginIdForUrl,
 } from "./transport_errors.js";
 import {
@@ -32,6 +34,10 @@ import {
 import {
     normalizeConfigSnapshot,
     normalizeLockTelemetrySnapshot,
+    normalizeLogBatchRecordResponse,
+    normalizeLogDeltaSnapshot,
+    normalizeLogFileContent,
+    normalizeLogFileList,
     normalizeLogRecordResponse,
     normalizeLogSnapshot,
     normalizeMemoryTrimReport,
@@ -218,7 +224,7 @@ const SHARED_RPC_SPECS = Object.freeze({
     logEvent: {
         buildArgs: (level, subsystem, event, fields = {}, message = null) => ({
             event,
-            fields,
+            fields: normalizeLogFields(fields),
             level,
             message,
             subsystem,
@@ -320,9 +326,20 @@ const SHARED_RPC_SPECS = Object.freeze({
     pluginGetConfig: {
         buildArgs: (pluginId, scope, key = null) => ({ key, pluginId, scope }),
     },
+    pluginGetLockTelemetry: {
+        buildArgs: (pluginId) => ({ pluginId }),
+        normalize: normalizeLockTelemetrySnapshot,
+    },
     pluginGetLogs: {
         buildArgs: (pluginId) => ({ pluginId }),
         normalize: normalizeLogSnapshot,
+    },
+    pluginGetLogsSince: {
+        buildArgs: (pluginId, afterSeq = 0) => ({
+            afterSeq: Number.isSafeInteger(afterSeq) && afterSeq >= 0 ? afterSeq : 0,
+            pluginId,
+        }),
+        normalize: normalizeLogDeltaSnapshot,
     },
     pluginGetSyncRulesFor: {
         buildArgs: (pluginId, relativePath) => ({ pluginId, relativePath }),
@@ -332,10 +349,21 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (pluginId) => ({ pluginId }),
         normalize: normalizeWorkspaceStateEntry,
     },
+    pluginListLogFiles: {
+        buildArgs: (pluginId) => ({ pluginId }),
+        normalize: normalizeLogFileList,
+    },
+    pluginLogBatch: {
+        buildArgs: (pluginId, entries = []) => ({
+            entries: normalizePluginLogBatchEntries(entries),
+            pluginId,
+        }),
+        normalize: normalizeLogBatchRecordResponse,
+    },
     pluginLogEvent: {
         buildArgs: (pluginId, level, event, fields = {}, message = null) => ({
             event,
-            fields,
+            fields: normalizeLogFields(fields),
             level,
             message,
             pluginId,
@@ -359,6 +387,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         }),
         normalize: normalizeMovedVaultFile,
     },
+    pluginReadLogFile: {
+        buildArgs: (pluginId, fileName) => ({ fileName, pluginId }),
+        normalize: normalizeLogFileContent,
+    },
     pluginReadVaultFileBase64: {
         buildArgs: (pluginId, relativePath) => ({ pluginId, relativePath }),
         normalize: normalizeVaultBinaryFile,
@@ -373,6 +405,14 @@ const SHARED_RPC_SPECS = Object.freeze({
             pluginId,
         }),
         normalize: normalizeRenamedFolder,
+    },
+    pluginResetLockTelemetry: {
+        buildArgs: (pluginId) => ({ pluginId }),
+        normalize: normalizeLockTelemetrySnapshot,
+    },
+    pluginRevealLogsDirectory: {
+        buildArgs: (pluginId) => ({ pluginId }),
+        normalize: NORMALIZE_NULL,
     },
     pluginSaveRawTextFile: {
         buildArgs: (pluginId, relativePath, content, expectedRevision) => ({

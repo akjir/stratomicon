@@ -252,17 +252,26 @@ function createHttpCoreExecutors(sendJson) {
         pluginDeleteFolder: (args) => sendJson("POST", "/api/plugins/folders/delete", args),
         pluginDeleteVaultFile: (args) => sendJson("POST", "/api/plugins/files/delete", args),
         pluginGetConfig: (args) => sendJson("POST", "/api/plugins/config/get", args),
+        pluginGetLockTelemetry: (args) =>
+            sendJson("POST", "/api/plugins/diagnostics/lock-telemetry", args),
         pluginGetLogs: (args) => sendJson("POST", "/api/plugins/logs/get", args),
+        pluginGetLogsSince: (args) => sendJson("POST", "/api/plugins/logs/since", args),
         pluginGetSyncRulesFor: (args) => sendJson("POST", "/api/plugins/sync-rules", args),
         pluginGetWorkspaceState: (args) =>
             sendJson("POST", "/api/plugins/workspace-state/get", args),
+        pluginListLogFiles: (args) => sendJson("POST", "/api/plugins/logs/files", args),
+        pluginLogBatch: (args) => sendJson("POST", "/api/plugins/logs/batch", args),
         pluginLogEvent: (args) => sendJson("POST", "/api/plugins/logs/emit", args),
         pluginMoveFolder: (args) => sendJson("POST", "/api/plugins/folders/move", args),
         pluginMoveVaultFile: (args) => sendJson("POST", "/api/plugins/files/move", args),
+        pluginReadLogFile: (args) => sendJson("POST", "/api/plugins/logs/read-file", args),
         pluginReadVaultFileBase64: (args) =>
             sendJson("POST", "/api/plugins/files/read-base64", args),
         pluginRemoveConfigOption: (args) => sendJson("POST", "/api/plugins/config/remove", args),
         pluginRenameFolder: (args) => sendJson("POST", "/api/plugins/folders/rename", args),
+        pluginResetLockTelemetry: (args) =>
+            sendJson("POST", "/api/plugins/diagnostics/lock-telemetry/reset", args),
+        pluginRevealLogsDirectory: (args) => sendJson("POST", "/api/plugins/logs/reveal-dir", args),
         pluginSaveRawTextFile: (args) =>
             sendJson("POST", "/api/plugins/files/save-raw-text", args),
         pluginSaveWorkspaceState: (args, requestOptions) =>

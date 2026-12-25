@@ -8,7 +8,12 @@
 
 const ALLOWED_HTTP_PROTOCOLS = new Set(["http:", "https:"]);
 const DEFAULT_TIMEOUT_MS = 10000;
+const FORBIDDEN_LOG_FIELD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const LEADING_DOT_SLASH_PATTERN = /^\.\//;
+const MAX_LOG_FIELD_COUNT = 24;
+const MAX_LOG_FIELD_KEY_CHARS = 64;
+const MAX_LOG_FIELD_VALUE_CHARS = 512;
+const MAX_PLUGIN_LOG_BATCH_SIZE = 32;
 const PLUGIN_ID_URL_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const TRAILING_SLASH_PATTERN = /\/+$/;
 
@@ -106,7 +111,16 @@ const TRANSPORT_CALL_HANDLERS = new Map([
         (adapter, parameters) =>
             adapter.pluginGetConfig(parameters.pluginId, parameters.scope, parameters.key ?? null),
     ],
+    [
+        "plugin_get_lock_telemetry",
+        (adapter, parameters) => adapter.pluginGetLockTelemetry(parameters.pluginId),
+    ],
     ["plugin_get_logs", (adapter, parameters) => adapter.pluginGetLogs(parameters.pluginId)],
+    [
+        "plugin_get_logs_since",
+        (adapter, parameters) =>
+            adapter.pluginGetLogsSince(parameters.pluginId, Number(parameters.afterSeq ?? 0)),
+    ],
     [
         "plugin_get_sync_rules_for",
         (adapter, parameters) =>
@@ -115,6 +129,18 @@ const TRANSPORT_CALL_HANDLERS = new Map([
     [
         "plugin_get_workspace_state",
         (adapter, parameters) => adapter.pluginGetWorkspaceState(parameters.pluginId),
+    ],
+    [
+        "plugin_list_log_files",
+        (adapter, parameters) => adapter.pluginListLogFiles(parameters.pluginId),
+    ],
+    [
+        "plugin_log_batch",
+        (adapter, parameters) =>
+            adapter.pluginLogBatch(
+                parameters.pluginId,
+                Array.isArray(parameters.entries) ? parameters.entries : []
+            ),
     ],
     [
         "plugin_log_event",
@@ -147,6 +173,11 @@ const TRANSPORT_CALL_HANDLERS = new Map([
             ),
     ],
     [
+        "plugin_read_log_file",
+        (adapter, parameters) =>
+            adapter.pluginReadLogFile(parameters.pluginId, String(parameters.fileName ?? "")),
+    ],
+    [
         "plugin_read_vault_file_base64",
         (adapter, parameters) =>
             adapter.pluginReadVaultFileBase64(parameters.pluginId, parameters.relativePath),
@@ -168,6 +199,14 @@ const TRANSPORT_CALL_HANDLERS = new Map([
                 parameters.oldRelativePath,
                 parameters.newName
             ),
+    ],
+    [
+        "plugin_reset_lock_telemetry",
+        (adapter, parameters) => adapter.pluginResetLockTelemetry(parameters.pluginId),
+    ],
+    [
+        "plugin_reveal_logs_directory",
+        (adapter, parameters) => adapter.pluginRevealLogsDirectory(parameters.pluginId),
     ],
     [
         "plugin_save_raw_text_file",
@@ -362,6 +401,76 @@ export function normalizeBaseUrl(rawUrl) {
 
     const strippedPath = parsedUrl.pathname.replace(TRAILING_SLASH_PATTERN, "");
     return `${parsedUrl.origin}${strippedPath}`;
+}
+
+/**
+ * Normalizes a structured diagnostic log field map into bounded string key-value pairs matching
+ * Rust `normalize_json_log_fields` and WASM `stringify_json_scalar`, stripping prototype keys.
+ * @param {unknown} rawFields Candidate field map.
+ * @returns {Record<string, string>}
+ */
+export function normalizeLogFields(rawFields) {
+    /** @type {Record<string, string>} */
+    const normalized = {};
+    if (typeof rawFields !== "object" || rawFields === null || Array.isArray(rawFields)) {
+        return normalized;
+    }
+    let count = 0;
+    for (const [rawKey, value] of Object.entries(rawFields)) {
+        if (count >= MAX_LOG_FIELD_COUNT) {
+            break;
+        }
+        const trimmedKey = String(rawKey).trim();
+        if (trimmedKey.length === 0 || FORBIDDEN_LOG_FIELD_KEYS.has(trimmedKey)) {
+            continue;
+        }
+        const stringValue = stringifyLogFieldValue(value);
+        if (stringValue === null) {
+            continue;
+        }
+        const boundedKey =
+            trimmedKey.length > MAX_LOG_FIELD_KEY_CHARS
+                ? trimmedKey.slice(0, MAX_LOG_FIELD_KEY_CHARS)
+                : trimmedKey;
+        normalized[boundedKey] = stringValue;
+        count += 1;
+    }
+    return normalized;
+}
+
+/**
+ * Normalizes a bounded array of plugin diagnostic log batch items (capped at 32 entries).
+ * @param {unknown} rawEntries Candidate batch items.
+ * @param {Record<string, string> | null} [baseFields] Optional default fields merged behind entry fields.
+ * @returns {Array<{ event: string, fields: Record<string, string>, level: string, message: string | null }>}
+ */
+export function normalizePluginLogBatchEntries(rawEntries, baseFields = null) {
+    if (!Array.isArray(rawEntries) || rawEntries.length === 0) {
+        return [];
+    }
+    const normalized = [];
+    const limit = Math.min(rawEntries.length, MAX_PLUGIN_LOG_BATCH_SIZE);
+    for (let index = 0; index < limit; index += 1) {
+        const entry = rawEntries[index];
+        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+            continue;
+        }
+        const record = /** @type {Record<string, unknown>} */ (entry);
+        const extraFields = isPlainFieldBag(record.fields)
+            ? /** @type {Record<string, unknown>} */ (record.fields)
+            : {};
+        const mergedFields =
+            baseFields !== null
+                ? normalizeLogFields({ ...baseFields, ...extraFields })
+                : normalizeLogFields(record.fields);
+        normalized.push({
+            event: typeof record.event === "string" ? record.event : "plugin.event",
+            fields: mergedFields,
+            level: typeof record.level === "string" ? record.level : "info",
+            message: typeof record.message === "string" ? record.message : null,
+        });
+    }
+    return normalized;
 }
 
 /**
@@ -614,4 +723,35 @@ function sanitizeFilePickerFilters(rawFilters) {
         }
     }
     return filters;
+}
+
+function isPlainFieldBag(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stringifyLogFieldValue(value) {
+    if (value === undefined || typeof value === "function" || typeof value === "symbol") {
+        return null;
+    }
+    if (value === null) {
+        return "null";
+    }
+    if (typeof value === "boolean") {
+        return value ? "true" : "false";
+    }
+    if (typeof value === "number") {
+        return Number.isFinite(value) ? String(value) : "null";
+    }
+    if (typeof value === "string") {
+        return value.length > MAX_LOG_FIELD_VALUE_CHARS
+            ? value.slice(0, MAX_LOG_FIELD_VALUE_CHARS)
+            : value;
+    }
+    if (Array.isArray(value)) {
+        return `[array len=${value.length}]`;
+    }
+    if (typeof value === "object") {
+        return `{object keys=${Object.keys(value).length}}`;
+    }
+    return null;
 }

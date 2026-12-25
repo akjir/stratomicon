@@ -317,6 +317,15 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
     if (typeof rawTransport?.getActiveSchema === "function") {
         scoped.getActiveSchema = async () => rawTransport.getActiveSchema();
     }
+    if (typeof rawTransport?.getIndexHealth === "function") {
+        scoped.getIndexHealth = async () => {
+            requireOrigin();
+            if (!permissions.has("log:read")) {
+                requirePermission("file:read");
+            }
+            return rawTransport.getIndexHealth();
+        };
+    }
     if (typeof rawTransport?.listPlugins === "function") {
         scoped.listPlugins = async () => {
             requireOrigin();
@@ -537,9 +546,29 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 { key, pluginId, scope }
             );
         },
+        async pluginGetLockTelemetry() {
+            requireCorePermission("log:read");
+            return invokeOptionalRaw(
+                "pluginGetLockTelemetry",
+                [pluginId],
+                "plugin_get_lock_telemetry",
+                { pluginId }
+            );
+        },
         async pluginGetLogs() {
             requireCorePermission("log:read");
             return invokeOptionalRaw("pluginGetLogs", [pluginId], "plugin_get_logs", { pluginId });
+        },
+        async pluginGetLogsSince(_ignoredPluginId, afterSeq = 0) {
+            requireCorePermission("log:read");
+            const safeAfterSeq =
+                Number.isSafeInteger(afterSeq) && afterSeq >= 0 ? afterSeq : 0;
+            return invokeOptionalRaw(
+                "pluginGetLogsSince",
+                [pluginId, safeAfterSeq],
+                "plugin_get_logs_since",
+                { afterSeq: safeAfterSeq, pluginId }
+            );
         },
         async pluginGetSyncRulesFor(_ignoredPluginId, relativePath) {
             requirePermission("sync:rules");
@@ -565,6 +594,24 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 sourcePath,
                 targetRelativePath,
             ]);
+        },
+        async pluginListLogFiles() {
+            requireCorePermission("log:read");
+            return invokeOptionalRaw(
+                "pluginListLogFiles",
+                [pluginId],
+                "plugin_list_log_files",
+                { pluginId }
+            );
+        },
+        async pluginLogBatch(_ignoredPluginId, entries = []) {
+            const safeEntries = Array.isArray(entries) ? entries.slice(0, 32) : [];
+            return invokeOptionalRaw(
+                "pluginLogBatch",
+                [pluginId, safeEntries],
+                "plugin_log_batch",
+                { entries: safeEntries, pluginId }
+            );
         },
         async pluginLogEvent(_ignoredPluginId, level, event, fields = {}, message = null) {
             return invokeOptionalRaw(
@@ -603,6 +650,15 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 fallbackArgs
             );
         },
+        async pluginReadLogFile(_ignoredPluginId, fileName) {
+            requireCorePermission("log:read");
+            return invokeOptionalRaw(
+                "pluginReadLogFile",
+                [pluginId, String(fileName ?? "")],
+                "plugin_read_log_file",
+                { fileName: String(fileName ?? ""), pluginId }
+            );
+        },
         async pluginReadVaultFileBase64(_ignoredPluginId, relativePath) {
             requirePermission("file:read");
             if (typeof rawTransport?.pluginReadVaultFileBase64 === "function") {
@@ -633,6 +689,24 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 [pluginId, oldRelativePath, newName],
                 "plugin_rename_folder",
                 { newName, oldRelativePath, pluginId }
+            );
+        },
+        async pluginResetLockTelemetry() {
+            requireCorePermission("log:manage");
+            return invokeOptionalRaw(
+                "pluginResetLockTelemetry",
+                [pluginId],
+                "plugin_reset_lock_telemetry",
+                { pluginId }
+            );
+        },
+        async pluginRevealLogsDirectory() {
+            requireCorePermission("log:read");
+            return invokeOptionalRaw(
+                "pluginRevealLogsDirectory",
+                [pluginId],
+                "plugin_reveal_logs_directory",
+                { pluginId }
             );
         },
         async pluginSaveRawTextFile(_ignoredPluginId, relativePath, content, expectedRevision) {

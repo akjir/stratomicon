@@ -17,11 +17,15 @@ mod server_manager;
 mod system_fs;
 mod window_state;
 
+use std::collections::BTreeMap;
+use std::panic;
+use std::path::Path;
 use std::process;
+use std::sync::{Arc, Mutex, Weak};
 #[cfg(not(target_os = "android"))]
 use std::time::{Duration, Instant};
 
-use stratomicon_core::RuntimeMode;
+use stratomicon_core::{CoreApi, LogLevel, LogSubsystem, RuntimeMode};
 use tauri::http::Method as HttpMethod;
 #[cfg(not(target_os = "android"))]
 use tauri::Emitter;
@@ -68,6 +72,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
     commands::log_debug("transport", "Starting Stratomicon Tauri v2 shell.");
     let context = bootstrap::build_runtime_context();
     let app_state = AppState::new(RuntimeMode::LocalVault);
+    install_crash_panic_hook(&app_state);
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -228,5 +233,114 @@ fn sample_window_state(window: &tauri::Window) -> LiveWindowSample {
             .outer_position()
             .ok()
             .map(|position| (position.x, position.y)),
+    }
+}
+
+/// Installs a non-deadlocking process panic hook recording `[CRASH] [CORE] app.panic` before
+/// delegating to the previously installed panic hook.
+fn install_crash_panic_hook(app_state: &AppState) {
+    let weak_core = Arc::downgrade(&app_state.core().shared_core());
+    let previous_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |panic_info| {
+        let location = panic_info.location().map(|loc| (loc.file(), loc.line()));
+        let payload = extract_panic_payload(panic_info);
+        record_panic_crash_nonblocking(&weak_core, location, payload);
+        previous_hook(panic_info);
+    }));
+}
+
+/// Extracts a short static or owned panic payload string without allocating on unknown types.
+fn extract_panic_payload<'a>(panic_info: &'a panic::PanicHookInfo<'a>) -> &'a str {
+    if let Some(message) = panic_info.payload().downcast_ref::<&str>() {
+        return message;
+    }
+    if let Some(message) = panic_info.payload().downcast_ref::<String>() {
+        return message.as_str();
+    }
+    "Unhandled Rust panic."
+}
+
+/// Records a sanitized `[CRASH] [CORE] app.panic` entry using `try_lock` so panics raised while
+/// holding the [`CoreApi`] mutex never deadlock the unwinding thread.
+fn record_panic_crash_nonblocking(
+    weak_core: &Weak<Mutex<CoreApi>>,
+    location: Option<(&str, u32)>,
+    payload: &str,
+) -> bool {
+    let Some(shared_core) = weak_core.upgrade() else {
+        return false;
+    };
+    let Ok(mut core) = shared_core.try_lock() else {
+        return false;
+    };
+    let mut fields = BTreeMap::new();
+    if let Some((file, line)) = location {
+        let basename = Path::new(file)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("unknown");
+        fields.insert("location".to_owned(), format!("{basename}:{line}"));
+    }
+    core.log_event(
+        LogLevel::Crash,
+        LogSubsystem::Core,
+        "app.panic",
+        &fields,
+        Some(payload),
+    )
+}
+
+#[cfg(test)]
+mod panic_hook_tests {
+    use stratomicon_core::{ConfigScope, ConfigValue, RuntimeMode};
+
+    use super::*;
+
+    #[test]
+    fn record_panic_crash_nonblocking_logs_basename_and_never_deadlocks_under_held_lock() {
+        let shared = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        {
+            let mut core = shared.lock().expect("lock core");
+            let scope = ConfigScope::module("logging").expect("logging scope");
+            let _ = core
+                .set_config_option(scope, "enabled", ConfigValue::Bool(true))
+                .expect("enable logging");
+        }
+        let weak = Arc::downgrade(&shared);
+
+        assert!(record_panic_crash_nonblocking(
+            &weak,
+            Some(("/secret/local/path/crates/stratomicon-app/src/lib.rs", 99)),
+            "unexpected state failure"
+        ));
+
+        // While the mutex is held on the current thread, try_lock must fail immediately without deadlock.
+        let held_guard = shared.lock().expect("hold core mutex");
+        assert!(!record_panic_crash_nonblocking(
+            &weak,
+            Some(("lib.rs", 100)),
+            "should not deadlock"
+        ));
+
+        let snapshot = held_guard.get_log_snapshot();
+        assert_eq!(snapshot.crash_count, 1);
+        let crash_line = snapshot
+            .lines
+            .iter()
+            .find(|line| line.event.as_deref() == Some("app.panic"))
+            .expect("panic entry recorded");
+        assert_eq!(crash_line.level, Some(LogLevel::Crash));
+        assert_eq!(
+            crash_line.fields.get("location").map(String::as_str),
+            Some("lib.rs:99")
+        );
+        assert!(
+            !crash_line.text.contains("/secret/local/path"),
+            "panic log must strip full OS file path"
+        );
+        drop(held_guard);
+
+        drop(shared);
+        assert!(!record_panic_crash_nonblocking(&weak, None, "dropped"));
     }
 }

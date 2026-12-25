@@ -533,12 +533,21 @@ export function settleDocumentSaveError(runtime, controllers, options) {
                 null,
             saveSeq: activeSaveSeq,
         });
+        void runtime.log?.warn?.("docs.save_conflict", {
+            entityId: entityId ?? "",
+            hasPath: Boolean(relativePath),
+        });
         return { isConflict: true, message };
     }
     const message = messageOverride ?? formatErrorMessage(error);
+    const errorCode = /** @type {{ code?: string }} */ (error)?.code ?? null;
+    void runtime.log?.error?.("docs.save_failed", {
+        code: errorCode ?? "unknown",
+        entityId: entityId ?? "",
+    });
     if (doc !== null && activeSaveSeq > 0 && doc.status !== DOCUMENT_STATES.CLOSED) {
         doc.transition({
-            code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+            code: errorCode,
             message,
             saveSeq: activeSaveSeq,
             sourceViewId: pane?.viewId ?? null,

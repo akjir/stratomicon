@@ -4,17 +4,24 @@
 //! `config.nom` persistence, plugin config mediation, and diagnostic logging on [`CoreBridge`].
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value as JsonValue;
-use stratomicon_core::{ConfigScope, ConfigValue, CoreApi, CoreError, LogLevel, LogSubsystem};
+use stratomicon_core::{
+    ConfigScope, ConfigValue, CoreApi, CoreError, LogLevel, LogSubsystem, PluginLogBatchEntry,
+    MAX_PLUGIN_LOG_BATCH_SIZE,
+};
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::config::{
     config_section_to_json, config_value_to_json, json_to_config_value, ConfigScopeDto,
     ConfigSnapshotDto,
 };
-use crate::logging::{LogRecordResponseDto, LogSnapshotDto};
+use crate::logging::{
+    normalize_json_log_fields, LogBatchRecordResponseDto, LogDeltaSnapshotDto, LogFileContentDto,
+    LogFileSummaryDto, LogRecordResponseDto, LogSnapshotDto, PluginLogBatchEntryDto,
+};
+use crate::telemetry::LockTelemetrySnapshotDto;
 
 impl CoreBridge {
     /// Clears buffered diagnostic logs and deletes local log files for the active stream.
@@ -74,7 +81,8 @@ impl CoreBridge {
             .map(LogSnapshotDto::from)
     }
 
-    /// Records a structured host, transport, or UI diagnostic event under a canonical subsystem.
+    /// Records a structured host, transport, or UI diagnostic event under a canonical subsystem,
+    /// short-circuiting lock-free when logging is disabled or below the active threshold.
     ///
     /// # Errors
     ///
@@ -90,6 +98,14 @@ impl CoreBridge {
         let level = LogLevel::from_str_name(level_raw).ok_or(CoreError::InvalidLogLevel)?;
         let subsystem =
             LogSubsystem::from_str_name(subsystem_raw).ok_or(CoreError::InvalidLogSubsystem)?;
+        if self.core.is_poisoned() {
+            return Err(CoreBridgeError::StateUnavailable);
+        }
+        if let Some(gate) = self.log_filter_gate() {
+            if !gate.allows_core(level) {
+                return Ok(LogRecordResponseDto { recorded: false });
+            }
+        }
         let recorded = self.mutate_core("log_event", |api| {
             Ok(api.log_event(level, subsystem, event, fields, message))
         })?;
@@ -165,6 +181,21 @@ impl CoreBridge {
         }
     }
 
+    /// Reads lock contention telemetry on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when `plugin_id` is missing, non-Core, or lacks `log:read`.
+    pub fn plugin_get_lock_telemetry(
+        &self,
+        plugin_id: &str,
+    ) -> Result<LockTelemetrySnapshotDto, CoreBridgeError> {
+        self.read_core("plugin_get_lock_telemetry", |core| {
+            core.plugin_require_log_permission(plugin_id, false)
+        })?;
+        Ok(self.lock_telemetry_snapshot())
+    }
+
     /// Reads diagnostic logs on behalf of a verified Core plugin holding `log:read`.
     ///
     /// # Errors
@@ -173,6 +204,67 @@ impl CoreBridge {
     pub fn plugin_get_logs(&self, plugin_id: &str) -> Result<LogSnapshotDto, CoreBridgeError> {
         self.read_core("plugin_get_logs", |core| core.plugin_get_logs(plugin_id))
             .map(LogSnapshotDto::from)
+    }
+
+    /// Reads an incremental diagnostic log delta on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin is missing, non-Core, or lacks `log:read`.
+    pub fn plugin_get_logs_since(
+        &self,
+        plugin_id: &str,
+        after_seq: u64,
+    ) -> Result<LogDeltaSnapshotDto, CoreBridgeError> {
+        self.read_core("plugin_get_logs_since", |core| {
+            core.plugin_get_logs_since(plugin_id, after_seq)
+        })
+        .map(LogDeltaSnapshotDto::from)
+    }
+
+    /// Lists retained local daily log files on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when authorization or local directory listing fails.
+    pub fn plugin_list_log_files(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Vec<LogFileSummaryDto>, CoreBridgeError> {
+        self.read_core("plugin_list_log_files", |core| {
+            core.plugin_list_log_files(plugin_id)
+        })
+        .map(|files| files.into_iter().map(LogFileSummaryDto::from).collect())
+    }
+
+    /// Emits a bounded batch of structured diagnostic entries attributed strictly to `plugin_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when any processed entry has an invalid level, `plugin_id` is
+    /// missing/disabled, or locking fails.
+    pub fn plugin_log_batch(
+        &self,
+        plugin_id: &str,
+        entries: &[PluginLogBatchEntryDto],
+    ) -> Result<LogBatchRecordResponseDto, CoreBridgeError> {
+        let processed = entries.len().min(MAX_PLUGIN_LOG_BATCH_SIZE);
+        let overflow_dropped = entries.len().saturating_sub(processed);
+        let mut parsed_entries = Vec::with_capacity(processed);
+        for entry in &entries[..processed] {
+            let level = LogLevel::from_str_name(&entry.level).ok_or(CoreError::InvalidLogLevel)?;
+            parsed_entries.push(PluginLogBatchEntry {
+                event: entry.event.clone(),
+                fields: normalize_json_log_fields(entry.fields.as_ref()),
+                level,
+                message: entry.message.clone(),
+            });
+        }
+        let mut outcome = self.mutate_core("plugin_log_batch", |api| {
+            api.plugin_log_batch(plugin_id, &parsed_entries)
+        })?;
+        outcome.dropped_count = outcome.dropped_count.saturating_add(overflow_dropped);
+        Ok(LogBatchRecordResponseDto::from(outcome))
     }
 
     /// Emits a structured diagnostic log entry attributed strictly to registered `plugin_id`.
@@ -193,6 +285,51 @@ impl CoreBridge {
             api.plugin_log_event(plugin_id, level, event, fields, message)
         })?;
         Ok(LogRecordResponseDto { recorded })
+    }
+
+    /// Reads one retained local daily log file on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when authorization, filename validation, or disk reading fails.
+    pub fn plugin_read_log_file(
+        &self,
+        plugin_id: &str,
+        file_name: &str,
+    ) -> Result<LogFileContentDto, CoreBridgeError> {
+        self.read_core("plugin_read_log_file", |core| {
+            core.plugin_read_log_file(plugin_id, file_name)
+        })
+        .map(LogFileContentDto::from)
+    }
+
+    /// Resets lock contention telemetry on behalf of a verified Core plugin holding `log:manage`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when `plugin_id` is missing, non-Core, or lacks `log:manage`.
+    pub fn plugin_reset_lock_telemetry(
+        &self,
+        plugin_id: &str,
+    ) -> Result<LockTelemetrySnapshotDto, CoreBridgeError> {
+        self.read_core("plugin_reset_lock_telemetry", |core| {
+            core.plugin_require_log_permission(plugin_id, true)
+        })?;
+        Ok(self.reset_lock_telemetry())
+    }
+
+    /// Resolves the configured local diagnostic log directory for a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when authorization fails or the log directory is not configured.
+    pub fn plugin_resolve_log_directory(
+        &self,
+        plugin_id: &str,
+    ) -> Result<PathBuf, CoreBridgeError> {
+        self.read_core("plugin_resolve_log_directory", |core| {
+            core.plugin_resolve_log_directory(plugin_id)
+        })
     }
 
     /// Removes one config option inside `plugin_id`'s writable config scope (`config:write`).

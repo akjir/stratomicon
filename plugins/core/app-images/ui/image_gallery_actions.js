@@ -67,7 +67,7 @@ export async function importBrowserImageFiles(deps, pane, fileList) {
         }))
         .filter((item) => item.file && item.extension !== null);
     if (candidates.length === 0) {
-        shell.notify("Drop or paste supported image files to import them.", "info");
+        shell.notify("Select, drop, or paste supported image files to import them.", "info");
         return;
     }
 

@@ -4151,3 +4151,204 @@ test("transport parity: createBinaryVaultFile, pluginCreateBinaryVaultFile, and 
     );
     assert.equal(explicitTimedOut, true);
 });
+
+test("app-log 0.10.0 transport parity: deltas, batches, retained files, lock telemetry read-split, reveal-dir, and typed log fields", async () => {
+    const emptyStats = {
+        avgHoldMs: 0.2,
+        avgWaitMs: 0.1,
+        count: 2,
+        maxHoldMs: 0.4,
+        maxWaitMs: 0.2,
+        p50HoldMs: 0.2,
+        p50WaitMs: 0.1,
+        p95HoldMs: 0.4,
+        p95WaitMs: 0.2,
+        p99HoldMs: 0.4,
+        p99WaitMs: 0.2,
+        sampleCount: 2,
+        totalHoldMs: 0.4,
+        totalWaitMs: 0.2,
+        waitOver20msCount: 0,
+        waitOver20msRatio: 0,
+        waitOver5msCount: 0,
+        waitOver5msRatio: 0,
+    };
+    const sampleDelta = {
+        activeFileName: "stratomicon_2026-12-26_linux_demo.log",
+        activeFilePath: "/tmp/logs/stratomicon_2026-12-26_linux_demo.log",
+        bufferBytes: 512,
+        crashCount: 1,
+        droppedRateLimitedCount: 3,
+        enabled: true,
+        errorCount: 2,
+        fromSeq: 10,
+        headerSummary: "v0.1.0 · linux · demo · level=info",
+        includePlugins: true,
+        latestSeq: 12,
+        lines: [
+            {
+                event: "demo.batch",
+                fields: { count: "7" },
+                isHeader: false,
+                level: "warn",
+                message: "hello",
+                seq: 11,
+                sourceLabel: "PLUGIN:demo",
+                text: "2026-12-26T00:00:00.000Z [WARN ] [PLUGIN:demo] demo.batch count=7 message=\"hello\"",
+                timestampUtc: "2026-12-26T00:00:00.000Z",
+            },
+        ],
+        maxFileBytes: 2097152,
+        maxLines: 5000,
+        metadata: {
+            appVersion: "0.1.0",
+            includePlugins: true,
+            minimumLevel: "info",
+            platform: "linux",
+            sessionStartUtc: "2026-12-26T00:00:00.000Z",
+            vaultId: "demo",
+        },
+        minimumLevel: "info",
+        pluginSources: ["demo"],
+        prunedCount: 0,
+        rateLimitedPlugins: { demo: 3 },
+        reset: false,
+        revision: 12,
+        totalEntries: 2,
+        warningCount: 1,
+    };
+    const sampleFiles = [
+        {
+            dateUtc: "2026-12-26",
+            fileName: "stratomicon_2026-12-26_linux_demo.log",
+            isActive: true,
+            platform: "linux",
+            sizeBytes: 512,
+            vaultSlug: "demo",
+        },
+    ];
+    const sampleFileContent = {
+        crashCount: 0,
+        errorCount: 1,
+        fileName: "stratomicon_2026-12-26_linux_demo.log",
+        lines: sampleDelta.lines,
+        pluginSources: ["demo"],
+        sizeBytes: 512,
+        totalEntries: 1,
+        truncated: false,
+        warningCount: 1,
+    };
+    const sampleTelemetry = {
+        operationWindowCapacity: 256,
+        operations: [{ ...emptyStats, accessKind: "parallel_read", operation: "list_entities" }],
+        overall: emptyStats,
+        parallelReads: { ...emptyStats, count: 9 },
+        reads: emptyStats,
+        windowCapacity: 2048,
+        writerLockedReads: { ...emptyStats, count: 1 },
+        writes: emptyStats,
+    };
+
+    const tauriCalls = [];
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                tauriCalls.push({ args, command });
+                if (command === "plugin_get_logs_since") return sampleDelta;
+                if (command === "plugin_list_log_files") return sampleFiles;
+                if (command === "plugin_read_log_file") return sampleFileContent;
+                if (command === "plugin_log_batch") return { droppedCount: 0, recordedCount: 1 };
+                if (command === "plugin_get_lock_telemetry" || command === "plugin_reset_lock_telemetry") {
+                    return sampleTelemetry;
+                }
+                if (command === "plugin_reveal_logs_directory") return null;
+                if (command === "plugin_log_event") return { recorded: true };
+                throw new Error(`unexpected tauri command ${command}`);
+            },
+        },
+    });
+
+    const httpCalls = [];
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url, init) {
+            const parsed = new URL(String(url));
+            const body = init?.body ? JSON.parse(String(init.body)) : null;
+            httpCalls.push({ body, method: init?.method, pathname: parsed.pathname });
+            let payload = null;
+            if (parsed.pathname === "/api/plugins/logs/since") payload = sampleDelta;
+            else if (parsed.pathname === "/api/plugins/logs/files") payload = sampleFiles;
+            else if (parsed.pathname === "/api/plugins/logs/read-file") payload = sampleFileContent;
+            else if (parsed.pathname === "/api/plugins/logs/batch") payload = { droppedCount: 0, recordedCount: 1 };
+            else if (
+                parsed.pathname === "/api/plugins/diagnostics/lock-telemetry" ||
+                parsed.pathname === "/api/plugins/diagnostics/lock-telemetry/reset"
+            ) {
+                payload = sampleTelemetry;
+            } else if (parsed.pathname === "/api/plugins/logs/reveal-dir") payload = null;
+            else if (parsed.pathname === "/api/plugins/logs/emit") payload = { recorded: true };
+            return {
+                ok: true,
+                status: 200,
+                async json() {
+                    return payload;
+                },
+            };
+        },
+    });
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        const delta = await adapter.pluginGetLogsSince("app-log", 10);
+        assert.equal(delta.fromSeq, 10);
+        assert.equal(delta.reset, false);
+        assert.equal(delta.crashCount, 1);
+        assert.equal(delta.rateLimitedPlugins.demo, 3);
+        assert.equal(delta.lines[0].seq, 11);
+
+        const files = await adapter.pluginListLogFiles("app-log");
+        assert.equal(files.length, 1);
+        assert.equal(files[0].isActive, true);
+
+        const content = await adapter.pluginReadLogFile("app-log", files[0].fileName);
+        assert.equal(content.fileName, files[0].fileName);
+        assert.equal(content.truncated, false);
+
+        const batchOutcome = await adapter.pluginLogBatch("app-docs", [
+            {
+                event: "docs.test",
+                fields: { count: 7, nested: { a: 1 }, ok: true, tags: ["x", "y"] },
+                level: "info",
+                message: "ok",
+            },
+        ]);
+        assert.deepEqual(batchOutcome, { droppedCount: 0, recordedCount: 1 });
+
+        const telemetry = await adapter.pluginGetLockTelemetry("app-log");
+        assert.equal(telemetry.parallelReads.count, 9);
+        assert.equal(telemetry.writerLockedReads.count, 1);
+
+        const resetTelemetry = await adapter.pluginResetLockTelemetry("app-log");
+        assert.equal(resetTelemetry.parallelReads.count, 9);
+
+        assert.equal(await adapter.pluginRevealLogsDirectory("app-log"), null);
+
+        const emitOutcome = await adapter.pluginLogEvent(
+            "app-docs",
+            "info",
+            "docs.emit",
+            JSON.parse('{"count":5,"flag":false,"__proto__":{"polluted":true}}'),
+            "ok"
+        );
+        assert.equal(emitOutcome.recorded, true);
+    }
+
+    const tauriBatchArgs = tauriCalls.find((entry) => entry.command === "plugin_log_batch")?.args;
+    assert.deepEqual(tauriBatchArgs.entries[0].fields, {
+        count: "7",
+        nested: "{object keys=1}",
+        ok: "true",
+        tags: "[array len=2]",
+    });
+    const httpEmitCall = httpCalls.find((entry) => entry.pathname === "/api/plugins/logs/emit");
+    assert.deepEqual(httpEmitCall.body.fields, { count: "5", flag: "false" });
+});

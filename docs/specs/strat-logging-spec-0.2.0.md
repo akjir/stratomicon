@@ -4,23 +4,24 @@
 **Status:** Final (extends `Diagnostic Logging 0.1.0`)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
-This document defines Stratomicon's unified core and plugin diagnostic logging architecture, secret sanitization, bounded memory buffering and per-plugin rate limiting, daily local file persistence, plugin attribution rules, and the mandatory Core `app-log` viewer plugin.
+This document defines Stratomicon's unified core and plugin diagnostic logging architecture, secret sanitization, bounded memory buffering and per-plugin rate limiting, daily local file persistence, crash hooks, plugin attribution rules, and the mandatory Core `app-log` (`0.10.0`) viewer plugin.
 
 ## 1. Architecture and Ownership
 
-All logging logic, formatting, secret sanitization, bounded memory buffering, per-plugin rate limiting, daily file persistence, retention pruning, and secure deletion reside strictly inside `stratomicon-core` (`crates/stratomicon-core/src/logging/{mod.rs,types.rs,sanitize.rs,store.rs,files.rs}`) behind `CoreApi`. Neither `stratomicon-app`, `stratomicon-server`, nor any plugin writes log files directly.
+All logging logic, formatting, secret sanitization, bounded memory buffering, per-plugin rate limiting, daily file persistence, retained file reads, retention pruning, and secure deletion reside strictly inside `stratomicon-core` (`crates/stratomicon-core/src/logging/{mod.rs,types.rs,sanitize.rs,store.rs,files.rs}`) behind `CoreApi`. Neither `stratomicon-app`, `stratomicon-server`, nor any plugin writes log files directly.
 
 Core cryptographic hashing (SHA-256) and UTC calendar/timestamp formatting are provided by the zero-dependency `std`-only leaf crate `stratomicon-library`.
 
 ## 2. Configuration (`config.nom`)
 
-Logging settings live in the Core `logging` scope block of `device` `config.nom` ([STRAT-CONFIG 0.9.0](strat-config-spec-0.9.0.md), so they remain directly editable in `config.nom` even when UI plugins are disabled). When the mandatory `app-log` Core plugin is loaded, it exposes these options in the Settings modal under **Diagnostics**:
+Logging policy lives in the Core `logging` scope block of `device` `config.nom` ([STRAT-CONFIG 0.9.0](strat-config-spec-0.9.0.md), so it remains directly editable in `config.nom` even when UI plugins are disabled). Viewer display preferences live in the `device_only` plugin section for `app-log`. When the mandatory `app-log` Core plugin is loaded, it exposes both in Settings under **Diagnostics**:
 
-- `enabled` (`bool`, default `false`): Controls whether structured diagnostic entries are captured in memory and appended to daily local log files. Disabling logging clears the in-memory buffer, deletes stored local log files for the stream, and hides the `app-log` bottom Ribbon icon.
-- `level` (`BareWord` enum: `debug` | `info` | `warn` | `error`, default `info`): Minimum recorded severity (`[CRASH]` entries are always recorded for Core subsystems while logging is enabled).
-- `include_plugins` (`bool`, default `true`): Controls whether plugin-emitted diagnostic events (`PLUGIN:<plugin_id>`) are accepted into the unified log stream.
+- `logging.enabled` (`bool`, default `false`): Controls whether structured diagnostic entries are captured in memory and appended to daily local log files. Disabling logging clears the in-memory buffer, deletes stored local log files for the platform across vaults, and hides the `app-log` bottom Ribbon icon and Top Bar alert pill.
+- `logging.level` (`BareWord` enum: `debug` | `info` | `warn` | `error`, default `info`): Minimum recorded severity (`[CRASH]` entries are always recorded for Core subsystems while logging is enabled).
+- `logging.include_plugins` (`bool`, default `true`): Controls whether plugin-emitted diagnostic events (`PLUGIN:<plugin_id>`) are accepted into the unified log stream.
+- `app-log` `device_only` viewer preferences (`config_section cfg-config`): `timestamp_mode` (`utc` | `local` | `relative`, default `utc`), `wrap_lines` (`bool`, default `false`), and `confirm_clear` (`bool`, default `false`).
 
-When `logging.enabled` is `false` or a Core log call falls below `logging.level`, the lock-free `LogFilterGate` short-circuits immediately with zero heap allocations.
+When `logging.enabled` is `false`, a Core log call falls below `logging.level`, or a plugin log call arrives while `include_plugins` is `false`, the lock-free `LogFilterGate` (`AtomicU8` storing enabled flag, severity bits, and `include_plugins` bit) short-circuits immediately with zero heap allocations.
 
 ## 3. Canonical Log Format and Session Metadata
 
@@ -28,8 +29,8 @@ Each log file begins with a four-line bannered `@meta` header block capturing no
 
 ```text
 === STRATOMICON DIAGNOSTIC LOG ===
-@meta format=1 file=stratomicon_2026-12-21_linux_vault.log app_version=0.1.0 platform=linux
-@meta vault=vault min_level=INFO include_plugins=true session_start=2026-12-21T20:00:00.000Z
+@meta format=1 file=stratomicon_2026-12-26_linux_vault_a1b2c3.log app_version=0.10.0 platform=linux
+@meta vault=vault_a1b2c3 min_level=INFO include_plugins=true session_start=2026-12-26T20:00:00.000Z
 ==================================
 ```
 
@@ -42,15 +43,22 @@ Structured event lines follow a single-line plain-text format with fixed-width r
 - **Severity tokens:** `DEBUG`, `INFO `, `WARN `, `ERROR`, `CRASH` (serialized inside `[...]` padded to 5 characters).
 - **Core subsystem tags:** `CORE`, `NOM`, `INDEX`, `SYNC`, `MCP`, `PLUGIN`, `TRANSPORT`, `UI` (padded to 9 characters inside `[...]`).
 - **Plugin source tags:** `PLUGIN:<plugin_id>`, assigned strictly by `stratomicon-core` from the verified registered plugin identifier. Plugins cannot spoof Core subsystem tags or other plugin IDs.
+- **Pre-parsed wire entries:** Each `LogLineEntry` carries monotonic `seq`, `timestamp_utc`, `level`, `source_label`, `event`, `message`, `fields`, and formatted `text` directly from `LogStore`'s pre-parsed `VecDeque<LogLineEntry>` ring buffer so incremental reads never re-parse canonical lines on disk.
 
-## 4. Plugin-Aware Logging and Access Control
+## 4. Plugin-Aware Logging, Telemetry, and Access Control
 
-- **Emission (all active plugins):** Any active Core or External plugin can emit structured log entries without declaring an extra manifest permission via `CoreApi::plugin_log_event`:
-  - UI plugins call `context.log.debug/info/warn/error/event(...)` (routed through `transport.pluginLogEvent(plugin.id, ...)`).
+- **Emission (all active plugins):** Any active Core or External plugin can emit structured single or batched log entries without declaring an extra manifest permission via `CoreApi::plugin_log_event` and `CoreApi::plugin_log_batch` (up to `MAX_PLUGIN_LOG_BATCH_SIZE = 32` entries per call, single `CoreEvent::LogsUpdated` broadcast):
+  - UI plugins (Core and `<iframe sandbox="allow-scripts">` External over `plugin-bridge/1` `log.event` / `log.batch`) call `context.log.debug/info/warn/error/event/batch/withContext(...)`. Arbitrary JSON scalar/array/object field values are bounded and coerced cleanly across JS, HTTP, Tauri IPC, and WASM without throwing.
   - Sandboxed WASM plugins may return an optional `"logs"` array (up to `32` entries per invocation) in their command JSON response, which `CoreApi::commit_plugin_command` validates and records under `PLUGIN:<plugin_id>`.
-  - Plugin emission is bounded by per-entry length (`MAX_LOG_EVENT_BYTES = 128`, `MAX_LOG_MESSAGE_BYTES = 1_024`, `MAX_LOG_FIELD_COUNT = 24`, `MAX_LOG_FIELD_VALUE_BYTES = 512`), per-plugin rate limits (`MAX_PLUGIN_LOG_EVENTS_PER_SECOND = 128` per UTC second across up to `128` tracked plugin buckets), and passes through the same secret sanitizer as Core entries.
+  - Plugin emission is bounded by per-entry length (`MAX_LOG_EVENT_BYTES = 128`, `MAX_LOG_MESSAGE_BYTES = 1_024`, `MAX_LOG_FIELD_COUNT = 24`, `MAX_LOG_FIELD_VALUE_BYTES = 512`), per-plugin rate limits (`MAX_PLUGIN_LOG_EVENTS_PER_SECOND = 128` per UTC second across up to `128` tracked plugin buckets), and passes through the same secret sanitizer as Core entries. On the first dropped event for a plugin in a UTC second, `LogStore` emits a coalesced `[WARN ] [PLUGIN] plugin.log.rate_limited` diagnostic and tracks per-plugin drop counts in `LogSnapshot`.
   - External plugins emitting `LogLevel::Crash` are downgraded to `LogLevel::Error` so untrusted plugins cannot forge Core crash records.
-- **Reading and clearing (Core-only):** Reading full diagnostic logs (`log:read`) and clearing logs (`log:manage`) are restricted exclusively to verified Core plugins (validated by `stratomicon-app`'s compile-time SHA-256 whitelist) and the host shell. External plugins declaring `log:read` or `log:manage` are rejected at load time (`PluginError::OriginMismatch`), and unauthorized runtime calls fail with `PluginError::PermissionDenied`. Invalid severity or subsystem tokens return typed `CoreError::InvalidLogLevel` (`invalid_log_level`) and `CoreError::InvalidLogSubsystem` (`invalid_log_subsystem`) errors consistently across Tauri IPC and HTTP.
+- **Crash and unhandled error capture:**
+  - `stratomicon-app` installs a non-deadlocking process panic hook (`Weak<Mutex<CoreApi>>` + `try_lock`) recording sanitized `[CRASH] [CORE] app.panic` entries with basename file location (never locking across panics).
+  - `frontend/shell_host.js` attaches rate-limited (`10/s`), reentrancy-guarded `error` and `unhandledrejection` handlers forwarding sanitized `ui.unhandled_error` and `ui.unhandled_rejection` records under `[ERROR] [UI]`.
+- **Reading, retained files, lock telemetry, folder reveal, and clearing (Core-only):**
+  - `plugin_get_logs`, `plugin_get_logs_since` (incremental `seq` delta), `plugin_list_log_files`, `plugin_read_log_file` (canonical `.log` filename + symlink rejection), `plugin_get_lock_telemetry`, `plugin_reset_lock_telemetry`, `plugin_reveal_logs_directory` (desktop Tauri IPC; HTTP returns `501 external_open_unsupported`), and `plugin_clear_logs` are restricted exclusively to verified Core plugins holding `log:read` / `log:manage`.
+  - External plugins declaring `log:read` or `log:manage` are rejected at load time (`PluginError::OriginMismatch`), unauthorized runtime calls fail with `PluginError::PermissionDenied`, `logging:changed` is blocked from external emission, and `logs_updated` / `logs_cleared` events are never forwarded into external iframes.
+  - Typed wire errors: `invalid_log_level` (`400`), `invalid_log_subsystem` (`400`), `invalid_log_file_name` (`400`), and `log_directory_not_configured` (`409`).
 
 ## 5. Secret Sanitization
 
@@ -64,17 +72,21 @@ Every event name, field key, field value, and message passes through a single-pa
 
 ## 6. Buffering, Daily Files, and Retention
 
-- **Memory buffer:** Bounded at `MAX_LOG_LINES = 5_000` lines and `MAX_LOG_FILE_BYTES = 2 MiB`. Exceeding either cap prunes the oldest `20%` of non-header, non-`[CRASH]` entries while preserving `@meta` headers and `[CRASH]` records; if non-`[CRASH]` pruning cannot bring the buffer back within caps, oldest `[CRASH]` lines are evicted as a hard anti-DoS ceiling so memory and disk files never grow unbounded.
-- **Daily log files:** Stored outside the synced vault (default `<config_dir>/logs/`) using filenames `stratomicon_<YYYY-MM-DD>_<platform>_<vault>.log`. Full-file rewrites use atomic temp-file replacement (`crate::fs_util::write_bytes_atomically`).
-- **Retention pruning:** Automatically prunes dated local log files older than `MAX_RETAINED_LOG_DAYS = 7` days and retains at most `MAX_RETAINED_LOG_FILES = 5` files per `(platform, vault)` stream (including today's file when already present on disk).
-- **Explicit deletion:** Clearing logs (`Clear log` in `app-log`) or setting `logging.enabled = false` deletes stored local log files for the active stream immediately.
+- **Memory buffer:** Bounded at `MAX_LOG_LINES = 5_000` lines and `MAX_LOG_FILE_BYTES = 2 MiB`. Exceeding either cap prunes the oldest `20%` of non-header, non-`[CRASH]` entries while preserving `@meta` headers and `[CRASH]` records; if non-`[CRASH]` pruning cannot bring the buffer back within caps, oldest `[CRASH]` lines are evicted as a hard anti-DoS ceiling so memory and disk files never grow unbounded. `LogSnapshot` exposes `buffer_bytes`, `max_file_bytes`, `max_lines`, `pruned_count`, `crash_count`, `latest_seq`, `dropped_rate_limited_count`, and `rate_limited_plugins`.
+- **Daily log files:** Stored outside the synced vault (default `<config_dir>/logs/`) using filenames `stratomicon_<YYYY-MM-DD>_<platform>_<vault_slug>.log`, where `vault_slug` appends a 6-character SHA-256 hash suffix for vault disambiguation (`app` when no vault is open). `Debug` disk appends batch up to `8` lines before flushing while `Info`/`Warn`/`Error`/`Crash`, batches, rollovers, clears, and `Drop` flush immediately. Full-file rewrites use atomic temp-file replacement (`crate::fs_util::write_bytes_atomically`).
+- **Retention pruning:** Automatically prunes dated local log files older than `MAX_RETAINED_LOG_DAYS = 7` days and retains at most `MAX_RETAINED_LOG_FILES = 5` files per `(platform, vault_slug)` stream.
+- **Explicit deletion:** Clearing logs (`Clear log` in `app-log`) deletes stored local log files for the active stream immediately; disabling `logging.enabled` deletes stored local log files across all vault streams for the current platform.
 
-## 7. Core `app-log` Viewer Plugin (Single-Window)
+## 7. Core `app-log` (`0.10.0`) Viewer Plugin (Single-Window)
 
-`plugins/core/app-log/` is a mandatory pure vanilla JS/CSS first-party Core plugin (`origin core`, `required true`, `permissions config:read config:write log:read log:manage`, `config_modules logging`, zero WASM) that cannot be disabled by user plugin toggles and interacts strictly through public Tile App Shell abstractions:
+`plugins/core/app-log/` is a mandatory pure vanilla JS/CSS first-party Core plugin (`origin core`, `required true`, `version 0.10.0`, `permissions config:read config:write log:read log:manage`, `config_modules logging`, `config_section cfg-config` `tier_policy device_only`, zero WASM) interacting strictly through public Tile App Shell abstractions:
 
-- Declares `ui_slot slot-diagnostics-settings { id diagnostics-settings; region settings; title "Diagnostics"; order 10 }` and registers the **Diagnostics** settings page via `shell.registerSettingsSection`, updating `logging` strictly through capability-gated `context.config.setOption(..., { kind: "module", name: "logging" })` (`CoreApi::plugin_set_config_option`). Without `app-log`, no Diagnostics or logging controls appear in Settings.
-- Declares `ui_slot slot-log-viewer { id log-viewer; region window; title "Diagnostic logs"; icon logs; window_mode single; placement bottom; order 90 }` (`placement bottom` is Core-only) and registers a single-window Tile Window Type via `shell.registerWindowType(...)` whose bottom Ribbon launcher appears directly above the Vault switcher only while `logging.enabled` is true.
-- Because `window_mode` is `single`, clicking the bottom Ribbon icon spawns at most one Diagnostic logs window across all workspaces (`1..9`); clicking again focuses the existing window (switching workspaces if needed) without creating duplicates.
-- Inside its `WindowShell`, `app-log` mounts the virtualized diagnostic console (`>= 80` lines -> `24px` stride spacer window, clamping-safe auto-follow) in the central surface, registers an opt-in **Left drawer** (`Filter`: minimum level, Core subsystem pills, dynamic plugin pills, free-text search, session metadata, Refresh, Copy filtered, Copy all, Scroll to bottom, Clear log) and an opt-in **Bottom drawer** (`Event detail`: structured inspection of the selected log line) via `windowContext.windowShell.registerDrawerView(...)`, guarded by `windowContext.signal` and monotonic `snapshotRequestGeneration`.
-- Switching `logging.enabled` back to `false` hides the bottom Ribbon icon and closes any open `app-log` window cleanly.
+- **Settings (`slot-diagnostics-settings`, `id diagnostics`, `order 10`):** Controls Core `logging` options (`enabled`, `level`, `include_plugins`) and device-local `app-log` preferences (`timestamp_mode`, `wrap_lines`, `confirm_clear`), shows active file path and retained count, and exposes `Open log viewer` and desktop `Open folder`.
+- **Top Bar status pill (`slot-log-alerts`, `id log-alerts`, `order 20`):** Conditional error/crash counter button hidden when logging is disabled or zero errors/crashes exist; reacts to `core:logs:updated` even while the viewer window is closed, and clicking opens/focuses `app-log` filtered to `error`.
+- **Single-window console (`slot-log-viewer`, `id log-viewer`, `window_mode single`, `placement bottom`, `mobileLabel "Logs"`, `order 90`):**
+  - Central virtualized console (`>= 80` lines -> `24px` stride spacer window with measured computed vertical padding, clamping-safe auto-follow, optional wrapped mode, structured syntax cells, row context menu, `ResizeObserver`, and keyboard navigation `Ctrl+F`, `ArrowUp`/`ArrowDown`, `End`, `F`).
+  - Compact toolbar with Live/Paused(`+N`)/History status pill, retained file selector (`pluginListLogFiles` / `pluginReadLogFile`), Prev/Next error jump buttons, Refresh, Copy filtered/all, Export (`.log`/`.json`), desktop Open folder, Scroll to bottom, and Clear log (with optional `confirm_clear` prompt).
+  - **Left drawer (`Filter`):** Minimum severity select, structured search parser (`event:`, `source:`, `level:`, `-exclude`, quoted phrases, case-sensitive `Aa` toggle), Reset filters, and toggleable Core subsystem + Plugin pills.
+  - **Bottom drawer (`Event detail`):** Structured UTC/local metadata chips, copyable key-value fields grid, raw canonical line `<pre>`, and quick actions (`Filter source`, `Filter event`, `Copy line`, `Copy JSON`).
+  - **Right drawer (`Diagnostics`):** Live logger runtime buffer/rate-limit telemetry, SQLite index health with `Rebuild index`, and `CoreBridge` lock latency/contention metrics with `Reset`.
+- Exports `{ dispose, trimMemory }` so background memory trimming releases cached snapshots and retained file buffers while unmounted. Switching `logging.enabled` back to `false` hides the bottom Ribbon icon and Top Bar alert pill and closes any open `app-log` window cleanly.

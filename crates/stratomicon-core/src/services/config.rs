@@ -311,47 +311,38 @@ impl ConfigService {
     /// # Errors
     ///
     /// Returns [`CoreError`] when permission, scope, or persistence checks fail.
-    pub(crate) fn plugin_remove_option(
+    pub(crate) fn plugin_remove_option_quiet(
         &mut self,
         plugins: &PluginRegistry,
         plugin_id: &str,
         scope: &ConfigScope,
         key: &str,
-        sink: &mut EventLogSink<'_>,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         plugins.require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         ensure_writable_plugin_config_scope(plugins, plugin_id, scope)?;
         let _ = self.store.remove_option(scope, key)?;
-        sink.emit(CoreEvent::ConfigChanged {
-            keys: vec![key.to_owned()],
-            scope: scope.clone(),
-        });
         Ok(self.store.document().get_section(scope))
     }
 
-    /// Sets one option inside `plugin_id`'s writable scope enforcing `config:write` and quotas.
+    /// Sets one option inside `plugin_id`'s writable scope enforcing `config:write` and quotas
+    /// without emitting `ConfigChanged` yet so callers can sync dependent services first.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when permission, scope, quota, or persistence checks fail.
-    pub(crate) fn plugin_set_option(
+    pub(crate) fn plugin_set_option_quiet(
         &mut self,
         plugins: &PluginRegistry,
         plugin_id: &str,
         scope: &ConfigScope,
         key: &str,
         value: ConfigValue,
-        sink: &mut EventLogSink<'_>,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         plugins.require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         ensure_writable_plugin_config_scope(plugins, plugin_id, scope)?;
         let enforce_external_quota = !plugins.is_core_plugin(plugin_id);
         self.store
             .set_option_with_quota_quiet(scope, key, value, enforce_external_quota)?;
-        sink.emit(CoreEvent::ConfigChanged {
-            keys: vec![key.to_owned()],
-            scope: scope.clone(),
-        });
         Ok(self.store.document().get_section(scope))
     }
 

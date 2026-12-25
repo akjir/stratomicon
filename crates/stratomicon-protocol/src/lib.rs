@@ -65,7 +65,11 @@ pub use crate::history::{
     PurgeDocumentHistoryRequestDto, PurgeHistoryResultDto, RestoreDocumentVersionRequestDto,
     RestoreDocumentVersionResultDto,
 };
-pub use crate::logging::{LogLineEntryDto, LogMetadataDto, LogRecordResponseDto, LogSnapshotDto};
+pub use crate::logging::{
+    normalize_json_log_fields, LogBatchRecordResponseDto, LogDeltaSnapshotDto, LogFileContentDto,
+    LogFileSummaryDto, LogLineEntryDto, LogMetadataDto, LogRecordResponseDto, LogSnapshotDto,
+    PluginLogBatchEntryDto, MAX_LOG_FIELD_KEY_BYTES,
+};
 pub use crate::nom_ast::{
     DeletedBlockRecordDto, NomArgTokenDto, NomBlockDto, NomBlockMemberDto, NomEntityDto,
     NomFieldDto, NomFileDto,

@@ -58,11 +58,11 @@ export {
 /**
  * Activates the mandatory Core `app-images` plugin inside the Stratomicon Tile App Shell.
  * @param {ShellPluginContext} context Host-supplied plugin context.
- * @returns {Promise<{ dispose: () => void }>}
+ * @returns {Promise<{ dispose: () => void, trimMemory: () => void }>}
  */
 export async function activate(context) {
     if (context.signal?.aborted) {
-        return { dispose() {} };
+        return { dispose() {}, trimMemory() {} };
     }
 
     const documentObject = context.documentObject ?? globalThis.document;
@@ -136,13 +136,16 @@ export async function activate(context) {
                 shell.notify(successMessage, "success");
             } catch (error) {
                 if (!disposed) {
-                    settingsController.sync();
-                    shell.notify(
+                    const reason =
                         typeof error?.message === "string" && error.message.length > 0
                             ? error.message
-                            : "Could not save image preference.",
-                        "error"
-                    );
+                            : "Could not save image preference.";
+                    void context.log?.warn?.("images.preference_save_failed", {
+                        key,
+                        reason,
+                    });
+                    settingsController.sync();
+                    shell.notify(reason, "error");
                 }
             }
         },
@@ -243,7 +246,7 @@ export async function activate(context) {
     }
 
     await refreshPreferences();
-    return { dispose };
+    return { dispose, trimMemory: trimPluginMemory };
 }
 
 /**

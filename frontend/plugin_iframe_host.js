@@ -562,7 +562,7 @@ export function mountSandboxedPluginIframe(container, options) {
         stopActiveChannel();
         options.windowShellCallbacks?.syncDrawers?.(null);
         if (shouldLog) {
-            void scopedLog.warn("plugin_sandbox.error", { surface }, safeMessage).catch(() => {});
+            void scopedLog.error("plugin_sandbox.error", { surface }, safeMessage).catch(() => {});
         }
         const card = buildSandboxErrorCard(documentObject, plugin?.name || pluginId, safeMessage);
         wrapper.replaceChildren(card);

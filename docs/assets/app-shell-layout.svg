@@ -262,7 +262,7 @@
       <rect x="718" y="404" width="440" height="204" rx="8" class="win-frame" />
       <rect x="719" y="405" width="438" height="32" rx="7" class="win-header" />
       <text x="732" y="425" class="label-sm">⋮⋮  Diagnostic logs (app-log · window_mode: single)</text>
-      <text x="1146" y="425" text-anchor="end" class="mono-amber">[L] [B] [⋮] [×]</text>
+      <text x="1146" y="425" text-anchor="end" class="mono-amber">[L] [R] [B] [⋮] [×]</text>
 
       <!-- Log Stream Central Surface -->
       <rect x="728" y="444" width="420" height="86" rx="5" class="chrome-box" />

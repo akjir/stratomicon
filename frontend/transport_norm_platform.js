@@ -142,10 +142,125 @@ export function normalizeLockTelemetrySnapshot(payload, transportKind) {
         operationWindowCapacity: /** @type {number} */ (record.operationWindowCapacity),
         operations,
         overall: normalizeLockStats(record.overall, message, transportKind),
+        parallelReads:
+            record.parallelReads !== undefined && record.parallelReads !== null
+                ? normalizeLockStats(record.parallelReads, message, transportKind)
+                : createEmptyLockStats(),
         reads: normalizeLockStats(record.reads, message, transportKind),
         windowCapacity: /** @type {number} */ (record.windowCapacity),
+        writerLockedReads:
+            record.writerLockedReads !== undefined && record.writerLockedReads !== null
+                ? normalizeLockStats(record.writerLockedReads, message, transportKind)
+                : createEmptyLockStats(),
         writes: normalizeLockStats(record.writes, message, transportKind),
     };
+}
+
+/**
+ * Validates a diagnostic plugin batch emission outcome payload.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {LogBatchRecordResponse}
+ */
+export function normalizeLogBatchRecordResponse(payload, transportKind) {
+    const message = "Backend returned an invalid log batch response.";
+    const record = requireRecord(payload, message, transportKind);
+    if (!Number.isFinite(record.recordedCount) || !Number.isFinite(record.droppedCount)) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        droppedCount: /** @type {number} */ (record.droppedCount),
+        recordedCount: /** @type {number} */ (record.recordedCount),
+    };
+}
+
+/**
+ * Validates an incremental diagnostic log delta payload returned by `pluginGetLogsSince`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {LogDeltaSnapshot}
+ */
+export function normalizeLogDeltaSnapshot(payload, transportKind) {
+    const message = "Backend returned an invalid log delta payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const snapshot = normalizeLogSnapshot(record, transportKind);
+    if (typeof record.reset !== "boolean" || !Number.isFinite(record.fromSeq)) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        ...snapshot,
+        fromSeq: /** @type {number} */ (record.fromSeq),
+        reset: record.reset,
+    };
+}
+
+/**
+ * Validates parsed content for one retained local diagnostic log file.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {LogFileContent}
+ */
+export function normalizeLogFileContent(payload, transportKind) {
+    const message = "Backend returned an invalid log file content payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.fileName === "string" &&
+        Array.isArray(record.lines) &&
+        Array.isArray(record.pluginSources) &&
+        Number.isFinite(record.sizeBytes) &&
+        Number.isFinite(record.totalEntries) &&
+        Number.isFinite(record.warningCount) &&
+        Number.isFinite(record.errorCount) &&
+        typeof record.truncated === "boolean";
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    const rawPluginSources = /** @type {Array<unknown>} */ (record.pluginSources);
+    return {
+        crashCount: Number.isFinite(record.crashCount) ? /** @type {number} */ (record.crashCount) : 0,
+        errorCount: /** @type {number} */ (record.errorCount),
+        fileName: /** @type {string} */ (record.fileName),
+        lines: /** @type {Array<Record<string, unknown>>} */ (record.lines).map(normalizeLogLineEntry),
+        pluginSources: /** @type {Array<string>} */ (
+            rawPluginSources.filter((entry) => typeof entry === "string")
+        ),
+        sizeBytes: /** @type {number} */ (record.sizeBytes),
+        totalEntries: /** @type {number} */ (record.totalEntries),
+        truncated: /** @type {boolean} */ (record.truncated),
+        warningCount: /** @type {number} */ (record.warningCount),
+    };
+}
+
+/**
+ * Validates an array of retained local diagnostic log file summaries.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<LogFileSummary>}
+ */
+export function normalizeLogFileList(payload, transportKind) {
+    const message = "Backend returned an invalid log file list.";
+    const entries = requireArray(payload, message, transportKind);
+    return entries.map((entry) => {
+        const record = requireRecord(entry, message, transportKind);
+        if (
+            typeof record.dateUtc !== "string" ||
+            typeof record.fileName !== "string" ||
+            typeof record.isActive !== "boolean" ||
+            typeof record.platform !== "string" ||
+            !Number.isFinite(record.sizeBytes) ||
+            typeof record.vaultSlug !== "string"
+        ) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        return {
+            dateUtc: record.dateUtc,
+            fileName: record.fileName,
+            isActive: record.isActive,
+            platform: record.platform,
+            sizeBytes: /** @type {number} */ (record.sizeBytes),
+            vaultSlug: record.vaultSlug,
+        };
+    });
 }
 
 /**
@@ -196,27 +311,43 @@ export function normalizeLogSnapshot(payload, transportKind) {
         throw new TransportError("invalid_response", message, transportKind);
     }
 
-    const lines = /** @type {Array<Record<string, unknown>>} */ (record.lines).map((entry) => ({
-        isHeader: Boolean(entry?.isHeader),
-        level: typeof entry?.level === "string" ? entry.level : null,
-        sourceLabel: typeof entry?.sourceLabel === "string" ? entry.sourceLabel : null,
-        text: typeof entry?.text === "string" ? entry.text : "",
-    }));
+    const lines = /** @type {Array<Record<string, unknown>>} */ (record.lines).map(
+        normalizeLogLineEntry
+    );
     const rawPluginSources = /** @type {Array<unknown>} */ (record.pluginSources);
+    const rateLimitedPlugins = normalizeRateLimitedPluginsMap(record.rateLimitedPlugins);
 
     return {
         activeFileName: /** @type {string} */ (record.activeFileName),
         activeFilePath: /** @type {string | null} */ (record.activeFilePath ?? null),
+        bufferBytes: Number.isFinite(record.bufferBytes)
+            ? /** @type {number} */ (record.bufferBytes)
+            : 0,
+        crashCount: Number.isFinite(record.crashCount)
+            ? /** @type {number} */ (record.crashCount)
+            : 0,
+        droppedRateLimitedCount: Number.isFinite(record.droppedRateLimitedCount)
+            ? /** @type {number} */ (record.droppedRateLimitedCount)
+            : 0,
         enabled: /** @type {boolean} */ (record.enabled),
         errorCount: /** @type {number} */ (record.errorCount),
         headerSummary: /** @type {string} */ (record.headerSummary),
         includePlugins: /** @type {boolean} */ (record.includePlugins),
+        latestSeq: Number.isFinite(record.latestSeq) ? /** @type {number} */ (record.latestSeq) : 0,
         lines,
+        maxFileBytes: Number.isFinite(record.maxFileBytes)
+            ? /** @type {number} */ (record.maxFileBytes)
+            : 2 * 1024 * 1024,
+        maxLines: Number.isFinite(record.maxLines) ? /** @type {number} */ (record.maxLines) : 5000,
         metadata: /** @type {LogMetadata} */ (record.metadata),
         minimumLevel: /** @type {string} */ (record.minimumLevel),
         pluginSources: /** @type {Array<string>} */ (
             rawPluginSources.filter((entry) => typeof entry === "string")
         ),
+        prunedCount: Number.isFinite(record.prunedCount)
+            ? /** @type {number} */ (record.prunedCount)
+            : 0,
+        rateLimitedPlugins,
         revision: /** @type {number} */ (record.revision),
         totalEntries: /** @type {number} */ (record.totalEntries),
         warningCount: /** @type {number} */ (record.warningCount),
@@ -561,6 +692,80 @@ export function normalizeWorkspaceStateSnapshot(payload, transportKind) {
         vaultEpoch: /** @type {number} */ (record.vaultEpoch),
         vaultId: /** @type {string | null} */ (record.vaultId ?? null),
     };
+}
+
+/**
+ * Builds a zeroed `LockStats` fallback when older mocks omit optional read-split aggregates.
+ * @returns {LockStats}
+ */
+function createEmptyLockStats() {
+    return {
+        avgHoldMs: 0,
+        avgWaitMs: 0,
+        count: 0,
+        maxHoldMs: 0,
+        maxWaitMs: 0,
+        p50HoldMs: 0,
+        p50WaitMs: 0,
+        p95HoldMs: 0,
+        p95WaitMs: 0,
+        p99HoldMs: 0,
+        p99WaitMs: 0,
+        sampleCount: 0,
+        totalHoldMs: 0,
+        totalWaitMs: 0,
+        waitOver20msCount: 0,
+        waitOver20msRatio: 0,
+        waitOver5msCount: 0,
+        waitOver5msRatio: 0,
+    };
+}
+
+/**
+ * Normalizes one diagnostic log line entry with safe defaults for optional structured fields.
+ * @param {Record<string, unknown> | null | undefined} entry Raw line payload.
+ * @returns {LogLineEntry}
+ */
+function normalizeLogLineEntry(entry) {
+    /** @type {Record<string, string>} */
+    const fields = {};
+    if (entry?.fields && typeof entry.fields === "object" && !Array.isArray(entry.fields)) {
+        for (const [key, value] of Object.entries(/** @type {Record<string, unknown>} */ (entry.fields))) {
+            if (!FORBIDDEN_OBJECT_KEYS.has(key) && typeof value === "string") {
+                fields[key] = value;
+            }
+        }
+    }
+    return {
+        event: typeof entry?.event === "string" ? entry.event : null,
+        fields,
+        isHeader: Boolean(entry?.isHeader),
+        level: typeof entry?.level === "string" ? entry.level : null,
+        message: typeof entry?.message === "string" ? entry.message : null,
+        seq: Number.isFinite(entry?.seq) ? /** @type {number} */ (entry.seq) : 0,
+        sourceLabel: typeof entry?.sourceLabel === "string" ? entry.sourceLabel : null,
+        text: typeof entry?.text === "string" ? entry.text : "",
+        timestampUtc: typeof entry?.timestampUtc === "string" ? entry.timestampUtc : null,
+    };
+}
+
+/**
+ * Normalizes the per-plugin rate-limited drop map while filtering prototype keys.
+ * @param {unknown} rawMap Raw rate-limited plugins object.
+ * @returns {Record<string, number>}
+ */
+function normalizeRateLimitedPluginsMap(rawMap) {
+    /** @type {Record<string, number>} */
+    const cleaned = {};
+    if (typeof rawMap !== "object" || rawMap === null || Array.isArray(rawMap)) {
+        return cleaned;
+    }
+    for (const [pluginId, count] of Object.entries(rawMap)) {
+        if (!FORBIDDEN_OBJECT_KEYS.has(pluginId) && Number.isFinite(count) && count >= 0) {
+            cleaned[pluginId] = /** @type {number} */ (count);
+        }
+    }
+    return cleaned;
 }
 
 /**

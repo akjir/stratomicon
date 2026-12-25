@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
-use stratomicon_protocol::ConfigScopeDto;
+use stratomicon_protocol::{normalize_json_log_fields, ConfigScopeDto, PluginLogBatchEntryDto};
 
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
@@ -24,7 +24,7 @@ use super::middleware::{self, BoundedJson};
 struct LogEventBody {
     event: String,
     #[serde(default)]
-    fields: Option<BTreeMap<String, String>>,
+    fields: Option<BTreeMap<String, JsonValue>>,
     level: String,
     message: Option<String>,
     subsystem: String,
@@ -58,10 +58,26 @@ struct PluginConfigSetBody {
     value: JsonValue,
 }
 
-/// Request wrapper for `POST /api/plugins/logs/get` and `POST /api/plugins/logs/clear`.
+/// Request wrapper for plugin endpoints accepting only `pluginId`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginIdOnlyBody {
+    plugin_id: String,
+}
+
+/// Request wrapper for `POST /api/plugins/logs/since`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginGetLogsSinceBody {
+    after_seq: u64,
+    plugin_id: String,
+}
+
+/// Request wrapper for `POST /api/plugins/logs/batch`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginLogBatchBody {
+    entries: Vec<PluginLogBatchEntryDto>,
     plugin_id: String,
 }
 
@@ -71,9 +87,17 @@ struct PluginIdOnlyBody {
 struct PluginLogEventBody {
     event: String,
     #[serde(default)]
-    fields: Option<BTreeMap<String, String>>,
+    fields: Option<BTreeMap<String, JsonValue>>,
     level: String,
     message: Option<String>,
+    plugin_id: String,
+}
+
+/// Request wrapper for `POST /api/plugins/logs/read-file`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginReadLogFileBody {
+    file_name: String,
     plugin_id: String,
 }
 
@@ -128,9 +152,34 @@ pub(super) fn router() -> Router<ServerState> {
             "/api/plugins/config/remove",
             post(handle_plugin_remove_config_option),
         )
+        .route(
+            "/api/plugins/diagnostics/lock-telemetry",
+            post(handle_plugin_get_lock_telemetry),
+        )
+        .route(
+            "/api/plugins/diagnostics/lock-telemetry/reset",
+            post(handle_plugin_reset_lock_telemetry),
+        )
+        .route("/api/plugins/logs/batch", post(handle_plugin_log_batch))
         .route("/api/plugins/logs/clear", post(handle_plugin_clear_logs))
         .route("/api/plugins/logs/emit", post(handle_plugin_log_event))
+        .route(
+            "/api/plugins/logs/files",
+            post(handle_plugin_list_log_files),
+        )
         .route("/api/plugins/logs/get", post(handle_plugin_get_logs))
+        .route(
+            "/api/plugins/logs/read-file",
+            post(handle_plugin_read_log_file),
+        )
+        .route(
+            "/api/plugins/logs/reveal-dir",
+            post(handle_plugin_reveal_logs_directory),
+        )
+        .route(
+            "/api/plugins/logs/since",
+            post(handle_plugin_get_logs_since),
+        )
 }
 
 /// Handles `POST /api/logs/clear`.
@@ -176,7 +225,7 @@ async fn handle_log_event(
     State(state): State<ServerState>,
     BoundedJson(payload): BoundedJson<LogEventBody>,
 ) -> Result<Response, ServerError> {
-    let fields = payload.fields.unwrap_or_default();
+    let fields = normalize_json_log_fields(payload.fields.as_ref());
     let response = run_blocking(move || {
         Ok(state.core().log_event(
             &payload.level,
@@ -217,6 +266,17 @@ async fn handle_plugin_get_config(
     Ok(Json(value).into_response())
 }
 
+/// Handles `POST /api/plugins/diagnostics/lock-telemetry`.
+async fn handle_plugin_get_lock_telemetry(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginIdOnlyBody>,
+) -> Result<Response, ServerError> {
+    let snapshot =
+        run_blocking(move || Ok(state.core().plugin_get_lock_telemetry(&payload.plugin_id)?))
+            .await?;
+    Ok(Json(snapshot).into_response())
+}
+
 /// Handles `POST /api/plugins/logs/get`.
 async fn handle_plugin_get_logs(
     State(state): State<ServerState>,
@@ -227,12 +287,50 @@ async fn handle_plugin_get_logs(
     Ok(Json(snapshot).into_response())
 }
 
+/// Handles `POST /api/plugins/logs/since`.
+async fn handle_plugin_get_logs_since(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginGetLogsSinceBody>,
+) -> Result<Response, ServerError> {
+    let delta = run_blocking(move || {
+        Ok(state
+            .core()
+            .plugin_get_logs_since(&payload.plugin_id, payload.after_seq)?)
+    })
+    .await?;
+    Ok(Json(delta).into_response())
+}
+
+/// Handles `POST /api/plugins/logs/files`.
+async fn handle_plugin_list_log_files(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginIdOnlyBody>,
+) -> Result<Response, ServerError> {
+    let files =
+        run_blocking(move || Ok(state.core().plugin_list_log_files(&payload.plugin_id)?)).await?;
+    Ok(Json(files).into_response())
+}
+
+/// Handles `POST /api/plugins/logs/batch`.
+async fn handle_plugin_log_batch(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginLogBatchBody>,
+) -> Result<Response, ServerError> {
+    let response = run_blocking(move || {
+        Ok(state
+            .core()
+            .plugin_log_batch(&payload.plugin_id, &payload.entries)?)
+    })
+    .await?;
+    Ok(Json(response).into_response())
+}
+
 /// Handles `POST /api/plugins/logs/emit`.
 async fn handle_plugin_log_event(
     State(state): State<ServerState>,
     BoundedJson(payload): BoundedJson<PluginLogEventBody>,
 ) -> Result<Response, ServerError> {
-    let fields = payload.fields.unwrap_or_default();
+    let fields = normalize_json_log_fields(payload.fields.as_ref());
     let response = run_blocking(move || {
         Ok(state.core().plugin_log_event(
             &payload.plugin_id,
@@ -244,6 +342,48 @@ async fn handle_plugin_log_event(
     })
     .await?;
     Ok(Json(response).into_response())
+}
+
+/// Handles `POST /api/plugins/logs/read-file`.
+async fn handle_plugin_read_log_file(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginReadLogFileBody>,
+) -> Result<Response, ServerError> {
+    let content = run_blocking(move || {
+        Ok(state
+            .core()
+            .plugin_read_log_file(&payload.plugin_id, &payload.file_name)?)
+    })
+    .await?;
+    Ok(Json(content).into_response())
+}
+
+/// Handles `POST /api/plugins/diagnostics/lock-telemetry/reset`.
+async fn handle_plugin_reset_lock_telemetry(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginIdOnlyBody>,
+) -> Result<Response, ServerError> {
+    let snapshot = run_blocking(move || {
+        Ok(state
+            .core()
+            .plugin_reset_lock_telemetry(&payload.plugin_id)?)
+    })
+    .await?;
+    Ok(Json(snapshot).into_response())
+}
+
+/// Handles `POST /api/plugins/logs/reveal-dir`, validating permission and configuration before returning 501.
+async fn handle_plugin_reveal_logs_directory(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginIdOnlyBody>,
+) -> Result<Response, ServerError> {
+    let _ = run_blocking(move || {
+        Ok(state
+            .core()
+            .plugin_resolve_log_directory(&payload.plugin_id)?)
+    })
+    .await?;
+    Err(ServerError::ExternalOpenUnsupported)
 }
 
 /// Handles `POST /api/plugins/config/remove`.

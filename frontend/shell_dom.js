@@ -6,6 +6,8 @@
  * window chrome helpers for the 3-Region Tile App Shell.
  */
 
+import { normalizeLogFields, normalizePluginLogBatchEntries } from "./transport_errors.js";
+
 const INTERACTIVE_TOPBAR_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]);
 const PACKAGE_VERSION_HEX_PATTERN = /^[0-9a-f]{12,64}$/;
 const TRAILING_PATH_SEPARATORS_PATTERN = /[/\\]+$/;
@@ -138,23 +140,93 @@ export function createInitialShellState(documentObject) {
 
 /**
  * Builds the plugin-attributed diagnostic logging helper attached to every UI plugin context.
+ * Normalizes structured field maps (coercing scalars and stripping prototype keys), supports
+ * batched emissions and scoped child loggers (`withContext`), and never rejects caller promises
+ * when logging is disabled, rate-limited, or the transport is disposed.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null} transport Active backend or plugin-scoped transport adapter.
  * @param {string} pluginId Verified plugin identifier.
+ * @param {Record<string, string> | null} [baseFields] Optional default fields attached to every emitted entry.
  * @returns {Readonly<PluginLogApi>}
  */
-export function createPluginLogApi(transport, pluginId) {
+export function createPluginLogApi(transport, pluginId, baseFields = null) {
+    const defaultFields = baseFields !== null ? normalizeLogFields(baseFields) : null;
+    const hasBaseFields = defaultFields !== null && Object.keys(defaultFields).length > 0;
+
+    const mergeFields = (fields) => {
+        if (!hasBaseFields) {
+            return normalizeLogFields(fields);
+        }
+        const callFields =
+            typeof fields === "object" && fields !== null && !Array.isArray(fields) ? fields : {};
+        return normalizeLogFields({ ...defaultFields, ...callFields });
+    };
+
     const emitPluginLog = (level, event, fields = {}, message = null) => {
         if (typeof transport?.pluginLogEvent !== "function") {
             return Promise.resolve({ recorded: false });
         }
-        return transport.pluginLogEvent(pluginId, level, event, fields, message);
+        try {
+            return Promise.resolve(
+                transport.pluginLogEvent(
+                    pluginId,
+                    String(level ?? "info"),
+                    String(event ?? "plugin.event"),
+                    mergeFields(fields),
+                    typeof message === "string" ? message : null
+                )
+            ).catch(() => ({ recorded: false }));
+        } catch {
+            return Promise.resolve({ recorded: false });
+        }
     };
+
+    const emitPluginBatch = (entries) => {
+        const normalizedEntries = normalizePluginLogBatchEntries(
+            entries,
+            hasBaseFields ? defaultFields : null
+        );
+        if (normalizedEntries.length === 0) {
+            return Promise.resolve({ droppedCount: 0, recordedCount: 0 });
+        }
+        if (typeof transport?.pluginLogBatch === "function") {
+            try {
+                return Promise.resolve(transport.pluginLogBatch(pluginId, normalizedEntries)).catch(
+                    () => ({ droppedCount: normalizedEntries.length, recordedCount: 0 })
+                );
+            } catch {
+                return Promise.resolve({ droppedCount: normalizedEntries.length, recordedCount: 0 });
+            }
+        }
+        if (typeof transport?.pluginLogEvent !== "function") {
+            return Promise.resolve({ droppedCount: normalizedEntries.length, recordedCount: 0 });
+        }
+        return Promise.all(
+            normalizedEntries.map((entry) =>
+                emitPluginLog(entry.level, entry.event, entry.fields, entry.message)
+            )
+        ).then((outcomes) => {
+            let recordedCount = 0;
+            for (const outcome of outcomes) {
+                if (outcome?.recorded) {
+                    recordedCount += 1;
+                }
+            }
+            return {
+                droppedCount: normalizedEntries.length - recordedCount,
+                recordedCount,
+            };
+        });
+    };
+
     return Object.freeze({
+        batch: emitPluginBatch,
         debug: (event, fields = {}, message = null) => emitPluginLog("debug", event, fields, message),
         error: (event, fields = {}, message = null) => emitPluginLog("error", event, fields, message),
         event: emitPluginLog,
         info: (event, fields = {}, message = null) => emitPluginLog("info", event, fields, message),
         warn: (event, fields = {}, message = null) => emitPluginLog("warn", event, fields, message),
+        withContext: (extraFields) =>
+            createPluginLogApi(transport, pluginId, mergeFields(extraFields)),
     });
 }
 

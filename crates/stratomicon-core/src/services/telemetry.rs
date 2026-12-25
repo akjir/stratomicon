@@ -41,7 +41,7 @@ impl<'a> EventLogSink<'a> {
             .emit_and_notify(self.vault_epoch, self.active_source, event);
     }
 
-    /// Emits [`CoreEvent::LogsUpdated`] when a diagnostic entry was accepted by active log filters.
+    /// Emits [`CoreEvent::LogsUpdated`] when `recorded` is true using `O(1)` cached counters.
     pub(crate) fn emit_log_update_if_recorded(&mut self, recorded: bool) {
         if !recorded {
             return;

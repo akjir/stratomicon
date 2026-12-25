@@ -2,11 +2,11 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Core `app-log` single-window diagnostic log viewer plugin entry point for Stratomicon.
+ * Core `app-log` (`0.10.0`) single-window diagnostic log viewer plugin entry point for Stratomicon.
  *
- * Contributes a conditional bottom Ribbon window launcher (`window_mode single`) when
- * `logging.enabled` is true, mounting the live virtualized console with Filter (left) and
- * Event detail (bottom) Window Shell drawers.
+ * Contributes a conditional bottom Ribbon window launcher (`window_mode single`), conditional Top
+ * Bar error/crash status pill (`log-alerts`), Settings -> Diagnostics pane, and live/historical
+ * virtualized console with Filter (left), Event detail (bottom), and Diagnostics (right) drawers.
  */
 
 import { APP_LOG_WINDOW_TYPE_ID, registerAppLogSlots } from "./log_registrations.js";
@@ -17,11 +17,11 @@ import { createLogViewerController } from "./log_viewer.js";
 /**
  * Activates the core `app-log` plugin inside the Stratomicon Tile App Shell.
  * @param {ShellPluginContext} context Host-supplied plugin context.
- * @returns {Promise<{ dispose: () => void }>}
+ * @returns {Promise<{ dispose: () => void, trimMemory: () => void }>}
  */
 export async function activate(context) {
     if (context.signal?.aborted) {
-        return { dispose() {} };
+        return { dispose() {}, trimMemory() {} };
     }
 
     const documentObject = context.documentObject ?? globalThis.document;
@@ -36,24 +36,41 @@ export async function activate(context) {
     const settingsController = createDiagnosticsSettingsController({
         documentObject,
         getLoggingConfiguration: () => runtime.getLoggingConfiguration(),
-        getSnapshot: () => runtime.getSnapshot(),
+        getRetainedFileCount: () => runtime.getRetainedFiles().length,
+        getSnapshot: () => runtime.getLiveSnapshot(),
+        getViewerPreferences: () => runtime.getViewerPreferences(),
+        isRevealSupported: () => runtime.isRevealSupported(),
         onOpenLogs: () => {
             if (!runtime.isDisposed()) {
                 shell.closeSettings();
                 shell.spawnWindow(APP_LOG_WINDOW_TYPE_ID);
             }
         },
+        onRevealLogsDirectory: () => runtime.handleRevealLogsDirectory(),
         onUpdateOption: (key, value, message) =>
             runtime.handleUpdateLoggingOption(key, value, message),
+        onUpdatePreference: (key, value, message) =>
+            runtime.handleUpdateViewerPreference(key, value, message),
     });
 
     const viewerController = createLogViewerController({
         documentObject,
-        getSnapshot: () => runtime.getSnapshot(),
+        getIndexHealth: () => runtime.getIndexHealth(),
+        getLockTelemetry: () => runtime.getLockTelemetry(),
+        getRetainedFiles: () => runtime.getRetainedFiles(),
+        getSelectedFileName: () => runtime.getSelectedFileName(),
+        getSnapshot: () => runtime.getActiveSnapshot(),
+        getViewerPreferences: () => runtime.getViewerPreferences(),
         globalObject,
+        isRevealSupported: () => runtime.isRevealSupported(),
         onClearLogs: () => runtime.handleClearLogs(),
         onMounted: () => runtime.handleViewerMounted(),
+        onRebuildIndex: () => runtime.handleRebuildIndex(),
         onRefresh: () => runtime.handleViewerRefresh(),
+        onRefreshDiagnostics: () => runtime.handleRefreshDiagnostics(),
+        onResetLockTelemetry: () => runtime.handleResetLockTelemetry(),
+        onRevealLogsDirectory: () => runtime.handleRevealLogsDirectory(),
+        onSelectFile: (fileName) => runtime.handleSelectLogFile(fileName),
         onStateChanged: () => {
             if (!runtime.isDisposed()) {
                 context.state?.markDirty();
@@ -63,30 +80,43 @@ export async function activate(context) {
         shell,
     });
 
-    runtime.attachControllers({ settingsController, viewerController });
-    runtime.addDisposer(
-        registerAppLogSlots({
-            context,
-            isLoggingEnabled: () => runtime.isLoggingEnabled(),
-            onActivateSettings: () => {
-                void runtime.refreshSettingsStatus();
-            },
-            settingsController,
-            viewerController,
-            windowTypeId: APP_LOG_WINDOW_TYPE_ID,
-        })
-    );
+    const slotRegistration = registerAppLogSlots({
+        context,
+        documentObject,
+        getAlertCounts: () => runtime.getAlertCounts(),
+        isLoggingEnabled: () => runtime.isLoggingEnabled(),
+        onActivateSettings: () => {
+            void runtime.refreshSettingsStatus();
+        },
+        onOpenErrorAlerts: () => {
+            if (runtime.isDisposed()) {
+                return;
+            }
+            viewerController.setQuickErrorFilter();
+            shell.spawnWindow(APP_LOG_WINDOW_TYPE_ID);
+        },
+        settingsController,
+        viewerController,
+        windowTypeId: APP_LOG_WINDOW_TYPE_ID,
+    });
+
+    runtime.attachControllers({
+        onAlertsChanged: slotRegistration.syncAlertPill,
+        settingsController,
+        viewerController,
+    });
+    runtime.addDisposer(slotRegistration.dispose);
     runtime.registerEventSubscriptions();
     runtime.bindAbortSignal(context.signal);
 
     await runtime.syncKnownPlugins();
     if (runtime.isDisposed()) {
-        return { dispose: runtime.dispose };
+        return { dispose: runtime.dispose, trimMemory: runtime.trimMemory };
     }
     const initialLoggingSection = await runtime.readLoggingConfigSection();
     if (runtime.isDisposed()) {
-        return { dispose: runtime.dispose };
+        return { dispose: runtime.dispose, trimMemory: runtime.trimMemory };
     }
     runtime.applyLoggingConfigSection(initialLoggingSection);
-    return { dispose: runtime.dispose };
+    return { dispose: runtime.dispose, trimMemory: runtime.trimMemory };
 }

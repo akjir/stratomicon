@@ -1676,3 +1676,420 @@ test("app-log clears selection on clear/disable/vault-close/unmount/reset, avoid
         handle.dispose();
     }
 });
+
+test("app-log 0.10.0 supports structured search queries, incremental deltas, retained files, Top Bar alert pill, Diagnostics drawer, confirm_clear, and trimMemory", async () => {
+    const pluginPrefs = {
+        confirm_clear: false,
+        timestamp_mode: "utc",
+        wrap_lines: false,
+    };
+    const loggingCfg = {
+        enabled: true,
+        include_plugins: true,
+        level: "debug",
+    };
+
+    const initialSnapshot = {
+        activeFileName: "stratomicon_2026-12-26_linux_vault1.log",
+        activeFilePath: "/tmp/logs/stratomicon_2026-12-26_linux_vault1.log",
+        bufferBytes: 4096,
+        crashCount: 0,
+        droppedRateLimitedCount: 2,
+        enabled: true,
+        errorCount: 1,
+        headerSummary: "v0.10.0 · linux · vault1 · level=debug",
+        includePlugins: true,
+        latestSeq: 2,
+        lines: [
+            {
+                event: "core.boot",
+                fields: { mode: "local" },
+                isHeader: false,
+                level: "info",
+                message: null,
+                seq: 1,
+                sourceLabel: "CORE",
+                text: "2026-12-26T10:00:00.000Z [INFO] [CORE] core.boot mode=local",
+                timestampUtc: "2026-12-26T10:00:00.000Z",
+            },
+            {
+                event: "sync.failed",
+                fields: { code: "503", remote: "webdav" },
+                isHeader: false,
+                level: "error",
+                message: "timeout",
+                seq: 2,
+                sourceLabel: "SYNC",
+                text: "2026-12-26T10:00:01.000Z [ERROR] [SYNC] sync.failed timeout code=503 remote=webdav",
+                timestampUtc: "2026-12-26T10:00:01.000Z",
+            },
+        ],
+        maxFileBytes: 1048576,
+        maxLines: 2000,
+        metadata: {
+            appVersion: "0.10.0",
+            includePlugins: true,
+            minimumLevel: "debug",
+            platform: "linux",
+            sessionStartUtc: "2026-12-26T10:00:00.000Z",
+            vaultId: "vault1",
+        },
+        minimumLevel: "debug",
+        pluginSources: ["ext-demo"],
+        prunedCount: 0,
+        rateLimitedPlugins: { "ext-noisy": 2 },
+        revision: 10,
+        totalEntries: 2,
+        warningCount: 0,
+    };
+
+    const deltaCalls = [];
+    const readFileCalls = [];
+    let revealCalls = 0;
+    let resetLockCalls = 0;
+    let rebuildIndexCalls = 0;
+    let clearCalls = 0;
+    let confirmResponse = false;
+    let confirmCalls = 0;
+    const copiedTexts = [];
+    let topBarSpec = null;
+
+    const harness = createDirectPluginTestHarness({
+        configGet: async (scope) => {
+            if (scope?.kind === "plugin" && scope?.name === "app-log") {
+                return { ...pluginPrefs };
+            }
+            return { ...loggingCfg };
+        },
+        configSetOption: async (key, value, scope) => {
+            if (scope?.kind === "plugin" && scope?.name === "app-log") {
+                pluginPrefs[key] = value;
+                return { ...pluginPrefs };
+            }
+            loggingCfg[key] = value;
+            return { ...loggingCfg };
+        },
+        pluginClearLogs: async () => {
+            clearCalls += 1;
+            return {
+                ...initialSnapshot,
+                crashCount: 0,
+                errorCount: 0,
+                latestSeq: 0,
+                lines: [],
+                revision: 12,
+                totalEntries: 0,
+                warningCount: 0,
+            };
+        },
+        pluginGetLogs: async () => initialSnapshot,
+    });
+
+    harness.shell.copyText = async (text) => {
+        copiedTexts.push(text);
+        return true;
+    };
+    harness.shell.getPlatformCapabilities = () => ({
+        externalOpenSupported: true,
+        platform: "linux",
+        revealInExplorerSupported: true,
+    });
+    harness.shell.rebuildIndex = async () => {
+        rebuildIndexCalls += 1;
+        return { blockCount: 4, brokenLinkCount: 0, entityCount: 2, entityCountsByDirective: {}, linkCount: 1 };
+    };
+    harness.shell.registerTopBarStatusItem = (spec) => {
+        topBarSpec = spec;
+        return () => {
+            if (topBarSpec === spec) {
+                topBarSpec = null;
+            }
+        };
+    };
+    harness.shell.showConfirm = async () => {
+        confirmCalls += 1;
+        return confirmResponse;
+    };
+
+    harness.context.transport.getIndexHealth = async () => ({
+        dirtyPaths: [],
+        dirtyPrefixes: [],
+        fullRebuildRequired: false,
+        lastError: null,
+        recoveryRequired: false,
+        revision: 42,
+        status: "current",
+    });
+    harness.context.transport.pluginGetLockTelemetry = async () => ({
+        operationWindowCapacity: 256,
+        operations: [
+            {
+                accessKind: "read",
+                avgHoldMs: 0.4,
+                avgWaitMs: 0.1,
+                count: 14,
+                maxHoldMs: 1.2,
+                maxWaitMs: 0.5,
+                operation: "list_entities",
+                p50HoldMs: 0.3,
+                p50WaitMs: 0.1,
+                p95HoldMs: 0.9,
+                p95WaitMs: 0.3,
+                p99HoldMs: 1.1,
+                p99WaitMs: 0.4,
+                sampleCount: 14,
+                totalHoldMs: 5.6,
+                totalWaitMs: 1.4,
+                waitOver20msCount: 0,
+                waitOver20msRatio: 0,
+                waitOver5msCount: 0,
+                waitOver5msRatio: 0,
+            },
+        ],
+        overall: {
+            avgHoldMs: 0.4,
+            avgWaitMs: 0.1,
+            count: 15,
+            maxHoldMs: 1.2,
+            maxWaitMs: 0.5,
+            p50HoldMs: 0.3,
+            p50WaitMs: 0.1,
+            p95HoldMs: 0.9,
+            p95WaitMs: 0.3,
+            p99HoldMs: 1.1,
+            p99WaitMs: 0.4,
+            sampleCount: 15,
+            totalHoldMs: 6.0,
+            totalWaitMs: 1.5,
+            waitOver20msCount: 0,
+            waitOver20msRatio: 0,
+            waitOver5msCount: 0,
+            waitOver5msRatio: 0,
+        },
+        parallelReads: { count: 14 },
+        reads: { count: 14 },
+        windowCapacity: 1024,
+        writerLockedReads: { count: 0 },
+        writes: { count: 1 },
+    });
+    harness.context.transport.pluginGetLogsSince = async (pluginId, sinceSeq) => {
+        deltaCalls.push({ pluginId, sinceSeq });
+        return {
+            ...initialSnapshot,
+            appendedLines: [
+                {
+                    event: "plugin.crash_test",
+                    fields: { detail: "boom" },
+                    isHeader: false,
+                    level: "crash",
+                    message: null,
+                    seq: 3,
+                    sourceLabel: "PLUGIN:ext-demo",
+                    text: "2026-12-26T10:00:02.000Z [CRASH] [PLUGIN:ext-demo] plugin.crash_test detail=boom",
+                    timestampUtc: "2026-12-26T10:00:02.000Z",
+                },
+            ],
+            crashCount: 1,
+            errorCount: 1,
+            latestSeq: 3,
+            reset: false,
+            revision: 11,
+            totalEntries: 3,
+        };
+    };
+    harness.context.transport.pluginListLogFiles = async () => [
+        {
+            fileName: "stratomicon_2026-12-26_linux_vault1.log",
+            isActive: true,
+            modifiedUtc: "2026-12-26T10:00:00.000Z",
+            sizeBytes: 4096,
+        },
+        {
+            fileName: "stratomicon_2026-12-25_linux_vault1.log",
+            isActive: false,
+            modifiedUtc: "2026-12-25T23:00:00.000Z",
+            sizeBytes: 2048,
+        },
+    ];
+    harness.context.transport.pluginReadLogFile = async (pluginId, fileName) => {
+        readFileCalls.push({ fileName, pluginId });
+        return {
+            crashCount: 0,
+            errorCount: 0,
+            fileName,
+            filePath: `/tmp/logs/${fileName}`,
+            headerSummary: "v0.10.0 · linux · archive",
+            lines: [
+                {
+                    event: "archive.entry",
+                    fields: {},
+                    isHeader: false,
+                    level: "info",
+                    message: null,
+                    seq: 1,
+                    sourceLabel: "CORE",
+                    text: "2026-12-25T12:00:00.000Z [INFO] [CORE] archive.entry",
+                    timestampUtc: "2026-12-25T12:00:00.000Z",
+                },
+            ],
+            pluginSources: [],
+            sizeBytes: 2048,
+            totalEntries: 1,
+            truncated: false,
+            warningCount: 0,
+        };
+    };
+    harness.context.transport.pluginResetLockTelemetry = async () => {
+        resetLockCalls += 1;
+        return {
+            operationWindowCapacity: 256,
+            operations: [],
+            overall: { count: 0, p50HoldMs: 0, p50WaitMs: 0, p95HoldMs: 0, p95WaitMs: 0, p99HoldMs: 0, p99WaitMs: 0, waitOver20msCount: 0, waitOver5msCount: 0 },
+            parallelReads: { count: 0 },
+            reads: { count: 0 },
+            windowCapacity: 1024,
+            writerLockedReads: { count: 0 },
+            writes: { count: 0 },
+        };
+    };
+    harness.context.transport.pluginRevealLogsDirectory = async () => {
+        revealCalls += 1;
+        return null;
+    };
+
+    const handle = await appLogPlugin.activate(harness.context);
+    try {
+        await flushMicrotasks();
+
+        // Window type declares concise mobileLabel ("Logs").
+        assert.equal(harness.getWindowTypeSpec().mobileLabel, "Logs");
+
+        // Top Bar alert pill mounts hidden, shows count on core:logs:updated even while viewer is closed.
+        assert.ok(topBarSpec, "app-log must register Top Bar log-alerts status item");
+        const topBarContainer = harness.doc.createElement("div");
+        harness.doc.body.appendChild(topBarContainer);
+        const unmountTopBar = topBarSpec.mount(topBarContainer);
+        const alertPill = topBarContainer.querySelector("#log-alerts-status-button");
+        assert.equal(alertPill.hidden, true);
+
+        harness.shell.emit("core:logs:updated", {
+            event: { crashCount: 0, errorCount: 2, revision: 9, warningCount: 1 },
+        });
+        assert.equal(alertPill.hidden, false);
+        assert.equal(alertPill.textContent, "2 errors");
+        assert.equal(alertPill.dataset.logTone, "error");
+
+        // Mount viewer window and verify initial snapshot, subtitle, structured detail drawer, and Diagnostics drawer.
+        const container = harness.doc.createElement("div");
+        harness.doc.body.appendChild(container);
+        const mockShell = createMockWindowShell(harness.doc);
+        const subtitles = [];
+        mockShell.windowShell.setSubtitle = (sub) => subtitles.push(sub);
+
+        const unmountViewer = harness.getWindowTypeSpec().mount({
+            container,
+            signal: harness.abortController.signal,
+            windowId: "win-log-010",
+            windowShell: mockShell.windowShell,
+            workspaceId: 1,
+        });
+        await flushMicrotasks();
+
+        assert.equal(subtitles[subtitles.length - 1], "stratomicon_2026-12-26_linux_vault1.log");
+        assert.equal(alertPill.textContent, "1 error");
+
+        // Refresh uses incremental pluginGetLogsSince delta and surfaces crash in badge + alert pill.
+        container.querySelector("#log-viewer-refresh-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(deltaCalls.length, 1);
+        assert.equal(deltaCalls[0].sinceSeq, 2);
+        assert.ok(container.querySelector("#log-viewer-console").textContent.includes("plugin.crash_test"));
+        assert.equal(mockShell.getHeaderBadge().text, "1 crash");
+        assert.equal(alertPill.textContent, "1 crash");
+        assert.equal(alertPill.dataset.logTone, "crash");
+
+        // Structured search query (event: + negated token) filters accurately.
+        mockShell.windowShell.setDrawerOpen("left", true);
+        const searchInput = mockShell.drawerContainers.left.querySelector("#log-viewer-search-input");
+        searchInput.value = "source:SYNC -core.boot";
+        searchInput.dispatchEvent({ type: "input" });
+        const consoleText = container.querySelector("#log-viewer-console").textContent;
+        assert.ok(consoleText.includes("sync.failed"));
+        assert.equal(consoleText.includes("core.boot"), false);
+        assert.equal(consoleText.includes("plugin.crash_test"), false);
+
+        // Selecting a row populates structured detail fields + Copy JSON.
+        const syncRow = container.querySelector(".log-line-row");
+        syncRow.dispatchEvent({ bubbles: true, type: "click" });
+        assert.ok(mockShell.drawerContainers.bottom.textContent.includes("remote"));
+        assert.ok(mockShell.drawerContainers.bottom.textContent.includes("webdav"));
+        mockShell.drawerContainers.bottom.querySelector("#log-detail-copy-json-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const exportedJson = JSON.parse(copiedTexts[copiedTexts.length - 1]);
+        assert.equal(exportedJson.entries[0].event, "sync.failed");
+        assert.equal(exportedJson.entries[0].fields.remote, "webdav");
+
+        // Reset filters restores all lines.
+        mockShell.drawerContainers.left.querySelector("#log-viewer-reset-filters-button").dispatchEvent({ type: "click" });
+        assert.ok(container.querySelector("#log-viewer-console").textContent.includes("core.boot"));
+
+        // Right Diagnostics drawer renders logger runtime, index health, lock telemetry, and supports Rebuild + Reset + Reveal.
+        mockShell.windowShell.setDrawerOpen("right", true);
+        await flushMicrotasks();
+        const diagText = mockShell.drawerContainers.right.textContent;
+        assert.ok(diagText.includes("ext-noisy"), "Diagnostics drawer must list rate-limited plugins");
+        assert.ok(diagText.includes("current"), "Diagnostics drawer must render SQLite index status");
+        assert.ok(diagText.includes("list_entities"), "Diagnostics drawer must render lock operations");
+        mockShell.drawerContainers.right.querySelector("#log-diag-index-rebuild-button").dispatchEvent({ type: "click" });
+        mockShell.drawerContainers.right.querySelector("#log-diag-lock-reset-button").dispatchEvent({ type: "click" });
+        container.querySelector("#log-viewer-reveal-folder-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(rebuildIndexCalls, 1);
+        assert.equal(resetLockCalls, 1);
+        assert.equal(revealCalls, 1);
+
+        // Switch to retained archive log file and back to Live stream.
+        const fileSelect = container.querySelector("#log-viewer-file-select");
+        fileSelect.value = "stratomicon_2026-12-25_linux_vault1.log";
+        fileSelect.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.equal(readFileCalls.length, 1);
+        assert.ok(container.querySelector("#log-viewer-console").textContent.includes("archive.entry"));
+        assert.equal(container.querySelector("#log-viewer-follow-pill").textContent, "History");
+
+        // Click History pill returns to Live stream.
+        container.querySelector("#log-viewer-follow-pill").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(container.querySelector("#log-viewer-follow-pill").textContent, "Live");
+
+        // Settings device-local confirm_clear prompts before clearing logs.
+        const settingsContainer = harness.doc.createElement("div");
+        harness.doc.body.appendChild(settingsContainer);
+        const unmountSettings = harness.getSettingsSpec().mount(settingsContainer);
+        const confirmCheckbox = settingsContainer.querySelector("#settings-logging-confirm-clear");
+        confirmCheckbox.checked = true;
+        confirmCheckbox.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+
+        confirmResponse = false;
+        container.querySelector("#log-viewer-clear-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(confirmCalls, 1);
+        assert.equal(clearCalls, 0, "cancelling clear confirmation must not clear logs");
+
+        confirmResponse = true;
+        container.querySelector("#log-viewer-clear-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(confirmCalls, 2);
+        assert.equal(clearCalls, 1, "accepting clear confirmation must clear logs");
+
+        // Unmount and call trimMemory() safely.
+        unmountViewer();
+        unmountSettings();
+        unmountTopBar();
+        assert.equal(typeof handle.trimMemory, "function");
+        handle.trimMemory();
+    } finally {
+        handle.dispose();
+    }
+});

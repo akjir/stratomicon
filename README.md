@@ -76,7 +76,7 @@ Build an Android APK, install or update Stratomicon on Linux (isolated from loca
 
 ## Verification
 
-Run workspace verification (rules, shell syntax, `rustfmt`, `clippy`, `rustdoc`, Rust and frontend tests, and `tsc --noEmit` when available; pass `--full` for strict CI gates or `--cross` for cross-OS Clippy):
+Run workspace verification (rules, rule-checker unit tests, shell syntax, `rustfmt`, host and installed cross-OS `--all-targets` `clippy`, `rustdoc`, Rust and frontend tests, and `tsc --noEmit` when available; pass `--full` for strict CI gates or `--cross` to require cross-OS Clippy):
 
 ```bash
 ./scripts/verify.sh

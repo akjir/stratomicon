@@ -702,10 +702,13 @@ function buildVaultImagePickerSection(options) {
     importButton.type = "button";
     importButton.className = "btn btn-xs";
     importButton.textContent = "Import image";
-    importButton.addEventListener("click", () => fileInput.click());
+    importButton.addEventListener("click", () => {
+        fileInput.value = "";
+        fileInput.click();
+    });
 
     fileInput.addEventListener("change", () => {
-        const pickedFile = fileInput.files?.[0] ?? null;
+        const pickedFile = Array.from(fileInput.files ?? [])[0] ?? null;
         fileInput.value = "";
         if (pickedFile === null) {
             return;

@@ -1281,7 +1281,83 @@ function bindLifecycleUnloadListeners(context) {
     addListener(globalObject, "beforeunload", () => {
         void sessionStateController.flush({ immediate: true, keepalive: true });
     });
+
+    bindGlobalUiErrorHandlers(addListener, globalObject, state);
     disposers.push(clearIdleMemoryTrimTimer);
+}
+
+/**
+ * Attaches rate-limited global `error` and `unhandledrejection` listeners on `globalObject` so
+ * uncaught UI exceptions reach the diagnostic log stream without causing recursive logging loops.
+ * @param {(target: any, eventName: string, handler: Function, useCapture?: boolean) => void} addListener Scoped listener helper.
+ * @param {StratomiconGlobalObject} globalObject Host window/global object.
+ * @param {ShellHostState} state Shared shell host state.
+ */
+function bindGlobalUiErrorHandlers(addListener, globalObject, state) {
+    const MAX_UI_ERRORS_PER_SECOND = 10;
+    let windowSecond = 0;
+    let windowCount = 0;
+    let reentrant = false;
+
+    const recordGlobalError = (eventName, fields, message) => {
+        if (state.disposed || reentrant || typeof state.transport?.logEvent !== "function") {
+            return;
+        }
+        const nowSecond = Math.floor(Date.now() / 1000);
+        if (nowSecond !== windowSecond) {
+            windowSecond = nowSecond;
+            windowCount = 0;
+        }
+        if (windowCount >= MAX_UI_ERRORS_PER_SECOND) {
+            return;
+        }
+        windowCount += 1;
+        reentrant = true;
+        try {
+            void state.transport
+                .logEvent("error", "ui", eventName, fields, message)
+                .catch(() => {});
+        } finally {
+            reentrant = false;
+        }
+    };
+
+    addListener(globalObject, "error", (errorEvent) => {
+        const rawFilename = typeof errorEvent?.filename === "string" ? errorEvent.filename : "";
+        const basename = rawFilename.split(/[/?#\\]/).filter(Boolean).pop() ?? "";
+        /** @type {Record<string, unknown>} */
+        const fields = {};
+        if (basename.length > 0) {
+            fields.source = basename.slice(0, 64);
+        }
+        if (Number.isFinite(errorEvent?.lineno) && errorEvent.lineno > 0) {
+            fields.line = errorEvent.lineno;
+        }
+        if (Number.isFinite(errorEvent?.colno) && errorEvent.colno > 0) {
+            fields.col = errorEvent.colno;
+        }
+        const message =
+            typeof errorEvent?.message === "string" && errorEvent.message.trim().length > 0
+                ? errorEvent.message.trim().slice(0, 320)
+                : formatShellError(errorEvent?.error);
+        recordGlobalError("ui.unhandled_error", fields, message);
+    });
+
+    addListener(globalObject, "unhandledrejection", (rejectionEvent) => {
+        const reason = rejectionEvent?.reason;
+        const message =
+            reason instanceof Error && typeof reason.message === "string" && reason.message.length > 0
+                ? reason.message.trim().slice(0, 320)
+                : typeof reason === "string" && reason.trim().length > 0
+                  ? reason.trim().slice(0, 320)
+                  : "Unhandled promise rejection.";
+        /** @type {Record<string, unknown>} */
+        const fields = {};
+        if (reason && typeof reason === "object" && typeof reason.code === "string") {
+            fields.code = reason.code.slice(0, 64);
+        }
+        recordGlobalError("ui.unhandled_rejection", fields, message);
+    });
 }
 
 function bindViewportObservers(context) {

@@ -267,13 +267,11 @@ async function renderIntoRestingCanvas(documentObject, canvas, source, state, re
         return;
     }
     if (!rendered.ok || typeof rendered.svg !== "string") {
-        canvas.replaceChildren(
-            buildErrorFallback(
-                documentObject,
-                rendered.error ?? "Failed to render Mermaid diagram.",
-                source
-            )
-        );
+        const reason = rendered.error ?? "Failed to render Mermaid diagram.";
+        if (reason !== "Diagram render aborted.") {
+            void pluginContext.log?.warn?.("mermaid.render_failed", { reason });
+        }
+        canvas.replaceChildren(buildErrorFallback(documentObject, reason, source));
         return;
     }
     const sanitized = sanitizeMermaidSvg(
@@ -282,13 +280,9 @@ async function renderIntoRestingCanvas(documentObject, canvas, source, state, re
         pluginContext.nom.globalObject ?? globalThis
     );
     if (!sanitized.ok || sanitized.svgElement === null) {
-        canvas.replaceChildren(
-            buildErrorFallback(
-                documentObject,
-                sanitized.error ?? "Rendered diagram failed SVG safety checks.",
-                source
-            )
-        );
+        const reason = sanitized.error ?? "Rendered diagram failed SVG safety checks.";
+        void pluginContext.log?.warn?.("mermaid.sanitize_failed", { reason });
+        canvas.replaceChildren(buildErrorFallback(documentObject, reason, source));
         return;
     }
     mountSanitizedSvg(documentObject, canvas, sanitized.svgElement);

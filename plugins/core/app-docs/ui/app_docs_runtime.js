@@ -225,6 +225,7 @@ export function createWorkspaceRuntime(context) {
         getVisiblePanes,
         globalObject,
         importPluginModule: context.importPluginModule,
+        log: context.log ?? null,
         markSessionStateDirty: () => {
             context.state?.markDirty();
         },

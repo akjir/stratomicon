@@ -121,24 +121,25 @@ impl CoreApi {
         key: &str,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         let vault_epoch = self.vault_session.vault_epoch();
-        let section = {
-            let mut sink = EventLogSink::new(
-                &mut self.events,
-                self.logging.store_mut(),
-                vault_epoch,
-                self.active_source,
-            );
-            self.config.plugin_remove_option(
-                self.plugins.registry(),
-                plugin_id,
-                scope,
-                key,
-                &mut sink,
-            )?
-        };
+        let section = self.config.plugin_remove_option_quiet(
+            self.plugins.registry(),
+            plugin_id,
+            scope,
+            key,
+        )?;
         if matches!(scope, ConfigScope::Module(name) if name == "logging") {
             self.logging.sync_from_config(self.config.document());
         }
+        let mut sink = EventLogSink::new(
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            self.active_source,
+        );
+        sink.emit(CoreEvent::ConfigChanged {
+            keys: vec![key.to_owned()],
+            scope: scope.clone(),
+        });
         Ok(section)
     }
 
@@ -159,25 +160,26 @@ impl CoreApi {
         value: ConfigValue,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         let vault_epoch = self.vault_session.vault_epoch();
-        let section = {
-            let mut sink = EventLogSink::new(
-                &mut self.events,
-                self.logging.store_mut(),
-                vault_epoch,
-                self.active_source,
-            );
-            self.config.plugin_set_option(
-                self.plugins.registry(),
-                plugin_id,
-                scope,
-                key,
-                value,
-                &mut sink,
-            )?
-        };
+        let section = self.config.plugin_set_option_quiet(
+            self.plugins.registry(),
+            plugin_id,
+            scope,
+            key,
+            value,
+        )?;
         if matches!(scope, ConfigScope::Module(name) if name == "logging") {
             self.logging.sync_from_config(self.config.document());
         }
+        let mut sink = EventLogSink::new(
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            self.active_source,
+        );
+        sink.emit(CoreEvent::ConfigChanged {
+            keys: vec![key.to_owned()],
+            scope: scope.clone(),
+        });
         Ok(section)
     }
 

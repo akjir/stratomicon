@@ -25,7 +25,7 @@ Options:
   --fast         Run fast inner-loop checks (rules, shell syntax, rustfmt, frontend tests, tsc).
   --full         Run all gates plus strict tsc/wasm32 enforcement and stratomicon-app no-default-features Clippy.
   --require-tsc  Fail instead of skipping when an active tsc binary is unavailable.
-  --cross        Run additional cross-OS Clippy checks when the opposite desktop target is installed.
+  --cross        Require cross-OS --all-targets Clippy checks (auto-enabled locally when opposite desktop target is installed).
   -h, --help     Show this help text and exit.
 
 Environment:
@@ -121,10 +121,13 @@ require_node() {
 run_python_rules_check() {
     if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
         python3 scripts/check-rules.py
+        python3 -m unittest discover -s tests/scripts -p "test_*.py"
     elif command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
         python scripts/check-rules.py
+        python -m unittest discover -s tests/scripts -p "test_*.py"
     elif command -v py >/dev/null 2>&1 && py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
         py -3 scripts/check-rules.py
+        py -3 -m unittest discover -s tests/scripts -p "test_*.py"
     else
         echo "Python 3.11+ is required to run scripts/check-rules.py." >&2
         return 1
@@ -189,6 +192,28 @@ run_clippy_checks() {
     done
 }
 
+opposite_desktop_rust_target() {
+    local host_os
+    host_os="$(uname -s)"
+    case "$host_os" in
+        Linux)
+            echo "x86_64-pc-windows-gnu"
+            ;;
+        MINGW*|MSYS*|CYGWIN*)
+            echo "x86_64-unknown-linux-gnu"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+has_windows_rc() {
+    command -v x86_64-w64-mingw32-windres >/dev/null 2>&1 \
+        || command -v windres >/dev/null 2>&1 \
+        || command -v llvm-rc >/dev/null 2>&1
+}
+
 run_cross_clippy_checks() {
     local host_os
     host_os="$(uname -s)"
@@ -199,21 +224,33 @@ run_cross_clippy_checks() {
                 echo "Cross target ${target} is not installed. Install with: rustup target add ${target}" >&2
                 return 1
             fi
-            cargo clippy \
-                -p stratomicon-library \
-                -p stratomicon-ruleset \
-                -p stratomicon-plugin \
-                --target "$target" \
-                -- -D warnings
-            if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+            if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 && has_windows_rc; then
+                cargo clippy --workspace --all-targets --target "$target" -- -D warnings
+                cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
+                cargo clippy -p stratomicon-app --no-default-features --all-targets --target "$target" -- -D warnings
+            elif command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
                 cargo clippy \
+                    -p stratomicon-library \
+                    -p stratomicon-ruleset \
+                    -p stratomicon-plugin \
                     -p stratomicon-core \
                     -p stratomicon-protocol \
                     -p stratomicon-server \
+                    --all-targets \
                     --target "$target" \
                     -- -D warnings
+                cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
+                echo "NOTE: Skipping stratomicon-app ${target} check (x86_64-w64-mingw32-windres/llvm-rc not installed)." >&2
             else
-                echo "NOTE: Skipping stratomicon-core/protocol/server ${target} check (x86_64-w64-mingw32-gcc not installed)." >&2
+                cargo clippy \
+                    -p stratomicon-library \
+                    -p stratomicon-ruleset \
+                    -p stratomicon-plugin \
+                    --all-targets \
+                    --target "$target" \
+                    -- -D warnings
+                cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
+                echo "NOTE: Skipping stratomicon-core/protocol/server/app ${target} check (x86_64-w64-mingw32-gcc not installed)." >&2
             fi
             ;;
         MINGW*|MSYS*|CYGWIN*)
@@ -226,8 +263,10 @@ run_cross_clippy_checks() {
                 -p stratomicon-library \
                 -p stratomicon-ruleset \
                 -p stratomicon-plugin \
+                --all-targets \
                 --target "$target" \
                 -- -D warnings
+            cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
             ;;
         *)
             echo "Cross-target Clippy is not configured for host OS: ${host_os}" >&2
@@ -324,15 +363,24 @@ if [[ "$FAST_MODE" == "true" ]]; then
     exit 0
 fi
 
-TOTAL_STEPS=7
+SHOULD_RUN_CROSS=false
 if [[ "$CROSS_MODE" == "true" ]]; then
+    SHOULD_RUN_CROSS=true
+elif [[ "${CI:-}" != "true" && "${CI:-}" != "1" ]]; then
+    if OPPOSITE_TARGET="$(opposite_desktop_rust_target 2>/dev/null)" && has_rust_target "$OPPOSITE_TARGET"; then
+        SHOULD_RUN_CROSS=true
+    fi
+fi
+
+TOTAL_STEPS=7
+if [[ "$SHOULD_RUN_CROSS" == "true" ]]; then
     TOTAL_STEPS=8
 fi
 
 run_step "Checking repository rules, hygiene, and shell syntax" run_rules_and_shell_checks
 run_step "Checking Rust formatting" run_rust_fmt_checks
 run_step "Running Clippy across workspace, feature sets, and plugin WASM crates" run_clippy_checks
-if [[ "$CROSS_MODE" == "true" ]]; then
+if [[ "$SHOULD_RUN_CROSS" == "true" ]]; then
     run_step "Running cross-target Clippy checks" run_cross_clippy_checks
 fi
 run_step "Checking Rust documentation" run_rustdoc_checks

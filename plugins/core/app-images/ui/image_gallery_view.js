@@ -49,6 +49,7 @@ const SORT_LABELS = Object.freeze([
  *   density: "compact" | "medium" | "large",
  *   detailsDrawerContainer: HTMLElement | null,
  *   disposers: Array<() => void>,
+ *   fileInput: HTMLInputElement,
  *   foldersDrawerContainer: HTMLElement | null,
  *   lightboxController: ReturnType<typeof createImageViewportController> | null,
  *   mode: "gallery" | "lightbox",
@@ -347,25 +348,15 @@ export function createImagesWorkspaceController(options) {
         const bar = documentObject.createElement("div");
         bar.className = "app-images-gallery-bar";
 
-        const fileInput = documentObject.createElement("input");
-        fileInput.type = "file";
-        fileInput.accept = "image/*";
-        fileInput.multiple = true;
-        fileInput.hidden = true;
-        fileInput.addEventListener("change", () => {
-            const picked = fileInput.files;
-            fileInput.value = "";
-            if (picked && picked.length > 0) {
-                void importBrowserImageFiles(actionDeps, pane, picked);
-            }
-        });
-
         const importButton = documentObject.createElement("button");
         importButton.type = "button";
         importButton.className = "btn btn-xs btn-primary";
         importButton.setAttribute("data-action", "import-images");
         importButton.textContent = "Import";
-        importButton.addEventListener("click", () => fileInput.click());
+        importButton.addEventListener("click", () => {
+            pane.fileInput.value = "";
+            pane.fileInput.click();
+        });
 
         const densitySelect = documentObject.createElement("select");
         densitySelect.className = "select-input app-images-bar-select";
@@ -410,7 +401,7 @@ export function createImagesWorkspaceController(options) {
         countLabel.className = "image-viewer-meta app-images-bar-count";
         countLabel.textContent = `${filteredImages.length} of ${allImages.length}`;
 
-        bar.append(importButton, fileInput, densitySelect, sortSelect, refreshButton, countLabel);
+        bar.append(importButton, pane.fileInput, densitySelect, sortSelect, refreshButton, countLabel);
         root.appendChild(bar);
 
         const grid = documentObject.createElement("div");
@@ -693,6 +684,12 @@ export function createImagesWorkspaceController(options) {
                   ? "lightbox"
                   : "gallery";
 
+        const fileInput = documentObject.createElement("input");
+        fileInput.type = "file";
+        fileInput.accept = "image/*";
+        fileInput.multiple = true;
+        fileInput.hidden = true;
+
         /** @type {ImagesWindowRuntime} */
         const pane = {
             activeCardElement: null,
@@ -704,6 +701,7 @@ export function createImagesWorkspaceController(options) {
                 : preferences.galleryDensity,
             detailsDrawerContainer: null,
             disposers: [],
+            fileInput,
             foldersDrawerContainer: null,
             lightboxController: null,
             mode: seededMode,
@@ -811,6 +809,19 @@ export function createImagesWorkspaceController(options) {
             dragEvent.preventDefault();
             void importBrowserImageFiles(actionDeps, pane, droppedFiles);
         };
+
+        const onFileInputChange = () => {
+            const picked = Array.from(fileInput.files ?? []);
+            fileInput.value = "";
+            if (picked.length > 0) {
+                void importBrowserImageFiles(actionDeps, pane, picked);
+            }
+        };
+        fileInput.addEventListener("change", onFileInputChange);
+        pane.disposers.push(() => {
+            fileInput.removeEventListener("change", onFileInputChange);
+            fileInput.value = "";
+        });
 
         container.addEventListener("paste", onPaste);
         container.addEventListener("dragover", onDragOver);

@@ -2842,6 +2842,46 @@
       }
     },
     {
+      "category": "diagnostics",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_get_lock_telemetry"
+      },
+      "errorCodes": [
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_origin_mismatch",
+        "plugin_permission_denied",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginGetLockTelemetry",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_get_lock_telemetry",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "LockTelemetrySnapshotDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/diagnostics/lock-telemetry"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_get_lock_telemetry",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "logging",
       "coreBridge": {
         "exposed": true,
@@ -2877,6 +2917,46 @@
         },
         "tauri": {
           "command": "plugin_get_logs",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "logging",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_get_logs_since"
+      },
+      "errorCodes": [
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_origin_mismatch",
+        "plugin_permission_denied",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginGetLogsSince",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_get_logs_since",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, afterSeq: u64 }",
+      "responseType": "LogDeltaSnapshotDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/logs/since"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_get_logs_since",
           "enabled": true
         }
       }
@@ -3014,6 +3094,86 @@
       "category": "logging",
       "coreBridge": {
         "exposed": true,
+        "method": "plugin_list_log_files"
+      },
+      "errorCodes": [
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_origin_mismatch",
+        "plugin_permission_denied",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginListLogFiles",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_list_log_files",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "Vec<LogFileSummaryDto>",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/logs/files"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_list_log_files",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "logging",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_log_batch"
+      },
+      "errorCodes": [
+        "invalid_log_level",
+        "plugin_disabled",
+        "plugin_not_found",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginLogBatch",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_log_batch",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, entries: Vec<PluginLogBatchEntryDto> }",
+      "responseType": "LogBatchRecordResponseDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/logs/batch"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_log_batch",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "logging",
+      "coreBridge": {
+        "exposed": true,
         "method": "plugin_log_event"
       },
       "errorCodes": [
@@ -3137,6 +3297,49 @@
         },
         "tauri": {
           "command": "plugin_move_vault_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "logging",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_read_log_file"
+      },
+      "errorCodes": [
+        "invalid_log_file_name",
+        "io_error",
+        "log_directory_not_configured",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_origin_mismatch",
+        "plugin_permission_denied",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginReadLogFile",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_read_log_file",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, fileName: string }",
+      "responseType": "LogFileContentDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/logs/read-file"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_read_log_file",
           "enabled": true
         }
       }
@@ -3270,6 +3473,89 @@
         },
         "tauri": {
           "command": "plugin_rename_folder",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "diagnostics",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_reset_lock_telemetry"
+      },
+      "errorCodes": [
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_origin_mismatch",
+        "plugin_permission_denied",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginResetLockTelemetry",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_reset_lock_telemetry",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "LockTelemetrySnapshotDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/diagnostics/lock-telemetry/reset"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_reset_lock_telemetry",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "logging",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_resolve_log_directory"
+      },
+      "errorCodes": [
+        "external_open_failed",
+        "external_open_unsupported",
+        "log_directory_not_configured",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_origin_mismatch",
+        "plugin_permission_denied",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginRevealLogsDirectory",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_reveal_logs_directory",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "null",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/logs/reveal-dir"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_reveal_logs_directory",
           "enabled": true
         }
       }
@@ -6774,6 +7060,12 @@
       "source": "server"
     },
     {
+      "code": "invalid_log_file_name",
+      "description": "Log file name did not match canonical daily diagnostic log format.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
       "code": "invalid_log_level",
       "description": "Log level must be debug, info, warn, error, or crash.",
       "httpStatus": 400,
@@ -6891,6 +7183,12 @@
       "code": "io_error",
       "description": "Local vault filesystem I/O operation failed.",
       "httpStatus": 500,
+      "source": "core"
+    },
+    {
+      "code": "log_directory_not_configured",
+      "description": "Local diagnostic log directory is not configured for the active runtime.",
+      "httpStatus": 409,
       "source": "core"
     },
     {

@@ -2,17 +2,22 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Internal diagnostic logging service ([`LogService`]) managing [`LogStore`], daily log
-//! directory configuration, plugin log mediation, and [`CoreEvent::LogsUpdated`] emission.
+//! directory configuration, plugin log mediation, historical log inspection, and
+//! [`CoreEvent::LogsUpdated`] emission.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use stratomicon_plugin::{PluginError, PluginPermission, PluginRegistry};
 
 use crate::config::ConfigDocument;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
-use crate::logging::{LogFilterGate, LogLevel, LogSnapshot, LogSource, LogStore, LogSubsystem};
+use crate::logging::{
+    LogBatchRecordResult, LogDeltaSnapshot, LogFileContent, LogFileSummary, LogFilterGate,
+    LogLevel, LogSnapshot, LogSource, LogStore, LogSubsystem, PluginLogBatchEntry,
+    MAX_PLUGIN_LOG_BATCH_SIZE,
+};
 
 use super::telemetry::EventLogSink;
 
@@ -163,6 +168,102 @@ impl LogService {
         Ok(self.store.snapshot())
     }
 
+    /// Reads an incremental diagnostic log delta on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when authorization fails.
+    pub(crate) fn plugin_get_logs_since(
+        &self,
+        plugins: &PluginRegistry,
+        plugin_id: &str,
+        after_seq: u64,
+    ) -> Result<LogDeltaSnapshot, CoreError> {
+        require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
+        Ok(self.store.snapshot_since(after_seq))
+    }
+
+    /// Lists retained local daily log files on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when authorization or directory listing fails.
+    pub(crate) fn plugin_list_log_files(
+        &self,
+        plugins: &PluginRegistry,
+        plugin_id: &str,
+    ) -> Result<Vec<LogFileSummary>, CoreError> {
+        require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
+        self.store.list_files()
+    }
+
+    /// Records a bounded batch of structured diagnostic events emitted by an active plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Plugin`] when `plugin_id` is missing or disabled.
+    pub(crate) fn plugin_log_batch(
+        &mut self,
+        plugins: &PluginRegistry,
+        context: &mut LogEventContext<'_>,
+        plugin_id: &str,
+        entries: &[PluginLogBatchEntry],
+    ) -> Result<LogBatchRecordResult, CoreError> {
+        if !plugins.contains_plugin(plugin_id) {
+            return Err(CoreError::Plugin(PluginError::PluginNotFound));
+        }
+        if !plugins.is_plugin_active(plugin_id) {
+            return Err(CoreError::Plugin(PluginError::PluginDisabled));
+        }
+        if entries.is_empty() {
+            return Ok(LogBatchRecordResult::default());
+        }
+        let is_core = plugins.is_core_plugin(plugin_id);
+        let source = LogSource::Plugin(plugin_id.to_owned());
+        let mut recorded_count = 0usize;
+        let mut dropped_count = 0usize;
+        let processed = entries.len().min(MAX_PLUGIN_LOG_BATCH_SIZE);
+        dropped_count = dropped_count.saturating_add(entries.len().saturating_sub(processed));
+
+        for entry in &entries[..processed] {
+            let effective_level = if entry.level == LogLevel::Crash && !is_core {
+                LogLevel::Error
+            } else {
+                entry.level
+            };
+            if !self.store.should_record_plugin(effective_level) {
+                dropped_count = dropped_count.saturating_add(1);
+                continue;
+            }
+            if self.store.record(
+                effective_level,
+                &source,
+                &entry.event,
+                &entry.fields,
+                entry.message.as_deref(),
+            ) {
+                recorded_count = recorded_count.saturating_add(1);
+            } else {
+                dropped_count = dropped_count.saturating_add(1);
+            }
+        }
+
+        if recorded_count > 0 {
+            self.store.flush_active_file();
+            let mut sink = EventLogSink::new(
+                context.events,
+                &mut self.store,
+                context.vault_epoch,
+                context.source,
+            );
+            sink.emit_log_update_if_recorded(true);
+        }
+        Ok(LogBatchRecordResult {
+            dropped_count,
+            recorded_count,
+        })
+    }
+
     /// Records a structured diagnostic event emitted by an active plugin under `PLUGIN:<plugin_id>`.
     ///
     /// # Errors
@@ -207,20 +308,80 @@ impl LogService {
         Ok(recorded)
     }
 
+    /// Safely reads one retained daily log file on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when authorization, filename validation, or I/O fails.
+    pub(crate) fn plugin_read_log_file(
+        &self,
+        plugins: &PluginRegistry,
+        plugin_id: &str,
+        file_name: &str,
+    ) -> Result<LogFileContent, CoreError> {
+        require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
+        self.store.read_file(file_name)
+    }
+
+    /// Verifies that `plugin_id` is a verified Core plugin holding `log:read` (or `log:manage`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when authorization fails.
+    pub(crate) fn plugin_require_log_permission(
+        plugins: &PluginRegistry,
+        plugin_id: &str,
+        require_manage: bool,
+    ) -> Result<(), CoreError> {
+        let permission = if require_manage {
+            PluginPermission::LogManage
+        } else {
+            PluginPermission::LogRead
+        };
+        require_core_log_permission(plugins, plugin_id, permission)
+    }
+
+    /// Resolves the configured local diagnostic log directory on behalf of a Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when authorization fails or the log directory is not configured.
+    pub(crate) fn plugin_resolve_log_directory(
+        &self,
+        plugins: &PluginRegistry,
+        plugin_id: &str,
+    ) -> Result<PathBuf, CoreError> {
+        require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
+        self.store
+            .log_directory()
+            .map(Path::to_path_buf)
+            .ok_or(CoreError::LogDirectoryNotConfigured)
+    }
+
     /// Registers a sensitive secret value to redact from all future diagnostic log lines.
     pub(crate) fn register_secret(&mut self, secret: &str) {
         self.store.register_secret(secret);
     }
 
-    /// Updates the active vault context label attached to daily log filenames.
-    pub(crate) fn set_vault_context(&mut self, vault_path: Option<&str>) {
-        self.store.set_vault_context(vault_path);
+    /// Updates the active vault context label attached to daily log filenames using path and vault ID.
+    pub(crate) fn set_vault_context_with_id(
+        &mut self,
+        vault_path: Option<&str>,
+        vault_id: Option<&str>,
+    ) -> bool {
+        self.store.set_vault_context_with_id(vault_path, vault_id)
     }
 
     /// Returns the current diagnostic log snapshot, metadata, and buffered entries.
     #[must_use]
     pub(crate) fn snapshot(&self) -> LogSnapshot {
         self.store.snapshot()
+    }
+
+    /// Returns an incremental diagnostic log delta strictly newer than `after_seq`.
+    #[must_use]
+    pub(crate) fn snapshot_since(&self, after_seq: u64) -> LogDeltaSnapshot {
+        self.store.snapshot_since(after_seq)
     }
 
     /// Borrows the underlying [`LogStore`] mutably for [`EventLogSink`] construction.
