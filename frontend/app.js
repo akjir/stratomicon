@@ -35,15 +35,26 @@ export function mountApp(options = {}) {
         splash = null;
     };
 
+    let disposed = false;
+
+    const retryBootstrap = async () => {
+        if (disposed) {
+            return;
+        }
+        const baseUrl =
+            globalObject.STRATOMICON_API_URL ??
+            resolveHttpLocationOrigin(globalObject.location);
+        const transport = options.transport ?? createTransport({ baseUrl, globalObject });
+        await shellHost.bootstrap(transport);
+    };
+
     const initialize = async () => {
         try {
-            const baseUrl =
-                globalObject.STRATOMICON_API_URL ??
-                resolveHttpLocationOrigin(globalObject.location);
-            const transport = options.transport ?? createTransport({ baseUrl, globalObject });
-            await shellHost.bootstrap(transport);
+            await retryBootstrap();
         } catch (error) {
-            shellHost.setBackendUnavailable(error);
+            if (!disposed) {
+                shellHost.setBackendUnavailable(error, retryBootstrap);
+            }
         } finally {
             dismissSplash();
         }
@@ -53,6 +64,7 @@ export function mountApp(options = {}) {
 
     return {
         dispose() {
+            disposed = true;
             dismissSplash();
             shellHost.dispose();
         },

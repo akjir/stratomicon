@@ -8,25 +8,36 @@
 
 import { STRATOMICON_UI } from "../stratomicon-ui/index.js";
 import {
+    buildCreateEntityPayload,
+    buildIndexDegradedBanner,
+    buildQuickFilterIndex,
+    buildViewToolbar,
+    filterIndexedItems,
+    formatErrorMessage,
+    isInnerInteractiveNode,
+    isRevisionConflictError,
+    isSameSortColumn,
+    mutateEntityFieldWithFallback,
+    resolveInitialSortClause,
+    sanitizePersistedSortClause,
+} from "./controller_helpers.js";
+import {
     renderBoardLayout,
     renderListLayout,
     renderPaginationBar,
     renderTableLayout,
 } from "./layouts.js";
 import {
+    BUILTIN_VIEW_FIELDS,
     compileDeclarativeViewQuery,
     extractViewHitFieldValue,
     isCoreEventRelevantToView,
-    isValidBase62EntityId,
     resolveColumnSortClause,
 } from "./query.js";
 import { isIndexDegradedError } from "./renderers.js";
 
-const BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const DEFAULT_REFRESH_DEBOUNCE_MS = 150;
-const FALLBACK_ID_PRIME_STEP = 1_000_003;
-const FALLBACK_ID_STATE = { counter: 0 };
-const GENERATED_BLOCK_ID_LEN = 6;
+const FALLBACK_BOARD_GROUP_KEY = "__uncategorized__";
 const REACTIVE_EVENT_TOPICS = [
     "core:entity:created",
     "core:entity:deleted",
@@ -43,9 +54,11 @@ const VAULT_OPENED_EVENT_TOPICS = ["vault:opened", "core:vault:opened"];
  *   documentObject?: Document,
  *   getVaultEpoch?: () => number,
  *   globalObject?: StratomiconGlobalObject,
+ *   initialState?: { filterQuery?: string, sort?: QuerySort | null } | null,
  *   onEvent?: (eventName: string, handler: (payload: any) => void) => () => void,
  *   onNotify?: (message: string, tone?: "info" | "success" | "warn" | "error") => void,
  *   onOpenEntity?: (entityId: string, blockId: string | null, openOptions?: { newWindow?: boolean }) => void,
+ *   onStateChange?: (state: { filterQuery: string, sort: QuerySort | null }) => void,
  *   refreshDebounceMs?: number,
  *   restoredState?: unknown,
  *   transport: StratomiconTransport | Record<string, any>,
@@ -71,18 +84,26 @@ export function mountDeclarativeView(container, viewSpec, options) {
             : DEFAULT_REFRESH_DEBOUNCE_MS;
 
     const initialSort = resolveInitialSortClause(viewSpec);
+    const initialStateRecord =
+        options.initialState && typeof options.initialState === "object"
+            ? /** @type {{ filterQuery?: string, sort?: QuerySort | null }} */ (options.initialState)
+            : null;
     const restoredRecord =
         options.restoredState && typeof options.restoredState === "object"
             ? /** @type {Record<string, any>} */ (options.restoredState)
             : null;
-    const restoredSort =
-        restoredRecord?.activeSort && typeof restoredRecord.activeSort === "object"
-            ? /** @type {QuerySort} */ (restoredRecord.activeSort)
-            : initialSort;
-    const restoredFilter =
-        typeof restoredRecord?.quickFilterText === "string" ? restoredRecord.quickFilterText : "";
+    const resolvedSort =
+        initialStateRecord && "sort" in initialStateRecord
+            ? sanitizePersistedSortClause(initialStateRecord.sort)
+            : sanitizePersistedSortClause(restoredRecord?.activeSort) ?? initialSort;
+    const resolvedFilter =
+        typeof initialStateRecord?.filterQuery === "string"
+            ? initialStateRecord.filterQuery
+            : typeof restoredRecord?.quickFilterText === "string"
+              ? restoredRecord.quickFilterText
+              : "";
     const state = {
-        activeSort: restoredSort,
+        activeSort: resolvedSort,
         conflictMessage: /** @type {string | null} */ (null),
         currentCursor: /** @type {string | null} */ (null),
         cursorHistory: /** @type {Array<string | null>} */ ([]),
@@ -90,11 +111,26 @@ export function mountDeclarativeView(container, viewSpec, options) {
         error: /** @type {unknown} */ (null),
         lastResult: /** @type {QueryResult | null} */ (null),
         loading: false,
-        mutatingEntityIds: new Set(),
-        quickFilterText: restoredFilter,
+        mutatingEntityIds: /** @type {Set<string>} */ (new Set()),
+        quickFilterText: resolvedFilter,
         requestGeneration: 0,
     };
 
+    const transportRecord = /** @type {Record<string, any>} */ (transport);
+    const boardGroupField =
+        viewSpec.viewType === "board" && typeof viewSpec.groupBy === "string"
+            ? viewSpec.groupBy.trim()
+            : "";
+    const canDragBoardCards =
+        boardGroupField.length > 0 &&
+        !BUILTIN_VIEW_FIELDS.has(boardGroupField) &&
+        (typeof transportRecord?.patchEntityField === "function" ||
+            typeof transportRecord?.setEntityField === "function" ||
+            (typeof transportRecord?.getEntity === "function" &&
+                typeof transportRecord?.saveEntity === "function"));
+
+    /** @type {(() => void) | null} */
+    let disposeBoardDrag = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let refreshTimer = null;
     /** @type {Array<() => void>} */
@@ -142,11 +178,37 @@ export function mountDeclarativeView(container, viewSpec, options) {
 
     const cancelRefreshTimer = () => {
         if (refreshTimer !== null) {
-            globalObject.clearTimeout(refreshTimer);
+            if (typeof globalObject.clearTimeout === "function") {
+                globalObject.clearTimeout(refreshTimer);
+            } else {
+                globalThis.clearTimeout(refreshTimer);
+            }
             refreshTimer = null;
         }
     };
 
+    const cleanupBoardDrag = () => {
+        if (disposeBoardDrag !== null) {
+            disposeBoardDrag();
+            disposeBoardDrag = null;
+        }
+    };
+
+    const emitStateChange = () => {
+        if (state.disposed || typeof options.onStateChange !== "function") {
+            return;
+        }
+        options.onStateChange({
+            filterQuery: state.quickFilterText,
+            sort: state.activeSort ? { ...state.activeSort } : null,
+        });
+    };
+
+    /**
+     * @param {string} entityId
+     * @param {string | null} [blockId]
+     * @param {{ newWindow?: boolean }} [openOptions]
+     */
     const handleOpenEntity = (entityId, blockId = null, openOptions = {}) => {
         if (state.disposed || typeof entityId !== "string" || entityId.length === 0) {
             return;
@@ -181,42 +243,31 @@ export function mountDeclarativeView(container, viewSpec, options) {
         }
     };
 
-    const handleFieldAction = async (hit, action) => {
-        if (
-            state.disposed ||
-            hit.kind !== "entity" ||
-            typeof action.field !== "string" ||
-            !action.value ||
-            typeof transport?.setEntityField !== "function"
-        ) {
-            return;
-        }
-        if (state.mutatingEntityIds.has(hit.id)) {
+    const executeOccFieldMutation = async (entityId, fieldName, performMutation) => {
+        if (state.disposed || state.mutatingEntityIds.has(entityId)) {
             return;
         }
         const vaultEpochBefore = readVaultEpoch();
-        state.mutatingEntityIds.add(hit.id);
+        state.mutatingEntityIds.add(entityId);
         state.conflictMessage = null;
         renderNotices();
         renderBody();
         let needsBodyRefresh = true;
         try {
-            await transport.setEntityField({
-                entityId: hit.id,
-                expectedRevision: hit.revision,
-                field: action.field,
-                value: [{ kind: action.value.kind, value: action.value.value }],
-            });
-            state.mutatingEntityIds.delete(hit.id);
+            const mutated = await performMutation(() => state.disposed || isVaultEpochChanged(vaultEpochBefore));
+            state.mutatingEntityIds.delete(entityId);
             if (state.disposed || isVaultEpochChanged(vaultEpochBefore)) {
                 needsBodyRefresh = false;
                 return;
             }
-            options.onNotify?.(`Updated ${action.field}.`, "success");
+            if (!mutated) {
+                return;
+            }
+            options.onNotify?.(`Updated ${fieldName}.`, "success");
             needsBodyRefresh = false;
             await loadCurrentPage();
         } catch (error) {
-            state.mutatingEntityIds.delete(hit.id);
+            state.mutatingEntityIds.delete(entityId);
             if (state.disposed || isVaultEpochChanged(vaultEpochBefore)) {
                 needsBodyRefresh = false;
                 return;
@@ -231,15 +282,164 @@ export function mountDeclarativeView(container, viewSpec, options) {
                 options.onNotify?.(formatErrorMessage(error, "Unable to update field."), "error");
             }
         } finally {
-            const wasMutating = state.mutatingEntityIds.delete(hit.id);
-            if (
-                (wasMutating || needsBodyRefresh) &&
-                !state.disposed &&
-                !isVaultEpochChanged(vaultEpochBefore)
-            ) {
+            const wasMutating = state.mutatingEntityIds.delete(entityId);
+            if ((wasMutating || needsBodyRefresh) && !state.disposed && !isVaultEpochChanged(vaultEpochBefore)) {
                 renderBody();
             }
         }
+    };
+
+    const handleFieldAction = async (hit, action) => {
+        if (
+            state.disposed ||
+            hit.kind !== "entity" ||
+            typeof action.field !== "string" ||
+            !action.value ||
+            typeof transport?.setEntityField !== "function"
+        ) {
+            return;
+        }
+        await executeOccFieldMutation(hit.id, action.field, async () => {
+            await transport.setEntityField({
+                entityId: hit.id,
+                expectedRevision: hit.revision,
+                field: action.field,
+                value: [{ kind: action.value.kind, value: action.value.value }],
+            });
+            return true;
+        });
+    };
+
+    const handleMoveCardToGroup = async (hit, targetGroupValue) => {
+        if (
+            state.disposed ||
+            !canDragBoardCards ||
+            hit?.kind !== "entity" ||
+            typeof targetGroupValue !== "string" ||
+            targetGroupValue.length === 0 ||
+            targetGroupValue === FALLBACK_BOARD_GROUP_KEY
+        ) {
+            return;
+        }
+        const currentValue = extractViewHitFieldValue(hit, boardGroupField).firstValue?.trim() ?? "";
+        if (currentValue === targetGroupValue) {
+            return;
+        }
+        await executeOccFieldMutation(hit.id, boardGroupField, (isAborted) =>
+            mutateEntityFieldWithFallback(transport, hit, boardGroupField, targetGroupValue, isAborted)
+        );
+    };
+
+    const attachBoardDragController = (boardElement, visibleItems) => {
+        if (!canDragBoardCards) {
+            return;
+        }
+        const boardColumns = /** @type {Array<HTMLElement>} */ ([
+            ...boardElement.querySelectorAll(".dview-board-column[data-group-value]"),
+        ]);
+        /** @type {Map<string, QueryResultItem>} */
+        const itemsByEntityId = new Map();
+        for (const item of visibleItems) {
+            if (item.kind === "entity" && typeof item.id === "string" && item.id.length > 0) {
+                itemsByEntityId.set(item.id, item);
+            }
+        }
+        /** @type {HTMLElement | null} */
+        let highlightedColumn = null;
+        const setHighlightedColumn = (nextColumn) => {
+            if (highlightedColumn === nextColumn) {
+                return;
+            }
+            highlightedColumn?.classList?.remove("dview-board-column-drop-target");
+            highlightedColumn = nextColumn;
+            highlightedColumn?.classList?.add("dview-board-column-drop-target");
+        };
+
+        const dragController = STRATOMICON_UI.pointerDrag.createPointerDragController({
+            documentObject,
+            globalObject,
+            onDragStateChange: (active) => {
+                if (!active) {
+                    setHighlightedColumn(null);
+                }
+            },
+            onDrop: (payload) => {
+                setHighlightedColumn(null);
+                const entityId = payload.items?.[0] ?? "";
+                const targetGroupValue = payload.target?.groupValue ?? "";
+                const draggedItem = itemsByEntityId.get(entityId) ?? null;
+                if (draggedItem !== null && typeof targetGroupValue === "string") {
+                    void handleMoveCardToGroup(draggedItem, targetGroupValue);
+                }
+            },
+            resolveDropTarget: (clientX, clientY, dragSnapshot) => {
+                for (const column of boardColumns) {
+                    const rect = STRATOMICON_UI.dom.readBoundingRect(column);
+                    if (
+                        rect === null ||
+                        rect.width <= 0 ||
+                        rect.height <= 0 ||
+                        clientX < rect.left ||
+                        clientX > rect.right ||
+                        clientY < rect.top ||
+                        clientY > rect.bottom
+                    ) {
+                        continue;
+                    }
+                    const targetGroupValue = column.getAttribute("data-group-value") ?? "";
+                    if (
+                        !targetGroupValue ||
+                        targetGroupValue === FALLBACK_BOARD_GROUP_KEY ||
+                        targetGroupValue === dragSnapshot.sourceZone
+                    ) {
+                        setHighlightedColumn(null);
+                        return null;
+                    }
+                    setHighlightedColumn(/** @type {HTMLElement} */ (column));
+                    return {
+                        element: column,
+                        label: targetGroupValue,
+                        scrollContainer: boardElement,
+                        target: { groupValue: targetGroupValue },
+                    };
+                }
+                setHighlightedColumn(null);
+                return null;
+            },
+        });
+
+        const handlePointerDown = (event) => {
+            if (event.button !== 0 || state.disposed) {
+                return;
+            }
+            const rawTarget = /** @type {HTMLElement | null} */ (event.target ?? null);
+            const card = /** @type {HTMLElement | null} */ (
+                rawTarget?.closest?.(".dview-board-card[data-entity-id]") ?? null
+            );
+            if (!card || isInnerInteractiveNode(rawTarget, card)) {
+                return;
+            }
+            const entityId = card.getAttribute("data-entity-id") ?? "";
+            const sourceGroupKey = card.getAttribute("data-group-key") ?? "";
+            if (!entityId || !itemsByEntityId.has(entityId) || state.mutatingEntityIds.has(entityId)) {
+                return;
+            }
+            const titleText =
+                card.querySelector(".dview-board-card-title")?.textContent?.trim() || entityId;
+            dragController.beginDrag(event, {
+                items: [entityId],
+                label: titleText,
+                sourceElement: card,
+                sourceZone: sourceGroupKey,
+            });
+        };
+
+        boardElement.addEventListener("pointerdown", handlePointerDown);
+        disposeBoardDrag = () => {
+            boardElement.removeEventListener("pointerdown", handlePointerDown);
+            setHighlightedColumn(null);
+            dragController.dispose();
+        };
     };
 
     const handleToggleSort = (column) => {
@@ -256,6 +456,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
         state.activeSort = nextClause;
         state.currentCursor = null;
         state.cursorHistory = [];
+        emitStateChange();
         void loadCurrentPage();
     };
 
@@ -284,6 +485,9 @@ export function mountDeclarativeView(container, viewSpec, options) {
         });
     };
 
+    /**
+     * @param {{ nextCursor: string | null, nextCursorHistory: Array<string | null> } | null} [pageTransition]
+     */
     const loadCurrentPage = async (pageTransition = null) => {
         if (state.disposed || typeof transport?.queryVault !== "function") {
             return;
@@ -336,16 +540,21 @@ export function mountDeclarativeView(container, viewSpec, options) {
             return;
         }
         cancelRefreshTimer();
-        refreshTimer = globalObject.setTimeout(() => {
+        const onTimer = () => {
             refreshTimer = null;
             if (!state.disposed) {
                 void loadCurrentPage();
             }
-        }, refreshDebounceMs);
+        };
+        refreshTimer =
+            typeof globalObject.setTimeout === "function"
+                ? globalObject.setTimeout(onTimer, refreshDebounceMs)
+                : globalThis.setTimeout(onTimer, refreshDebounceMs);
     };
 
     const resetVaultViewState = () => {
         cancelRefreshTimer();
+        cleanupBoardDrag();
         state.requestGeneration += 1;
         state.conflictMessage = null;
         state.currentCursor = null;
@@ -361,6 +570,9 @@ export function mountDeclarativeView(container, viewSpec, options) {
         activeSort: state.activeSort,
         mutatingEntityIds: state.mutatingEntityIds,
         onFieldAction: (hit, action) => void handleFieldAction(hit, action),
+        onMoveCardToGroup: canDragBoardCards
+            ? (hit, targetGroupValue) => void handleMoveCardToGroup(hit, targetGroupValue)
+            : undefined,
         onNextPage: handleNextPage,
         onOpenEntity: handleOpenEntity,
         onPreviousPage: handlePreviousPage,
@@ -431,6 +643,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
         if (state.disposed) {
             return;
         }
+        cleanupBoardDrag();
         if (state.loading && state.lastResult === null) {
             const loadingBox = documentObject.createElement("div");
             loadingBox.className = "dview-loading";
@@ -478,6 +691,9 @@ export function mountDeclarativeView(container, viewSpec, options) {
                   ? renderListLayout(documentObject, viewSpec, visibleItems, layoutCallbacks)
                   : renderTableLayout(documentObject, viewSpec, visibleItems, layoutCallbacks);
         STRATOMICON_UI.dom.replaceChildrenSafe(documentObject, bodyHost, [layoutElement]);
+        if (viewSpec.viewType === "board") {
+            attachBoardDragController(layoutElement, visibleItems);
+        }
     };
 
     const renderFooter = () => {
@@ -507,6 +723,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
         onCreateAction: (action) => void handleCreateEntity(action),
         onFilterInput: (value) => {
             state.quickFilterText = value;
+            emitStateChange();
             renderBody();
         },
         onRefresh: () => void loadCurrentPage(),
@@ -572,10 +789,11 @@ export function mountDeclarativeView(container, viewSpec, options) {
             }
             state.disposed = true;
             cancelRefreshTimer();
+            cleanupBoardDrag();
             while (eventUnsubscribers.length > 0) {
-                const unsub = eventUnsubscribers.pop();
+                const unsubscribe = eventUnsubscribers.pop();
                 try {
-                    unsub?.();
+                    unsubscribe?.();
                 } catch {
                     // Continue cleaning up remaining listeners on teardown.
                 }
@@ -597,428 +815,4 @@ export function mountDeclarativeView(container, viewSpec, options) {
         },
         refresh: () => loadCurrentPage(),
     };
-}
-
-/**
- * Allocates a unique Base62 block ID not yet present in `usedIds`.
- * @param {Set<string>} usedIds Already allocated IDs within the entity.
- * @returns {string}
- */
-function allocateUniqueBlockId(usedIds) {
-    let freshId = generateRandomBase62(GENERATED_BLOCK_ID_LEN);
-    while (usedIds.has(freshId)) {
-        freshId = generateRandomBase62(GENERATED_BLOCK_ID_LEN);
-    }
-    usedIds.add(freshId);
-    return freshId;
-}
-
-/**
- * Builds a `CreateEntityRequest` from a declarative `create_entity` action (template or directive).
- * @param {StratomiconTransport | Record<string, any>} transport Active backend transport.
- * @param {DeclarativeViewSpec} viewSpec Enclosing declarative view specification.
- * @param {DeclarativeViewActionSpec} action Allowlisted `create_entity` action spec.
- * @returns {Promise<CreateEntityRequest>}
- */
-async function buildCreateEntityPayload(transport, viewSpec, action) {
-    const rawTargetFolder = action.targetFolder ?? viewSpec.source?.pathPrefix ?? null;
-    const targetFolder =
-        typeof rawTargetFolder === "string"
-            ? rawTargetFolder.trim().replace(/^\/+|\/+$/g, "")
-            : "";
-    const baseTitle = sanitizeDefaultEntityTitle(action.label || "Untitled");
-    const uniqueSuffix = generateRandomBase62(GENERATED_BLOCK_ID_LEN);
-    const title = `${baseTitle} ${uniqueSuffix}`;
-    const relativePath = targetFolder.length > 0 ? `${targetFolder}/${title}.nom` : `${title}.nom`;
-
-    const templateDetail = await resolveActionTemplateDetail(transport, action.template ?? null);
-    if (templateDetail !== null) {
-        return instantiateDeclarativeTemplate(templateDetail, viewSpec, action, title, relativePath);
-    }
-
-    const directive = action.entityType ?? viewSpec.source?.entityType ?? "document";
-    return {
-        blocks: [],
-        directive,
-        fields: [],
-        relativePath,
-        title,
-    };
-}
-
-/**
- * Builds the `index_degraded` (`503`) warning banner using `STRATOMICON_UI.components.createBanner`.
- * @param {Document} documentObject DOM document factory.
- * @param {() => void} onRetry Retry callback.
- * @returns {HTMLElement}
- */
-function buildIndexDegradedBanner(documentObject, onRetry) {
-    const retryButton = STRATOMICON_UI.components.createButton(documentObject, {
-        label: "Retry",
-        onClick: onRetry,
-        size: "xs",
-        variant: "ghost",
-    });
-    const banner = STRATOMICON_UI.components.createBanner(documentObject, {
-        actions: [retryButton],
-        className: "dview-index-degraded-banner",
-        message:
-            "The local SQLite index is currently degraded or rebuilding. Retry once index repair finishes.",
-        title: "Index degraded",
-        tone: "warn",
-    });
-    banner.setAttribute("data-error-code", "index_degraded");
-    return banner;
-}
-
-/**
- * Pre-indexes lowercase quick-filter search text per query hit when `lastResult` updates.
- * @param {QueryResult | null | undefined} result Latest query result snapshot.
- * @param {DeclarativeViewSpec} viewSpec View specification.
- * @returns {Array<{ item: QueryResultItem, searchText: string }>}
- */
-function buildQuickFilterIndex(result, viewSpec) {
-    const items = Array.isArray(result?.items) ? result.items : [];
-    const columns = Array.isArray(viewSpec.columns) ? viewSpec.columns : [];
-    return items.map((item) => {
-        const parts = [extractViewHitFieldValue(item, "title").text];
-        for (const column of columns) {
-            if (column.field !== "title") {
-                parts.push(extractViewHitFieldValue(item, column.field).text);
-            }
-        }
-        return {
-            item,
-            searchText: parts.join("\0").toLowerCase(),
-        };
-    });
-}
-
-/**
- * Builds the top declarative view toolbar with title, count badge, quick filter, create, and refresh actions.
- * @param {{ countBadge: HTMLElement, createActions: Array<DeclarativeViewActionSpec>, documentObject: Document, hasWindowShell?: boolean, initialFilterText?: string, onCreateAction: (action: DeclarativeViewActionSpec) => void, onFilterInput: (value: string) => void, onRefresh: () => void, viewSpec: DeclarativeViewSpec }} spec Toolbar builder inputs.
- * @returns {HTMLElement}
- */
-function buildViewToolbar(spec) {
-    const {
-        countBadge,
-        createActions,
-        documentObject,
-        hasWindowShell = false,
-        initialFilterText = "",
-        onCreateAction,
-        onFilterInput,
-        onRefresh,
-        viewSpec,
-    } = spec;
-
-    const titleWrap = documentObject.createElement("div");
-    titleWrap.className = "dview-title-group";
-    if (!hasWindowShell) {
-        const heading = documentObject.createElement("h2");
-        heading.className = "dview-title";
-        heading.textContent = viewSpec.title;
-        titleWrap.append(heading, countBadge);
-
-        if (typeof viewSpec.description === "string" && viewSpec.description.trim().length > 0) {
-            const subtitle = documentObject.createElement("p");
-            subtitle.className = "dview-description";
-            subtitle.textContent = viewSpec.description;
-            titleWrap.appendChild(subtitle);
-        }
-    }
-
-    const filterInput = STRATOMICON_UI.components.createInput(documentObject, {
-        ariaLabel: `Filter ${viewSpec.title}`,
-        className: "dview-filter-input",
-        onInput: (value) => {
-            onFilterInput(value ?? "");
-        },
-        placeholder: "Filter items...",
-        type: "search",
-        value: initialFilterText,
-    });
-    filterInput.dataset.nomPlainInput = "true";
-
-    /** @type {Array<HTMLElement>} */
-    const endControls = [filterInput];
-    for (const action of createActions) {
-        const createButton = STRATOMICON_UI.components.createButton(documentObject, {
-            label: action.label,
-            onClick: () => onCreateAction(action),
-            size: "xs",
-            variant: "primary",
-        });
-        createButton.setAttribute("data-action", "dview-create-entity");
-        endControls.push(createButton);
-    }
-
-    const refreshButton = STRATOMICON_UI.components.createButton(documentObject, {
-        label: "Refresh",
-        onClick: onRefresh,
-        size: "xs",
-        variant: "ghost",
-    });
-    refreshButton.setAttribute("data-action", "dview-refresh");
-    endControls.push(refreshButton);
-
-    return STRATOMICON_UI.components.createToolbar(documentObject, {
-        className: "dview-toolbar",
-        left: hasWindowShell ? [] : [titleWrap],
-        right: endControls,
-    });
-}
-
-/**
- * Deep-clones a `.nom` block while assigning unique fresh Base62 IDs across top-level and nested
- * sub-blocks and clearing stale timestamps.
- * @param {NomBlock} block Source template block.
- * @param {Set<string>} usedIds Shared set of already allocated block IDs.
- * @returns {NomBlock}
- */
-function cloneBlockWithFreshId(block, usedIds) {
-    const freshId = allocateUniqueBlockId(usedIds);
-    return {
-        children: (block.children ?? []).map((member) => {
-            if (member.kind === "field") {
-                return {
-                    arguments: (member.arguments ?? []).map((arg) => ({
-                        kind: arg.kind,
-                        value: arg.value,
-                    })),
-                    kind: "field",
-                    name: member.name,
-                };
-            }
-            return {
-                ...cloneBlockWithFreshId(member, usedIds),
-                kind: "sub_block",
-            };
-        }),
-        directive: block.directive,
-        id: freshId,
-        modified: null,
-    };
-}
-
-/**
- * Filters currently loaded items using pre-indexed lowercase search text.
- * @param {Array<QueryResultItem>} allItems Full current-page item list.
- * @param {Array<{ item: QueryResultItem, searchText: string }>} indexedItems Pre-indexed search entries.
- * @param {string} queryText User quick-filter text.
- * @returns {Array<QueryResultItem>}
- */
-function filterIndexedItems(allItems, indexedItems, queryText) {
-    const needle = String(queryText ?? "").trim().toLowerCase();
-    if (needle.length === 0) {
-        return allItems;
-    }
-    /** @type {Array<QueryResultItem>} */
-    const matched = [];
-    for (const entry of indexedItems) {
-        if (entry.searchText.includes(needle)) {
-            matched.push(entry.item);
-        }
-    }
-    return matched;
-}
-
-/**
- * Extracts a safe Sentence-case error string from any thrown value.
- * @param {unknown} error Caught error object.
- * @param {string} fallback Default message.
- * @returns {string}
- */
-function formatErrorMessage(error, fallback) {
-    if (error instanceof Error && error.message.trim().length > 0) {
-        return error.message.trim();
-    }
-    if (error && typeof error === "object" && typeof /** @type {any} */ (error).message === "string") {
-        const message = /** @type {any} */ (error).message.trim();
-        if (message.length > 0) {
-            return message;
-        }
-    }
-    return fallback;
-}
-
-/**
- * Generates a Base62 identifier using Web Crypto when available with a monotonic non-spinning fallback.
- * @param {number} length Character count.
- * @returns {string}
- */
-function generateRandomBase62(length) {
-    const cryptoApi = globalThis.crypto;
-    let output = "";
-    if (cryptoApi && typeof cryptoApi.getRandomValues === "function") {
-        const bytes = new Uint8Array(length);
-        cryptoApi.getRandomValues(bytes);
-        for (let index = 0; index < length; index += 1) {
-            output += BASE62_ALPHABET[bytes[index] % BASE62_ALPHABET.length];
-        }
-        return output;
-    }
-    FALLBACK_ID_STATE.counter += 1;
-    let value = Math.abs(Date.now() + FALLBACK_ID_STATE.counter * FALLBACK_ID_PRIME_STEP);
-    for (let index = 0; index < length; index += 1) {
-        const charIndex = (value + index * 17) % BASE62_ALPHABET.length;
-        output += BASE62_ALPHABET[charIndex];
-        value = Math.floor(value / BASE62_ALPHABET.length);
-        if (value === 0) {
-            value = FALLBACK_ID_STATE.counter + index + 1;
-        }
-    }
-    return output;
-}
-
-/**
- * Clones a loaded template entity into a `CreateEntityRequest` with fresh block IDs.
- * @param {EntityDetail} templateDetail Loaded template entity detail.
- * @param {DeclarativeViewSpec} viewSpec Enclosing view specification.
- * @param {DeclarativeViewActionSpec} action Create action spec.
- * @param {string} title New entity filename-stem title.
- * @param {string} relativePath Target vault-relative `.nom` path.
- * @returns {CreateEntityRequest}
- */
-function instantiateDeclarativeTemplate(templateDetail, viewSpec, action, title, relativePath) {
-    const templateEntity = templateDetail.file.entity;
-    const templateTargetField = (templateEntity.fields ?? []).find(
-        (field) => field?.name === "target_entity"
-    );
-    const templateTargetDirective = templateTargetField?.arguments?.[0]?.value ?? null;
-    const directive =
-        action.entityType ??
-        (typeof templateTargetDirective === "string" && templateTargetDirective.length > 0
-            ? templateTargetDirective
-            : null) ??
-        viewSpec.source?.entityType ??
-        "document";
-
-    /** @type {Array<NomField>} */
-    const fields = [];
-    for (const field of templateEntity.fields ?? []) {
-        if (!field || field.name === "target_entity") {
-            continue;
-        }
-        fields.push({
-            arguments: (field.arguments ?? []).map((arg) => ({
-                kind: arg.kind,
-                value: arg.value,
-            })),
-            name: field.name,
-        });
-    }
-    if (directive === "document" && !fields.some((field) => field.name === "template")) {
-        fields.push({
-            arguments: [{ kind: "bare", value: templateEntity.id }],
-            name: "template",
-        });
-    }
-
-    const usedIds = new Set();
-    const blocks = (templateEntity.blocks ?? []).map((block) =>
-        cloneBlockWithFreshId(block, usedIds)
-    );
-
-    return {
-        blocks,
-        directive,
-        fields,
-        relativePath,
-        title,
-    };
-}
-
-/**
- * Returns true when `error` is an OCC `revision_conflict` (`409`) failure.
- * @param {unknown} error Caught error value.
- * @returns {boolean}
- */
-function isRevisionConflictError(error) {
-    if (!error || typeof error !== "object") {
-        return false;
-    }
-    const record = /** @type {Record<string, unknown>} */ (error);
-    return record.code === "revision_conflict" || record.status === 409;
-}
-
-/**
- * Returns true when `sortClause` targets the same field/key as `column`.
- * @param {QuerySort} sortClause Active sort clause.
- * @param {DeclarativeViewColumnSpec} column Candidate column.
- * @returns {boolean}
- */
-function isSameSortColumn(sortClause, column) {
-    const candidate = resolveColumnSortClause(column, sortClause.direction);
-    if (candidate === null) {
-        return false;
-    }
-    return (
-        sortClause.by === candidate.by &&
-        (candidate.by !== "field" || sortClause.field === candidate.field)
-    );
-}
-
-/**
- * Resolves a declared template reference (10-char Base62 ID or vault-relative `.nom` path).
- * @param {StratomiconTransport | Record<string, any>} transport Active transport adapter.
- * @param {string | null} templateRef Optional template ID or vault-relative path.
- * @returns {Promise<EntityDetail | null>}
- */
-async function resolveActionTemplateDetail(transport, templateRef) {
-    if (
-        typeof templateRef !== "string" ||
-        templateRef.trim().length === 0 ||
-        typeof transport?.getEntity !== "function"
-    ) {
-        return null;
-    }
-    const trimmed = templateRef.trim();
-    if (isValidBase62EntityId(trimmed)) {
-        return transport.getEntity(trimmed);
-    }
-    if (typeof transport.listEntities === "function") {
-        const candidates = await transport.listEntities({ directive: "template" });
-        const matched = (Array.isArray(candidates) ? candidates : []).find(
-            (entry) => entry?.relativePath === trimmed
-        );
-        if (matched && typeof matched.id === "string") {
-            return transport.getEntity(matched.id);
-        }
-    }
-    return null;
-}
-
-/**
- * Resolves the initial active `QuerySort` from `viewSpec.source.sorts[0]`.
- * @param {DeclarativeViewSpec} viewSpec Declarative view specification.
- * @returns {QuerySort | null}
- */
-function resolveInitialSortClause(viewSpec) {
-    const first = Array.isArray(viewSpec?.source?.sorts) ? viewSpec.source.sorts[0] ?? null : null;
-    if (!first) {
-        return null;
-    }
-    /** @type {QuerySort} */
-    const clause = {
-        by: /** @type {QuerySortBy} */ (first.by),
-        direction: first.direction === "desc" ? "desc" : "asc",
-    };
-    if (typeof first.field === "string" && first.field.length > 0) {
-        clause.field = first.field;
-    }
-    if (typeof first.blockDirective === "string" && first.blockDirective.length > 0) {
-        clause.blockDirective = first.blockDirective;
-    }
-    return clause;
-}
-
-/**
- * Strips leading `New ` prefix and unsafe filename characters when generating a default title.
- * @param {string} rawLabel Action button label.
- * @returns {string}
- */
-function sanitizeDefaultEntityTitle(rawLabel) {
-    const stripped = rawLabel.replace(/^new\s+/i, "").replace(/[<>:"/\\|?*\u0000-\u001F]/g, "").trim();
-    return stripped.length > 0 ? stripped : "Item";
 }

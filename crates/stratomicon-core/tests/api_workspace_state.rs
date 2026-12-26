@@ -135,9 +135,10 @@ fn per_vault_restore_option_persists_independently_and_deletes_only_target_vault
     );
     assert!(!primary_state_path.exists());
     assert!(secondary_state_path.is_file());
+    let expected_primary = primary_vault.to_string_lossy().replace('\\', "/");
     assert_eq!(
         core.preferred_startup_vault_path().as_deref(),
-        Some(primary_vault.to_string_lossy().as_ref())
+        Some(expected_primary.trim_end_matches('/'))
     );
 
     let epoch_primary = core.vault_epoch();

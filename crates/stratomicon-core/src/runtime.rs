@@ -406,6 +406,37 @@ pub(crate) fn strip_nom_extension(file_name: &str) -> Option<&str> {
         .then_some(stem)
 }
 
+/// Splits `<drive>:\...` or `<drive>:/...` into `("<drive>:", rest)`.
+fn extract_windows_drive_root(raw: &str) -> Option<(&str, &str)> {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        Some((&raw[..2], &raw[3..]))
+    } else {
+        None
+    }
+}
+
+/// Returns true when `segment` is a valid non-hidden relative vault path segment.
+fn is_valid_relative_segment(segment: &str) -> bool {
+    segment != INTERNAL_METADATA_DIRECTORY
+        && stratomicon_library::is_valid_relative_path_segment(segment)
+}
+
+/// Returns true when `trimmed` targets the Windows device namespace (`\\.\...` or `//./...`).
+fn is_windows_device_namespace_prefix(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    let has_prefix_slashes =
+        (bytes[0] == b'\\' && bytes[1] == b'\\') || (bytes[0] == b'/' && bytes[1] == b'/');
+    has_prefix_slashes && bytes[2] == b'.' && (bytes.len() == 3 || matches!(bytes[3], b'\\' | b'/'))
+}
+
 /// Normalizes and validates slash-separated segments of a relative vault path, returning the
 /// normalized path and final segment slice.
 fn normalize_relative_segments(
@@ -435,8 +466,65 @@ fn normalize_relative_segments(
     Ok((normalized, final_segment))
 }
 
-/// Normalizes a trimmed path string while rejecting traversal and control-byte segments.
+/// Normalizes UNC host, share, and optional subdirectories into `//server/share[/...]`.
+fn normalize_unc_segments(raw: &str) -> Result<String, CoreError> {
+    if raw.starts_with(['/', '\\']) {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    let mut normalized = String::with_capacity(raw.len().saturating_add(2));
+    normalized.push_str("//");
+    let mut segment_count: usize = 0;
+
+    for segment in raw.split(['/', '\\']) {
+        if segment.is_empty() {
+            continue;
+        }
+        validate_segment(segment)?;
+        if segment_count > 0 {
+            normalized.push('/');
+        }
+        normalized.push_str(segment);
+        segment_count += 1;
+    }
+
+    if segment_count < 2 {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+
+    Ok(normalized)
+}
+
+/// Normalizes a trimmed path string while rejecting traversal, device namespace, malformed
+/// verbatim prefixes, and control-byte segments.
 fn normalize_validated_path(trimmed: &str) -> Result<String, CoreError> {
+    if is_windows_device_namespace_prefix(trimmed) {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    if let Some(verbatim_rest) = strip_windows_verbatim_prefix(trimmed) {
+        let rest_bytes = verbatim_rest.as_bytes();
+        if rest_bytes.len() >= 4
+            && rest_bytes[..3].eq_ignore_ascii_case(b"UNC")
+            && matches!(rest_bytes[3], b'\\' | b'/')
+        {
+            return normalize_unc_segments(&verbatim_rest[4..]);
+        }
+        if let Some((drive, rest)) = extract_windows_drive_root(verbatim_rest) {
+            return normalize_windows_drive_segments(drive, rest);
+        }
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    if let Some(unc_rest) = trimmed.strip_prefix(r"\\") {
+        return normalize_unc_segments(unc_rest);
+    }
+    if let Some(unc_rest) = trimmed.strip_prefix("//") {
+        if !unc_rest.starts_with(['/', '\\']) {
+            return normalize_unc_segments(unc_rest);
+        }
+    }
+    if let Some((drive, rest)) = extract_windows_drive_root(trimmed) {
+        return normalize_windows_drive_segments(drive, rest);
+    }
+
     let has_posix_root = trimmed.starts_with('/');
     let mut normalized = String::with_capacity(trimmed.len());
     let mut segment_count: usize = 0;
@@ -464,10 +552,44 @@ fn normalize_validated_path(trimmed: &str) -> Result<String, CoreError> {
     Ok(normalized)
 }
 
-/// Returns true when `segment` is a valid non-hidden relative vault path segment.
-fn is_valid_relative_segment(segment: &str) -> bool {
-    segment != INTERNAL_METADATA_DIRECTORY
-        && stratomicon_library::is_valid_relative_path_segment(segment)
+/// Normalizes a Windows drive-rooted path, preserving trailing `/` on bare drive roots (`C:/`).
+fn normalize_windows_drive_segments(drive: &str, rest: &str) -> Result<String, CoreError> {
+    let mut normalized =
+        String::with_capacity(drive.len().saturating_add(rest.len()).saturating_add(1));
+    normalized.push_str(drive);
+    normalized.push('/');
+    let mut segment_count: usize = 0;
+
+    for segment in rest.split(['/', '\\']) {
+        if segment.is_empty() {
+            continue;
+        }
+        validate_segment(segment)?;
+        if segment_count > 0 {
+            normalized.push('/');
+        }
+        normalized.push_str(segment);
+        segment_count += 1;
+    }
+
+    Ok(normalized)
+}
+
+/// Strips a Windows verbatim prefix (`\\?\` or `//?/`, or bare `\\?` / `//?`).
+fn strip_windows_verbatim_prefix(trimmed: &str) -> Option<&str> {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let has_prefix_slashes =
+        (bytes[0] == b'\\' && bytes[1] == b'\\') || (bytes[0] == b'/' && bytes[1] == b'/');
+    if !has_prefix_slashes || bytes[2] != b'?' {
+        return None;
+    }
+    if bytes.len() == 3 {
+        return Some("");
+    }
+    matches!(bytes[3], b'\\' | b'/').then(|| &trimmed[4..])
 }
 
 /// Validates a single non-empty path segment against traversal, control characters, and `BiDi` overrides.
@@ -516,6 +638,22 @@ mod tests {
                 "C:\\Users\\\\Stefan\\Sub\\Vault",
                 "C:/Users/Stefan/Sub/Vault",
             ),
+            (r"\\?\C:\Users\Alice\Vault", "C:/Users/Alice/Vault"),
+            ("//?/C:/Users/Alice/Vault/", "C:/Users/Alice/Vault"),
+            (r"\\?\C:\", "C:/"),
+            ("//?/C:/", "C:/"),
+            (
+                r"\\?\UNC\fileserver\share\vault",
+                "//fileserver/share/vault",
+            ),
+            (
+                r"\\?\unc\fileserver\share\vault\",
+                "//fileserver/share/vault",
+            ),
+            (r"\\fileserver\share\vault", "//fileserver/share/vault"),
+            ("//fileserver/share/vault", "//fileserver/share/vault"),
+            (r"C:\", "C:/"),
+            ("C:/", "C:/"),
         ];
 
         for (input, expected) in cases {
@@ -552,6 +690,16 @@ mod tests {
             "///",
             "\\",
             "\\\\",
+            r"\\?\",
+            "//?/",
+            r"\\?",
+            r"\\?\C:",
+            r"\\?\Volume{1234}\vault",
+            r"\\.\pipe\test",
+            "//./pipe/test",
+            r"\\.\C:\Vault",
+            r"\\?\UNC\onlyhost",
+            r"\\onlyhost",
             "/home/stefan/bad\nname",
             "/home/stefan/bad\tname",
             "/home/stefan/bad\x7fname",

@@ -10,7 +10,12 @@ import { createContextMenu } from "../../frontend/shared/context_menu.js";
 import { reconcileElementChildren } from "../../frontend/shared/dom.js";
 import { createExternalFileDropHandler } from "../../frontend/shell/chrome_bindings.js";
 import { createShellOverlayController } from "../../frontend/shell/overlays.js";
-import { getTreeDepth } from "../../frontend/tiling/bsp_tree.js";
+import {
+    createLeaf,
+    findAncestorSplitForAxis,
+    getTreeDepth,
+    insertLeaf,
+} from "../../frontend/tiling/bsp_tree.js";
 import { createTileDragController } from "../../frontend/tiling/drag_controller.js";
 import { createFastSwitcher } from "../../frontend/tiling/fast_switcher.js";
 import { createRibbonBar } from "../../frontend/tiling/ribbon_bar.js";
@@ -22,9 +27,16 @@ import {
 import { createTilingStage } from "../../frontend/tiling/stage.js";
 import { createShellToastController } from "../../frontend/tiling/toasts.js";
 import { createTopBar } from "../../frontend/tiling/top_bar.js";
-import { MAX_SPLIT_DEPTH, createDefaultDrawerState } from "../../frontend/tiling/types.js";
+import {
+    MAX_DRAWER_VIEW_ID_LENGTH,
+    MAX_SPLIT_DEPTH,
+    MAX_TOTAL_WINDOWS,
+    MAX_WORKSPACES,
+    createDefaultDrawerState,
+    sanitizeDrawerViewId,
+} from "../../frontend/tiling/types.js";
 import { createWindowShell } from "../../frontend/tiling/window_shell.js";
-import { createWorkspaceStore } from "../../frontend/tiling/workspace_store.js";
+import { MAX_LAYOUT_PRESETS, createWorkspaceStore } from "../../frontend/tiling/workspace_store.js";
 import { createShellSettingsController } from "../../frontend/views/settings.js";
 import {
     REPOSITORY_ROOT,
@@ -662,7 +674,7 @@ test("tile shortcuts inspect Shadow DOM composedPath and shortcuts modal traps a
     modal.dispose();
 });
 
-test("tile shortcuts bind Alt+ exclusively without Ctrl+ alternatives and shell controls omit transport badge", () => {
+test("tile shortcuts bind Alt+ exclusively without standalone Ctrl+ alternatives and shell controls omit transport badge", () => {
     for (const section of SHORTCUT_CHEAT_SHEET) {
         for (const item of section.items) {
             assert.equal(
@@ -671,9 +683,13 @@ test("tile shortcuts bind Alt+ exclusively without Ctrl+ alternatives and shell 
                 `shortcut cheat-sheet entry '${item.description}' must list one canonical shortcut without alternatives`
             );
             assert.equal(
-                item.keys[0].includes("Ctrl"),
+                item.keys[0].startsWith("Ctrl"),
                 false,
-                `shortcut cheat-sheet entry '${item.description}' must not list Ctrl+ binding`
+                `shortcut cheat-sheet entry '${item.description}' must not list standalone Ctrl+ binding`
+            );
+            assert.ok(
+                item.keys[0] === "?" || item.keys[0].startsWith("Alt+"),
+                `shortcut cheat-sheet entry '${item.description}' must use Alt+ or '?'`
             );
         }
     }
@@ -2396,4 +2412,2037 @@ test("createShortcutsModal invokes onModalStateChange after hiding backdrop and 
         "focus must be restored onto triggerButton once shell is no longer inert"
     );
     modal.dispose();
+});
+
+test("findAncestorSplitForAxis, redo stack, keyboard tile resize, workspace shrink/swap/windowIds, and named layout presets work cleanly", () => {
+    // 1. findAncestorSplitForAxis resolves nearest enclosing row/column splits.
+    const singleLeaf = createLeaf("win-1", "lf-1");
+    assert.equal(findAncestorSplitForAxis(singleLeaf, "win-1", "row"), null);
+    let nestedTree = insertLeaf(singleLeaf, "win-1", "win-2", "right", "row", (p) => `${p}-outer`);
+    nestedTree = insertLeaf(nestedTree, "win-2", "win-3", "bottom", "column", (p) => `${p}-col`);
+    nestedTree = insertLeaf(nestedTree, "win-3", "win-4", "right", "row", (p) => `${p}-inner`);
+    assert.deepEqual(findAncestorSplitForAxis(nestedTree, "win-4", "row"), {
+        isFirstBranch: false,
+        splitId: "sp-inner",
+    });
+    assert.deepEqual(findAncestorSplitForAxis(nestedTree, "win-4", "column"), {
+        isFirstBranch: false,
+        splitId: "sp-col",
+    });
+    assert.deepEqual(findAncestorSplitForAxis(nestedTree, "win-1", "row"), {
+        isFirstBranch: true,
+        splitId: "sp-outer",
+    });
+    assert.equal(findAncestorSplitForAxis(nestedTree, "win-1", "column"), null);
+    assert.equal(findAncestorSplitForAxis(nestedTree, "missing", "row"), null);
+
+    // 2. Bounded redo stack + resizeFocusedWindow clamping and undo/redo.
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const events = [];
+    store.subscribe((change) => events.push(change));
+    const win1 = store.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    const win2 = store.spawnWindow("mock-board:kanban", { placement: "right", targetWindowId: win1.windowId, workspaceId: 1 });
+    const win3 = store.spawnWindow("mock-notes:doc", { placement: "bottom", targetWindowId: win2.windowId, workspaceId: 1 });
+    assert.deepEqual(store.getWorkspaceWindowIds(1), [win1.windowId, win2.windowId, win3.windowId]);
+    assert.equal(store.canUndo(), false);
+    assert.equal(store.canRedo(), false);
+
+    // Focused window is win3 (in column split inside outer row split).
+    assert.equal(store.resizeFocusedWindow("right", 0.1), true);
+    assert.equal(store.getWorkspace(1).root.ratio, 0.6);
+    assert.equal(events.at(-1).reason, "layout");
+    assert.equal(store.resizeFocusedWindow("up", 0.08), true);
+    assert.equal(store.getWorkspace(1).root.second.ratio, 0.42);
+    assert.equal(store.canUndo(), true);
+    assert.equal(store.canRedo(), false);
+
+    // Undo and Redo round-trip with "undo" and "redo" emit reasons.
+    assert.equal(store.undoLastLayoutAction(), true);
+    assert.equal(events.at(-1).reason, "undo");
+    assert.equal(store.getWorkspace(1).root.second.ratio, 0.5);
+    assert.equal(store.canRedo(), true);
+
+    assert.equal(store.redoLastLayoutAction(), true);
+    assert.equal(events.at(-1).reason, "redo");
+    assert.equal(store.getWorkspace(1).root.second.ratio, 0.42);
+    assert.equal(store.canRedo(), false);
+
+    // Fresh layout mutation clears redoStack.
+    assert.equal(store.undoLastLayoutAction(), true);
+    assert.equal(store.canRedo(), true);
+    assert.equal(store.resizeFocusedWindow("left", 0.05), true);
+    assert.equal(store.canRedo(), false, "fresh mutating layout action must clear redoStack");
+
+    // Clamp at [0.15, 0.85] and no-op returns false once clamped.
+    for (let step = 0; step < 15; step += 1) {
+        store.resizeFocusedWindow("right", 0.1);
+    }
+    assert.equal(store.getWorkspace(1).root.ratio, 0.85);
+    assert.equal(store.resizeFocusedWindow("right", 0.1), false, "resize past 0.85 must short-circuit");
+
+    // 3. shrinkWorkspaces and swapWorkspaces.
+    store.expandWorkspaces();
+    store.expandWorkspaces();
+    store.expandWorkspaces();
+    assert.equal(store.getVisibleWorkspaceCount(), 8);
+    store.spawnWindow("mock-logs:viewer", { workspaceId: 6 });
+    assert.equal(store.shrinkWorkspaces(), true);
+    assert.equal(store.getVisibleWorkspaceCount(), 6, "shrinkWorkspaces stops at highest occupied workspace");
+    assert.equal(store.shrinkWorkspaces(), false, "repeated shrinkWorkspaces is a no-op");
+
+    store.renameWorkspace(1, "Primary");
+    store.renameWorkspace(6, "Diagnostics");
+    store.toggleMaximizeMode(6);
+    assert.equal(store.swapWorkspaces(1, 6), true);
+    assert.equal(store.getWorkspace(1).label, "Diagnostics");
+    assert.equal(store.getWorkspace(1).layoutMode, "maximized");
+    assert.equal(store.getWorkspace(6).label, "Primary");
+    assert.equal(store.getWorkspace(6).layoutMode, "tiled");
+    assert.equal(store.getWindow(win1.windowId).workspaceId, 6);
+    assert.equal(store.getWorkspaceWindowIds(1).length, 1);
+    assert.equal(store.getWorkspaceWindowIds(6).length, 3);
+    assert.equal(store.swapWorkspaces(1, 1), false);
+    assert.equal(store.swapWorkspaces(1, 99), false);
+
+    // Undo restores swapped workspaces atomically.
+    assert.equal(store.undoLastLayoutAction(), true);
+    assert.equal(store.getWorkspace(1).label, "Primary");
+    assert.equal(store.getWindow(win1.windowId).workspaceId, 1);
+
+    // 4. Named layout presets: save, case-insensitive update, MAX_LAYOUT_PRESETS cap, singleton move, persistence, and prototype-pollution hardening.
+    const logWin = store.getWorkspaceWindows(6)[0];
+    assert.equal(logWin.typeId, "mock-logs:viewer");
+    store.moveWindowToWorkspace(logWin.windowId, 1, { follow: true });
+    store.updateWindowDrawerState(win1.windowId, { leftOpen: true, leftWidthPx: 290 });
+    store.setSplitRatio(1, store.getWorkspace(1).root.id, 0.7);
+
+    const savedPreset = store.saveLayoutPreset("  Coding   Split  ", 1);
+    assert.ok(savedPreset);
+    assert.equal(savedPreset.name, "Coding   Split".slice(0, 32));
+    assert.equal(store.getLayoutPresets().length, 1);
+
+    // Case-insensitive overwrite updates existing preset without duplicating.
+    const updatedPreset = store.saveLayoutPreset("coding   split", 1);
+    assert.equal(updatedPreset.id, savedPreset.id);
+    assert.equal(store.getLayoutPresets().length, 1);
+
+    // Apply preset onto Workspace 2: singleton mock-logs:viewer MOVES from WS 1 -> WS 2 without duplicating!
+    const otherWin = store.spawnWindow("mock-board:kanban", { workspaceId: 2 });
+    assert.equal(store.applyLayoutPreset("CODING   SPLIT", 2), true);
+    assert.equal(store.getWindow(otherWin.windowId), null, "previous windows in target workspace are replaced");
+    assert.equal(store.getWindowCountByType("mock-logs:viewer"), 1, "singleton must move rather than duplicate");
+    assert.equal(store.getWindow(logWin.windowId).workspaceId, 2, "singleton moved into target workspace");
+    assert.equal(store.getWorkspace(2).root.ratio, 0.7, "preset split ratio restored");
+    const ws2Notes = store.getWorkspaceWindows(2).find((w) => w.typeId === "mock-notes:doc");
+    assert.equal(ws2Notes.drawerState.leftOpen, true, "preset drawer state restored");
+    assert.equal(ws2Notes.drawerState.leftWidthPx, 290);
+
+    // Undo after applyLayoutPreset restores prior WS 2 and moves singleton back to WS 1!
+    assert.equal(store.undoLastLayoutAction(), true);
+    assert.equal(store.getWindow(logWin.windowId).workspaceId, 1);
+    assert.ok(store.getWindow(otherWin.windowId));
+
+    // Persistence round-trip + JSON depth <= 8 + prototype pollution rejection.
+    const serialized = store.serializeState();
+    const measureDepth = (value, depth = 0) => {
+        if (!value || typeof value !== "object") {
+            return depth;
+        }
+        const children = Array.isArray(value) ? value : Object.values(value);
+        return children.reduce((max, child) => Math.max(max, measureDepth(child, depth + 1)), depth + 1);
+    };
+    assert.ok(measureDepth(serialized) <= 8, `serialized depth must be <= 8, got ${measureDepth(serialized)}`);
+    assert.equal(serialized.presets.length, 1);
+
+    const polluted = JSON.parse(JSON.stringify(serialized));
+    polluted.presets.push(
+        {
+            id: "__proto__",
+            layoutMode: "tiled",
+            name: "Bad proto",
+            nodes: [{ id: "lf-1", type: "leaf", windowId: "win-1" }],
+            rootNodeId: "lf-1",
+            windows: [{ drawerState: {}, icon: "plug", pluginId: "p", title: "X", typeId: "mock-notes:doc", windowId: "win-1" }],
+        },
+        {
+            id: "preset-cycle",
+            layoutMode: "tiled",
+            name: "Cyclic preset",
+            nodes: [
+                { axis: "row", firstId: "sp-2", id: "sp-1", ratio: 0.5, secondId: "sp-2", type: "split" },
+                { axis: "row", firstId: "sp-1", id: "sp-2", ratio: 0.5, secondId: "sp-1", type: "split" },
+            ],
+            rootNodeId: "sp-1",
+            windows: [{ drawerState: {}, icon: "plug", pluginId: "p", title: "X", typeId: "mock-notes:doc", windowId: "win-1" }],
+        }
+    );
+    const rehydrated = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    assert.equal(rehydrated.hydrateState(polluted), true);
+    assert.equal(rehydrated.getLayoutPresets().length, 1, "unsafe/cyclic presets must be rejected on hydrate");
+
+    // Enforce MAX_LAYOUT_PRESETS cap and deleteLayoutPreset.
+    for (let index = 2; index <= MAX_LAYOUT_PRESETS; index += 1) {
+        assert.ok(rehydrated.saveLayoutPreset(`Preset ${index}`, 1));
+    }
+    assert.equal(rehydrated.getLayoutPresets().length, MAX_LAYOUT_PRESETS);
+    assert.equal(rehydrated.saveLayoutPreset("Overflow preset", 1), null, "cannot exceed MAX_LAYOUT_PRESETS");
+    assert.equal(rehydrated.deleteLayoutPreset("Preset 2"), true);
+    assert.equal(rehydrated.getLayoutPresets().length, MAX_LAYOUT_PRESETS - 1);
+    assert.equal(rehydrated.deleteLayoutPreset("nonexistent"), false);
+});
+
+test("Phase 2 shortcuts, top bar context menu + mobile cycle + connection pill, stage duplicate action, and command palette mode work end to end", () => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ document: documentObject });
+
+    // 1. Shortcuts: Alt+Shift+Z, Alt+Ctrl+Arrow, Alt+Shift+P, Alt+D.
+    const shortcutCalls = [];
+    const binding = bindTileShortcuts({
+        actions: {
+            balanceSplits: () => shortcutCalls.push("balance"),
+            closeFocused: () => shortcutCalls.push("close"),
+            duplicateFocused: () => shortcutCalls.push("duplicate"),
+            focusNeighbor: (dir) => shortcutCalls.push(`focus:${dir}`),
+            handleEscape: () => false,
+            moveFocusedToWorkspace: (id) => shortcutCalls.push(`move:${id}`),
+            openCommandPalette: () => shortcutCalls.push("palette"),
+            openFastSwitcher: () => shortcutCalls.push("switcher"),
+            openShortcuts: () => shortcutCalls.push("shortcuts"),
+            redoLayout: () => shortcutCalls.push("redo"),
+            resizeFocused: (dir) => shortcutCalls.push(`resize:${dir}`),
+            splitFocused: (dir) => shortcutCalls.push(`split:${dir}`),
+            swapNeighbor: (dir) => shortcutCalls.push(`swap:${dir}`),
+            switchWorkspace: (id) => shortcutCalls.push(`ws:${id}`),
+            toggleFocusedDrawer: (side) => shortcutCalls.push(`drawer:${side}`),
+            toggleHeaderVisibility: () => shortcutCalls.push("headers"),
+            toggleMaximizeMode: () => shortcutCalls.push("max"),
+            toggleSplitAxis: () => shortcutCalls.push("flip"),
+            undoLayout: () => shortcutCalls.push("undo"),
+        },
+        documentObject,
+        isModalOpen: () => false,
+    });
+
+    documentObject.dispatchEvent({ altKey: true, key: "z", shiftKey: true, type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, ctrlKey: true, key: "ArrowRight", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, ctrlKey: true, key: "ArrowUp", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "p", shiftKey: true, type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: "d", type: "keydown" });
+    // Standalone Ctrl+Arrow and Alt+Ctrl+P must remain ignored.
+    documentObject.dispatchEvent({ ctrlKey: true, key: "ArrowRight", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, ctrlKey: true, key: "p", type: "keydown" });
+    assert.deepEqual(shortcutCalls, ["redo", "resize:right", "resize:up", "palette", "duplicate"]);
+    binding.dispose();
+
+    // 2. Top Bar: workspace contextmenu, mobile cycle buttons, and SSE connection status pill.
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const win1 = store.spawnWindow("mock-notes:doc");
+    const win2 = store.spawnWindow("mock-logs:viewer");
+
+    const topBarContainer = createMockDocumentFromIndexHtml().getElementById("tile-topbar");
+    const topBarDoc = topBarContainer.ownerDocument;
+    const contextCalls = [];
+    const cycleCalls = [];
+    let retryClicks = 0;
+
+    const topBar = createTopBar({
+        container: topBarContainer,
+        documentObject: topBarDoc,
+        onCycleWindow: (delta) => cycleCalls.push(delta),
+        onExpandWorkspaces: () => {},
+        onOpenFastSwitcher: () => {},
+        onOpenShortcuts: () => {},
+        onRenameWorkspace: () => {},
+        onSwitchWorkspace: () => {},
+        onToggleHeaderVisibility: () => {},
+        onToggleMaximizeMode: () => {},
+        onToggleTheme: () => {},
+        onWorkspaceContextMenu: (workspaceId, event) => contextCalls.push({ prevented: event.defaultPrevented, workspaceId }),
+        store,
+    });
+
+    topBar.render({ policy: { autoMaximizeReason: null, effectiveMode: "tiled" }, theme: "dark" });
+    const ws1Pill = topBarContainer.querySelector('.tile-ws-pill[data-workspace-id="1"]');
+    const ctxEvent = ws1Pill.dispatchEvent({ type: "contextmenu" });
+    assert.equal(ctxEvent.defaultPrevented, true);
+    assert.deepEqual(contextCalls, [{ prevented: true, workspaceId: 1 }]);
+
+    const cycleButtons = topBarContainer.querySelectorAll(".tile-mobile-cycle-btn");
+    assert.equal(cycleButtons.length, 2);
+    assert.equal(cycleButtons[0].hidden, true, "cycle buttons hidden in tiled mode");
+    assert.equal(cycleButtons[1].hidden, true);
+
+    topBar.render({ policy: { autoMaximizeReason: "mobile", effectiveMode: "maximized-auto" }, theme: "dark" });
+    assert.equal(cycleButtons[0].hidden, false, "cycle buttons visible when maximized with > 1 window");
+    assert.equal(cycleButtons[1].hidden, false);
+    cycleButtons[0].click();
+    cycleButtons[1].click();
+    assert.deepEqual(cycleCalls, [-1, 1]);
+
+    const connectionPill = topBarContainer.querySelector(".tile-connection-pill");
+    assert.ok(connectionPill);
+    assert.equal(connectionPill.hidden, true);
+    topBar.setConnectionState("reconnecting", () => {
+        retryClicks += 1;
+    });
+    assert.equal(connectionPill.hidden, false);
+    assert.equal(connectionPill.dataset.state, "reconnecting");
+    connectionPill.click();
+    assert.equal(retryClicks, 1);
+    topBar.setConnectionState("disconnected", () => {
+        retryClicks += 10;
+    });
+    assert.equal(connectionPill.dataset.state, "disconnected");
+    connectionPill.click();
+    assert.equal(retryClicks, 11);
+    topBar.setConnectionState("connected");
+    assert.equal(connectionPill.hidden, true);
+    topBar.dispose();
+
+    // 3. Stage action menu: "Duplicate window" shown for multi-window, hidden for singleton.
+    const stageContainer = documentObject.createElement("main");
+    documentObject.body.appendChild(stageContainer);
+    const stageActions = [];
+    const stage = createTilingStage({
+        container: stageContainer,
+        documentObject,
+        globalObject,
+        onFocusWindow: () => {},
+        onKeyboardResizeSplit: () => {},
+        onResetSplitRatio: () => {},
+        onSpawnType: () => {},
+        onStartDrawerResize: () => {},
+        onStartGutterResize: () => {},
+        onStartWindowDrag: () => {},
+        onWindowAction: (action, windowId) => stageActions.push({ action, windowId }),
+        store,
+    });
+    stage.reconcile(
+        { height: 600, width: 1000, x: 0, y: 0 },
+        { effectiveMode: "tiled", gapPx: 6, gutterHitPx: 10, headerMode: "pinned", outerGapPx: 6 }
+    );
+    stage.getWindowShell(win1.windowId).root.querySelector(".tile-window-menu-btn").click();
+    const multiDupItem = [...documentObject.querySelectorAll('.tile-action-menu [role="menuitem"]')].find(
+        (btn) => btn.textContent.includes("Duplicate window")
+    );
+    assert.ok(multiDupItem, "multi-window action menu must offer Duplicate window");
+    multiDupItem.click();
+    assert.deepEqual(stageActions, [{ action: "duplicate", windowId: win1.windowId }]);
+
+    stage.getWindowShell(win2.windowId).root.querySelector(".tile-window-menu-btn").click();
+    const singleDupItem = [...documentObject.querySelectorAll('.tile-action-menu [role="menuitem"]')].find(
+        (btn) => btn.textContent.includes("Duplicate window")
+    );
+    assert.equal(singleDupItem, undefined, "singleton window action menu must omit Duplicate window");
+    stage.dispose();
+
+    // 4. Fast Switcher Command Palette mode: 4th scope, Tab cycle, '>' prefix in any scope, shortcut badge, execution.
+    const executedCommands = [];
+    const switcher = createFastSwitcher({
+        documentObject,
+        getCommands: () => [
+            {
+                category: "Layout",
+                description: "Reset split ratios",
+                icon: "balance",
+                id: "shell:balance-splits",
+                keywords: ["even", "equal"],
+                shortcut: "Alt+B",
+                title: "Balance splits",
+            },
+            {
+                category: "Workspace",
+                id: "shell:swap-workspace",
+                pluginId: "core",
+                title: "Swap workspace",
+            },
+        ],
+        onCloseWindow: () => {},
+        onExecuteCommand: (commandId) => executedCommands.push(commandId),
+        onFocusWindow: () => {},
+        onMoveWindowToNextWorkspace: () => {},
+        onSpawnType: () => {},
+        store,
+    });
+    switcher.open({ initialScope: "workspace" });
+    const dialog = documentObject.querySelector(".tile-switcher-dialog");
+    const scopeButtons = dialog.querySelectorAll(".tile-switcher-scope-btn");
+    assert.equal(scopeButtons.length, 4, "Fast Switcher must render 4 scope buttons including Commands");
+    assert.equal(scopeButtons[3].textContent, "Commands");
+
+    // Tab cycles through all 4 scopes back to workspace.
+    dialog.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(scopeButtons[1].getAttribute("aria-pressed"), "true");
+    dialog.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(scopeButtons[2].getAttribute("aria-pressed"), "true");
+    dialog.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(scopeButtons[3].getAttribute("aria-pressed"), "true");
+    dialog.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(scopeButtons[0].getAttribute("aria-pressed"), "true");
+
+    // Typing '>' in workspace scope filters commands cleanly and renders <kbd class="tile-kbd">.
+    const input = dialog.querySelector(".tile-switcher-input");
+    input.value = ">equal";
+    input.dispatchEvent({ type: "input" });
+    const commandRows = dialog.querySelectorAll(".tile-switcher-row");
+    assert.equal(commandRows.length, 1);
+    assert.equal(commandRows[0].dataset.commandId, "shell:balance-splits");
+    assert.equal(commandRows[0].querySelector("kbd.tile-kbd")?.textContent, "Alt+B");
+
+    dialog.dispatchEvent({ key: "Enter", type: "keydown" });
+    assert.equal(switcher.isOpen(), false, "executing command closes switcher");
+    assert.deepEqual(executedCommands, ["shell:balance-splits"]);
+    switcher.dispose();
+});
+
+test("workspace store preserves restoredState across undo-redo-undo, scrubs unloaded plugins from history, clears redo on mutations, and keeps history on invalid hydrate", () => {
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const winNotes = store.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    const winBoard = store.spawnWindow("mock-board:kanban", { workspaceId: 1 });
+    assert.ok(winNotes && winBoard);
+
+    // Finding 1: captured restoredState must survive undo -> redo -> undo cycles.
+    const capturedPayload = { activeEntityId: "Ent0000001", scrollTop: 320 };
+    assert.equal(store.closeWindow(winBoard.windowId, { capturedState: capturedPayload }), true);
+    assert.equal(store.getWindow(winBoard.windowId), null);
+
+    assert.equal(store.undoLastLayoutAction(), true);
+    assert.deepEqual(
+        store.getWindow(winBoard.windowId)?.restoredState,
+        capturedPayload,
+        "first undo must restore captured close state"
+    );
+    // Simulate stage consuming restoredState on mount.
+    store.getWindow(winBoard.windowId).restoredState = null;
+
+    assert.equal(store.redoLastLayoutAction(), true);
+    assert.equal(store.getWindow(winBoard.windowId), null);
+
+    assert.equal(store.undoLastLayoutAction(), true);
+    assert.deepEqual(
+        store.getWindow(winBoard.windowId)?.restoredState,
+        capturedPayload,
+        "second undo after redo must still restore captured close state"
+    );
+    store.getWindow(winBoard.windowId).restoredState = null;
+
+    assert.equal(store.redoLastLayoutAction(), true);
+    assert.equal(store.undoLastLayoutAction(), true);
+    assert.deepEqual(
+        store.getWindow(winBoard.windowId)?.restoredState,
+        capturedPayload,
+        "third undo after redo must keep preserving captured close state"
+    );
+
+    // Finding 3: hydrateState with invalid snapshot must NOT wipe undoStack or redoStack.
+    assert.equal(store.redoLastLayoutAction(), true);
+    assert.equal(store.canUndo(), true);
+    assert.equal(store.canRedo(), false);
+    assert.equal(store.undoLastLayoutAction(), true);
+    assert.equal(store.canRedo(), true);
+    // Push another undo entry so both undo and redo are populated? Re-check with two actions:
+    const hydrateStore = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const hw1 = hydrateStore.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    const hw2 = hydrateStore.spawnWindow("mock-board:kanban", { workspaceId: 1 });
+    hydrateStore.resizeFocusedWindow("right", 0.08);
+    hydrateStore.resizeFocusedWindow("right", 0.08);
+    assert.equal(hydrateStore.undoLastLayoutAction(), true);
+    assert.equal(hydrateStore.canUndo(), true);
+    assert.equal(hydrateStore.canRedo(), true);
+    assert.equal(hydrateStore.hydrateState({ version: 999, windows: [], workspaces: [] }), false);
+    assert.equal(hydrateStore.hydrateState(null), false);
+    assert.equal(
+        hydrateStore.canUndo(),
+        true,
+        "invalid hydrateState snapshot must leave undoStack intact"
+    );
+    assert.equal(
+        hydrateStore.canRedo(),
+        true,
+        "invalid hydrateState snapshot must leave redoStack intact"
+    );
+    assert.ok(hw1 && hw2);
+
+    // Finding 2a: spawnWindow, setSplitRatio, closeWindow({ recordUndo: false }), unloadPluginWindows, and unregisterWindowType must clear redoStack.
+    const makeStoreWithRedo = () => {
+        const candidate = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+        const first = candidate.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+        const second = candidate.spawnWindow("mock-board:kanban", { workspaceId: 1 });
+        candidate.resizeFocusedWindow("right", 0.1);
+        assert.equal(candidate.undoLastLayoutAction(), true);
+        assert.equal(candidate.canRedo(), true);
+        return { candidate, first, second };
+    };
+
+    {
+        const { candidate } = makeStoreWithRedo();
+        assert.ok(candidate.spawnWindow("mock-notes:doc", { workspaceId: 1 }));
+        assert.equal(candidate.canRedo(), false, "spawnWindow must clear redoStack");
+    }
+    {
+        const { candidate } = makeStoreWithRedo();
+        const splitId = candidate.getWorkspace(1).root.id;
+        assert.equal(candidate.setSplitRatio(1, splitId, 0.7), true);
+        assert.equal(candidate.canRedo(), false, "setSplitRatio must clear redoStack");
+    }
+    {
+        const { candidate, second } = makeStoreWithRedo();
+        assert.equal(candidate.closeWindow(second.windowId, { recordUndo: false }), true);
+        assert.equal(
+            candidate.canRedo(),
+            false,
+            "closeWindow with recordUndo: false must clear redoStack"
+        );
+    }
+    {
+        const { candidate } = makeStoreWithRedo();
+        assert.equal(candidate.unloadPluginWindows("mock-board"), 1);
+        assert.equal(candidate.canRedo(), false, "unloadPluginWindows must clear redoStack");
+    }
+    {
+        const { candidate } = makeStoreWithRedo();
+        assert.equal(candidate.unregisterWindowType("mock-board:kanban"), true);
+        assert.equal(candidate.canRedo(), false, "unregisterWindowType must clear redoStack");
+    }
+
+    // Finding 2b: unloadPluginWindows scrubs unloaded plugin windows & restoredState from undoStack so undo cannot resurrect unloaded plugins.
+    const unloadStore = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const uNotes = unloadStore.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    const uBoard = unloadStore.spawnWindow("mock-board:kanban", { workspaceId: 1 });
+    assert.equal(
+        unloadStore.closeWindow(uBoard.windowId, { capturedState: { boardSecret: "stale" } }),
+        true
+    );
+    // Unload plugin while window is only in undoStack (0 live windows) and verify undo does not resurrect it!
+    assert.equal(unloadStore.unloadPluginWindows("mock-board"), 0);
+    assert.equal(unloadStore.undoLastLayoutAction(), true);
+    assert.equal(
+        unloadStore.getWindow(uBoard.windowId),
+        null,
+        "undo after unloadPluginWindows must never resurrect unloaded plugin window"
+    );
+    assert.deepEqual(unloadStore.getWorkspaceWindowIds(1), [uNotes.windowId]);
+    assert.equal(unloadStore.getWorkspace(1).focusedWindowId, uNotes.windowId);
+
+    // Same for unregisterWindowType when a live window exists AND is referenced in undoStack.
+    const unregStore = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const rNotes = unregStore.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    const rBoard = unregStore.spawnWindow("mock-board:kanban", { workspaceId: 1 });
+    assert.equal(
+        unregStore.closeWindow(rBoard.windowId, { capturedState: { filter: "secret" } }),
+        true
+    );
+    assert.equal(unregStore.undoLastLayoutAction(), true);
+    assert.ok(unregStore.getWindow(rBoard.windowId));
+    assert.equal(unregStore.resizeFocusedWindow("right", 0.1), true);
+    assert.equal(unregStore.unregisterWindowType("mock-board:kanban"), true);
+    assert.equal(unregStore.canRedo(), false);
+    assert.equal(unregStore.getWindow(rBoard.windowId), null);
+    // Re-register type later: scrubbed undo history must NOT bring back the pre-unregister window or its captured state.
+    unregStore.registerWindowType(SAMPLE_TYPES[2]);
+    while (unregStore.canUndo()) {
+        unregStore.undoLastLayoutAction();
+        assert.equal(
+            unregStore.getWindow(rBoard.windowId),
+            null,
+            "scrubbed history must not resurrect unregistered window even if type re-registers"
+        );
+    }
+    assert.ok(unregStore.getWindow(rNotes.windowId));
+});
+
+test("workspace store codec enforces MAX_TOTAL_WINDOWS on presets with reused singletons and truncates fractional visibleWorkspaceCount", () => {
+    // Finding 5: fractional visibleWorkspaceCount must truncate to integer so expandWorkspaces never exceeds MAX_WORKSPACES.
+    const fracStore = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const baseSnapshot = fracStore.serializeState();
+    const fractionalSnapshot = { ...baseSnapshot, visibleWorkspaceCount: 8.9 };
+    assert.equal(fracStore.hydrateState(fractionalSnapshot), true);
+    assert.equal(
+        fracStore.getVisibleWorkspaceCount(),
+        8,
+        "fractional visibleWorkspaceCount 8.9 must truncate to 8"
+    );
+    assert.equal(fracStore.expandWorkspaces(), MAX_WORKSPACES);
+    assert.equal(fracStore.expandWorkspaces(), MAX_WORKSPACES);
+    assert.equal(
+        fracStore.getVisibleWorkspaceCount(),
+        MAX_WORKSPACES,
+        "visibleWorkspaceCount must never exceed MAX_WORKSPACES"
+    );
+
+    const fracMidSnapshot = { ...baseSnapshot, visibleWorkspaceCount: 6.7 };
+    assert.equal(fracStore.hydrateState(fracMidSnapshot), true);
+    assert.equal(fracStore.getVisibleWorkspaceCount(), 6);
+
+    // Finding 4: applyLayoutPreset with reused singletons must never exceed MAX_TOTAL_WINDOWS (48).
+    // Case A: singleton lives in target workspace (47 other windows + 1 singleton in WS 4 = 48 total).
+    const storeA = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const presetSourceWin = storeA.spawnWindow("mock-notes:doc", { workspaceId: 5 });
+    const singletonWin = storeA.spawnWindow("mock-logs:viewer", { workspaceId: 5 });
+    assert.ok(presetSourceWin && singletonWin);
+    const savedPreset = storeA.saveLayoutPreset("Notes plus logs", 5);
+    assert.ok(savedPreset);
+    // Move singleton into WS 4 and close the WS 5 notes window.
+    assert.equal(storeA.moveWindowToWorkspace(singletonWin.windowId, 4), true);
+    assert.equal(storeA.closeWindow(presetSourceWin.windowId, { recordUndo: false }), true);
+    // Fill workspaces 1..3 with 47 multi-windows (16 + 16 + 15 = 47) using BFS levels (depth <= 4) so total windows = 48.
+    const fillWorkspaceBalanced = (targetStore, workspaceId, countToAdd) => {
+        let added = 0;
+        if (targetStore.getWorkspaceWindowIds(workspaceId).length === 0 && added < countToAdd) {
+            assert.ok(targetStore.spawnWindow("mock-notes:doc", { workspaceId }));
+            added += 1;
+        }
+        while (added < countToAdd) {
+            const levelIds = [...targetStore.getWorkspaceWindowIds(workspaceId)];
+            for (const targetWindowId of levelIds) {
+                if (added >= countToAdd) {
+                    break;
+                }
+                const spawned = targetStore.spawnWindow("mock-notes:doc", {
+                    placement: "auto",
+                    targetWindowId,
+                    workspaceId,
+                });
+                assert.ok(spawned, `expected spawn ${added} in WS ${workspaceId} to succeed`);
+                added += 1;
+            }
+        }
+    };
+    fillWorkspaceBalanced(storeA, 1, 16);
+    fillWorkspaceBalanced(storeA, 2, 16);
+    fillWorkspaceBalanced(storeA, 3, 15);
+    assert.equal(storeA.getAllWindows().length, MAX_TOTAL_WINDOWS);
+
+    // Applying preset onto WS 4 reuses singletonWin; must NOT allocate a 49th window!
+    assert.equal(storeA.applyLayoutPreset("Notes plus logs", 4), true);
+    assert.ok(
+        storeA.getAllWindows().length <= MAX_TOTAL_WINDOWS,
+        `applyLayoutPreset exceeded MAX_TOTAL_WINDOWS: got ${storeA.getAllWindows().length}`
+    );
+    assert.equal(storeA.getWindowCountByType("mock-logs:viewer"), 1);
+
+    // Case B: singleton lives in another workspace (WS 1 has singleton + 15 notes, WS 2 has 16, WS 3 has 16 = 48 total; WS 4 empty).
+    const storeB = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const bNotes = storeB.spawnWindow("mock-notes:doc", { workspaceId: 5 });
+    const bSingleton = storeB.spawnWindow("mock-logs:viewer", { workspaceId: 5 });
+    assert.ok(bNotes && bSingleton);
+    assert.ok(storeB.saveLayoutPreset("Cross WS preset", 5));
+    assert.equal(storeB.moveWindowToWorkspace(bSingleton.windowId, 1), true);
+    assert.equal(storeB.closeWindow(bNotes.windowId, { recordUndo: false }), true);
+    fillWorkspaceBalanced(storeB, 1, 15);
+    fillWorkspaceBalanced(storeB, 2, 16);
+    fillWorkspaceBalanced(storeB, 3, 16);
+    assert.equal(storeB.getAllWindows().length, MAX_TOTAL_WINDOWS);
+    assert.equal(storeB.applyLayoutPreset("Cross WS preset", 4), true);
+    assert.ok(
+        storeB.getAllWindows().length <= MAX_TOTAL_WINDOWS,
+        `applyLayoutPreset with moved singleton exceeded MAX_TOTAL_WINDOWS: got ${storeB.getAllWindows().length}`
+    );
+});
+
+test("window shell drawers trap overlay Tab from drawerRoot and header, restore focus on toggleDrawer/setDrawerOpen, guard disposal and async cleanups, and preserve live bottomHeightPx", async () => {
+    const documentObject = createMockDocument();
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const record = store.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    const shell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: (id, patch) => store.updateWindowDrawerState(id, patch),
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record,
+    });
+    documentObject.body.appendChild(shell.root);
+
+    const surfaceInput = documentObject.createElement("input");
+    surfaceInput.type = "text";
+    shell.root.querySelector(".tile-window-surface").appendChild(surfaceInput);
+
+    let drawerBtnFirst = null;
+    let drawerBtnLast = null;
+    shell.windowShellApi.registerDrawerView("left", {
+        id: "files",
+        mount(container) {
+            drawerBtnFirst = documentObject.createElement("button");
+            drawerBtnFirst.type = "button";
+            drawerBtnFirst.textContent = "First";
+            drawerBtnLast = documentObject.createElement("button");
+            drawerBtnLast.type = "button";
+            drawerBtnLast.textContent = "Last";
+            container.append(drawerBtnFirst, drawerBtnLast);
+        },
+        title: "Files",
+    });
+
+    // Narrow compact geometry forces overlay mode for side drawers.
+    shell.applyGeometry({ height: 500, width: 420, x: 0, y: 0 }, { headerMode: "pinned" });
+    surfaceInput.focus();
+    assert.equal(documentObject.activeElement, surfaceInput);
+
+    // Open overlay left drawer -> focus moves inside drawer.
+    shell.windowShellApi.setDrawerOpen("left", true);
+    assert.equal(shell.root.dataset.drawerMode, "overlay");
+    assert.equal(documentObject.activeElement, drawerBtnFirst);
+
+    // Finding 11a: Shift+Tab when activeElement === drawerRoot must wrap to last focusable inside drawer.
+    const leftDrawerRoot = shell.root.querySelector(".tile-drawer-left");
+    leftDrawerRoot.focus();
+    assert.equal(documentObject.activeElement, leftDrawerRoot);
+    const shiftTabOnDrawerRoot = leftDrawerRoot.dispatchEvent({
+        key: "Tab",
+        shiftKey: true,
+        type: "keydown",
+    });
+    assert.equal(
+        shiftTabOnDrawerRoot.defaultPrevented,
+        true,
+        "Shift+Tab on overlay drawerRoot must be trapped"
+    );
+    assert.equal(
+        documentObject.activeElement,
+        drawerBtnLast,
+        "Shift+Tab on overlay drawerRoot must wrap to last focusable element"
+    );
+
+    // Finding 11b: Tab / Shift+Tab when focus is on root or header button while overlay scrim is active must be trapped into drawer.
+    const headerButton = shell.root.querySelector(".tile-window-header button");
+    assert.ok(headerButton);
+    headerButton.focus();
+    assert.equal(documentObject.activeElement, headerButton);
+    const tabOnHeader = headerButton.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(
+        tabOnHeader.defaultPrevented,
+        true,
+        "Tab from window header while overlay scrim is active must be trapped"
+    );
+    assert.equal(
+        documentObject.activeElement,
+        drawerBtnFirst,
+        "Tab from window header while overlay scrim is active must enter active overlay drawer"
+    );
+
+    shell.root.focus();
+    const shiftTabOnRoot = shell.root.dispatchEvent({
+        key: "Tab",
+        shiftKey: true,
+        type: "keydown",
+    });
+    assert.equal(
+        shiftTabOnRoot.defaultPrevented,
+        true,
+        "Shift+Tab on window root while overlay scrim is active must be trapped"
+    );
+    assert.equal(documentObject.activeElement, drawerBtnLast);
+
+    // Finding 12a: Closing overlay drawer via setDrawerOpen(side, false) restores focus to preOverlayDrawerFocus.
+    shell.windowShellApi.setDrawerOpen("left", false);
+    assert.equal(
+        documentObject.activeElement,
+        surfaceInput,
+        "setDrawerOpen(left, false) must restore pre-overlay focus"
+    );
+
+    // Finding 12b: Closing overlay drawer via toggleDrawer when preOverlayDrawerFocus was detached falls back to onFocusTile().
+    const ephemeralButton = documentObject.createElement("button");
+    ephemeralButton.type = "button";
+    shell.root.querySelector(".tile-window-surface").appendChild(ephemeralButton);
+    ephemeralButton.focus();
+    shell.toggleDrawer("left", true);
+    assert.equal(documentObject.activeElement, drawerBtnFirst);
+    ephemeralButton.remove();
+    shell.toggleDrawer("left", false);
+    assert.equal(
+        leftDrawerRoot.contains(documentObject.activeElement),
+        false,
+        "closing overlay drawer with detached pre-focus target must move focus out of hidden drawer"
+    );
+    assert.equal(
+        shell.root.contains(documentObject.activeElement),
+        true,
+        "fallback onFocusTile must keep focus inside the owning tile"
+    );
+
+    // Finding 14: syncRecord preserves live bottomHeightPx mid-drag when record bottomHeightPx has not changed.
+    shell.windowShellApi.registerDrawerView("bottom", {
+        id: "console",
+        mount(container) {
+            container.textContent = "Console";
+        },
+        title: "Console",
+    });
+    shell.windowShellApi.setDrawerOpen("bottom", true);
+    const liveHeight = shell.setDrawerHeightLive(275);
+    assert.equal(liveHeight, 275);
+    assert.equal(shell.getDrawerState().bottomHeightPx, 275);
+    // Sync record carrying stale bottomHeightPx (160) alongside an unrelated change (rightOpen).
+    const staleRecord = {
+        ...record,
+        drawerState: { ...record.drawerState, rightOpen: true },
+    };
+    shell.syncRecord(staleRecord);
+    assert.equal(
+        shell.getDrawerState().bottomHeightPx,
+        275,
+        "syncRecord must preserve live mid-drag bottomHeightPx when incoming record bottomHeightPx is unchanged"
+    );
+    // Once incoming record actually updates bottomHeightPx, syncRecord adopts it.
+    shell.syncRecord({
+        ...staleRecord,
+        drawerState: { ...staleRecord.drawerState, bottomHeightPx: 210 },
+    });
+    assert.equal(shell.getDrawerState().bottomHeightPx, 210);
+    shell.dispose();
+
+    // Finding 13: dispose clears drawerViews, guards unregister/toggle/sync against disposed shell, and catches Promise cleanup rejections.
+    let siblingMountsAfterDispose = 0;
+    let unhandledRejectionCount = 0;
+    const onUnhandledRejection = () => {
+        unhandledRejectionCount += 1;
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+    try {
+        const record2 = store.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+        let unregisterFirst = null;
+        const shell2 = createWindowShell({
+            callbacks: {
+                onClose: () => {},
+                onDrawerStateChange: (id, patch) => store.updateWindowDrawerState(id, patch),
+                onFocus: () => {},
+                onOpenActionMenu: () => {},
+                onStartDrawerResize: () => {},
+                onStartWindowDrag: () => {},
+                onToggleMaximize: () => {},
+                onUpdateMeta: () => {},
+            },
+            documentObject,
+            record: record2,
+        });
+        documentObject.body.appendChild(shell2.root);
+        shell2.mountPlugin(
+            {
+                mount({ windowShell }) {
+                    unregisterFirst = windowShell.registerDrawerView("left", {
+                        default: true,
+                        id: "first",
+                        mount(container) {
+                            container.textContent = "First";
+                            return () => Promise.reject(new Error("async drawer cleanup failure"));
+                        },
+                        order: 1,
+                        title: "First",
+                    });
+                    windowShell.registerDrawerView("left", {
+                        id: "second",
+                        mount(container) {
+                            siblingMountsAfterDispose += 1;
+                            container.textContent = "Second";
+                        },
+                        order: 2,
+                        title: "Second",
+                    });
+                    windowShell.setDrawerOpen("left", true);
+                    return () => {
+                        // Simulate pluginCleanup calling saved unregister callback after shell2.dispose()!
+                        unregisterFirst?.();
+                    };
+                },
+            },
+            1
+        );
+        assert.equal(siblingMountsAfterDispose, 0);
+        shell2.dispose();
+        await flushMicrotasks();
+
+        assert.deepEqual(
+            shell2.getDrawerAvailability(),
+            { bottom: false, left: false, right: false },
+            "dispose must clear registered drawerViews"
+        );
+        assert.equal(
+            siblingMountsAfterDispose,
+            0,
+            "unregister callback during pluginCleanup on disposed shell must not mount sibling drawer view"
+        );
+        assert.equal(
+            shell2.toggleDrawer("left", true),
+            false,
+            "toggleDrawer on disposed shell must return false"
+        );
+        assert.equal(
+            shell2.closeOverlayDrawers(),
+            false,
+            "closeOverlayDrawers on disposed shell must return false"
+        );
+        assert.equal(
+            unhandledRejectionCount,
+            0,
+            "async drawer cleanup rejection must be caught without unhandledRejection"
+        );
+    } finally {
+        process.off("unhandledRejection", onUnhandledRejection);
+    }
+});
+
+test("tiling stage canCloseAllWindows skips shells disposed mid-await and stage.dispose clears launchpad and detaches layers", async () => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ document: documentObject });
+    const stageContainer = documentObject.createElement("main");
+    documentObject.body.appendChild(stageContainer);
+
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const winA = store.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    const winB = store.spawnWindow("mock-board:kanban", { workspaceId: 1 });
+
+    const stage = createTilingStage({
+        container: stageContainer,
+        documentObject,
+        globalObject,
+        onFocusWindow: () => {},
+        onKeyboardResizeSplit: () => {},
+        onResetSplitRatio: () => {},
+        onSpawnType: () => {},
+        onStartDrawerResize: () => {},
+        onStartGutterResize: () => {},
+        onStartWindowDrag: () => {},
+        onWindowAction: () => {},
+        store,
+    });
+    const policy = {
+        effectiveMode: "tiled",
+        gapPx: 6,
+        gutterHitPx: 10,
+        headerMode: "pinned",
+        outerGapPx: 6,
+    };
+    const stageRect = { height: 600, width: 1000, x: 0, y: 0 };
+    stage.reconcile(stageRect, policy);
+
+    const shellA = stage.getWindowShell(winA.windowId);
+    const shellB = stage.getWindowShell(winB.windowId);
+    assert.ok(shellA && shellB);
+
+    // Finding 15a: sibling shellB is closed/disposed while awaiting shellA.canClose() -> must NOT falsely abort with false!
+    let resolveGuardA = null;
+    const unregisterGuardA = shellA.windowShellApi.onBeforeClose(
+        () =>
+            new Promise((resolve) => {
+                resolveGuardA = resolve;
+            })
+    );
+    let guardBCalled = false;
+    shellB.windowShellApi.onBeforeClose(() => {
+        guardBCalled = true;
+        return true;
+    });
+
+    const closeCheckPromise = stage.canCloseAllWindows();
+    // Dispose winB mid-await via store close + reconcile!
+    store.closeWindow(winB.windowId, { recordUndo: false });
+    stage.reconcile(stageRect, policy);
+    assert.equal(stage.getWindowShell(winB.windowId), null);
+
+    resolveGuardA(true);
+    const canCloseSiblingDisposed = await closeCheckPromise;
+    assert.equal(
+        canCloseSiblingDisposed,
+        true,
+        "canCloseAllWindows must skip sibling shells disposed while awaiting an earlier shell"
+    );
+    assert.equal(guardBCalled, false, "disposed sibling shell must not have canClose() invoked");
+    unregisterGuardA();
+
+    // Finding 15b: shellA itself disposed while awaiting its own canClose() -> must NOT falsely return false!
+    let resolveSelfGuard = null;
+    const winC = store.spawnWindow("mock-board:kanban", { workspaceId: 1 });
+    stage.reconcile(stageRect, policy);
+    const shellC = stage.getWindowShell(winC.windowId);
+    shellC.windowShellApi.onBeforeClose(
+        () =>
+            new Promise((resolve) => {
+                resolveSelfGuard = resolve;
+            })
+    );
+    const selfClosePromise = stage.canCloseAllWindows();
+    // Dispose shellC mid-await; abortPromise races and resolves false, but shellC is no longer in mountedShells.
+    store.closeWindow(winC.windowId, { recordUndo: false });
+    stage.reconcile(stageRect, policy);
+    resolveSelfGuard?.(true);
+    assert.equal(
+        await selfClosePromise,
+        true,
+        "canCloseAllWindows must ignore abort-induced false when the awaited shell was already removed"
+    );
+
+    // Finding 16: stage.dispose() clears emptyLaunchpad and detaches all four stage layers from container.
+    store.closeWindow(winA.windowId, { recordUndo: false });
+    stage.reconcile(stageRect, policy);
+    const launchpadBefore = stageContainer.querySelector(".tile-empty-launchpad");
+    assert.ok(launchpadBefore && launchpadBefore.childNodes.length > 0);
+    stage.dispose();
+    assert.equal(
+        launchpadBefore.childNodes.length,
+        0,
+        "stage.dispose() must clear emptyLaunchpad children"
+    );
+    assert.equal(
+        stageContainer.childNodes.length,
+        0,
+        "stage.dispose() must detach windowsLayer, guttersLayer, dropPreview, and emptyLaunchpad from container"
+    );
+});
+
+test("fast switcher strips leading command prefix when switching scope away from commands", () => {
+    const documentObject = createMockDocument();
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const notesWin = store.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    assert.ok(notesWin);
+
+    const switcher = createFastSwitcher({
+        documentObject,
+        getCommands: () => [
+            { id: "shell:notes-command", title: "Notes command" },
+        ],
+        onCloseWindow: () => {},
+        onExecuteCommand: () => {},
+        onFocusWindow: () => {},
+        onMoveWindowToNextWorkspace: () => {},
+        onSpawnType: () => {},
+        store,
+    });
+
+    switcher.open({ initialScope: "commands" });
+    const dialog = documentObject.querySelector(".tile-switcher-dialog");
+    const input = dialog.querySelector(".tile-switcher-input");
+    const scopeButtons = dialog.querySelectorAll(".tile-switcher-scope-btn");
+
+    // Enter command query with leading '>' and whitespace, then click Current workspace scope button.
+    input.value = ">  Notes";
+    input.dispatchEvent({ type: "input" });
+    assert.equal(dialog.querySelector(".tile-switcher-row")?.dataset.commandId, "shell:notes-command");
+
+    scopeButtons[0].click();
+    assert.equal(
+        input.value,
+        "Notes",
+        "switching scope away from commands must strip leading '>' and whitespace"
+    );
+    const workspaceRows = dialog.querySelectorAll(".tile-switcher-row");
+    assert.ok(workspaceRows.length >= 1, "stripped query must match open Notes window");
+    assert.equal(
+        workspaceRows[0].dataset.commandId,
+        undefined,
+        "switching away from commands must exit command mode"
+    );
+
+    // Also verify Tab cycling away from commands strips '>' prefix.
+    input.value = ">Notes";
+    input.dispatchEvent({ type: "input" });
+    assert.equal(dialog.querySelector(".tile-switcher-row")?.dataset.commandId, "shell:notes-command");
+    dialog.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(input.value, "Notes");
+    assert.equal(dialog.querySelector(".tile-switcher-row")?.dataset.commandId, undefined);
+    switcher.dispose();
+});
+
+test("Pass 2 regressions: drawer view IDs, icon sanitization, center swap undo/redo, stage disposal/mid-await shells, overlay focus/scrim/trap, fast switcher >>/Tab, and editable shortcuts", async () => {
+    // 1. Finding 1: sanitizeDrawerViewId, createDefaultDrawerState, activateDrawerView, and registerDrawerView.
+    assert.equal(MAX_DRAWER_VIEW_ID_LENGTH, 80);
+    assert.equal(sanitizeDrawerViewId("  outline\u0000\n\u001f\u007f "), "outline");
+    assert.equal(sanitizeDrawerViewId(""), null);
+    assert.equal(sanitizeDrawerViewId("   \n\t "), null);
+    assert.equal(sanitizeDrawerViewId("__proto__"), null);
+    assert.equal(sanitizeDrawerViewId("constructor"), null);
+    assert.equal(sanitizeDrawerViewId("prototype"), null);
+    assert.equal(sanitizeDrawerViewId(null), null);
+    assert.equal(sanitizeDrawerViewId(42), null);
+    const overlongId = "v".repeat(MAX_DRAWER_VIEW_ID_LENGTH + 25);
+    assert.equal(sanitizeDrawerViewId(overlongId), "v".repeat(MAX_DRAWER_VIEW_ID_LENGTH));
+
+    const defaultDrawerState = createDefaultDrawerState({
+        activeBottomViewId: "__proto__",
+        activeLeftViewId: `  left\u0000${"a".repeat(100)}`,
+        activeRightViewId: "   \n ",
+    });
+    assert.equal(defaultDrawerState.activeBottomViewId, null);
+    assert.equal(defaultDrawerState.activeLeftViewId?.length, MAX_DRAWER_VIEW_ID_LENGTH);
+    assert.equal(defaultDrawerState.activeLeftViewId?.startsWith("lefta"), true);
+    assert.equal(defaultDrawerState.activeRightViewId, null);
+
+    const documentObject = createMockDocument();
+    const drawerPatches = [];
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const win1 = store.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    const win2 = store.spawnWindow("mock-board:kanban", { workspaceId: 1 });
+    assert.ok(win1 && win2);
+
+    const shell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: (_id, patch) => drawerPatches.push(patch),
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record: win1,
+    });
+    documentObject.body.appendChild(shell.root);
+
+    // registerDrawerView rejects >80-char IDs and prototype keys while accepting 80-char IDs.
+    const exactMaxId = "d".repeat(MAX_DRAWER_VIEW_ID_LENGTH);
+    shell.windowShellApi.registerDrawerView("left", {
+        id: "x".repeat(MAX_DRAWER_VIEW_ID_LENGTH + 1),
+        mount: () => {},
+        title: "Too long",
+    });
+    shell.windowShellApi.registerDrawerView("left", {
+        id: "constructor",
+        mount: () => {},
+        title: "Unsafe",
+    });
+    assert.equal(
+        shell.getDrawerAvailability().left,
+        false,
+        "registerDrawerView must reject IDs exceeding MAX_DRAWER_VIEW_ID_LENGTH and prototype keys"
+    );
+    shell.windowShellApi.registerDrawerView("left", {
+        id: exactMaxId,
+        mount(container) {
+            container.textContent = "Exact max";
+        },
+        title: "Exact max",
+    });
+    assert.equal(shell.getDrawerAvailability().left, true);
+
+    // activateDrawerView ignores invalid/empty/unsafe IDs and sanitizes/clamps valid IDs.
+    const patchesBeforeActivate = drawerPatches.length;
+    shell.windowShellApi.activateDrawerView("left", "");
+    shell.windowShellApi.activateDrawerView("left", "   \n");
+    shell.windowShellApi.activateDrawerView("left", "__proto__");
+    shell.windowShellApi.activateDrawerView("left", "prototype");
+    assert.equal(
+        drawerPatches.length,
+        patchesBeforeActivate,
+        "activateDrawerView must ignore invalid/empty/prototype-unsafe IDs"
+    );
+    shell.windowShellApi.activateDrawerView("left", `  ${exactMaxId}\u0007extra  `);
+    assert.equal(
+        drawerPatches.at(-1)?.activeLeftViewId,
+        exactMaxId,
+        "activateDrawerView must sanitize control characters and clamp to MAX_DRAWER_VIEW_ID_LENGTH"
+    );
+    shell.dispose();
+
+    // 2. Finding 2: icon sanitization/capping in hydrateState and updateWindowMeta.
+    const serialized = store.serializeState();
+    const dirtyIconSnapshot = JSON.parse(JSON.stringify(serialized));
+    dirtyIconSnapshot.windows[0].icon = `custom\n\ticon-${"i".repeat(100)}`;
+    dirtyIconSnapshot.windows[1].icon = "   \n\t ";
+    const hydratedStore = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    assert.equal(hydratedStore.hydrateState(dirtyIconSnapshot), true);
+    const hydratedWin1 = hydratedStore.getWindow(win1.windowId);
+    const hydratedWin2 = hydratedStore.getWindow(win2.windowId);
+    assert.equal(hydratedWin1?.icon.includes("\n"), false);
+    assert.equal(hydratedWin1?.icon.length, 64, "hydrated window icon must be capped at 64 chars");
+    assert.equal(
+        hydratedWin2?.icon,
+        "columns",
+        "whitespace-only hydrated icon must fall back to typeSpec.icon"
+    );
+    assert.equal(
+        hydratedStore.updateWindowMeta(win1.windowId, { icon: "   \n\t " }),
+        false,
+        "whitespace-only patch.icon must keep existing icon without emitting"
+    );
+    assert.equal(
+        hydratedStore.updateWindowMeta(win1.windowId, { icon: `next\ricon-${"k".repeat(100)}` }),
+        true
+    );
+    assert.equal(hydratedStore.getWindow(win1.windowId)?.icon.includes("\r"), false);
+    assert.equal(hydratedStore.getWindow(win1.windowId)?.icon.length, 64);
+
+    // 3. Finding 3: center swap with missing or cross-workspace target must not push undo or clear redo.
+    const ws2Win = store.spawnWindow("mock-notes:doc", { workspaceId: 2 });
+    assert.ok(ws2Win);
+    assert.equal(store.balanceWorkspace(1), true);
+    assert.equal(store.undoLastLayoutAction(), true);
+    assert.equal(store.canRedo(), true, "precondition: redoStack must be populated");
+    const undoBeforeInvalidSwap = store.canUndo();
+    assert.equal(
+        store.moveOrSwapWindow(win1.windowId, {
+            kind: "leaf",
+            placement: "center",
+            previewRect: { height: 100, width: 100, x: 0, y: 0 },
+            targetWindowId: "win-missing-target",
+        }),
+        false,
+        "center swap with missing targetWindowId must return false"
+    );
+    assert.equal(
+        store.moveOrSwapWindow(win1.windowId, {
+            kind: "leaf",
+            placement: "center",
+            previewRect: { height: 100, width: 100, x: 0, y: 0 },
+            targetWindowId: ws2Win.windowId,
+        }),
+        false,
+        "center swap with cross-workspace targetWindowId must return false"
+    );
+    assert.equal(store.canUndo(), undoBeforeInvalidSwap, "no-op center swap must not push undo snapshot");
+    assert.equal(store.canRedo(), true, "no-op center swap must preserve redoStack");
+
+    // 4. Finding 4: stage disposed guard in reconcile/canCloseAllWindows, mid-await new/replaced shell checks, and iteration cap.
+    const stageContainer = documentObject.createElement("main");
+    documentObject.body.appendChild(stageContainer);
+    const stageStore = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const stageWinA = stageStore.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    const stagePolicy = {
+        effectiveMode: "tiled",
+        gapPx: 6,
+        gutterHitPx: 10,
+        headerMode: "pinned",
+        outerGapPx: 6,
+    };
+    const stageRect = { height: 600, width: 1000, x: 0, y: 0 };
+    const stage = createTilingStage({
+        container: stageContainer,
+        documentObject,
+        globalObject: createMockGlobalObject({ document: documentObject }),
+        onFocusWindow: () => {},
+        onKeyboardResizeSplit: () => {},
+        onResetSplitRatio: () => {},
+        onSpawnType: () => {},
+        onStartDrawerResize: () => {},
+        onStartGutterResize: () => {},
+        onStartWindowDrag: () => {},
+        onWindowAction: () => {},
+        store: stageStore,
+    });
+    stage.reconcile(stageRect, stagePolicy);
+
+    // 4a: Newly mounted shell mid-await must have its onBeforeClose guard evaluated.
+    const shellA = stage.getWindowShell(stageWinA.windowId);
+    assert.ok(shellA);
+    let resolveStageGuardA = null;
+    const unregisterStageGuardA = shellA.windowShellApi.onBeforeClose(
+        () =>
+            new Promise((resolve) => {
+                resolveStageGuardA = resolve;
+            })
+    );
+    const checkWithNewShellPromise = stage.canCloseAllWindows();
+    const stageWinNew = stageStore.spawnWindow("mock-board:kanban", { workspaceId: 1 });
+    stage.reconcile(stageRect, stagePolicy);
+    const shellNew = stage.getWindowShell(stageWinNew.windowId);
+    let newShellGuardCalled = false;
+    shellNew.windowShellApi.onBeforeClose(() => {
+        newShellGuardCalled = true;
+        return false;
+    });
+    resolveStageGuardA(true);
+    assert.equal(
+        await checkWithNewShellPromise,
+        false,
+        "newly mounted shell mid-await must not bypass onBeforeClose guard"
+    );
+    assert.equal(newShellGuardCalled, true);
+    unregisterStageGuardA();
+    stageStore.closeWindow(stageWinNew.windowId, { recordUndo: false });
+    stage.reconcile(stageRect, stagePolicy);
+
+    // 4b: Pathological infinite shell replacement mid-await hits iteration cap and returns false.
+    const infiniteStore = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const infiniteStageContainer = documentObject.createElement("main");
+    documentObject.body.appendChild(infiniteStageContainer);
+    let spawnCount = 0;
+    const infiniteStage = createTilingStage({
+        container: infiniteStageContainer,
+        documentObject,
+        globalObject: createMockGlobalObject({ document: documentObject }),
+        onFocusWindow: () => {},
+        onKeyboardResizeSplit: () => {},
+        onResetSplitRatio: () => {},
+        onSpawnType: () => {},
+        onStartDrawerResize: () => {},
+        onStartGutterResize: () => {},
+        onStartWindowDrag: () => {},
+        onWindowAction: () => {},
+        store: infiniteStore,
+    });
+    const attachRespawningGuard = (windowId) => {
+        const currentShell = infiniteStage.getWindowShell(windowId);
+        currentShell?.windowShellApi.onBeforeClose(async () => {
+            spawnCount += 1;
+            infiniteStore.closeWindow(windowId, { recordUndo: false });
+            const nextWin = infiniteStore.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+            infiniteStage.reconcile(stageRect, stagePolicy);
+            if (nextWin) {
+                attachRespawningGuard(nextWin.windowId);
+            }
+            return true;
+        });
+    };
+    const firstInfiniteWin = infiniteStore.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    infiniteStage.reconcile(stageRect, stagePolicy);
+    attachRespawningGuard(firstInfiniteWin.windowId);
+    assert.equal(
+        await infiniteStage.canCloseAllWindows(),
+        false,
+        "pathological infinite shell respawning must hit iteration cap and return false"
+    );
+    assert.equal(spawnCount, MAX_TOTAL_WINDOWS * 4);
+    infiniteStage.dispose();
+
+    // 4c: Disposing stage mid-await returns false and post-dispose reconcile/canCloseAllWindows are guarded.
+    let resolveDisposeGuard = null;
+    shellA.windowShellApi.onBeforeClose(
+        () =>
+            new Promise((resolve) => {
+                resolveDisposeGuard = resolve;
+            })
+    );
+    const closeDuringDisposePromise = stage.canCloseAllWindows();
+    stage.dispose();
+    resolveDisposeGuard?.(true);
+    assert.equal(
+        await closeDuringDisposePromise,
+        false,
+        "canCloseAllWindows must return false when stage is disposed mid-await"
+    );
+    assert.equal(
+        await stage.canCloseAllWindows(),
+        false,
+        "canCloseAllWindows must return false on an already-disposed stage"
+    );
+    stage.reconcile(stageRect, stagePolicy);
+    assert.equal(
+        stage.getWindowShell(stageWinA.windowId),
+        null,
+        "reconcile must early-return after stage.dispose() without remounting shells"
+    );
+
+    // 5-8. Findings 5, 6, 7, 8: overlay right-drawer focus fallback, external-focus guard on resize,
+    // tabindex="-1" trap inside overlay drawer, and overlayScrim pointerdown + root-focus restore.
+    const overlayStore = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const overlayRecord = overlayStore.spawnWindow("mock-notes:doc", {
+        drawerState: { leftOpen: true, rightOpen: true },
+        workspaceId: 1,
+    });
+    const overlayShell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: (id, patch) => overlayStore.updateWindowDrawerState(id, patch),
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record: overlayRecord,
+    });
+    documentObject.body.appendChild(overlayShell.root);
+
+    const externalModalButton = documentObject.createElement("button");
+    externalModalButton.type = "button";
+    documentObject.body.appendChild(externalModalButton);
+
+    const surfaceInput = documentObject.createElement("input");
+    overlayShell.root.querySelector(".tile-window-surface").appendChild(surfaceInput);
+
+    let rightDrawerFirstBtn = null;
+    let rightDrawerLastBtn = null;
+    let rightDrawerNegTabEl = null;
+    overlayShell.windowShellApi.registerDrawerView("right", {
+        id: "inspector",
+        mount(container) {
+            rightDrawerFirstBtn = documentObject.createElement("button");
+            rightDrawerFirstBtn.type = "button";
+            rightDrawerNegTabEl = documentObject.createElement("div");
+            rightDrawerNegTabEl.tabIndex = -1;
+            rightDrawerNegTabEl.setAttribute("tabindex", "-1");
+            rightDrawerLastBtn = documentObject.createElement("button");
+            rightDrawerLastBtn.type = "button";
+            container.append(rightDrawerFirstBtn, rightDrawerNegTabEl, rightDrawerLastBtn);
+        },
+        title: "Inspector",
+    });
+
+    // Finding 6: Start docked (wide), move focus to external element outside overlayShell.root,
+    // then resize narrow into overlay mode -> MUST NOT steal focus from externalModalButton!
+    overlayShell.applyGeometry({ height: 500, width: 900, x: 0, y: 0 }, { headerMode: "pinned" });
+    externalModalButton.focus();
+    assert.equal(documentObject.activeElement, externalModalButton);
+    overlayShell.applyGeometry({ height: 500, width: 420, x: 0, y: 0 }, { headerMode: "pinned" });
+    assert.equal(overlayShell.root.dataset.drawerMode, "overlay");
+    assert.equal(
+        documentObject.activeElement,
+        externalModalButton,
+        "entering overlay mode on resize must not steal active focus held outside the tile"
+    );
+
+    // Finding 5: leftOpen is true (no left views -> hidden), rightOpen is true (visible).
+    // Calling focusTile() -> focusActiveOverlayDrawer() must focus visible right drawer, never hidden left drawer!
+    overlayShell.focusTile();
+    assert.equal(
+        documentObject.activeElement,
+        rightDrawerFirstBtn,
+        "focusActiveOverlayDrawer must focus visible right drawer when left drawer is hidden"
+    );
+
+    // Finding 7: Focusing a tabindex="-1" descendant inside the overlay drawer must still trap Tab / Shift+Tab!
+    const rightDrawerRoot = overlayShell.root.querySelector(".tile-drawer-right");
+    rightDrawerNegTabEl.focus();
+    assert.equal(documentObject.activeElement, rightDrawerNegTabEl);
+    const tabFromNegTab = rightDrawerNegTabEl.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(tabFromNegTab.defaultPrevented, true, "Tab from tabindex=-1 inside overlay drawer must be trapped");
+    assert.equal(documentObject.activeElement, rightDrawerFirstBtn);
+
+    rightDrawerNegTabEl.focus();
+    const shiftTabFromNegTab = rightDrawerNegTabEl.dispatchEvent({
+        key: "Tab",
+        shiftKey: true,
+        type: "keydown",
+    });
+    assert.equal(
+        shiftTabFromNegTab.defaultPrevented,
+        true,
+        "Shift+Tab from tabindex=-1 inside overlay drawer must be trapped"
+    );
+    assert.equal(documentObject.activeElement, rightDrawerLastBtn);
+
+    // Finding 8: overlayScrim pointerdown calls preventDefault and clicking scrim restores preOverlayDrawerFocus even when activeElement === root.
+    overlayShell.toggleDrawer("right", false);
+    surfaceInput.focus();
+    assert.equal(documentObject.activeElement, surfaceInput);
+    overlayShell.toggleDrawer("right", true);
+    assert.equal(documentObject.activeElement, rightDrawerFirstBtn);
+    const overlayScrim = overlayShell.root.querySelector(".tile-drawer-scrim");
+    assert.ok(overlayScrim && overlayScrim.hidden === false);
+    const scrimPointerDown = overlayScrim.dispatchEvent({ type: "pointerdown" });
+    assert.equal(
+        scrimPointerDown.defaultPrevented,
+        true,
+        "overlayScrim pointerdown must call preventDefault to avoid shifting focus onto root"
+    );
+    overlayShell.root.focus();
+    assert.equal(documentObject.activeElement, overlayShell.root);
+    overlayScrim.click();
+    assert.equal(rightDrawerRoot.hidden, true);
+    assert.equal(
+        documentObject.activeElement,
+        surfaceInput,
+        "clicking overlayScrim must restore preOverlayDrawerFocus even when activeElement === root"
+    );
+    overlayShell.dispose();
+
+    // 9. Finding 9: Fast Switcher handles repeated >> prefix and Tab/Shift+Tab always exits > command mode.
+    const switcher = createFastSwitcher({
+        documentObject,
+        getCommands: () => [{ id: "shell:run-notes", title: "Run notes command" }],
+        onCloseWindow: () => {},
+        onExecuteCommand: () => {},
+        onFocusWindow: () => {},
+        onMoveWindowToNextWorkspace: () => {},
+        onSpawnType: () => {},
+        store,
+    });
+    switcher.open({ initialScope: "launch" });
+    const switcherDialog = documentObject.querySelector(".tile-switcher-dialog");
+    const switcherInput = switcherDialog.querySelector(".tile-switcher-input");
+    const scopeBtns = switcherDialog.querySelectorAll(".tile-switcher-scope-btn");
+
+    switcherInput.value = ">>   Notes";
+    switcherInput.dispatchEvent({ type: "input" });
+    assert.equal(
+        switcherDialog.querySelector(".tile-switcher-row")?.dataset.commandId,
+        "shell:run-notes",
+        "repeated >> prefix must still match command candidates"
+    );
+
+    // Prior scope was "launch"; pressing Tab in '>' mode must exit commands to "workspace" instead of advancing into "commands".
+    switcherDialog.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(scopeBtns[0].getAttribute("aria-pressed"), "true", "Tab from '>' mode must cycle to workspace");
+    assert.equal(switcherInput.value, "Notes");
+    assert.equal(switcherDialog.querySelector(".tile-switcher-row")?.dataset.commandId, undefined);
+
+    // Prior scope is now "workspace"; typing '>' and pressing Shift+Tab must exit commands to "launch" instead of wrapping into "commands".
+    switcherInput.value = ">>Notes";
+    switcherInput.dispatchEvent({ type: "input" });
+    assert.equal(switcherDialog.querySelector(".tile-switcher-row")?.dataset.commandId, "shell:run-notes");
+    switcherDialog.dispatchEvent({ key: "Tab", shiftKey: true, type: "keydown" });
+    assert.equal(scopeBtns[2].getAttribute("aria-pressed"), "true", "Shift+Tab from '>' mode must cycle to launch");
+    assert.equal(switcherInput.value, "Notes");
+    assert.equal(switcherDialog.querySelector(".tile-switcher-row")?.dataset.commandId, undefined);
+    switcher.dispose();
+
+    // 10. Finding 10: shortcuts delegates editable detection to shared isEditableTarget (deep contenteditable + contenteditable=false islands + mock DOM inputs).
+    let shortcutHelpCount = 0;
+    let shortcutFlipCount = 0;
+    const shortcutsBinding = bindTileShortcuts({
+        actions: {
+            balanceSplits: () => {},
+            closeFocused: () => {},
+            focusNeighbor: () => {},
+            handleEscape: () => false,
+            moveFocusedToWorkspace: () => {},
+            openFastSwitcher: () => {},
+            openShortcuts: () => {
+                shortcutHelpCount += 1;
+            },
+            splitFocused: () => {},
+            swapNeighbor: () => {},
+            switchWorkspace: () => {},
+            toggleFocusedDrawer: () => {},
+            toggleHeaderVisibility: () => {},
+            toggleMaximizeMode: () => {},
+            toggleSplitAxis: () => {
+                shortcutFlipCount += 1;
+            },
+            undoLayout: () => {},
+        },
+        documentObject,
+        isModalOpen: () => false,
+    });
+    const editableHost = documentObject.createElement("div");
+    editableHost.setAttribute("contenteditable", "true");
+    const editableWrapper = documentObject.createElement("div");
+    const deepEditableSpan = documentObject.createElement("span");
+    editableWrapper.appendChild(deepEditableSpan);
+    const nonEditableIsland = documentObject.createElement("div");
+    nonEditableIsland.setAttribute("contenteditable", "false");
+    const islandButton = documentObject.createElement("button");
+    nonEditableIsland.appendChild(islandButton);
+    editableHost.append(editableWrapper, nonEditableIsland);
+    documentObject.body.appendChild(editableHost);
+
+    // Deep descendant inside contenteditable="true" (2+ levels deep) must suppress '?' and Alt+R.
+    deepEditableSpan.dispatchEvent({
+        composedPath: () => [deepEditableSpan, editableWrapper, editableHost, documentObject.body],
+        key: "?",
+        type: "keydown",
+    });
+    deepEditableSpan.dispatchEvent({
+        altKey: true,
+        composedPath: () => [deepEditableSpan, editableWrapper, editableHost, documentObject.body],
+        key: "r",
+        type: "keydown",
+    });
+    assert.equal(shortcutHelpCount, 0, "deep descendant inside contenteditable must suppress '?'");
+    assert.equal(shortcutFlipCount, 0, "deep descendant inside contenteditable must suppress Alt+R");
+
+    // Non-editable island inside contenteditable="true" must allow '?' and Alt+R.
+    islandButton.dispatchEvent({
+        composedPath: () => [islandButton, nonEditableIsland, editableHost, documentObject.body],
+        key: "?",
+        type: "keydown",
+    });
+    islandButton.dispatchEvent({
+        altKey: true,
+        composedPath: () => [islandButton, nonEditableIsland, editableHost, documentObject.body],
+        key: "r",
+        type: "keydown",
+    });
+    assert.equal(shortcutHelpCount, 1, "contenteditable=false island must allow '?'");
+    assert.equal(shortcutFlipCount, 1, "contenteditable=false island must allow Alt+R");
+
+    // Plain mock DOM input event without composedPath must still suppress '?' and Alt+R.
+    const plainInput = documentObject.createElement("input");
+    documentObject.body.appendChild(plainInput);
+    plainInput.dispatchEvent({ key: "?", type: "keydown" });
+    plainInput.dispatchEvent({ altKey: true, key: "r", type: "keydown" });
+    assert.equal(shortcutHelpCount, 1, "plain input without composedPath must suppress '?'");
+    assert.equal(shortcutFlipCount, 1, "plain input without composedPath must suppress Alt+R");
+    shortcutsBinding.dispose();
+});
+
+test("Pass 3 regressions: closeOverlayDrawers checks toggleDrawer result and window header syncs initial/updated/cleared badges", () => {
+    const documentObject = createMockDocument();
+
+    // 1. closeOverlayDrawers returns false when drawerState.leftOpen is true with zero registered left views.
+    const drawerStateChanges = [];
+    const emptyDrawerRecord = {
+        badge: null,
+        dirty: false,
+        drawerState: createDefaultDrawerState({ leftOpen: true, rightOpen: false }),
+        icon: "documents",
+        pluginId: "mock-notes",
+        subtitle: "",
+        title: "Empty drawers",
+        typeId: "mock-notes:doc",
+        windowId: "win-p3-empty-overlay",
+        workspaceId: 1,
+    };
+    const emptyDrawerShell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: (_windowId, patch) => drawerStateChanges.push(patch),
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record: emptyDrawerRecord,
+    });
+    documentObject.body.appendChild(emptyDrawerShell.root);
+    emptyDrawerShell.applyGeometry({ height: 500, width: 420, x: 0, y: 0 }, { headerMode: "pinned" });
+    assert.equal(emptyDrawerShell.root.dataset.drawerMode, "overlay");
+    assert.equal(
+        emptyDrawerShell.closeOverlayDrawers(),
+        false,
+        "closeOverlayDrawers must return false when open drawer side has zero registered views"
+    );
+    assert.equal(
+        drawerStateChanges.length,
+        0,
+        "closeOverlayDrawers must not emit drawer state patches when nothing could close"
+    );
+
+    // Positive control: once a left drawer view exists and is open in overlay mode, closeOverlayDrawers returns true.
+    emptyDrawerShell.windowShellApi.registerDrawerView("left", {
+        id: "outline",
+        mount(container) {
+            container.textContent = "Outline";
+        },
+        title: "Outline",
+    });
+    assert.equal(
+        emptyDrawerShell.closeOverlayDrawers(),
+        true,
+        "closeOverlayDrawers must return true when closing an active registered overlay drawer"
+    );
+    assert.equal(emptyDrawerShell.getDrawerState().leftOpen, false);
+    emptyDrawerShell.dispose();
+
+    // 2. Window header applies initial record.badge and reconciles badge updates and clears via syncRecord.
+    const metaUpdates = [];
+    const badgeRecord = {
+        badge: { text: "Syncing\nNow", tone: "warn" },
+        dirty: false,
+        drawerState: createDefaultDrawerState(),
+        icon: "documents",
+        pluginId: "mock-notes",
+        subtitle: "",
+        title: "Badge window",
+        typeId: "mock-notes:doc",
+        windowId: "win-p3-badge",
+        workspaceId: 1,
+    };
+    const badgeShell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: () => {},
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: (_windowId, patch) => metaUpdates.push(patch),
+        },
+        documentObject,
+        record: badgeRecord,
+    });
+    const badgeElement = badgeShell.root.querySelector(".tile-window-header-badge");
+    assert.ok(badgeElement, "window header must render .tile-window-header-badge element");
+    assert.equal(badgeElement.hidden, false, "initial record.badge must render visible on creation");
+    assert.equal(badgeElement.textContent, "Syncing Now", "initial record.badge text must be sanitized");
+    assert.equal(badgeElement.dataset.tone, "warn", "initial record.badge tone must be applied");
+
+    badgeShell.syncRecord({
+        ...badgeRecord,
+        badge: { text: "3\tErrors", tone: "error" },
+    });
+    assert.equal(badgeElement.hidden, false);
+    assert.equal(badgeElement.textContent, "3 Errors", "syncRecord must update badge text");
+    assert.equal(badgeElement.dataset.tone, "error", "syncRecord must update badge tone");
+
+    badgeShell.syncRecord({
+        ...badgeRecord,
+        badge: { text: "Fallback", tone: "unsupported-tone" },
+    });
+    assert.equal(badgeElement.hidden, false);
+    assert.equal(badgeElement.textContent, "Fallback");
+    assert.equal(badgeElement.dataset.tone, "info", "syncRecord must clamp unknown badge tones to info");
+
+    badgeShell.syncRecord({
+        ...badgeRecord,
+        badge: null,
+    });
+    assert.equal(badgeElement.hidden, true, "syncRecord with badge: null must hide stale badge");
+    assert.equal(badgeElement.textContent, "", "syncRecord with badge: null must clear badge text");
+    assert.equal(
+        badgeElement.dataset.tone,
+        undefined,
+        "syncRecord with badge: null must delete stale tone dataset attribute"
+    );
+
+    badgeShell.windowShellApi.setHeaderBadge("Saved", "success");
+    assert.equal(badgeElement.hidden, false);
+    assert.equal(badgeElement.textContent, "Saved");
+    assert.equal(badgeElement.dataset.tone, "success");
+    assert.deepEqual(metaUpdates.at(-1), { badge: { text: "Saved", tone: "success" } });
+
+    badgeShell.syncRecord({
+        ...badgeRecord,
+        badge: null,
+    });
+    assert.equal(badgeElement.hidden, true, "syncRecord must clear badge previously set via setHeaderBadge");
+    assert.equal(badgeElement.textContent, "");
+    assert.equal(badgeElement.dataset.tone, undefined);
+    badgeShell.dispose();
+
+    // Blank initial badge remains hidden with no tone attribute.
+    const blankBadgeShell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: () => {},
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record: { ...badgeRecord, badge: { text: "   \t\n ", tone: "error" }, windowId: "win-p3-blank-badge" },
+    });
+    const blankBadgeElement = blankBadgeShell.root.querySelector(".tile-window-header-badge");
+    assert.equal(blankBadgeElement.hidden, true);
+    assert.equal(blankBadgeElement.textContent, "");
+    assert.equal(blankBadgeElement.dataset.tone, undefined);
+    blankBadgeShell.dispose();
+});
+
+test("Pass 4 regressions: failed drawer view retries mount on reopen without activating unmounted view and drawer tab clicks detach on dispose", () => {
+    const documentObject = createMockDocument();
+
+    // 1. Finding 1: Closing a drawer evicts failed mount entries so reopening retries mount() and
+    //    never invokes onActivate() on an unmounted/failed view.
+    let flakyMountCalls = 0;
+    let flakyActivateCalls = 0;
+    let flakyCleanupCalls = 0;
+    let alwaysBrokenMountCalls = 0;
+    let alwaysBrokenActivateCalls = 0;
+    const retryRecord = {
+        badge: null,
+        dirty: false,
+        drawerState: createDefaultDrawerState({ leftOpen: false }),
+        icon: "documents",
+        pluginId: "mock-notes",
+        subtitle: "",
+        title: "Retry drawer",
+        typeId: "mock-notes:doc",
+        windowId: "win-p4-retry",
+        workspaceId: 1,
+    };
+    const retryShell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: () => {},
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record: retryRecord,
+    });
+    documentObject.body.appendChild(retryShell.root);
+    retryShell.windowShellApi.registerDrawerView("left", {
+        default: true,
+        id: "flaky-view",
+        mount(container) {
+            flakyMountCalls += 1;
+            if (flakyMountCalls === 1) {
+                throw new Error("Transient drawer error");
+            }
+            container.textContent = "Recovered drawer";
+            return () => {
+                flakyCleanupCalls += 1;
+            };
+        },
+        onActivate() {
+            flakyActivateCalls += 1;
+        },
+        order: 10,
+        title: "Flaky",
+    });
+    retryShell.windowShellApi.registerDrawerView("left", {
+        id: "always-broken",
+        mount() {
+            alwaysBrokenMountCalls += 1;
+            throw new Error("Permanent drawer error");
+        },
+        onActivate() {
+            alwaysBrokenActivateCalls += 1;
+        },
+        order: 20,
+        title: "Broken",
+    });
+
+    // First open fails to mount; error card shows and onActivate must not fire.
+    retryShell.toggleDrawer("left", true);
+    assert.equal(flakyMountCalls, 1);
+    assert.equal(flakyActivateCalls, 0, "failed drawer mount must not invoke onActivate");
+    assert.ok(
+        retryShell.root.querySelector(".tile-drawer-left .plugin-sandbox-error-card"),
+        "failed drawer mount must render fallback error card"
+    );
+
+    // Closing drawer evicts failed pane container so reopening retries mount().
+    retryShell.toggleDrawer("left", false);
+    assert.equal(
+        retryShell.root.querySelectorAll(".tile-drawer-left .tile-drawer-view-pane").length,
+        0,
+        "closing drawer must evict failed view panes"
+    );
+
+    // Reopening retries mount(), succeeds, and activates once.
+    retryShell.toggleDrawer("left", true);
+    assert.equal(flakyMountCalls, 2, "reopening drawer after failure must retry mount()");
+    assert.equal(flakyActivateCalls, 1, "recovered drawer view must invoke onActivate once");
+    assert.equal(
+        retryShell.root.querySelector(".tile-drawer-left .plugin-sandbox-error-card"),
+        null,
+        "recovered drawer view must not show stale error card"
+    );
+    assert.equal(
+        retryShell.root.querySelector('.tile-drawer-left .tile-drawer-view-pane[data-drawer-view-id="flaky-view"]')
+            ?.textContent,
+        "Recovered drawer"
+    );
+
+    // Persistent failure retries on close/reopen without ever calling onActivate().
+    retryShell.windowShellApi.activateDrawerView("left", "always-broken");
+    assert.equal(alwaysBrokenMountCalls, 1);
+    assert.equal(alwaysBrokenActivateCalls, 0);
+    retryShell.toggleDrawer("left", false);
+    retryShell.toggleDrawer("left", true);
+    assert.equal(alwaysBrokenMountCalls, 2, "reopening persistently failing view must retry mount()");
+    assert.equal(
+        alwaysBrokenActivateCalls,
+        0,
+        "reopening persistently failing view must never invoke onActivate()"
+    );
+    retryShell.dispose();
+    assert.equal(flakyCleanupCalls, 1, "healthy drawer cleanup must still run on shell dispose");
+
+    // 2. Finding 2: Drawer tab click handling uses one AbortSignal-bound delegated listener on
+    //    .tile-drawer-tabs, clears tab DOM on dispose, and never fires onDrawerStateChange after dispose.
+    const tabStateChanges = [];
+    const tabRecord = {
+        badge: null,
+        dirty: false,
+        drawerState: createDefaultDrawerState({ leftOpen: true }),
+        icon: "documents",
+        pluginId: "mock-notes",
+        subtitle: "",
+        title: "Delegated tabs",
+        typeId: "mock-notes:doc",
+        windowId: "win-p4-tabs",
+        workspaceId: 1,
+    };
+    const tabShell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: (_windowId, patch) => tabStateChanges.push(patch),
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record: tabRecord,
+    });
+    documentObject.body.appendChild(tabShell.root);
+    tabShell.windowShellApi.registerDrawerView("left", {
+        default: true,
+        id: "tab-alpha",
+        mount(container) {
+            container.textContent = "Alpha";
+        },
+        order: 10,
+        title: "Alpha",
+    });
+    tabShell.windowShellApi.registerDrawerView("left", {
+        id: "tab-beta",
+        mount(container) {
+            container.textContent = "Beta";
+        },
+        order: 20,
+        title: "Beta",
+    });
+
+    const tabsContainer = tabShell.root.querySelector(".tile-drawer-left .tile-drawer-tabs");
+    const tabButtons = tabsContainer.querySelectorAll(".tile-drawer-tab");
+    assert.equal(tabButtons.length, 2);
+    assert.equal(
+        tabsContainer.listenerCount(),
+        1,
+        "drawer tabs container must attach one delegated click listener"
+    );
+    assert.equal(
+        tabButtons[0].listenerCount(),
+        0,
+        "individual drawer tab buttons must not attach per-button listeners"
+    );
+    assert.equal(
+        tabButtons[1].listenerCount(),
+        0,
+        "individual drawer tab buttons must not attach per-button listeners"
+    );
+
+    // Clicking button directly and clicking a child icon inside button both switch active view.
+    tabButtons[1].click();
+    assert.equal(tabShell.getDrawerState().activeLeftViewId, "tab-beta");
+    assert.deepEqual(tabStateChanges.at(-1), { activeLeftViewId: "tab-beta" });
+    const liveTabButtons = tabsContainer.querySelectorAll(".tile-drawer-tab");
+    const alphaIcon = liveTabButtons[0].children[0];
+    assert.ok(alphaIcon, "tab button must contain an icon element");
+    alphaIcon.click();
+    assert.equal(tabShell.getDrawerState().activeLeftViewId, "tab-alpha");
+    assert.deepEqual(tabStateChanges.at(-1), { activeLeftViewId: "tab-alpha" });
+
+    // Dispose detaches the delegated listener via AbortSignal and clears rendered tab DOM.
+    const retainedBetaTab = tabsContainer.querySelectorAll(".tile-drawer-tab")[1];
+    const changesBeforeDispose = tabStateChanges.length;
+    tabShell.dispose();
+    assert.equal(
+        tabsContainer.listenerCount(),
+        0,
+        "dispose must detach delegated drawer tab click listener via AbortSignal"
+    );
+    assert.equal(
+        tabsContainer.children.length,
+        0,
+        "disposeDrawerSide must clear rendered tab buttons"
+    );
+
+    // Clicking a retained tab button reference or dispatching on tabs after dispose must be a no-op.
+    retainedBetaTab.click();
+    tabsContainer.dispatchEvent({ target: retainedBetaTab, type: "click" });
+    assert.equal(
+        tabStateChanges.length,
+        changesBeforeDispose,
+        "tab clicks after window dispose must never fire onDrawerStateChange"
+    );
+});
+
+test("Pass 5 regression: drawer tab bar preserves button nodes on active switch and registerDrawerView disposer uses object identity", () => {
+    const documentObject = createMockDocument();
+    const record = {
+        badge: null,
+        dirty: false,
+        drawerState: createDefaultDrawerState({ leftOpen: true }),
+        icon: "documents",
+        pluginId: "mock-notes",
+        subtitle: "",
+        title: "Pass 5 drawers",
+        typeId: "mock-notes:doc",
+        windowId: "win-p5-drawers",
+        workspaceId: 1,
+    };
+    const shell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: () => {},
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record,
+    });
+    documentObject.body.appendChild(shell.root);
+
+    let cleanupACalls = 0;
+    let cleanupBCalls = 0;
+    const unregisterA = shell.windowShellApi.registerDrawerView("left", {
+        default: true,
+        id: "outline",
+        mount(container) {
+            container.textContent = "Outline A";
+            return () => {
+                cleanupACalls += 1;
+            };
+        },
+        order: 1,
+        title: "Outline",
+    });
+    const unregisterFiles = shell.windowShellApi.registerDrawerView("left", {
+        id: "files",
+        mount(container) {
+            container.textContent = "Files";
+        },
+        order: 2,
+        title: "Files",
+    });
+
+    // 1. Switching active tab updates aria-selected in place without destroying <button> nodes.
+    const tabsBefore = shell.root.querySelectorAll(".tile-drawer-left .tile-drawer-tab");
+    assert.equal(tabsBefore.length, 2);
+    const outlineBtnBefore = tabsBefore[0];
+    const filesBtnBefore = tabsBefore[1];
+    filesBtnBefore.click();
+    const tabsAfter = shell.root.querySelectorAll(".tile-drawer-left .tile-drawer-tab");
+    assert.equal(tabsAfter[0], outlineBtnBefore, "tab switch must preserve first tab button DOM node");
+    assert.equal(tabsAfter[1], filesBtnBefore, "tab switch must preserve second tab button DOM node");
+    assert.equal(outlineBtnBefore.getAttribute("aria-selected"), "false");
+    assert.equal(filesBtnBefore.getAttribute("aria-selected"), "true");
+
+    // 2. Calling stale unregisterA() a second time must never remove replacement view B with the same viewId.
+    unregisterA();
+    assert.equal(cleanupACalls, 1);
+    const unregisterB = shell.windowShellApi.registerDrawerView("left", {
+        default: true,
+        id: "outline",
+        mount(container) {
+            container.textContent = "Outline B";
+            return () => {
+                cleanupBCalls += 1;
+            };
+        },
+        order: 1,
+        title: "Outline B",
+    });
+    shell.windowShellApi.activateDrawerView("left", "outline");
+    assert.equal(
+        shell.root.querySelector('.tile-drawer-left .tile-drawer-view-pane[data-drawer-view-id="outline"]')
+            ?.textContent,
+        "Outline B"
+    );
+
+    unregisterA();
+    assert.equal(cleanupBCalls, 0, "redundant stale unregisterA() must never dispose replacement view B");
+    assert.equal(
+        shell.root.querySelector('.tile-drawer-left .tile-drawer-view-pane[data-drawer-view-id="outline"]')
+            ?.textContent,
+        "Outline B",
+        "replacement view B pane must remain mounted after redundant unregisterA()"
+    );
+
+    unregisterB();
+    assert.equal(cleanupBCalls, 1);
+    unregisterFiles();
+    shell.dispose();
 });

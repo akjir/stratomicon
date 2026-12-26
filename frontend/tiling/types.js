@@ -21,6 +21,7 @@ export const DRAWER_MIN_WIDTH_PX = 160;
 export const DROP_CENTER_MAX_RATIO = 0.76;
 export const DROP_CENTER_MIN_RATIO = 0.24;
 export const DROP_ROOT_PERIMETER_PX = 16;
+export const MAX_DRAWER_VIEW_ID_LENGTH = 80;
 export const MAX_DRAWER_VIEWS_PER_SIDE = 12;
 export const MAX_FLAT_NODES_PER_WORKSPACE = 64;
 export const MAX_SPLIT_DEPTH = 8;
@@ -40,18 +41,39 @@ export const ULTRAWIDE_BREAKPOINT_PX = 1600;
 export const WINDOW_COMPACT_THRESHOLD_PX = 520;
 export const WINDOW_WIDE_THRESHOLD_PX = 760;
 
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]+/g;
 const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
+ * Returns true when two normalized per-window drawer states are field-for-field equal.
+ * @param {WindowDrawerState} leftState First drawer state snapshot.
+ * @param {WindowDrawerState} rightState Second drawer state snapshot.
+ * @returns {boolean}
+ */
+export function areDrawerStatesEqual(leftState, rightState) {
+    return (
+        leftState.activeBottomViewId === rightState.activeBottomViewId &&
+        leftState.activeLeftViewId === rightState.activeLeftViewId &&
+        leftState.activeRightViewId === rightState.activeRightViewId &&
+        leftState.bottomHeightPx === rightState.bottomHeightPx &&
+        leftState.bottomOpen === rightState.bottomOpen &&
+        leftState.leftOpen === rightState.leftOpen &&
+        leftState.leftWidthPx === rightState.leftWidthPx &&
+        leftState.rightOpen === rightState.rightOpen &&
+        leftState.rightWidthPx === rightState.rightWidthPx
+    );
+}
+
+/**
  * Clamps a finite numeric value into `[minimum, maximum]`, falling back to `fallback`.
- * @param {number} value Candidate value.
+ * @param {unknown} value Candidate value.
  * @param {number} minimum Lower inclusive bound.
  * @param {number} maximum Upper inclusive bound.
  * @param {number} [fallback] Fallback when `value` is not finite.
  * @returns {number}
  */
 export function clampFiniteNumber(value, minimum, maximum, fallback = minimum) {
-    if (!Number.isFinite(value)) {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
         return fallback;
     }
     if (minimum > maximum) {
@@ -77,18 +99,9 @@ export function clampSplitRatio(ratio) {
 export function createDefaultDrawerState(overrides = {}) {
     const safeOverrides = overrides && typeof overrides === "object" ? overrides : {};
     return {
-        activeBottomViewId:
-            typeof safeOverrides.activeBottomViewId === "string"
-                ? safeOverrides.activeBottomViewId
-                : null,
-        activeLeftViewId:
-            typeof safeOverrides.activeLeftViewId === "string"
-                ? safeOverrides.activeLeftViewId
-                : null,
-        activeRightViewId:
-            typeof safeOverrides.activeRightViewId === "string"
-                ? safeOverrides.activeRightViewId
-                : null,
+        activeBottomViewId: sanitizeDrawerViewId(safeOverrides.activeBottomViewId),
+        activeLeftViewId: sanitizeDrawerViewId(safeOverrides.activeLeftViewId),
+        activeRightViewId: sanitizeDrawerViewId(safeOverrides.activeRightViewId),
         bottomHeightPx: clampFiniteNumber(
             safeOverrides.bottomHeightPx,
             DRAWER_MIN_HEIGHT_PX,
@@ -120,6 +133,47 @@ export function createDefaultDrawerState(overrides = {}) {
  */
 export function isSafeObjectKey(key) {
     return typeof key === "string" && key.length > 0 && !UNSAFE_OBJECT_KEYS.has(key);
+}
+
+/**
+ * Returns true when a registered window type is currently launchable from the Ribbon,
+ * empty-workspace launchpad, and Fast Switcher.
+ * @param {{ ribbonVisible?: boolean | (() => boolean) } | null | undefined} typeSpec Window type descriptor.
+ * @returns {boolean}
+ */
+export function isTypeLaunchable(typeSpec) {
+    if (!typeSpec || typeof typeSpec !== "object") {
+        return false;
+    }
+    if (typeof typeSpec.ribbonVisible === "function") {
+        try {
+            return Boolean(typeSpec.ribbonVisible());
+        } catch {
+            return false;
+        }
+    }
+    return typeSpec.ribbonVisible !== false;
+}
+
+/**
+ * Normalizes a drawer view identifier by stripping ASCII control characters, trimming whitespace,
+ * clamping to `MAX_DRAWER_VIEW_ID_LENGTH`, and rejecting empty or prototype-unsafe keys.
+ * @param {unknown} rawId Candidate drawer view identifier.
+ * @returns {string | null}
+ */
+export function sanitizeDrawerViewId(rawId) {
+    if (typeof rawId !== "string") {
+        return null;
+    }
+    const normalized = rawId
+        .replace(CONTROL_CHAR_PATTERN, "")
+        .trim()
+        .slice(0, MAX_DRAWER_VIEW_ID_LENGTH)
+        .trim();
+    if (!isSafeObjectKey(normalized)) {
+        return null;
+    }
+    return normalized;
 }
 
 /**

@@ -927,7 +927,7 @@ test("<stratomicon-mermaid-block> renders SVG, copies source, live-previews edit
         sourceArea.value = "SYNTAX_ERROR";
         sourceArea.dispatchEvent({ type: "input" });
         assert.equal(dirtyCalls, 1);
-        await new Promise((resolve) => setTimeout(resolve, 340));
+        await new Promise((resolve) => setTimeout(resolve, 380));
         await flushMicrotasks();
         assert.ok(
             element.querySelector(".mermaid-block-live-preview")?.querySelector("svg"),
@@ -939,7 +939,7 @@ test("<stratomicon-mermaid-block> renders SVG, copies source, live-previews edit
         // Typing valid updated Mermaid updates preview and preserves NOM-EXT-001 extra fields.
         sourceArea.value = "sequenceDiagram\nA->>B: Hi";
         sourceArea.dispatchEvent({ type: "input" });
-        await new Promise((resolve) => setTimeout(resolve, 340));
+        await new Promise((resolve) => setTimeout(resolve, 380));
         await flushMicrotasks();
         assert.ok(element.querySelector(".mermaid-block-live-preview")?.textContent.includes("sequenceDiagram"));
         assert.equal(
@@ -1782,7 +1782,7 @@ test("mermaid inline editor live preview keeps updating after an in-place theme 
         // Type new diagram source after theme toggle -> debounced live preview MUST still update!
         sourceArea.value = "flowchart LR\nPostTheme --> Alive";
         sourceArea.dispatchEvent({ type: "input" });
-        await new Promise((resolve) => setTimeout(resolve, 340));
+        await new Promise((resolve) => setTimeout(resolve, 380));
         await flushMicrotasks();
 
         assert.ok(

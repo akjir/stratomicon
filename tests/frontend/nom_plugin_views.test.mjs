@@ -1201,3 +1201,240 @@ test("acquirePluginStylesheet uses O(1) refMap fast path without rescanning head
     first.release();
     second.release();
 });
+
+test("nom_views and file_views reject ReDoS/oversized tags, preserve merged context on incremental update, delegate element/ready getters, and guard stale Core mounts", async () => {
+    disposeAllLazyPluginRuntimes();
+    const documentObject = createMockDocument();
+    const transport = {
+        kind: "tauri",
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+
+    // 1. ReDoS-hardened CUSTOM_ELEMENT_TAG_PATTERN + MAX_CUSTOM_ELEMENT_TAG_CHARS = 128.
+    const pathologicalTag = `a${"-".repeat(25_000)}!`;
+    const oversizedValidTag = `a-${"b".repeat(127)}`; // 129 chars > 128
+    assert.equal(oversizedValidTag.length, 129);
+    const startMs = Date.now();
+    for (const badTag of [pathologicalTag, oversizedValidTag]) {
+        const badPlugin = makePlugin("ext-bad-tag", {
+            blockHandlers: [{ appliesTo: ["*"], directive: "bad", priority: 100, tagName: badTag }],
+            origin: "core",
+        });
+        const badContainer = documentObject.createElement("div");
+        const nomResult = await mountNomPluginElement(
+            badContainer,
+            { handler: badPlugin.blockHandlers[0], plugin: badPlugin },
+            {},
+            { importModule: async () => ({}), transport }
+        );
+        assert.equal(nomResult, null, `nom_views must reject invalid/oversized tag length ${badTag.length}`);
+
+        let importCalled = 0;
+        const fileContainer = documentObject.createElement("div");
+        const fileResult = await mountPluginHostView(
+            fileContainer,
+            {
+                fileName: "a.bin",
+                handler: { extensions: ["bin"], mimeTypes: [], mode: "view", priority: 100 },
+                pluginId: "core-bad-tag",
+                relativePath: "a.bin",
+                sizeBytes: 1,
+                uiEntry: "ui/viewer.js",
+                uiTagName: badTag,
+            },
+            {
+                importModule: async () => {
+                    importCalled += 1;
+                    return {};
+                },
+                plugin: { id: "core-bad-tag", origin: "core", permissions: [] },
+                transport,
+            }
+        );
+        assert.equal(importCalled, 0, "file_views must reject invalid/oversized tag before import");
+        fileResult.dispose();
+    }
+    assert.ok(Date.now() - startMs < 500, "pathological tag validation must finish without quadratic backtracking");
+
+    // 2. Entry isStale() guard skips Core stylesheet acquisition and importModule in both nom_views and file_views.
+    const staleHeadCountBefore = documentObject.head.childNodes.length;
+    let staleNomImports = 0;
+    const staleNomPlugin = makePlugin("core-stale-nom", {
+        blockHandlers: [{ appliesTo: ["*"], directive: "stale", priority: 100, tagName: "stale-nom-el" }],
+        origin: "core",
+        ui: { entry: "ui/stale.js", styles: "ui/stale.css", tagName: null },
+    });
+    const staleNomResult = await mountNomPluginElement(
+        documentObject.createElement("div"),
+        { handler: staleNomPlugin.blockHandlers[0], plugin: staleNomPlugin },
+        {},
+        {
+            importModule: async () => {
+                staleNomImports += 1;
+                return {};
+            },
+            isCurrentEpoch: () => false,
+            transport,
+        }
+    );
+    assert.equal(staleNomResult, null);
+    assert.equal(staleNomImports, 0, "stale Core nom mount must not call importModule");
+    assert.equal(
+        documentObject.head.childNodes.length,
+        staleHeadCountBefore,
+        "stale Core nom mount must not acquire stylesheet"
+    );
+
+    let staleFileImports = 0;
+    const staleFileHandle = await mountPluginHostView(
+        documentObject.createElement("div"),
+        {
+            fileName: "stale.pdf",
+            handler: { extensions: ["pdf"], mimeTypes: [], mode: "view", priority: 100 },
+            pluginId: "core-stale-file",
+            relativePath: "stale.pdf",
+            sizeBytes: 10,
+            uiEntry: "ui/viewer.js",
+            uiStyles: "ui/viewer.css",
+            uiTagName: "stale-file-el",
+        },
+        {
+            importModule: async () => {
+                staleFileImports += 1;
+                return {};
+            },
+            isPluginActive: () => false,
+            plugin: { id: "core-stale-file", origin: "core", permissions: [] },
+            transport,
+        }
+    );
+    assert.equal(staleFileImports, 0, "stale Core file mount must not call importModule");
+    assert.equal(
+        documentObject.head.childNodes.length,
+        staleHeadCountBefore,
+        "stale Core file mount must not acquire stylesheet"
+    );
+    staleFileHandle.dispose();
+
+    // 3. Mismatched options.plugin.packageSha256 must not leak into resolved entryUrl (uses targetPlugin.packageSha256).
+    const requestedUrls = [];
+    const mismatchHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-file-mismatch": {},
+        },
+    });
+    const mismatchHandle = await mountPluginHostView(
+        documentObject.createElement("div"),
+        {
+            fileName: "doc.ext",
+            handler: { extensions: ["ext"], mimeTypes: [], mode: "view", priority: 100 },
+            pluginId: "ext-file-mismatch",
+            relativePath: "doc.ext",
+            sizeBytes: 12,
+            uiEntry: "ui/viewer.js",
+            uiTagName: "ext-file-viewer",
+        },
+        {
+            fetchAssetText: async (url) => {
+                requestedUrls.push(url);
+                return "export {};";
+            },
+            globalObject: mismatchHarness.globalObject,
+            onIframeMounted: mismatchHarness.onSandboxIframeMounted,
+            plugin: {
+                id: "other-plugin-id",
+                origin: "core",
+                packageSha256: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                permissions: ["file:read"],
+            },
+            transport,
+        }
+    );
+    await mismatchHandle.ready;
+    assert.equal(
+        requestedUrls.some((url) => url.includes("deadbeef")),
+        false,
+        "mismatched options.plugin packageSha256 must not leak into asset query string"
+    );
+    const fileElementDescriptor = Object.getOwnPropertyDescriptor(mismatchHandle, "element");
+    const fileReadyDescriptor = Object.getOwnPropertyDescriptor(mismatchHandle, "ready");
+    assert.equal(typeof fileElementDescriptor?.get, "function", "file_views handle.element must be a delegating getter");
+    assert.equal(typeof fileReadyDescriptor?.get, "function", "file_views handle.ready must be a delegating getter");
+    mismatchHandle.dispose();
+
+    // 4. Incremental handle.update() on sandboxed nom_views forwards merged context without wiping omitted fields,
+    //    and handle.element is a delegating getter.
+    const receivedSnapshots = [];
+    const nomHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-incremental-nom": {
+                registerNomComponents(scope) {
+                    scope.customElements.define(
+                        "ext-incremental-block",
+                        class extends MockElement {
+                            setPluginContext(ctx) {
+                                receivedSnapshots.push({
+                                    blockId: ctx.nom.block?.id ?? null,
+                                    detailTitle: ctx.nom.detail?.title ?? null,
+                                    isEditing: ctx.nom.isEditing,
+                                });
+                            }
+
+                            updateNomContext(nextNom) {
+                                receivedSnapshots.push({
+                                    blockId: nextNom.block?.id ?? null,
+                                    detailTitle: nextNom.detail?.title ?? null,
+                                    isEditing: nextNom.isEditing,
+                                });
+                            }
+                        }
+                    );
+                },
+            },
+        },
+    });
+    const extIncrementalPlugin = makePlugin("ext-incremental-nom", {
+        blockHandlers: [
+            { appliesTo: ["*"], directive: "inc_block", priority: 100, tagName: "ext-incremental-block" },
+        ],
+        origin: "external",
+    });
+    const incMatch = resolveBlockHandler([extIncrementalPlugin], "document", "inc_block");
+    const incHandle = await mountNomPluginElement(
+        documentObject.createElement("div"),
+        incMatch,
+        {
+            block: { children: [], directive: "inc_block", id: "blk-keep" },
+            detail: { entityDirective: "document", entityId: "ent1234567", revision: "r1", title: "Kept Title" },
+            isEditing: false,
+        },
+        {
+            fetchAssetText: nomHarness.fetchPluginAssetText,
+            globalObject: nomHarness.globalObject,
+            onIframeMounted: nomHarness.onSandboxIframeMounted,
+            transport,
+        }
+    );
+    try {
+        await settleSandboxMessages(25);
+        const nomElementDescriptor = Object.getOwnPropertyDescriptor(incHandle, "element");
+        assert.equal(typeof nomElementDescriptor?.get, "function", "nom_views handle.element must be a delegating getter");
+
+        // Incremental update omitting block and detail must preserve them in the merged snapshot.
+        incHandle.update({ isEditing: true });
+        await settleSandboxMessages(25);
+
+        assert.equal(receivedSnapshots.length, 2);
+        assert.deepEqual(receivedSnapshots[1], {
+            blockId: "blk-keep",
+            detailTitle: "Kept Title",
+            isEditing: true,
+        });
+    } finally {
+        incHandle?.dispose();
+        await settleSandboxMessages(20);
+        disposeAllLazyPluginRuntimes();
+    }
+});

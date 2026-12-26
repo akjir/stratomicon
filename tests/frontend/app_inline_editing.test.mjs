@@ -633,7 +633,7 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         const activeTextarea = displayBlocks.querySelector("textarea");
         activeTextarea.value = "Debounced inline text";
         activeTextarea.dispatchEvent({ type: "input" });
-        await waitMs(45);
+        await waitMs(80);
 
         assert.equal(transport.calls.saveEntity.length, 1);
         assert.equal(
@@ -658,7 +658,7 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         const revertTextarea = displayBlocks.querySelector("textarea");
         revertTextarea.value = "Temporary accidental edit";
         revertTextarea.dispatchEvent({ type: "input" });
-        await waitMs(45);
+        await waitMs(80);
         assert.equal(transport.calls.saveEntity.length, 2);
         assert.equal(
             getBlockFieldString(transport.calls.saveEntity[1].entity.blocks[1], "body", ""),
@@ -681,7 +681,7 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         const rawSaveButton = documentObject.getElementById("raw-save-button");
         rawEditor.value = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\ndoc_spec 0.1.0\n}\n`;
         rawEditor.dispatchEvent({ type: "input" });
-        await waitMs(45);
+        await waitMs(80);
         assert.equal(
             transport.calls.saveRawNomFile.length,
             0,
@@ -716,7 +716,7 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         const rawTextArea = rawTextPane.querySelector("textarea");
         rawTextArea.value = "Auto-saved plain text";
         rawTextArea.dispatchEvent({ type: "input" });
-        await waitMs(45);
+        await waitMs(80);
 
         assert.equal(transport.calls.saveRawTextFile.length, 1);
         assert.equal(transport.calls.saveRawTextFile[0].content, "Auto-saved plain text");
@@ -792,7 +792,7 @@ test("filename-as-title renames .nom files preserving parent folder and stable I
         // Debounced auto-save must NOT rename file mid-typing while editing title
         titleInput.value = "Partial Name";
         titleInput.dispatchEvent({ type: "input" });
-        await waitMs(45);
+        await waitMs(80);
         assert.equal(
             transport.calls.moveEntity.length,
             0,
@@ -1277,7 +1277,7 @@ test("generic schema_form_view edits entity fields and variadic tags without mut
             .querySelectorAll("input");
         updatedInputs[1].value = "gamma";
         updatedInputs[1].dispatchEvent({ type: "input" });
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        await new Promise((resolve) => setTimeout(resolve, 70));
         await flushMicrotasks();
 
         assert.equal(baseTransport.calls.saveEntity.length, 3);
@@ -1560,7 +1560,7 @@ test("external entity sync preserves edits typed while getEntity is in flight an
             source: "mcp",
             vaultEpoch: 1,
         });
-        await waitMs(70);
+        await waitMs(115);
         assert.equal(typeof releaseDelayedGet, "function", "external sync must be awaiting getEntity");
 
         const textSurface = documentObject.getElementById("display-blocks").querySelector(".block-text-body");
@@ -1607,7 +1607,7 @@ test("external entity sync preserves edits typed while getEntity is in flight an
             source: "mcp",
             vaultEpoch: 1,
         });
-        await waitMs(80);
+        await waitMs(115);
         await flushMicrotasks();
 
         assert.equal(

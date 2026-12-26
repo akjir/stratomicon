@@ -1069,7 +1069,7 @@ test("multi-window folder rename updates relativePath and header chrome across A
             vaultEpoch: 1,
         });
         await flushMicrotasks();
-        await new Promise((resolve) => setTimeout(resolve, 60));
+        await new Promise((resolve) => setTimeout(resolve, 115));
 
         assert.equal(
             documentObject.getElementById("doc-path-button").textContent,

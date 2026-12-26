@@ -65,8 +65,16 @@ impl ConfigDocument {
 
         let mut app = BTreeMap::new();
         app.insert(
+            "reduced_motion".to_owned(),
+            ConfigValue::String("system".to_owned()),
+        );
+        app.insert(
             "restore_workspace_state".to_owned(),
             ConfigValue::Bool(true),
+        );
+        app.insert(
+            "ui_density".to_owned(),
+            ConfigValue::String("comfortable".to_owned()),
         );
         app.insert(
             "window_frame".to_owned(),
@@ -743,8 +751,10 @@ pub fn config_value_to_json(value: &ConfigValue) -> JsonValue {
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::ConfigInvalidValue`] for unsupported JSON shapes or
-/// [`CoreError::ConfigValueTooLarge`] when a string array exceeds [`MAX_CONFIG_LIST_ITEMS`].
+/// Returns [`CoreError::ConfigInvalidValue`] for unsupported JSON shapes,
+/// [`CoreError::ConfigControlCharacter`] for forbidden control characters, or
+/// [`CoreError::ConfigValueTooLarge`] when a string exceeds [`MAX_CONFIG_STRING_BYTES`] or an
+/// array exceeds [`MAX_CONFIG_LIST_ITEMS`].
 pub fn json_to_config_value(value: &JsonValue) -> Result<ConfigValue, CoreError> {
     match value {
         JsonValue::Bool(flag) => Ok(ConfigValue::Bool(*flag)),
@@ -752,7 +762,10 @@ pub fn json_to_config_value(value: &JsonValue) -> Result<ConfigValue, CoreError>
             .as_i64()
             .map(ConfigValue::Integer)
             .ok_or(CoreError::ConfigInvalidValue { line: 1 }),
-        JsonValue::String(text) => Ok(ConfigValue::String(text.clone())),
+        JsonValue::String(text) => {
+            validate_config_string(text)?;
+            Ok(ConfigValue::String(text.clone()))
+        }
         JsonValue::Array(items) => {
             if items.len() > MAX_CONFIG_LIST_ITEMS {
                 return Err(CoreError::ConfigValueTooLarge {
@@ -760,12 +773,17 @@ pub fn json_to_config_value(value: &JsonValue) -> Result<ConfigValue, CoreError>
                     max_length: MAX_CONFIG_LIST_ITEMS,
                 });
             }
-            let mut strings = Vec::with_capacity(items.len());
             for item in items {
                 let text = item
                     .as_str()
                     .ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
-                strings.push(text.to_owned());
+                validate_config_string(text)?;
+            }
+            let mut strings = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    strings.push(text.to_owned());
+                }
             }
             Ok(ConfigValue::StringList(strings))
         }
@@ -852,8 +870,20 @@ mod tests {
             .expect("set file-handling override");
 
         assert_eq!(
+            document.get_module_str("app", "reduced_motion"),
+            Some("system")
+        );
+        assert_eq!(
             document.get_module_bool("app", "restore_workspace_state"),
             Some(true)
+        );
+        assert_eq!(
+            document.get_module_str("app", "ui_density"),
+            Some("comfortable")
+        );
+        assert_eq!(
+            document.get_module_str("app", "window_frame"),
+            Some("custom")
         );
         assert_eq!(
             document.get_module_str("app", "window_header_mode"),
@@ -905,6 +935,48 @@ mod tests {
     }
 
     #[test]
+    fn json_to_config_value_validates_strings_and_array_items_before_cloning() {
+        let oversized = JsonValue::String("a".repeat(MAX_CONFIG_STRING_BYTES + 1));
+        assert!(matches!(
+            json_to_config_value(&oversized),
+            Err(CoreError::ConfigValueTooLarge {
+                length,
+                max_length: MAX_CONFIG_STRING_BYTES,
+            }) if length == MAX_CONFIG_STRING_BYTES + 1
+        ));
+
+        let control_char = JsonValue::String("bad\0value".to_owned());
+        assert!(matches!(
+            json_to_config_value(&control_char),
+            Err(CoreError::ConfigControlCharacter { line: 1 })
+        ));
+
+        let exact = JsonValue::String("a".repeat(MAX_CONFIG_STRING_BYTES));
+        assert!(json_to_config_value(&exact).is_ok());
+
+        let array_with_oversized = JsonValue::Array(vec![
+            JsonValue::String("ok".to_owned()),
+            JsonValue::String("b".repeat(MAX_CONFIG_STRING_BYTES + 1)),
+        ]);
+        assert!(matches!(
+            json_to_config_value(&array_with_oversized),
+            Err(CoreError::ConfigValueTooLarge {
+                length,
+                max_length: MAX_CONFIG_STRING_BYTES,
+            }) if length == MAX_CONFIG_STRING_BYTES + 1
+        ));
+
+        let array_with_control = JsonValue::Array(vec![
+            JsonValue::String("ok".to_owned()),
+            JsonValue::String("bad\x07item".to_owned()),
+        ]);
+        assert!(matches!(
+            json_to_config_value(&array_with_control),
+            Err(CoreError::ConfigControlCharacter { line: 1 })
+        ));
+    }
+
+    #[test]
     fn config_section_to_json_converts_all_option_types_deterministically() {
         let document = ConfigDocument::with_defaults();
         let editor_scope = ConfigScope::module("editor").expect("editor scope");
@@ -922,5 +994,44 @@ mod tests {
             section_json,
             config_section_to_json(&document.get_section(&editor_scope))
         );
+    }
+
+    #[test]
+    fn with_defaults_populates_app_appearance_and_preserves_dark_theme_default() {
+        let document = ConfigDocument::with_defaults();
+        let app_scope = ConfigScope::module("app").expect("app scope");
+        let app_section = document.get_section(&app_scope);
+        let keys: Vec<&str> = app_section.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "reduced_motion",
+                "restore_workspace_state",
+                "ui_density",
+                "window_frame",
+                "window_header_mode",
+            ]
+        );
+        assert_eq!(
+            app_section.get("reduced_motion"),
+            Some(&ConfigValue::String("system".to_owned()))
+        );
+        assert_eq!(
+            app_section.get("restore_workspace_state"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(
+            app_section.get("ui_density"),
+            Some(&ConfigValue::String("comfortable".to_owned()))
+        );
+        assert_eq!(
+            app_section.get("window_frame"),
+            Some(&ConfigValue::String("custom".to_owned()))
+        );
+        assert_eq!(
+            app_section.get("window_header_mode"),
+            Some(&ConfigValue::String("pinned".to_owned()))
+        );
+        assert_eq!(document.get_module_str("global", "theme"), Some("dark"));
     }
 }

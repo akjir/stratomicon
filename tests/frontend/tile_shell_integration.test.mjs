@@ -609,3 +609,77 @@ test("shortcuts modal clears #app-shell inert before restoring focus on Escape a
         app.dispose();
     }
 });
+
+test("production Tile Shell integrates Phase 2 ergonomics: mobile cycle buttons, duplicate menu item, command scope, and updated shortcuts modal", async () => {
+    const { app, documentObject, setViewportSize, stage } = await createProductionTileShellHarness();
+    try {
+        // Spawn a second multi-window app-docs instance so active workspace has 2 windows.
+        documentObject.querySelector('.tile-ribbon-btn[data-type-id="app-docs:documents"]').click();
+        await flushMicrotasks();
+
+        const cycleButtons = documentObject.querySelectorAll(".tile-mobile-cycle-btn");
+        assert.equal(cycleButtons.length, 2, "Top Bar renders prev/next mobile cycle buttons");
+        assert.equal(cycleButtons[0].hidden, true, "cycle buttons stay hidden in desktop tiled mode");
+
+        // Switch to mobile viewport -> auto-max activates and cycle buttons appear.
+        setViewportSize(390, 780);
+        await flushMicrotasks();
+        assert.equal(cycleButtons[0].hidden, false, "cycle buttons appear in mobile auto-max with 2 windows");
+        assert.equal(cycleButtons[1].hidden, false);
+
+        // Return to desktop tiled mode and verify Duplicate window appears in multi-window action menu.
+        setViewportSize(1404, 860);
+        await flushMicrotasks();
+        const docsWindow = stage.querySelector('.tile-window[data-type-id="app-docs:documents"]');
+        docsWindow.querySelector(".tile-window-menu-btn").click();
+        const menuLabels = [...documentObject.querySelectorAll('.tile-action-menu [role="menuitem"]')].map(
+            (btn) => btn.textContent
+        );
+        assert.ok(menuLabels.some((label) => label.includes("Duplicate window")));
+        documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+
+        // Fast Switcher exposes 4th "Commands" scope and '?' modal includes Phase 2 shortcuts.
+        documentObject.dispatchEvent({ altKey: true, key: "p", type: "keydown" });
+        const scopeLabels = [...documentObject.querySelectorAll(".tile-switcher-scope-btn")].map(
+            (btn) => btn.textContent
+        );
+        assert.deepEqual(scopeLabels, ["Current workspace", "All workspaces", "Launch plugin", "Commands"]);
+        documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+
+        documentObject.dispatchEvent({ key: "?", type: "keydown" });
+        const kbdTexts = [...documentObject.querySelectorAll(".tile-shortcuts-dialog .tile-kbd")].map(
+            (el) => el.textContent
+        );
+        assert.ok(kbdTexts.includes("Alt+Shift+Z"));
+        assert.ok(kbdTexts.includes("Alt+Ctrl+Arrow"));
+        assert.ok(kbdTexts.includes("Alt+Shift+P"));
+        assert.ok(kbdTexts.includes("Alt+D"));
+    } finally {
+        app.dispose();
+    }
+});
+
+test("production Tile Shell fast switcher exits command prefix mode cleanly when switching scope", async () => {
+    const { app, documentObject } = await createProductionTileShellHarness();
+    try {
+        documentObject.dispatchEvent({ altKey: true, key: "p", shiftKey: true, type: "keydown" });
+        const dialog = documentObject.querySelector(".tile-switcher-dialog");
+        assert.ok(dialog);
+        const input = dialog.querySelector(".tile-switcher-input");
+        const scopeButtons = dialog.querySelectorAll(".tile-switcher-scope-btn");
+        input.value = "> Documents";
+        input.dispatchEvent({ type: "input" });
+        scopeButtons[0].click();
+        assert.equal(input.value, "Documents");
+        const firstRow = dialog.querySelector(".tile-switcher-row");
+        assert.ok(firstRow);
+        assert.equal(
+            firstRow.dataset.commandId,
+            undefined,
+            "switching from Commands to Current workspace must display matching window instead of commands"
+        );
+        documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    } finally {
+        app.dispose();
+    }
+});

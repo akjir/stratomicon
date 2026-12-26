@@ -11,6 +11,7 @@ use stratomicon_library::{generate_unique_entity_id, is_valid_folder_name};
 
 use crate::config::{ConfigStore, StoredVaultRecord};
 use crate::error::CoreError;
+use crate::fs_util::rename_with_retry;
 use crate::runtime::VaultPath;
 
 use super::open_vault::VaultSnapshot;
@@ -117,7 +118,7 @@ pub(crate) fn join_parent_and_name(
 ///
 /// Returns [`CoreError`] when `source` cannot be moved or exceeds copy safety limits.
 pub(crate) fn move_directory_with_fallback(source: &Path, target: &Path) -> Result<(), CoreError> {
-    match fs::rename(source, target) {
+    match rename_with_retry(source, target) {
         Ok(()) => Ok(()),
         Err(rename_error) => {
             if !should_fallback_to_recursive_copy(&rename_error) {

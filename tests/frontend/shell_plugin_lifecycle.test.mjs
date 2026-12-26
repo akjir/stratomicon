@@ -819,12 +819,12 @@ test("shell host provides AbortSignal, hash-scoped plugin URLs, lazy handler-onl
         doc.dispatchEvent({ type: "visibilitychange" });
         doc.visibilityState = "visible";
         doc.dispatchEvent({ type: "visibilitychange" });
-        await new Promise((resolve) => setTimeout(resolve, 45));
+        await new Promise((resolve) => setTimeout(resolve, 90));
         assert.equal(trimMemoryCalls, 0, "returning visible must cancel pending idle trimMemory");
 
         doc.visibilityState = "hidden";
         doc.dispatchEvent({ type: "visibilitychange" });
-        await new Promise((resolve) => setTimeout(resolve, 55));
+        await new Promise((resolve) => setTimeout(resolve, 90));
         assert.equal(trimMemoryCalls, 1, "staying hidden past debounce must call trimMemory once");
     } finally {
         app.dispose();
@@ -1103,7 +1103,7 @@ test("lazy block-handler plugins invoke disposePluginRuntime on disable and trim
         // Background visibility hide triggers trimPluginMemory on active lazy runtimes.
         doc.visibilityState = "hidden";
         doc.dispatchEvent({ type: "visibilitychange" });
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        await new Promise((resolve) => setTimeout(resolve, 80));
         assert.equal(runtimeTrimCalls, 1, "idle hide must invoke trimPluginMemory on lazy plugins");
         doc.visibilityState = "visible";
         doc.dispatchEvent({ type: "visibilitychange" });

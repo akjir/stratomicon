@@ -22,12 +22,18 @@ const TRANSPORT_CALL_HANDLERS = new Map([
     [
         "create_binary_vault_file",
         (adapter, parameters) =>
-            adapter.createBinaryVaultFile(parameters.relativePath, parameters.bytesBase64 ?? ""),
+            resolveOptionalTransportCall(
+                adapter.createBinaryVaultFile?.(parameters.relativePath, parameters.bytesBase64 ?? ""),
+                adapter.kind
+            ),
     ],
     [
         "create_raw_text_file",
         (adapter, parameters) =>
-            adapter.createRawTextFile(parameters.relativePath, parameters.content ?? ""),
+            resolveOptionalTransportCall(
+                adapter.createRawTextFile?.(parameters.relativePath, parameters.content ?? ""),
+                adapter.kind
+            ),
     ],
     ["get_active_schema", (adapter) => adapter.getActiveSchema()],
     ["get_sync_rules_for", (adapter, parameters) => adapter.getSyncRulesFor(parameters.relativePath)],
@@ -36,12 +42,23 @@ const TRANSPORT_CALL_HANDLERS = new Map([
         (adapter, parameters) =>
             adapter.invokePluginCommand(parameters.pluginId, parameters.command, parameters.payload),
     ],
-    ["list_entities_page", (adapter, parameters) => adapter.listEntitiesPage(parameters.filter ?? {})],
+    [
+        "list_entities_page",
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.listEntitiesPage?.(parameters.filter ?? {}),
+                adapter.kind
+            ),
+    ],
     ["list_plugins", (adapter) => adapter.listPlugins()],
     ["list_vault_files", (adapter) => adapter.listVaultFiles()],
     [
         "list_vault_files_page",
-        (adapter, parameters) => adapter.listVaultFilesPage(parameters.filter ?? {}),
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.listVaultFilesPage?.(parameters.filter ?? {}),
+                adapter.kind
+            ),
     ],
     [
         "open_file_externally",
@@ -56,54 +73,72 @@ const TRANSPORT_CALL_HANDLERS = new Map([
     [
         "plugin_clear_workspace_state",
         (adapter, parameters) =>
-            adapter.pluginClearWorkspaceState(
-                parameters.pluginId,
-                parameters.expectedVaultEpoch ?? null
+            resolveOptionalTransportCall(
+                adapter.pluginClearWorkspaceState?.(
+                    parameters.pluginId,
+                    parameters.expectedVaultEpoch ?? null
+                ),
+                adapter.kind
             ),
     ],
     [
         "plugin_copy_vault_file",
         (adapter, parameters) =>
-            adapter.pluginCopyVaultFile(
-                parameters.pluginId,
-                parameters.sourceRelativePath,
-                parameters.targetRelativePath
+            resolveOptionalTransportCall(
+                adapter.pluginCopyVaultFile?.(
+                    parameters.pluginId,
+                    parameters.sourceRelativePath,
+                    parameters.targetRelativePath
+                ),
+                adapter.kind
             ),
     ],
     [
         "plugin_create_binary_vault_file",
         (adapter, parameters) =>
-            adapter.pluginCreateBinaryVaultFile(
-                parameters.pluginId,
-                parameters.relativePath,
-                parameters.bytesBase64 ?? ""
+            resolveOptionalTransportCall(
+                adapter.pluginCreateBinaryVaultFile?.(
+                    parameters.pluginId,
+                    parameters.relativePath,
+                    parameters.bytesBase64 ?? ""
+                ),
+                adapter.kind
             ),
     ],
     [
         "plugin_create_raw_text_file",
         (adapter, parameters) =>
-            adapter.pluginCreateRawTextFile(
-                parameters.pluginId,
-                parameters.relativePath,
-                parameters.content ?? ""
+            resolveOptionalTransportCall(
+                adapter.pluginCreateRawTextFile?.(
+                    parameters.pluginId,
+                    parameters.relativePath,
+                    parameters.content ?? ""
+                ),
+                adapter.kind
             ),
     ],
     [
         "plugin_delete_folder",
         (adapter, parameters) =>
-            adapter.pluginDeleteFolder(
-                parameters.pluginId,
-                parameters.relativePath,
-                Boolean(parameters.recursive)
+            resolveOptionalTransportCall(
+                adapter.pluginDeleteFolder?.(
+                    parameters.pluginId,
+                    parameters.relativePath,
+                    Boolean(parameters.recursive)
+                ),
+                adapter.kind
             ),
     ],
     [
         "plugin_delete_vault_file",
         (adapter, parameters) =>
-            adapter.pluginDeleteVaultFile(
-                parameters.pluginId,
-                parameters.relativePath,
-                parameters.expectedRevision ?? null
+            resolveOptionalTransportCall(
+                adapter.pluginDeleteVaultFile?.(
+                    parameters.pluginId,
+                    parameters.relativePath,
+                    parameters.expectedRevision ?? null
+                ),
+                adapter.kind
             ),
     ],
     [
@@ -113,13 +148,20 @@ const TRANSPORT_CALL_HANDLERS = new Map([
     ],
     [
         "plugin_get_lock_telemetry",
-        (adapter, parameters) => adapter.pluginGetLockTelemetry(parameters.pluginId),
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.pluginGetLockTelemetry?.(parameters.pluginId),
+                adapter.kind
+            ),
     ],
     ["plugin_get_logs", (adapter, parameters) => adapter.pluginGetLogs(parameters.pluginId)],
     [
         "plugin_get_logs_since",
         (adapter, parameters) =>
-            adapter.pluginGetLogsSince(parameters.pluginId, Number(parameters.afterSeq ?? 0)),
+            resolveOptionalTransportCall(
+                adapter.pluginGetLogsSince?.(parameters.pluginId, Number(parameters.afterSeq ?? 0)),
+                adapter.kind
+            ),
     ],
     [
         "plugin_get_sync_rules_for",
@@ -128,18 +170,29 @@ const TRANSPORT_CALL_HANDLERS = new Map([
     ],
     [
         "plugin_get_workspace_state",
-        (adapter, parameters) => adapter.pluginGetWorkspaceState(parameters.pluginId),
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.pluginGetWorkspaceState?.(parameters.pluginId),
+                adapter.kind
+            ),
     ],
     [
         "plugin_list_log_files",
-        (adapter, parameters) => adapter.pluginListLogFiles(parameters.pluginId),
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.pluginListLogFiles?.(parameters.pluginId),
+                adapter.kind
+            ),
     ],
     [
         "plugin_log_batch",
         (adapter, parameters) =>
-            adapter.pluginLogBatch(
-                parameters.pluginId,
-                Array.isArray(parameters.entries) ? parameters.entries : []
+            resolveOptionalTransportCall(
+                adapter.pluginLogBatch?.(
+                    parameters.pluginId,
+                    Array.isArray(parameters.entries) ? parameters.entries : []
+                ),
+                adapter.kind
             ),
     ],
     [
@@ -156,10 +209,13 @@ const TRANSPORT_CALL_HANDLERS = new Map([
     [
         "plugin_move_folder",
         (adapter, parameters) =>
-            adapter.pluginMoveFolder(
-                parameters.pluginId,
-                parameters.oldRelativePath,
-                parameters.newRelativePath
+            resolveOptionalTransportCall(
+                adapter.pluginMoveFolder?.(
+                    parameters.pluginId,
+                    parameters.oldRelativePath,
+                    parameters.newRelativePath
+                ),
+                adapter.kind
             ),
     ],
     [
@@ -175,7 +231,10 @@ const TRANSPORT_CALL_HANDLERS = new Map([
     [
         "plugin_read_log_file",
         (adapter, parameters) =>
-            adapter.pluginReadLogFile(parameters.pluginId, String(parameters.fileName ?? "")),
+            resolveOptionalTransportCall(
+                adapter.pluginReadLogFile?.(parameters.pluginId, String(parameters.fileName ?? "")),
+                adapter.kind
+            ),
     ],
     [
         "plugin_read_vault_file_base64",
@@ -202,11 +261,19 @@ const TRANSPORT_CALL_HANDLERS = new Map([
     ],
     [
         "plugin_reset_lock_telemetry",
-        (adapter, parameters) => adapter.pluginResetLockTelemetry(parameters.pluginId),
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.pluginResetLockTelemetry?.(parameters.pluginId),
+                adapter.kind
+            ),
     ],
     [
         "plugin_reveal_logs_directory",
-        (adapter, parameters) => adapter.pluginRevealLogsDirectory(parameters.pluginId),
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.pluginRevealLogsDirectory?.(parameters.pluginId),
+                adapter.kind
+            ),
     ],
     [
         "plugin_save_raw_text_file",
@@ -221,11 +288,14 @@ const TRANSPORT_CALL_HANDLERS = new Map([
     [
         "plugin_save_workspace_state",
         (adapter, parameters) =>
-            adapter.pluginSaveWorkspaceState(
-                parameters.pluginId,
-                parameters.version,
-                parameters.data,
-                parameters.expectedVaultEpoch ?? null
+            resolveOptionalTransportCall(
+                adapter.pluginSaveWorkspaceState?.(
+                    parameters.pluginId,
+                    parameters.version,
+                    parameters.data,
+                    parameters.expectedVaultEpoch ?? null
+                ),
+                adapter.kind
             ),
     ],
     [
@@ -372,16 +442,7 @@ export function normalizeBaseUrl(rawUrl) {
         );
     }
 
-    let parsedUrl = null;
-    try {
-        parsedUrl = new URL(rawUrl.trim());
-    } catch {
-        throw new TransportError(
-            "invalid_base_url",
-            "Backend URL must be a valid HTTP or HTTPS address.",
-            "http"
-        );
-    }
+    const parsedUrl = parseBackendBaseUrl(rawUrl.trim());
 
     if (!ALLOWED_HTTP_PROTOCOLS.has(parsedUrl.protocol)) {
         throw new TransportError(
@@ -677,6 +738,42 @@ function extractRevisionConflictDetails(record) {
             typeof record.current_revision === "string" ? record.current_revision : null;
     }
     return details;
+}
+
+/**
+ * Parses a trimmed URL string into a `URL` instance or throws a typed `TransportError`.
+ * @param {string} candidateUrl Trimmed candidate backend URL.
+ * @returns {URL}
+ */
+function parseBackendBaseUrl(candidateUrl) {
+    try {
+        return new URL(candidateUrl);
+    } catch {
+        throw new TransportError(
+            "invalid_base_url",
+            "Backend URL must be a valid HTTP or HTTPS address.",
+            "http"
+        );
+    }
+}
+
+/**
+ * Returns `pendingResult` when an optional adapter method exists, or rejects with `unknown_command`.
+ * @param {Promise<unknown> | undefined} pendingResult Optional method call result.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Promise<unknown>}
+ */
+function resolveOptionalTransportCall(pendingResult, transportKind) {
+    return (
+        pendingResult ??
+        Promise.reject(
+            new TransportError(
+                "unknown_command",
+                "Unsupported transport command requested by plugin.",
+                transportKind
+            )
+        )
+    );
 }
 
 /**

@@ -48,6 +48,7 @@ export function createShellApiForPlugin(
 ) {
     const {
         closeWindowById,
+        commandRegistry,
         contextMenu,
         copyText,
         documentObject,
@@ -202,6 +203,11 @@ export function createShellApiForPlugin(
         isModalOpen: () => (typeof isModalOpen === "function" ? Boolean(isModalOpen()) : false),
         isNodeInContextMenu: (node) => contextMenu.containsNode(node),
         nomViews: buildNomViewsApi(context, plugin, isAlive, isAuthorizedInteractive),
+        /**
+         * @param {string} message
+         * @param {string} [tone]
+         * @param {(() => void) | null} [undoHandler]
+         */
         notify(message, tone = "info", undoHandler = null) {
             if (!isAuthorizedInteractive()) {
                 return;
@@ -224,6 +230,11 @@ export function createShellApiForPlugin(
         on(eventName, handler) {
             return isAlive() ? trackDisposer(on(eventName, handler)) : () => {};
         },
+        /**
+         * @param {string} entityId
+         * @param {string | null} [blockId]
+         * @param {{ newWindow?: boolean, placement?: string }} [openOptions]
+         */
         openEntity(entityId, blockId = null, openOptions = {}) {
             if (!isAlive() || typeof entityId !== "string" || entityId.trim().length === 0) {
                 return false;
@@ -282,6 +293,12 @@ export function createShellApiForPlugin(
             if (isAlive()) {
                 context.renderRibbon?.();
             }
+        },
+        registerCommand(spec) {
+            if (!isAlive() || !commandRegistry) {
+                return () => {};
+            }
+            return trackDisposer(commandRegistry.registerCommand(pluginId, spec, { isCore }));
         },
         registerRibbonAction(spec) {
             return isAlive() ? trackDisposer(registerRibbonAction(spec)) : () => {};

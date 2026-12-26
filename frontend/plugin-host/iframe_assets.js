@@ -1,0 +1,624 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Asset fetch LRU/inflight caching, theme snapshot extraction, handshake nonce generation,
+ * session initialization, and `.nom` context serialization for sandboxed external UI plugin iframes.
+ */
+
+import { UI_TOKENS, getActiveTheme } from "../stratomicon-ui/theme_helpers.js";
+import { fetchPluginAssetText, fetchUiKitStylesText } from "../transport/plugin_assets.js";
+import { appendPackageVersionQuery } from "./helpers.js";
+import { PLUGIN_BRIDGE_PROTOCOL } from "./sandbox_crypto.js";
+
+const ALL_SANDBOX_THEME_VARS = Object.freeze(Object.values(UI_TOKENS));
+const HOST_BOUND_FETCH_CACHE = new WeakMap();
+const MAX_CACHED_PLUGIN_ASSETS = 64;
+const PLUGIN_ASSET_INFLIGHT_CACHE = new WeakMap();
+const PLUGIN_ASSET_TEXT_CACHE = new WeakMap();
+const THEME_PAYLOAD_CACHE = new WeakMap();
+
+/**
+ * Reads and caches the active theme polarity, density, reduced-motion preference, and Tier 2 CSS
+ * custom properties for cross-realm sync.
+ * @param {Document | null | undefined} documentObject Host document.
+ * @param {Record<string, any>} globalObject Host window/global object.
+ * @param {string | null} [explicitTheme] Optional explicit theme polarity override.
+ * @param {unknown} [eventToken] Optional event identity token for cache busting.
+ * @returns {Readonly<{ density: "comfortable" | "compact", motion: "no-preference" | "reduce" | "system", theme: "dark" | "light", tokens: Readonly<Record<string, string>> }>}
+ */
+export function buildThemePayload(
+    documentObject,
+    globalObject,
+    explicitTheme = null,
+    eventToken = null
+) {
+    const resolvedTheme =
+        explicitTheme === "light" || explicitTheme === "dark"
+            ? explicitTheme
+            : getActiveTheme(documentObject);
+    const rootElement = documentObject?.documentElement ?? null;
+    const rawDensity =
+        rootElement?.dataset?.density ?? rootElement?.getAttribute?.("data-density") ?? null;
+    /** @type {"comfortable" | "compact"} */
+    const resolvedDensity = rawDensity === "compact" ? "compact" : "comfortable";
+    const rawMotion =
+        rootElement?.dataset?.motion ?? rootElement?.getAttribute?.("data-motion") ?? null;
+    /** @type {"no-preference" | "reduce" | "system"} */
+    const resolvedMotion =
+        rawMotion === "reduce" || rawMotion === "no-preference" ? rawMotion : "system";
+    const cacheKey = `${resolvedTheme}\0${resolvedDensity}\0${resolvedMotion}`;
+    const getComputedStyleRef =
+        typeof globalObject?.getComputedStyle === "function" ? globalObject.getComputedStyle : null;
+    if (documentObject && typeof documentObject === "object") {
+        const cached = THEME_PAYLOAD_CACHE.get(documentObject);
+        const tokenMatches = eventToken === null || cached?.eventToken === eventToken;
+        if (
+            cached &&
+            cached.cacheKey === cacheKey &&
+            cached.getComputedStyleRef === getComputedStyleRef &&
+            tokenMatches
+        ) {
+            return cached.payload;
+        }
+    }
+
+    /** @type {Record<string, string>} */
+    const cssVarMap = {};
+    const computedStyle =
+        rootElement && getComputedStyleRef !== null
+            ? getComputedStyleRef.call(globalObject, rootElement)
+            : null;
+    if (computedStyle && typeof computedStyle.getPropertyValue === "function") {
+        for (const cssVar of ALL_SANDBOX_THEME_VARS) {
+            const value = String(computedStyle.getPropertyValue(cssVar) ?? "").trim();
+            if (value.length > 0) {
+                cssVarMap[cssVar] = value;
+            }
+        }
+    }
+    const payload = Object.freeze({
+        density: resolvedDensity,
+        motion: resolvedMotion,
+        theme: resolvedTheme,
+        tokens: Object.freeze(cssVarMap),
+    });
+    if (documentObject && typeof documentObject === "object") {
+        THEME_PAYLOAD_CACHE.set(documentObject, {
+            cacheKey,
+            eventToken,
+            getComputedStyleRef,
+            payload,
+        });
+    }
+    return payload;
+}
+
+/**
+ * Fetches plugin script/CSS and UI-kit assets, generates a CSPRNG handshake nonce, navigates the
+ * sandbox iframe to its blob document, and transfers a `MessageChannel` port on authenticated
+ * `sandbox:ready`.
+ * @param {Record<string, any>} context Bound mount state, DOM nodes, and host callbacks.
+ * @returns {Promise<boolean>}
+ */
+export async function initializeSandboxSession(context) {
+    const {
+        attachHostObservers,
+        bindPortHandlers,
+        clearHandshakeTimer,
+        container,
+        documentObject,
+        fetchAbortController,
+        finalizeTeardown,
+        frameDocument,
+        getLatestNomContext,
+        globalObject,
+        handshakeTimeoutMs,
+        hostCleanups,
+        iframe,
+        isDisposedOrUnmounting,
+        options,
+        plugin,
+        renderLocalPluginError,
+        revokeFrameBlob,
+        scopedSystemFs,
+        setFrameBlobUrl,
+        setHandshakeTimer,
+        setLastSentTheme,
+        slotId,
+        surface,
+        windowId,
+        workspaceId,
+    } = context;
+
+    if (isDisposedOrUnmounting()) {
+        return false;
+    }
+
+    const ChannelCtor = globalObject?.MessageChannel ?? globalThis?.MessageChannel ?? null;
+    if (typeof ChannelCtor !== "function") {
+        renderLocalPluginError("MessageChannel is unavailable in this environment.");
+        return false;
+    }
+
+    const baseHref =
+        typeof globalObject?.location?.href === "string" ? globalObject.location.href : null;
+    const fetchAsset = options.fetchAssetText ?? fetchPluginAssetText;
+    const entryPath = options.entryPath ?? plugin?.ui?.entry ?? null;
+    const stylesPath =
+        options.stylesPath !== undefined ? options.stylesPath : (plugin?.ui?.styles ?? null);
+
+    let entrySource = typeof options.entrySource === "string" ? options.entrySource : null;
+    let stylesSource = typeof options.stylesSource === "string" ? options.stylesSource : null;
+    let uiKitStylesSource =
+        typeof options.uiKitStylesSource === "string" ? options.uiKitStylesSource : null;
+
+    /** @type {Promise<{ error: unknown, text: string | null }>} */
+    let entryFetchPromise;
+    if (entrySource !== null) {
+        entryFetchPromise = Promise.resolve({ error: null, text: entrySource });
+    } else {
+        const rawEntryUrl =
+            typeof entryPath === "string" &&
+            typeof options.transport?.resolvePluginAssetUrl === "function"
+                ? options.transport.resolvePluginAssetUrl(plugin.id, entryPath)
+                : null;
+        const entryUrl = appendPackageVersionQuery(rawEntryUrl, plugin?.packageSha256);
+        if (entryUrl === null) {
+            renderLocalPluginError("Plugin UI entry asset URL could not be resolved.");
+            return false;
+        }
+        entryFetchPromise = fetchCachedPluginAssetText(fetchAsset, plugin, entryPath, entryUrl, {
+            baseHref,
+            signal: fetchAbortController.signal,
+        })
+            .then((text) => ({ error: null, text }))
+            .catch((error) => ({ error, text: null }));
+    }
+
+    /** @type {Promise<string | null>} */
+    let stylesFetchPromise = Promise.resolve(stylesSource);
+    if (
+        stylesSource === null &&
+        typeof stylesPath === "string" &&
+        stylesPath.length > 0 &&
+        typeof options.transport?.resolvePluginAssetUrl === "function"
+    ) {
+        const rawStylesUrl = options.transport.resolvePluginAssetUrl(plugin.id, stylesPath);
+        const stylesUrl = appendPackageVersionQuery(rawStylesUrl, plugin?.packageSha256);
+        if (stylesUrl !== null) {
+            stylesFetchPromise = fetchCachedPluginAssetText(
+                fetchAsset,
+                plugin,
+                stylesPath,
+                stylesUrl,
+                {
+                    baseHref,
+                    signal: fetchAbortController.signal,
+                }
+            ).catch(() => null);
+        }
+    }
+
+    const hostFetch = resolveHostFetchImpl(globalObject);
+    /** @type {Promise<string | null>} */
+    const uiKitFetchPromise =
+        uiKitStylesSource === null && baseHref && hostFetch !== null
+            ? fetchUiKitStylesText({
+                  baseHref,
+                  fetchImpl: hostFetch,
+                  signal: fetchAbortController.signal,
+              }).catch(() => null)
+            : Promise.resolve(uiKitStylesSource);
+
+    const [entryResult, resolvedStyles, resolvedUiKitStyles] = await Promise.all([
+        entryFetchPromise,
+        stylesFetchPromise,
+        uiKitFetchPromise,
+    ]);
+
+    if (entryResult.error !== null) {
+        if (!isDisposedOrUnmounting()) {
+            renderLocalPluginError(
+                entryResult.error instanceof Error
+                    ? entryResult.error.message
+                    : "Could not load external plugin script."
+            );
+        }
+        return false;
+    }
+
+    entrySource = entryResult.text;
+    stylesSource = resolvedStyles;
+    uiKitStylesSource = resolvedUiKitStyles;
+
+    if (isDisposedOrUnmounting()) {
+        return false;
+    }
+
+    let nonce;
+    try {
+        nonce = createHandshakeNonce(globalObject);
+    } catch (error) {
+        renderLocalPluginError(
+            error instanceof Error
+                ? error.message
+                : "Cryptographic RNG (crypto.getRandomValues) is unavailable."
+        );
+        return false;
+    }
+    const systemFsMethods =
+        scopedSystemFs && typeof scopedSystemFs === "object"
+            ? Object.keys(scopedSystemFs).filter(
+                  (name) =>
+                      typeof /** @type {Record<string, unknown>} */ (scopedSystemFs)[name] ===
+                      "function"
+              )
+            : ["getCapabilities"];
+    const buildInitPayload = () => {
+        const themeSnapshot = buildThemePayload(documentObject, globalObject);
+        const resolvedVaultEpoch =
+            typeof options.getVaultEpoch === "function"
+                ? options.getVaultEpoch()
+                : options.vaultEpoch;
+        return {
+            entrySource,
+            fileContext: options.fileContext ?? null,
+            handler: options.handler ?? null,
+            hasShellApi: options.shellApi !== null && options.shellApi !== undefined,
+            initialDrawerState: options.initialDrawerState ?? null,
+            launchParams: options.launchParams ?? null,
+            nomContext: getLatestNomContext(),
+            nonce,
+            plugin: serializePluginDescriptorSnapshot(plugin),
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            restoredState: options.restoredState ?? null,
+            restoreWorkspaceState: options.restoreWorkspaceState !== false,
+            size: {
+                height: Number.isFinite(container.clientHeight) ? container.clientHeight : 0,
+                width: Number.isFinite(container.clientWidth) ? container.clientWidth : 0,
+            },
+            slotId,
+            stylesSource,
+            surface,
+            systemFsMethods,
+            tagName: options.tagName ?? null,
+            themeSnapshot,
+            type: "host:init",
+            uiKitStylesSource,
+            vaultEpoch: Number.isFinite(resolvedVaultEpoch) ? resolvedVaultEpoch : 0,
+            windowId,
+            workspaceId,
+        };
+    };
+
+    const handshakePromise = new Promise((resolve) => {
+        let completed = false;
+        /** @type {(() => void) | null} */
+        let handshakeCleanup = null;
+        const finish = (ok) => {
+            if (completed) {
+                return;
+            }
+            completed = true;
+            clearHandshakeTimer();
+            globalObject.removeEventListener?.("message", handleReadyMessage);
+            if (handshakeCleanup !== null) {
+                const cleanupIndex = hostCleanups.indexOf(handshakeCleanup);
+                if (cleanupIndex >= 0) {
+                    hostCleanups.splice(cleanupIndex, 1);
+                }
+                handshakeCleanup = null;
+            }
+            entrySource = null;
+            stylesSource = null;
+            uiKitStylesSource = null;
+            resolve(ok);
+        };
+
+        const handleReadyMessage = (event) => {
+            const frameWindow = iframe.contentWindow ?? null;
+            if (
+                isDisposedOrUnmounting() ||
+                frameWindow === null ||
+                event?.source !== frameWindow ||
+                event?.origin !== "null" ||
+                event?.data?.protocol !== PLUGIN_BRIDGE_PROTOCOL ||
+                event?.data?.type !== "sandbox:ready" ||
+                event?.data?.nonce !== nonce
+            ) {
+                return;
+            }
+            const channel = new ChannelCtor();
+            bindPortHandlers(channel.port1);
+            attachHostObservers();
+            revokeFrameBlob();
+            try {
+                const initMessage = buildInitPayload();
+                setLastSentTheme(initMessage.themeSnapshot.theme);
+                frameWindow.postMessage(initMessage, "*", [channel.port2]);
+                finish(true);
+            } catch {
+                try {
+                    channel.port2?.close?.();
+                } catch {
+                    // Ignore already-closed port errors.
+                }
+                renderLocalPluginError("Failed to initialize external plugin sandbox channel.");
+                finish(false);
+            }
+        };
+
+        globalObject.addEventListener?.("message", handleReadyMessage);
+        handshakeCleanup = () => {
+            globalObject.removeEventListener?.("message", handleReadyMessage);
+            finish(false);
+        };
+        hostCleanups.push(handshakeCleanup);
+
+        const timerId = setTimeout(() => {
+            if (completed || isDisposedOrUnmounting()) {
+                return;
+            }
+            renderLocalPluginError(`External plugin ${plugin.id} timed out while initializing.`);
+            finish(false);
+        }, handshakeTimeoutMs);
+        const timerHandle = /** @type {{ unref?: () => void }} */ (
+            /** @type {unknown} */ (timerId)
+        );
+        if (typeof timerHandle?.unref === "function") {
+            timerHandle.unref();
+        }
+        setHandshakeTimer(timerId);
+    });
+
+    if (typeof URL?.createObjectURL === "function" && typeof Blob === "function") {
+        const blobUrl = URL.createObjectURL(
+            new Blob([frameDocument.html], { type: "text/html;charset=utf-8" })
+        );
+        setFrameBlobUrl(blobUrl);
+        iframe.src = `${blobUrl}#nonce=${nonce}`;
+    } else {
+        iframe.setAttribute("data-sandbox-nonce", nonce);
+    }
+
+    if (typeof options.onIframeMounted === "function") {
+        options.onIframeMounted({
+            frameDocument,
+            iframe,
+            initPayload: buildInitPayload(),
+            nonce,
+        });
+    }
+
+    const ok = await handshakePromise;
+    if (!ok && isDisposedOrUnmounting()) {
+        finalizeTeardown();
+    }
+    return ok;
+}
+
+/**
+ * Serializes the safe data-only subset of a `.nom` entity/block view context for cross-realm
+ * delivery over `MessageChannel`. For `nom_block` surfaces, omits `file` and redacts `detail` to
+ * minimal enclosing entity metadata so block handlers without `file:read` cannot inspect sibling
+ * blocks or full raw `.nom` source.
+ * @param {NomHandlerViewContext | null | undefined} nomContext Live `.nom` handler context.
+ * @param {string | null} [surface] Target sandbox surface (`"nom_block"`, `"nom_entity"`, etc.).
+ * @returns {Record<string, unknown>}
+ */
+export function serializeNomContextSnapshot(nomContext, surface = null) {
+    if (!nomContext || typeof nomContext !== "object") {
+        return {};
+    }
+    const isBlockSurface = surface === "nom_block";
+    /** @type {unknown} */
+    let safeDetail = nomContext.detail ?? null;
+    if (isBlockSurface && safeDetail && typeof safeDetail === "object") {
+        const detailRecord = /** @type {Record<string, unknown>} */ (safeDetail);
+        safeDetail = {
+            entityDirective:
+                typeof detailRecord.entityDirective === "string"
+                    ? detailRecord.entityDirective
+                    : null,
+            entityId: typeof detailRecord.entityId === "string" ? detailRecord.entityId : null,
+            revision: typeof detailRecord.revision === "string" ? detailRecord.revision : null,
+            title: typeof detailRecord.title === "string" ? detailRecord.title : null,
+        };
+    }
+    /** @type {Record<string, unknown>} */
+    const snapshot = {
+        activeSchema: nomContext.activeSchema ?? null,
+        block: nomContext.block ?? null,
+        blockIndex: Number.isInteger(nomContext.blockIndex) ? nomContext.blockIndex : null,
+        blockRule: nomContext.blockRule ?? null,
+        detail: safeDetail,
+        diagnostics: Array.isArray(nomContext.diagnostics) ? nomContext.diagnostics : [],
+        editingTarget: nomContext.editingTarget ?? null,
+        entityRule: nomContext.entityRule ?? null,
+        focusHint: nomContext.focusHint ?? null,
+        headingNumberLabel:
+            typeof nomContext.headingNumberLabel === "string"
+                ? nomContext.headingNumberLabel
+                : null,
+        isEditing: Boolean(nomContext.isEditing),
+        readOnly: Boolean(nomContext.readOnly),
+        theme: typeof nomContext.theme === "string" ? nomContext.theme : null,
+        vaultEpoch: Number.isFinite(nomContext.vaultEpoch) ? nomContext.vaultEpoch : null,
+    };
+    if (!isBlockSurface) {
+        snapshot.file = nomContext.file ?? null;
+    }
+    return snapshot;
+}
+
+function awaitSharedInflightAsset(inflightEntry, callerSignal, onAllWaitersAborted) {
+    if (callerSignal?.aborted) {
+        return Promise.reject(new Error("Plugin asset fetch aborted."));
+    }
+    inflightEntry.activeWaiters += 1;
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+            if (callerSignal && typeof callerSignal.removeEventListener === "function") {
+                callerSignal.removeEventListener("abort", onAbort);
+            }
+        };
+        const onAbort = () => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            inflightEntry.activeWaiters = Math.max(0, inflightEntry.activeWaiters - 1);
+            if (inflightEntry.activeWaiters === 0) {
+                onAllWaitersAborted();
+                inflightEntry.controller.abort();
+            }
+            reject(new Error("Plugin asset fetch aborted."));
+        };
+        if (callerSignal && typeof callerSignal.addEventListener === "function") {
+            callerSignal.addEventListener("abort", onAbort, { once: true });
+        }
+        inflightEntry.promise.then(
+            (value) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                cleanup();
+                inflightEntry.activeWaiters = Math.max(0, inflightEntry.activeWaiters - 1);
+                resolve(value);
+            },
+            (error) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                cleanup();
+                inflightEntry.activeWaiters = Math.max(0, inflightEntry.activeWaiters - 1);
+                reject(error);
+            }
+        );
+    });
+}
+
+function createHandshakeNonce(globalObject) {
+    const bytes = new Uint8Array(16);
+    const hasExplicitCrypto =
+        globalObject !== null &&
+        globalObject !== undefined &&
+        typeof globalObject === "object" &&
+        "crypto" in globalObject;
+    const cryptoApi = hasExplicitCrypto ? globalObject.crypto : (globalThis?.crypto ?? null);
+    if (!cryptoApi || typeof cryptoApi.getRandomValues !== "function") {
+        throw new Error("Cryptographic RNG (crypto.getRandomValues) is unavailable.");
+    }
+    cryptoApi.getRandomValues(bytes);
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function fetchCachedPluginAssetText(fetchAsset, plugin, assetPath, assetUrl, fetchOptions) {
+    if (fetchOptions?.signal?.aborted) {
+        return Promise.reject(new Error("Plugin asset fetch aborted."));
+    }
+    const packageSha256 =
+        typeof plugin?.packageSha256 === "string" && plugin.packageSha256.length > 0
+            ? plugin.packageSha256
+            : null;
+    if (packageSha256 === null || typeof assetPath !== "string" || assetPath.length === 0) {
+        return fetchAsset(assetUrl, fetchOptions);
+    }
+    let cacheForFetcher = PLUGIN_ASSET_TEXT_CACHE.get(fetchAsset);
+    if (!cacheForFetcher) {
+        cacheForFetcher = new Map();
+        PLUGIN_ASSET_TEXT_CACHE.set(fetchAsset, cacheForFetcher);
+    }
+    const cacheKey = `${String(plugin?.id ?? "")}\u0000${packageSha256}\u0000${assetPath}`;
+    if (cacheForFetcher.has(cacheKey)) {
+        const cachedValue = cacheForFetcher.get(cacheKey);
+        cacheForFetcher.delete(cacheKey);
+        cacheForFetcher.set(cacheKey, cachedValue);
+        return Promise.resolve(cachedValue);
+    }
+    let inflightForFetcher = PLUGIN_ASSET_INFLIGHT_CACHE.get(fetchAsset);
+    if (!inflightForFetcher) {
+        inflightForFetcher = new Map();
+        PLUGIN_ASSET_INFLIGHT_CACHE.set(fetchAsset, inflightForFetcher);
+    }
+    let inflightEntry = inflightForFetcher.get(cacheKey);
+    if (!inflightEntry) {
+        const sharedController = new AbortController();
+        const sharedOptions =
+            fetchOptions && typeof fetchOptions === "object"
+                ? { ...fetchOptions, signal: sharedController.signal }
+                : { signal: sharedController.signal };
+        const sharedPromise = Promise.resolve()
+            .then(() => fetchAsset(assetUrl, sharedOptions))
+            .then((assetText) => {
+                if (inflightForFetcher.get(cacheKey) === inflightEntry) {
+                    inflightForFetcher.delete(cacheKey);
+                }
+                if (typeof assetText === "string") {
+                    if (cacheForFetcher.size >= MAX_CACHED_PLUGIN_ASSETS) {
+                        const oldestKey = cacheForFetcher.keys().next().value;
+                        if (oldestKey !== undefined) {
+                            cacheForFetcher.delete(oldestKey);
+                        }
+                    }
+                    cacheForFetcher.set(cacheKey, assetText);
+                }
+                return assetText;
+            })
+            .catch((error) => {
+                if (inflightForFetcher.get(cacheKey) === inflightEntry) {
+                    inflightForFetcher.delete(cacheKey);
+                }
+                throw error;
+            });
+        sharedPromise.catch(() => {});
+        inflightEntry = {
+            activeWaiters: 0,
+            controller: sharedController,
+            promise: sharedPromise,
+        };
+        inflightForFetcher.set(cacheKey, inflightEntry);
+    }
+    return awaitSharedInflightAsset(inflightEntry, fetchOptions?.signal ?? null, () => {
+        if (inflightForFetcher.get(cacheKey) === inflightEntry) {
+            inflightForFetcher.delete(cacheKey);
+        }
+    });
+}
+
+function resolveHostFetchImpl(globalObject) {
+    if (
+        !globalObject ||
+        typeof globalObject !== "object" ||
+        typeof globalObject.fetch !== "function"
+    ) {
+        return null;
+    }
+    const rawFetch = globalObject.fetch;
+    const cached = HOST_BOUND_FETCH_CACHE.get(globalObject);
+    if (cached && cached.rawFetch === rawFetch) {
+        return cached.boundFetch;
+    }
+    const boundFetch = rawFetch.bind(globalObject);
+    HOST_BOUND_FETCH_CACHE.set(globalObject, { boundFetch, rawFetch });
+    return boundFetch;
+}
+
+function serializePluginDescriptorSnapshot(plugin) {
+    return {
+        approvedHostPermissions: Array.isArray(plugin?.approvedHostPermissions)
+            ? [...plugin.approvedHostPermissions]
+            : [],
+        id: String(plugin?.id ?? ""),
+        name: String(plugin?.name ?? plugin?.id ?? ""),
+        origin: String(plugin?.origin ?? "external"),
+        permissions: Array.isArray(plugin?.permissions) ? [...plugin.permissions] : [],
+        uiSlots: Array.isArray(plugin?.uiSlots) ? plugin.uiSlots.map((slot) => ({ ...slot })) : [],
+        version: String(plugin?.version ?? "0.0.0"),
+    };
+}

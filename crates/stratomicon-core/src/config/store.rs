@@ -13,7 +13,9 @@ use std::sync::Arc;
 use stratomicon_library::NomUtcTimestamp;
 
 use crate::error::CoreError;
-use crate::fs_util::{read_regular_file_bounded_bytes, write_utf8_atomically};
+use crate::fs_util::{
+    read_regular_file_bounded_bytes, strip_path_prefix_with_case, write_utf8_atomically,
+};
 
 use super::codec::{looks_like_nom_base_file, StoredConfigFile};
 use super::legacy_codec::parse_config_nom as parse_legacy_config_nom;
@@ -254,13 +256,27 @@ impl ConfigStore {
 
     /// Updates the attached on-disk `config.nom` paths when a parent vault directory moved or renamed.
     pub(crate) fn remap_config_path_prefix(&mut self, old_prefix: &Path, new_prefix: &Path) {
+        self.remap_config_path_prefix_with_case(old_prefix, new_prefix, cfg!(windows));
+    }
+
+    /// Updates attached on-disk `config.nom` paths using configurable ASCII case folding.
+    fn remap_config_path_prefix_with_case(
+        &mut self,
+        old_prefix: &Path,
+        new_prefix: &Path,
+        ignore_ascii_case: bool,
+    ) {
         if let Some(current_path) = self.config_path.as_deref() {
-            if let Ok(suffix) = current_path.strip_prefix(old_prefix) {
+            if let Some(suffix) =
+                strip_path_prefix_with_case(current_path, old_prefix, ignore_ascii_case)
+            {
                 self.config_path = Some(new_prefix.join(suffix));
             }
         }
         if let Some(local_path) = self.vault_local_path.as_deref() {
-            if let Ok(suffix) = local_path.strip_prefix(old_prefix) {
+            if let Some(suffix) =
+                strip_path_prefix_with_case(local_path, old_prefix, ignore_ascii_case)
+            {
                 self.vault_local_path = Some(new_prefix.join(suffix));
             }
         }
@@ -692,6 +708,7 @@ fn write_config_atomically(path: &Path, content: &str) -> Result<(), CoreError> 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use stratomicon_library::is_valid_entity_id;
@@ -702,13 +719,16 @@ mod tests {
     use super::super::validation::MAX_PLUGIN_CONFIG_BYTES;
     use super::*;
 
+    static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos();
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "stratomicon-{label}-{}-{nanos}",
+            "stratomicon-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ))
     }
@@ -1275,5 +1295,48 @@ mod tests {
         assert_eq!(store.document().get_bool(&plugin_scope, "beta"), Some(true));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn remap_config_path_prefix_handles_windows_case_insensitive_paths() {
+        let mut store = ConfigStore::new();
+        store.config_path = Some(PathBuf::from(r"c:\Vaults\Work\.stratomicon\config.nom"));
+        store.vault_local_path = Some(PathBuf::from(r"C:\VAULTS\work\.stratomicon\local.nom"));
+
+        // Case-sensitive mode must not remap mismatched drive or folder casing.
+        store.remap_config_path_prefix_with_case(
+            Path::new(r"C:\vaults\work"),
+            Path::new("D:/Archive/Work"),
+            false,
+        );
+        assert_eq!(
+            store.config_path.as_deref(),
+            Some(Path::new(r"c:\Vaults\Work\.stratomicon\config.nom"))
+        );
+
+        // Windows case-insensitive mode remaps both device and vault_local paths.
+        store.remap_config_path_prefix_with_case(
+            Path::new(r"C:\vaults\work"),
+            Path::new("D:/Archive/Work"),
+            true,
+        );
+        assert_eq!(
+            store.config_path.as_deref(),
+            Some(
+                Path::new("D:/Archive/Work")
+                    .join(".stratomicon")
+                    .join("config.nom")
+                    .as_path()
+            )
+        );
+        assert_eq!(
+            store.vault_local_path.as_deref(),
+            Some(
+                Path::new("D:/Archive/Work")
+                    .join(".stratomicon")
+                    .join("local.nom")
+                    .as_path()
+            )
+        );
     }
 }

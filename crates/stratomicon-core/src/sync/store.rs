@@ -1123,19 +1123,23 @@ fn path_exists_via_lstat(path: &Path) -> Result<bool, SyncError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::sync::conflict::SyncConflictBuilder;
 
     use super::*;
 
+    static TEST_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     fn unique_temp_vault(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system time")
             .as_nanos();
+        let sequence = TEST_VAULT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "stratomicon-sync-store-{label}-{}-{nanos}",
+            "stratomicon-sync-store-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("create temp dir");

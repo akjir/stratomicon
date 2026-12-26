@@ -480,6 +480,8 @@ interface ShellPopoverSpec {
 /** Reusable safe-DOM modal and popover controller owned by the App Shell. */
 interface ShellOverlayController {
     closeForOwner: (ownerPluginId: string) => void;
+    closePopover?: () => void;
+    closeTopModal?: () => boolean;
     dispose: () => void;
     isModalOpen: () => boolean;
     isPopoverOpen: () => boolean;
@@ -801,12 +803,15 @@ interface TileWorkspaceRecord {
 
 /** Pure multi-workspace tiling state store interface returned by `createWorkspaceStore`. */
 interface TileWorkspaceStore {
+    applyLayoutPreset?: (presetIdOrName: string, workspaceId?: number) => boolean;
     balanceWorkspace: (workspaceId?: number) => boolean;
+    canRedo?: () => boolean;
     canUndo: () => boolean;
     closeWindow: (
         windowId: string,
         closeOptions?: { capturedState?: unknown; recordUndo?: boolean }
     ) => boolean;
+    deleteLayoutPreset?: (presetIdOrName: string) => boolean;
     expandWorkspaces: () => number;
     findEntityHostWindowType: () => TileWindowTypeRegistration | null;
     findVaultFileHostWindowType: () => TileWindowTypeRegistration | null;
@@ -817,6 +822,7 @@ interface TileWorkspaceStore {
     getAllWindows: () => TileWindowRecord[];
     getDefaultWindowType: () => TileWindowTypeRegistration | null;
     getHeaderVisibility: () => "auto" | "pinned";
+    getLayoutPresets?: () => Array<Record<string, any>>;
     getMinSizeMap: () => Map<string, { height: number; width: number }>;
     getVisibleWorkspaceCount: () => number;
     getWindow: (windowId: string) => TileWindowRecord | null;
@@ -824,6 +830,7 @@ interface TileWorkspaceStore {
     getWindowType: (typeId: string) => TileWindowTypeRegistration | null;
     getWindowTypes: () => TileWindowTypeRegistration[];
     getWorkspace: (workspaceId: number) => TileWorkspaceRecord | null;
+    getWorkspaceWindowIds?: (workspaceId?: number) => string[];
     getWorkspaceWindows: (workspaceId?: number) => TileWindowRecord[];
     hydrateState: (
         rawSnapshot: unknown,
@@ -849,19 +856,24 @@ interface TileWorkspaceStore {
         targetWorkspaceId: number,
         moveOptions?: { follow?: boolean; splitWidthMultiplier?: number; stageRect?: TileRect }
     ) => boolean;
+    redoLastLayoutAction?: () => boolean;
     registerWindowType: (registration: Record<string, any>) => void;
     renameWorkspace: (workspaceId: number, label: string) => boolean;
     resetToEmpty: () => void;
+    resizeFocusedWindow?: (direction: "down" | "left" | "right" | "up", delta?: number) => boolean;
+    saveLayoutPreset?: (name: string, workspaceId?: number) => Record<string, any> | null;
     serializeState: () => Record<string, unknown>;
     setHeaderVisibility: (mode: "auto" | "pinned") => void;
     setLayoutMode: (workspaceId: number, mode: "maximized" | "tiled") => boolean;
     setSplitRatio: (workspaceId: number, splitId: string, nextRatio: number) => boolean;
+    shrinkWorkspaces?: () => boolean;
     spawnWindow: (
         typeId: string,
         spawnOptions?: Record<string, any>
     ) => TileWindowRecord | null;
     subscribe: (listener: (change: { reason: string; workspaceId: number }) => void) => () => void;
     swapSpatialNeighbor: (direction: string, stageRect: TileRect) => boolean;
+    swapWorkspaces?: (workspaceIdA: number, workspaceIdB: number) => boolean;
     switchWorkspace: (workspaceId: number) => boolean;
     toggleMaximizeMode: (workspaceId?: number) => boolean;
     toggleSplitAxis: (windowId: string) => boolean;
@@ -1097,6 +1109,7 @@ interface MountSandboxedPluginIframeOptions {
         initPayload: Record<string, unknown>;
         nonce: string;
     }) => void;
+    onIframeReplaced?: (iframe: HTMLIFrameElement) => void;
     onPluginError?: (message: string) => void;
     onSandboxShortcut?: (shortcut: SandboxShortcutPayload) => void;
     onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void;
@@ -1161,6 +1174,7 @@ interface SandboxedIframeMountHandle {
     readonly isInitialized: boolean;
     ready: Promise<boolean>;
     requestBeforeClose: (timeoutMs?: number) => Promise<boolean>;
+    retry: () => Promise<boolean>;
     sendEvent: (eventName: string, payload?: unknown) => boolean;
     sendNomUpdate: (nextNomContext: NomHandlerViewContext) => void;
 }
@@ -1377,6 +1391,43 @@ interface PluginLogApi {
     withContext: (defaultFields: Record<string, unknown>) => Readonly<PluginLogApi>;
 }
 
+/** Shell or plugin command specification registered via `shell.registerCommand`. */
+interface ShellCommandSpec {
+    category?: string;
+    description?: string;
+    icon?: string;
+    id: string;
+    keywords?: string[];
+    run: () => Promise<void> | void;
+    shortcut?: string;
+    title: string;
+    when?: () => boolean;
+}
+
+/** Public read-only command snapshot exposed to the Command Palette. */
+interface ShellCommandSnapshot {
+    category: string;
+    description: string;
+    icon: string;
+    id: string;
+    keywords: ReadonlyArray<string>;
+    pluginId: string | null;
+    shortcut: string;
+    title: string;
+}
+
+/** Shell command registry controller returned by `createShellCommandRegistry`. */
+interface ShellCommandRegistry {
+    executeCommand: (commandId: string) => boolean;
+    getCommands: () => ReadonlyArray<Readonly<ShellCommandSnapshot>>;
+    registerCommand: (
+        pluginId: string | null,
+        spec: ShellCommandSpec,
+        registerOptions?: { isBuiltIn?: boolean; isCore?: boolean }
+    ) => () => void;
+    unregisterPluginCommands: (pluginId: string) => number;
+}
+
 /** Uniform Tile Shell capability API granted to every UI plugin via `context.shell`. */
 interface ShellPluginApi {
     closeSettings: () => void;
@@ -1415,6 +1466,7 @@ interface ShellPluginApi {
     openVaultSwitcher: () => void;
     rebuildIndex: () => Promise<IndexStats | null>;
     refreshRibbon: () => void;
+    registerCommand: (spec: ShellCommandSpec) => () => void;
     registerRibbonAction: (spec: {
         icon?: string;
         id: string;
@@ -1550,11 +1602,12 @@ interface ShellLoadedPluginHandle {
 /** Monomorphic mutable state object owned by `createShellHost`. */
 interface ShellHostState {
     activeVaultEpoch: number;
-    coreEventUnsubscribe: (() => void) | null;
+    coreEventUnsubscribe: CoreEventSubscriptionDispose | null;
     disposed: boolean;
     eventListeners: Map<string, Set<(payload?: unknown) => void>>;
     externalFileDropUnsubscribe: (() => void) | null;
     externalPluginSessionGeneration: number;
+    language: "de" | "en" | "en-GB";
     lastCoreEventSeq: number;
     loadedPlugins: Map<string, ShellLoadedPluginHandle>;
     loadingPlugins: Set<string>;
@@ -1562,13 +1615,17 @@ interface ShellHostState {
     openingVaultToken: symbol | null;
     platformCapabilities: PlatformCapabilities | null;
     pluginDescriptors: Map<string, PluginDescriptor>;
+    pluginRuntimeErrors: Map<string, string>;
     pluginSessionGeneration: number;
+    reducedMotion: "no-preference" | "reduce" | "system";
     restoreWorkspaceState: boolean;
     ribbonActions: ShellRibbonActionEntry[];
     ribbonBottomActions: ShellRibbonActionEntry[];
     theme: string;
+    themePreference: "dark" | "light" | "system";
     topBarItems: ShellTopBarItemEntry[];
     transport: StratomiconTransport | null;
+    uiDensity: "comfortable" | "compact";
     vaultSnapshot: VaultSnapshot | null;
     vaultTransitionGeneration: number;
     windowCloseRequestedUnsubscribe: (() => void) | null;
@@ -1605,10 +1662,15 @@ interface ShellSettingsController {
         allowExternalPlugins?: boolean;
         globalWasmEnabled?: boolean;
     }) => void;
+    setPluginRuntimeErrors?: (
+        errorMap: Map<string, string> | Record<string, string> | null | undefined
+    ) => void;
     setPlugins: (plugins: PluginDescriptor[]) => void;
+    setReducedMotion?: (mode: string) => void;
     setRestoreWorkspaceState?: (enabled: boolean, hasActiveVault?: boolean) => void;
     setTheme: (theme: string) => void;
     setTransport: (transport: StratomiconTransport | null) => void;
+    setUiDensity?: (density: string) => void;
     setWindowHeaderMode?: (mode: "auto" | "pinned") => void;
     setWindowState: (windowState: WindowState) => void;
 }
@@ -1654,6 +1716,7 @@ interface ShellPluginManager {
 interface ShellPluginManagerContext {
     autoSaveDebounceMs?: number;
     closeWindowById: (windowId: string) => Promise<boolean>;
+    commandRegistry?: ShellCommandRegistry;
     contextMenu: ContextMenuController;
     copyText?: (text: string) => Promise<boolean>;
     dispatchSandboxShortcut?: (shortcut: SandboxShortcutPayload) => void;
@@ -1714,8 +1777,25 @@ interface ShellPluginManagerContext {
 /** Root 3-Region Tile App Shell host instance returned by `createShellHost`. */
 interface ShellHost {
     bootstrap: (transport: StratomiconTransport) => Promise<void>;
+    commandRegistry?: ShellCommandRegistry;
     dispose: () => void;
     elements: Record<string, HTMLElement | null>;
-    setBackendUnavailable: (error: unknown) => void;
+    setBackendUnavailable: (
+        error: unknown,
+        onRetry?: (() => Promise<void> | void) | null
+    ) => void;
     workspaceStore: TileWorkspaceStore;
 }
+
+/** Augment global host contract with Shell Android back hook and `matchMedia` helper. */
+interface StratomiconGlobalObject {
+    __stratomiconHandleBack?: () => boolean;
+    matchMedia?: Window["matchMedia"];
+}
+
+/** Augment browser `Window` with Shell Android back hook. */
+interface Window {
+    __stratomiconHandleBack?: () => boolean;
+}
+
+declare var __stratomiconHandleBack: (() => boolean) | undefined;

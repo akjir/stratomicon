@@ -231,6 +231,22 @@ interface FilePickerOptions {
     title?: string | null;
 }
 
+/** Live connection state reported by reactive event stream subscriptions. */
+type CoreEventConnectionState = "connected" | "disconnected" | "reconnecting";
+
+/** Options accepted by `StratomiconTransport.subscribeEvents`. */
+interface SubscribeCoreEventsOptions {
+    onConnectionStateChange?: (state: CoreEventConnectionState) => void;
+    retryDelayMs?: number;
+    since?: number;
+}
+
+/** Unsubscribe handle returned by `subscribeEvents` with optional immediate HTTP SSE reconnect. */
+interface CoreEventSubscriptionDispose {
+    (): void;
+    reconnectNow?: () => void;
+}
+
 /** Unified frontend-to-core transport contract implemented by Tauri IPC and HTTP adapters. */
 interface StratomiconTransport {
     call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
@@ -581,8 +597,8 @@ interface StratomiconTransport {
     stopServer: () => Promise<ServerStatus>;
     subscribeEvents: (
         handler: (envelope: CoreEventEnvelope) => void,
-        options?: { retryDelayMs?: number; since?: number }
-    ) => () => void;
+        options?: SubscribeCoreEventsOptions
+    ) => CoreEventSubscriptionDispose;
     subscribeExternalFileDrop?: (
         handler: (event: ExternalFileDropTransportEvent) => void
     ) => () => void;

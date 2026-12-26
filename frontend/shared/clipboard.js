@@ -7,6 +7,7 @@
  */
 
 import { MAX_CLIPBOARD_TEXT_BYTES, validateClipboardText } from "../transport/clipboard.js";
+import { restoreFocusSafely } from "./dom.js";
 
 const NON_FALLBACK_CLIPBOARD_ERRORS = new Set([
     "clipboard_text_too_large",
@@ -31,11 +32,11 @@ export async function writeClipboardTextWithFallback(text, options = {}) {
     }
 
     const transport = options?.transport ?? null;
-    const hasNativeClipboard =
+    if (
         transport !== null &&
         transport.kind !== "http" &&
-        typeof transport.writeClipboardText === "function";
-    if (hasNativeClipboard) {
+        typeof transport.writeClipboardText === "function"
+    ) {
         try {
             const wroteNative = await transport.writeClipboardText(text);
             if (isDisposed()) {
@@ -172,7 +173,9 @@ function copyViaLegacyExecCommand(documentObject, text) {
         return false;
     } finally {
         detachElementSafely(textarea);
-        restoreFocusSafely(previousActive, savedInputSelection);
+        if (restoreFocusSafely(previousActive, { preventScroll: true })) {
+            restoreInputSelection(previousActive, savedInputSelection);
+        }
         if (savedInputSelection === null) {
             restoreSelectionRanges(documentObject, savedRanges);
         }
@@ -230,32 +233,23 @@ function detachElementSafely(element) {
 }
 
 /**
- * Restores keyboard focus and optional input caret/selection range without scrolling the viewport.
- * @param {HTMLElement | null} previousElement Element that held focus before copy.
+ * Restores a previously captured caret/selection range on an `<input>` or `<textarea>` after focus restoration.
+ * @param {HTMLElement | null} previousElement Focused input element.
  * @param {{ direction: "backward" | "forward" | "none", end: number, start: number } | null} savedInputSelection Captured text-control selection.
  */
-function restoreFocusSafely(previousElement, savedInputSelection) {
-    if (
-        !previousElement ||
-        previousElement.isConnected === false ||
-        typeof previousElement.focus !== "function"
-    ) {
+function restoreInputSelection(previousElement, savedInputSelection) {
+    if (!previousElement || savedInputSelection === null) {
         return;
     }
     try {
-        previousElement.focus({ preventScroll: true });
-        if (savedInputSelection !== null) {
-            const inputElement = /** @type {HTMLInputElement | HTMLTextAreaElement} */ (
-                previousElement
-            );
-            inputElement.setSelectionRange(
-                savedInputSelection.start,
-                savedInputSelection.end,
-                savedInputSelection.direction
-            );
-        }
+        const inputElement = /** @type {HTMLInputElement | HTMLTextAreaElement} */ (previousElement);
+        inputElement.setSelectionRange(
+            savedInputSelection.start,
+            savedInputSelection.end,
+            savedInputSelection.direction
+        );
     } catch {
-        // Ignore focus or selection restoration errors on detached or non-focusable nodes.
+        // Ignore selection restoration errors on detached or non-selectable inputs.
     }
 }
 

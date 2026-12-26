@@ -21,6 +21,14 @@ import {
     splitStemExtension,
 } from "./image_model.js";
 
+const ASCII_UPPERCASE_PATTERN = /[A-Z]/g;
+const DUPLICATE_SLASH_PATTERN = /\/{2,}/g;
+const LEADING_OR_TRAILING_SLASH_PATTERN = /^\/+|\/+$/g;
+const TRAILING_SLASH_PATTERN = /\/+$/;
+const WINDOWS_OS_PATH_PATTERN = /^(?:[A-Za-z]:(?:\/|$)|\/\/[^/])/;
+const WINDOWS_VERBATIM_PREFIX_PATTERN = /^\/\/\?\//;
+const WINDOWS_VERBATIM_UNC_PREFIX_PATTERN = /^\/\/\?\/UNC\//i;
+
 /**
  * @typedef {{
  *   activeFolder: string | null,
@@ -176,10 +184,18 @@ export async function handleExternalOsDrop(deps, pane, dropEvent) {
         (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch);
 
     const vaultPath = shell.getVaultSnapshot?.()?.vaultPath ?? "";
-    const normalizedRoot = vaultPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    const normalizedRoot = normalizeOsPathForVaultMatch(vaultPath).replace(
+        TRAILING_SLASH_PATTERN,
+        ""
+    );
+    const caseInsensitiveRoot = WINDOWS_OS_PATH_PATTERN.test(normalizedRoot);
+    const rootPrefix = normalizedRoot.length > 0 ? `${normalizedRoot}/` : "";
+    const loweredRootPrefix = caseInsensitiveRoot ? toAsciiLowerCase(rootPrefix) : "";
     const targetFolder =
         pane.activeFolder !== null ? pane.activeFolder : deps.getPreferences().importFolder;
     const allVaultPaths = deps.getAllVaultPaths();
+    /** @type {Map<string, string> | null} */
+    let canonicalVaultPathsByLower = null;
     const workingPaths = new Set(allVaultPaths);
     let importedCount = 0;
     /** @type {string | null} */
@@ -192,15 +208,32 @@ export async function handleExternalOsDrop(deps, pane, dropEvent) {
         if (typeof rawPath !== "string" || !isImageRelativePath(rawPath)) {
             continue;
         }
-        const normalizedPath = rawPath.replace(/\\/g, "/");
-        if (
-            normalizedRoot.length > 0 &&
-            normalizedPath.toLowerCase().startsWith(`${normalizedRoot.toLowerCase()}/`)
-        ) {
-            const relativeInsideVault = normalizedPath.slice(normalizedRoot.length + 1);
+        const normalizedPath = normalizeOsPathForVaultMatch(rawPath);
+        const matchesVaultRoot =
+            rootPrefix.length > 0 &&
+            (caseInsensitiveRoot
+                ? toAsciiLowerCase(normalizedPath).startsWith(loweredRootPrefix)
+                : normalizedPath.startsWith(rootPrefix));
+        if (matchesVaultRoot) {
+            const relativeInsideVault = normalizedPath
+                .slice(rootPrefix.length)
+                .replace(DUPLICATE_SLASH_PATTERN, "/")
+                .replace(LEADING_OR_TRAILING_SLASH_PATTERN, "");
             if (allVaultPaths.has(relativeInsideVault)) {
                 selectedTarget = relativeInsideVault;
                 continue;
+            }
+            if (caseInsensitiveRoot && relativeInsideVault.length > 0) {
+                if (canonicalVaultPathsByLower === null) {
+                    canonicalVaultPathsByLower = buildAsciiLowerPathMap(allVaultPaths);
+                }
+                const canonicalPath = canonicalVaultPathsByLower.get(
+                    toAsciiLowerCase(relativeInsideVault)
+                );
+                if (canonicalPath !== undefined) {
+                    selectedTarget = canonicalPath;
+                    continue;
+                }
             }
         }
         if (typeof filesApi?.importVaultFile !== "function") {
@@ -431,6 +464,42 @@ export async function runImageMutationAction(deps, pane, action, entry) {
 }
 
 /**
+ * Builds an ASCII-lowercased map from vault-relative paths to their canonical casing.
+ * @param {Set<string>} paths Canonical vault-relative paths.
+ * @returns {Map<string, string>}
+ */
+function buildAsciiLowerPathMap(paths) {
+    /** @type {Map<string, string>} */
+    const lookup = new Map();
+    for (const path of paths) {
+        const lowered = toAsciiLowerCase(path);
+        if (!lookup.has(lowered)) {
+            lookup.set(lowered, path);
+        }
+    }
+    return lookup;
+}
+
+/**
+ * Normalizes an OS path for vault-root prefix matching, stripping Windows verbatim `\\?\` / `\\?\UNC\` prefixes.
+ * @param {unknown} rawPath Candidate host filesystem path.
+ * @returns {string}
+ */
+function normalizeOsPathForVaultMatch(rawPath) {
+    if (typeof rawPath !== "string" || rawPath.length === 0) {
+        return "";
+    }
+    const slashPath = rawPath.replace(/\\/g, "/");
+    if (WINDOWS_VERBATIM_UNC_PREFIX_PATTERN.test(slashPath)) {
+        return `//${slashPath.slice(8)}`;
+    }
+    if (WINDOWS_VERBATIM_PREFIX_PATTERN.test(slashPath)) {
+        return slashPath.slice(4);
+    }
+    return slashPath;
+}
+
+/**
  * Moves cached dimensions from `oldPath` to `newPath` after a rename or move.
  * @param {Map<string, { naturalHeight: number, naturalWidth: number }>} dimensionsByPath Dimension cache.
  * @param {string} oldPath Previous vault-relative path.
@@ -459,6 +528,17 @@ function stripMatchingExtension(candidate, extension) {
         return candidate.slice(0, candidate.length - extension.length).trim();
     }
     return candidate;
+}
+
+/**
+ * Lowercases ASCII letters (`A-Z`) without locale-dependent Unicode case folding.
+ * @param {string} value Candidate path text.
+ * @returns {string}
+ */
+function toAsciiLowerCase(value) {
+    return value.replace(ASCII_UPPERCASE_PATTERN, (character) =>
+        String.fromCharCode(character.charCodeAt(0) + 32)
+    );
 }
 
 /**

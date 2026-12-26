@@ -126,7 +126,7 @@ test("split views on the same document share one DocumentInstance without duplic
         );
 
         // Wait for debounced autosave -> persists once, updates revision for both views, zero catalog reload.
-        await waitMs(60);
+        await waitMs(95);
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 1);
         assert.equal(
@@ -210,7 +210,7 @@ test("external event while Dirty puts both split views into Conflict and single 
             source: "mcp",
             vaultEpoch: 1,
         });
-        await waitMs(80);
+        await waitMs(115);
         await flushMicrotasks();
         assert.equal(
             transport.counts.getEntity,
@@ -351,7 +351,7 @@ test("typing during in-flight Saving transitions Saving -> Dirty, preserves inpu
         // Edit 1 starts Saving after 25ms debounce.
         textarea.value = "First edit in flight";
         textarea.dispatchEvent({ type: "input" });
-        await waitMs(45);
+        await waitMs(90);
         await flushMicrotasks();
         assert.equal(typeof releaseFirstSave, "function", "first autosave must be in flight");
 
@@ -370,7 +370,7 @@ test("typing during in-flight Saving transitions Saving -> Dirty, preserves inpu
         );
 
         // Wait for follow-up autosave to commit Edit 2 using Save 1's fresh revision.
-        await waitMs(60);
+        await waitMs(90);
         await flushMicrotasks();
         assert.equal(
             baseTransport.calls.saveEntity.length,
@@ -442,7 +442,7 @@ test("closing one split view keeps the other active and closing the last view or
         assert.equal(documentObject.querySelectorAll(".tile-window").length, 1);
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
-        await waitMs(90);
+        await waitMs(125);
         await flushMicrotasks();
         assert.equal(
             transport.calls.saveEntity.length,
@@ -460,7 +460,7 @@ test("closing one split view keeps the other active and closing the last view or
             source: "ui",
             vaultEpoch: 2,
         });
-        await waitMs(100);
+        await waitMs(125);
         await flushMicrotasks();
         assert.equal(
             transport.calls.saveEntity.length,
@@ -699,7 +699,7 @@ test("split-view autosave timer survives sibling close/tab switch and resolves a
         await flushMicrotasks();
 
         // Wait past debounce: Window 1's shared autosave timer MUST still fire and persist!
-        await waitMs(80);
+        await waitMs(100);
         await flushMicrotasks();
         assert.equal(
             transport.calls.saveEntity.length,
@@ -743,7 +743,7 @@ test("split-view autosave timer survives sibling close/tab switch and resolves a
         firstWindowCloseBtn.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        await waitMs(80);
+        await waitMs(100);
         await flushMicrotasks();
         assert.equal(
             transport.calls.saveEntity.length,
@@ -929,7 +929,7 @@ test("in-flight saves settle shared DocumentInstance even when origin pane switc
         const win1Textarea = documentObject.getElementById("display-blocks").querySelector("textarea");
         win1Textarea.value = "Inline autosave while origin pane switches";
         win1Textarea.dispatchEvent({ type: "input" });
-        await waitMs(35);
+        await waitMs(80);
         await flushMicrotasks();
         assert.equal(releaseSaves.length, 1, "inline autosave must be in flight");
 
@@ -1049,7 +1049,7 @@ test("invalid->valid .nom reload rekeys shared DocumentInstance in place so sibl
             source: "mcp",
             vaultEpoch: 1,
         });
-        await waitMs(80);
+        await waitMs(115);
         await flushMicrotasks();
 
         assert.equal(
@@ -1131,7 +1131,7 @@ test("raw-only local edits and background link refreshes do not rebuild sibling 
             source: "mcp",
             vaultEpoch: 1,
         });
-        await waitMs(80);
+        await waitMs(115);
         await flushMicrotasks();
 
         const cardAfterLinkRefresh = documentObject

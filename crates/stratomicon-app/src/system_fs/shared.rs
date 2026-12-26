@@ -15,6 +15,8 @@ use std::io::{Error as IoError, ErrorKind, Read, Result as IoResult};
 use std::os::unix::fs::PermissionsExt;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
+#[cfg(windows)]
+use std::path::Prefix;
 #[cfg(not(target_os = "android"))]
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(target_os = "android"))]
@@ -303,6 +305,31 @@ pub(super) fn is_filesystem_root(path: &Path) -> bool {
     path.parent().is_none()
 }
 
+/// Returns true when a single filename segment is forbidden or reserved on Windows filesystems.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub(super) fn is_forbidden_windows_segment(raw: &str) -> bool {
+    if raw.ends_with('.') || raw.ends_with(' ') {
+        return true;
+    }
+    if raw
+        .bytes()
+        .any(|byte| matches!(byte, b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*'))
+    {
+        return true;
+    }
+    let base = raw.split('.').next().unwrap_or(raw).trim_end();
+    base.eq_ignore_ascii_case("CON")
+        || base.eq_ignore_ascii_case("PRN")
+        || base.eq_ignore_ascii_case("AUX")
+        || base.eq_ignore_ascii_case("NUL")
+        || base.as_bytes().split_last().is_some_and(|(&last, prefix)| {
+            prefix.len() == 3
+                && matches!(last, b'1'..=b'9')
+                && (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
+        })
+}
+
 /// Returns true when a raw OS filename begins with `.` without allocating UTF-8 strings.
 #[cfg(not(target_os = "android"))]
 #[must_use]
@@ -431,6 +458,7 @@ pub(super) fn validate_single_segment(raw: &str) -> Result<&str, IpcError> {
         || raw.contains('/')
         || raw.contains('\\')
         || raw.chars().any(is_forbidden_control_or_bidi)
+        || (cfg!(windows) && is_forbidden_windows_segment(raw))
     {
         return Err(IpcError::SystemFsInvalidPath);
     }
@@ -456,8 +484,13 @@ pub(super) fn validate_system_path(raw: &str) -> Result<PathBuf, IpcError> {
         return Err(IpcError::SystemFsInvalidPath);
     }
     for component in path.components() {
-        if matches!(component, Component::ParentDir) {
-            return Err(IpcError::SystemFsInvalidPath);
+        match component {
+            Component::ParentDir => return Err(IpcError::SystemFsInvalidPath),
+            #[cfg(windows)]
+            Component::Prefix(prefix) if matches!(prefix.kind(), Prefix::DeviceNS(_)) => {
+                return Err(IpcError::SystemFsInvalidPath);
+            }
+            _ => {}
         }
     }
     Ok(path.to_path_buf())

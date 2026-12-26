@@ -6,7 +6,13 @@
  */
 
 import { STRATOMICON_UI } from "../stratomicon-ui/index.js";
-import { appendPackageVersionQuery, createPluginLogApi, isPluginActive } from "./helpers.js";
+import {
+    appendPackageVersionQuery,
+    createPluginLogApi,
+    defaultDynamicImport,
+    detachAndDisconnectElement,
+    isPluginActive,
+} from "./helpers.js";
 import { mountSandboxedPluginIframe } from "./iframe_host.js";
 import {
     disposeUnregisteredLazyModule,
@@ -23,7 +29,8 @@ import {
     purgePluginStylesheets,
 } from "./style_registry.js";
 
-const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9-]*-[a-z0-9-]+$/;
+const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9]*-[a-z0-9-]+$/;
+const MAX_CUSTOM_ELEMENT_TAG_CHARS = 128;
 
 export { purgePluginStylesheets };
 
@@ -39,7 +46,12 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
     const documentObject = container.ownerDocument;
     const tagName = String(match?.handler?.tagName ?? "");
     const entryPath = match?.plugin?.ui?.entry ?? null;
-    if (!CUSTOM_ELEMENT_TAG_PATTERN.test(tagName) || typeof entryPath !== "string") {
+    if (
+        tagName.length === 0 ||
+        tagName.length > MAX_CUSTOM_ELEMENT_TAG_CHARS ||
+        !CUSTOM_ELEMENT_TAG_PATTERN.test(tagName) ||
+        typeof entryPath !== "string"
+    ) {
         return null;
     }
 
@@ -67,28 +79,17 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
             tagName,
         });
     }
+    if (entryUrl === null) {
+        return null;
+    }
 
     const globalObject = hostOptions.globalObject ?? globalThis;
     const importModule = hostOptions.importModule ?? defaultDynamicImport;
-    const stylesUrl =
-        typeof match.plugin.ui?.styles === "string" && match.plugin.ui.styles.length > 0
-            ? resolveAssetUrl(
-                  hostOptions.transport,
-                  match.plugin.id,
-                  match.plugin.ui.styles,
-                  match.plugin.packageSha256
-              )
-            : null;
-    const styleHandle = acquirePluginStylesheet(documentObject, match.plugin.id, stylesUrl);
     const mountAbortController = new AbortController();
     let disposed = false;
     /** @type {NomPluginHostElement | null} */
     let mountedElement = null;
     let unregisterMount = () => {};
-
-    const releaseStyle = () => {
-        styleHandle.release();
-    };
 
     const isStale = () => {
         if (disposed) {
@@ -104,6 +105,26 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
             return true;
         }
         return false;
+    };
+
+    if (isStale()) {
+        disposed = true;
+        return null;
+    }
+
+    const stylesUrl =
+        typeof match.plugin.ui?.styles === "string" && match.plugin.ui.styles.length > 0
+            ? resolveAssetUrl(
+                  hostOptions.transport,
+                  match.plugin.id,
+                  match.plugin.ui.styles,
+                  match.plugin.packageSha256
+              )
+            : null;
+    const styleHandle = acquirePluginStylesheet(documentObject, match.plugin.id, stylesUrl);
+
+    const releaseStyle = () => {
+        styleHandle.release();
     };
 
     const dispose = () => {
@@ -127,6 +148,7 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         }
     };
 
+    /** @type {unknown} */
     let loadedModule = null;
     try {
         loadedModule = await importModule(entryUrl);
@@ -364,45 +386,6 @@ function compareEntityCandidates(left, right) {
 }
 
 /**
- * Performs standard browser ES-module dynamic import.
- * @param {string} moduleUrl Resolved plugin script URL.
- * @returns {Promise<unknown>}
- */
-function defaultDynamicImport(moduleUrl) {
-    return import(moduleUrl);
-}
-
-/**
- * Detaches `activeElement` from `container` and invokes `disconnectedCallback()` only when the
- * browser Custom Elements runtime did not already fire it natively on detach.
- * @param {NomPluginHostElement | null} activeElement Mounted custom element instance.
- * @param {HTMLElement} container Host mount container.
- * @param {StratomiconGlobalObject} globalObject Target window or test global scope.
- * @param {string} tagName Registered custom element tag name.
- */
-function detachAndDisconnectElement(activeElement, container, globalObject, tagName) {
-    if (activeElement === null) {
-        return;
-    }
-    const wasConnected = Boolean(activeElement.isConnected);
-    const isNativeConnectedCustomElement =
-        wasConnected &&
-        typeof globalObject?.HTMLElement === "function" &&
-        activeElement instanceof globalObject.HTMLElement &&
-        Boolean(globalObject?.customElements?.get?.(tagName));
-    if (activeElement.parentNode === container) {
-        container.removeChild(activeElement);
-    }
-    if (!isNativeConnectedCustomElement && typeof activeElement.disconnectedCallback === "function") {
-        try {
-            activeElement.disconnectedCallback();
-        } catch {
-            // Isolate custom element teardown errors so remaining cleanup completes cleanly.
-        }
-    }
-}
-
-/**
  * Invokes an optional `registerNomComponents(globalObject)` hook when the custom element tag is not
  * yet defined in the target `globalObject.customElements` registry.
  * @param {unknown} loadedModule Dynamically imported plugin UI module.
@@ -630,7 +613,9 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
     return {
         directive: match.handler.directive,
         dispose,
-        element: /** @type {NomPluginHostElement} */ (/** @type {unknown} */ (handle.element)),
+        get element() {
+            return /** @type {NomPluginHostElement} */ (/** @type {unknown} */ (handle.element));
+        },
         pluginId: match.plugin.id,
         tagName,
         update(nextNomContext) {
@@ -647,7 +632,7 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
                 }
             }
             currentNomContext = /** @type {NomHandlerViewContext} */ (mergedContext);
-            handle.sendNomUpdate(sanitizedNext);
+            handle.sendNomUpdate(currentNomContext);
         },
     };
 }

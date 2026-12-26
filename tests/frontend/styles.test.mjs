@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
+import { buildSandboxFrameDocument } from "../../frontend/plugin-host/sandbox_bootstrap.js";
 import {
     EXPECTED_SHELL_STYLESHEETS,
     extractLinkedShellStylesheets,
@@ -17,7 +18,16 @@ const APP_LOG_CSS_URL = new URL("../../plugins/core/app-log/ui/app-log.css", imp
 const APP_SYNC_CSS_URL = new URL("../../plugins/core/app-sync/ui/app-sync.css", import.meta.url);
 const APP_IMAGES_CSS_URL = new URL("../../plugins/core/app-images/ui/app-images.css", import.meta.url);
 const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
-const SANDBOX_BOOTSTRAP_URL = new URL("../../frontend/plugin-host/sandbox_bootstrap.js", import.meta.url);
+const MODALS_CSS_URL = new URL("../../frontend/styles/modals.css", import.meta.url);
+const PRIMITIVES_CSS_URL = new URL("../../frontend/styles/primitives.css", import.meta.url);
+const STRATOMICON_UI_CSS_URL = new URL(
+    "../../frontend/stratomicon-ui/stratomicon-ui.css",
+    import.meta.url
+);
+const TILE_SHELL_CSS_URL = new URL("../../frontend/styles/tile_shell.css", import.meta.url);
+const TOKENS_CSS_URL = new URL("../../frontend/styles/tokens.css", import.meta.url);
+const VIEWS_CSS_URL = new URL("../../frontend/styles/views.css", import.meta.url);
+const SHELL_LAYOUT_ONLY_TOKENS = new Set(["--header-height", "--ribbon-width"]);
 
 const BLOCK_CARD_RULE_PATTERN = /(?:^|\n)\.block-card\s*\{([^}]*)\}/;
 const BLOCK_DRAG_GUTTER_RULE_PATTERN = /(?:^|\n)\.block-drag-gutter\s*\{([^}]*)\}/;
@@ -29,7 +39,7 @@ const MAX_WIDTH_900_MEDIA_PATTERN = /@media\s*\(max-width:\s*900px\)\s*\{([\s\S]
 const MAX_WIDTH_PX_PATTERN = /max-width:\s*(\d+)px;/;
 const MIN_HEIGHT_PX_PATTERN = /min-height:\s*(\d+)px;/;
 const PADDING_THREE_VALUE_PATTERN = /padding:\s*(\d+)px\s+(\d+)px\s+(\d+)px;/;
-const RAW_NOM_EDITOR_RULE_PATTERN = /(?:^|\n\n)\.raw-nom-editor\s*\{([^}]*)\}/;
+const RAW_NOM_EDITOR_RULE_PATTERN = /(?:^|\r?\n\r?\n)\.raw-nom-editor\s*\{([^}]*)\}/;
 const RAW_TEXT_HEADER_RULE_PATTERN = /(?:^|\n)\.raw-text-header\s*\{([^}]*)\}/;
 const RAW_TOOLBAR_RULE_PATTERN = /(?:^|\n)\.raw-toolbar\s*\{([^}]*)\}/;
 const ROOT_BLOCK_PATTERN = /:root\s*\{([^}]*)\}/;
@@ -1262,7 +1272,6 @@ test("shell styles split into ordered frontend/styles/*.css files, fix dialog ho
     for (const requiredHoverSelector of [
         ".tile-os-ctrl-btn:hover:not(:disabled)",
         ".tile-os-ctrl-close:hover:not(:disabled)",
-        ".btn-icon:hover:not(:disabled)",
         ".settings-nav-item:hover:not(:disabled)",
         ".plugin-options-btn:hover:not(:disabled)",
     ]) {
@@ -1403,33 +1412,129 @@ test("Tile Shell CSS enforces stacking isolation, layout paint containment, head
 });
 
 test("WCAG 2.1 AA theme tokens stay synchronized between shell tokens.css and sandbox bootstrap", () => {
-    const shellStyles = readShellStylesheet();
-    const sandboxBootstrap = readFileSync(SANDBOX_BOOTSTRAP_URL, "utf8");
+    const tokensCss = readFileSync(TOKENS_CSS_URL, "utf8");
+    const sandboxHtml = buildSandboxFrameDocument().html;
 
-    const darkRootBody = extractRuleBody(shellStyles, ROOT_BLOCK_PATTERN, ":root dark theme");
-    assert.ok(
-        darkRootBody.includes("--danger: #f27474;"),
+    const extractDeclarations = (blockBody) => {
+        /** @type {Map<string, string>} */
+        const map = new Map();
+        for (const match of blockBody.matchAll(/^\s*(color-scheme|--[a-z0-9-]+)\s*:\s*(.+?)\s*;\s*$/gm)) {
+            map.set(match[1], match[2]);
+        }
+        return map;
+    };
+
+    const shellDarkTokens = extractDeclarations(
+        extractRuleBody(tokensCss, ROOT_BLOCK_PATTERN, ":root dark theme in tokens.css")
+    );
+    const sandboxDarkTokens = extractDeclarations(
+        extractRuleBody(sandboxHtml, ROOT_BLOCK_PATTERN, ":root dark theme in sandbox HTML")
+    );
+    assert.equal(
+        shellDarkTokens.get("--danger"),
+        "#f27474",
         "dark theme --danger must use WCAG AA #f27474"
     );
-    assert.ok(
-        sandboxBootstrap.includes("--danger: #f27474;"),
-        "plugin sandbox bootstrap must mirror dark --danger #f27474"
-    );
+    for (const [tokenName, tokenValue] of shellDarkTokens) {
+        if (SHELL_LAYOUT_ONLY_TOKENS.has(tokenName)) {
+            continue;
+        }
+        assert.equal(
+            sandboxDarkTokens.get(tokenName),
+            tokenValue,
+            `plugin sandbox HTML must mirror dark Tier 2 token ${tokenName}`
+        );
+    }
 
-    const lightRootBody = extractRuleBody(
-        shellStyles,
-        LIGHT_THEME_BLOCK_PATTERN,
-        'html[data-theme="light"]'
+    const shellLightTokens = extractDeclarations(
+        extractRuleBody(
+            tokensCss,
+            LIGHT_THEME_BLOCK_PATTERN,
+            'html[data-theme="light"] in tokens.css'
+        )
     );
-    assert.ok(
-        lightRootBody.includes("--success: #157347;") && lightRootBody.includes("--warn: #8f5808;"),
-        "light theme --success and --warn must use WCAG AA #157347 and #8f5808"
+    const sandboxLightTokens = extractDeclarations(
+        extractRuleBody(
+            sandboxHtml,
+            LIGHT_THEME_BLOCK_PATTERN,
+            'html[data-theme="light"] in sandbox HTML'
+        )
     );
-    assert.ok(
-        sandboxBootstrap.includes("--success: #157347;") &&
-            sandboxBootstrap.includes("--warn: #8f5808;"),
-        "plugin sandbox bootstrap must mirror light --success #157347 and --warn #8f5808"
+    assert.equal(
+        shellLightTokens.get("--success"),
+        "#157347",
+        "light theme --success must use WCAG AA #157347"
     );
+    assert.equal(
+        shellLightTokens.get("--warn"),
+        "#8f5808",
+        "light theme --warn must use WCAG AA #8f5808"
+    );
+    for (const [tokenName, tokenValue] of shellLightTokens) {
+        assert.equal(
+            sandboxLightTokens.get(tokenName),
+            tokenValue,
+            `plugin sandbox HTML must mirror light Tier 2 token ${tokenName}`
+        );
+    }
+});
+
+test("shell stylesheets remove dead pre-Tile-Shell selectors and keep modal responsive rules in modals.css", () => {
+    const shellStyles = readShellStylesheet();
+    const modalsStyles = readFileSync(MODALS_CSS_URL, "utf8");
+    const viewsStyles = readFileSync(VIEWS_CSS_URL, "utf8");
+
+    for (const deadSelector of [".workspace-tab-close", ".icon-tab-btn", ".btn-icon"]) {
+        assert.equal(
+            shellStyles.includes(deadSelector),
+            false,
+            `shell stylesheets must omit dead selector ${deadSelector}`
+        );
+    }
+
+    const modalsCompactBody = extractRuleBody(
+        modalsStyles,
+        MAX_WIDTH_900_MEDIA_PATTERN,
+        "@media (max-width: 900px) in modals.css"
+    );
+    for (const modalSelector of [
+        ".settings-modal-dialog",
+        ".settings-nav",
+        ".settings-nav-heading",
+        ".settings-nav-plugin-section",
+        ".settings-core-nav-list",
+        ".settings-plugin-nav-list",
+        ".vault-modal-dialog",
+        ".vault-manager-sidebar",
+        ".vault-manager-main",
+    ]) {
+        assert.ok(
+            modalsCompactBody.includes(modalSelector),
+            `modals.css @media (max-width: 900px) must own ${modalSelector}`
+        );
+        assert.equal(
+            viewsStyles.includes(modalSelector),
+            false,
+            `views.css must not duplicate modal selector ${modalSelector}`
+        );
+    }
+
+    const modalsMobileBody = extractRuleBody(
+        modalsStyles,
+        /@media\s*\(max-width:\s*639px\)\s*\{([\s\S]*?\n)\}/,
+        "@media (max-width: 639px) in modals.css"
+    );
+    for (const mobileSelector of [
+        ".vault-modal-overlay",
+        ".settings-modal-overlay",
+        ".settings-row",
+        ".vault-manager-row",
+    ]) {
+        assert.ok(
+            modalsMobileBody.includes(mobileSelector),
+            `modals.css @media (max-width: 639px) must stack ${mobileSelector} cleanly on narrow phones`
+        );
+    }
 });
 
 test("app-docs.css, app-sync.css, and app-images.css define responsive container queries, reduced motion, and clean plugin ownership", () => {
@@ -1504,5 +1609,338 @@ test("app-docs.css, app-sync.css, and app-images.css define responsive container
         appImagesStyles.includes(".is-drop-active"),
         false,
         "app-images.css must scope drop-active state to .app-images-drop-active"
+    );
+});
+
+test("reduced-motion media queries respect data-motion=no-preference and override hover-reveal headers", () => {
+    const tokensStyles = readFileSync(TOKENS_CSS_URL, "utf8");
+    const tileShellStyles = readFileSync(TILE_SHELL_CSS_URL, "utf8");
+    const uiKitStyles = readFileSync(STRATOMICON_UI_CSS_URL, "utf8");
+
+    const tokensMotionMedia = extractRuleBody(
+        tokensStyles,
+        /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?\n)\}/,
+        "@media (prefers-reduced-motion: reduce) in tokens.css"
+    );
+    assert.ok(
+        tokensMotionMedia.includes(
+            'html:not([data-motion="no-preference"]) .tile-window[data-header-mode="hover-reveal"] .tile-window-header'
+        ),
+        "tokens.css reduced-motion media query must override hover-reveal header specificity"
+    );
+    assert.equal(
+        /\bhtml\s+\./.test(tokensMotionMedia),
+        false,
+        'tokens.css reduced-motion media query must scope every selector with html:not([data-motion="no-preference"])'
+    );
+    assert.ok(
+        tokensStyles.includes(
+            'html[data-motion="reduce"] .tile-window[data-header-mode="hover-reveal"] .tile-window-header'
+        ),
+        'tokens.css html[data-motion="reduce"] must override hover-reveal header specificity'
+    );
+
+    const tileShellMotionMedia = extractRuleBody(
+        tileShellStyles,
+        /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?\n)\}/,
+        "@media (prefers-reduced-motion: reduce) in tile_shell.css"
+    );
+    assert.ok(
+        tileShellMotionMedia.includes(
+            'html:not([data-motion="no-preference"]) .tile-connection-pill[data-state="reconnecting"]'
+        ),
+        'tile_shell.css reduced-motion media query must honor data-motion="no-preference"'
+    );
+
+    const uiKitMotionMedia = extractRuleBody(
+        uiKitStyles,
+        /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?\n)\}/,
+        "@media (prefers-reduced-motion: reduce) in stratomicon-ui.css"
+    );
+    assert.ok(
+        uiKitMotionMedia.includes('html:not([data-motion="no-preference"]) .skit-btn') &&
+            uiKitMotionMedia.includes(
+                'html:not([data-motion="no-preference"]) .skit-progress-indeterminate'
+            ),
+        'stratomicon-ui.css reduced-motion media query must honor data-motion="no-preference"'
+    );
+    assert.equal(
+        /^\s*\.skit-/m.test(uiKitMotionMedia),
+        false,
+        "stratomicon-ui.css reduced-motion media query must not leave unscoped .skit-* selectors"
+    );
+});
+
+test("startup error dialog, semantic tokens, clean resting surfaces, and mobile 360px layouts stay valid", () => {
+    const shellStyles = readShellStylesheet();
+    const tileShellStyles = readFileSync(TILE_SHELL_CSS_URL, "utf8");
+    const modalsStyles = readFileSync(MODALS_CSS_URL, "utf8");
+    const primitivesStyles = readFileSync(PRIMITIVES_CSS_URL, "utf8");
+    const viewsStyles = readFileSync(VIEWS_CSS_URL, "utf8");
+    const uiKitStyles = readFileSync(STRATOMICON_UI_CSS_URL, "utf8");
+
+    assert.equal(
+        shellStyles.includes(".startup-error-card"),
+        false,
+        "shell CSS must remove dead .startup-error-card selector"
+    );
+    assert.ok(
+        tileShellStyles.includes(".startup-error-dialog {"),
+        "tile_shell.css must style .startup-error-dialog matching frontend/index.html"
+    );
+    const modalsMobileBody = extractRuleBody(
+        modalsStyles,
+        /@media\s*\(max-width:\s*639px\)\s*\{([\s\S]*?\n)\}/,
+        "@media (max-width: 639px) in modals.css"
+    );
+    assert.ok(
+        modalsMobileBody.includes(".startup-error-dialog"),
+        "modals.css @media (max-width: 639px) must constrain .startup-error-dialog"
+    );
+
+    // Mobile bottom ribbon must keep Vault/Settings visible via scrollable actions and non-shrinking controls.
+    assert.equal(
+        tileShellStyles.includes("safe space-around"),
+        false,
+        "tile_shell.css must not use invalid CSS justify-content: safe space-around"
+    );
+    const bottomActionsBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon-actions\s*\{([^}]*)\}/,
+        "bottom ribbon actions"
+    );
+    assert.ok(
+        bottomActionsBody.includes("min-width: 0;") &&
+            bottomActionsBody.includes("overflow-x: auto;") &&
+            bottomActionsBody.includes("justify-content: flex-start;") &&
+            bottomActionsBody.includes("justify-content: safe center;"),
+        "mobile bottom .tile-ribbon-actions must allow horizontal scrolling with valid safe center alignment"
+    );
+    const bottomControlsBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon-bottom,\s*\n\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon-bottom-plugins\s*\{([^}]*)\}/,
+        "bottom ribbon fixed controls"
+    );
+    assert.ok(
+        bottomControlsBody.includes("flex-shrink: 0;"),
+        "mobile .tile-ribbon-bottom must declare flex-shrink: 0"
+    );
+    const bottomBtnBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon-btn\s*\{([^}]*)\}/,
+        "bottom ribbon button"
+    );
+    assert.ok(
+        bottomBtnBody.includes("flex-shrink: 0;"),
+        "mobile .tile-ribbon-btn must declare flex-shrink: 0"
+    );
+
+    // Compact horizontal settings navigation must reset desktop width: 100%, and .settings-content must allow vertical shrink.
+    const settingsContentBody = extractRuleBody(
+        modalsStyles,
+        /(?:^|\n)\.settings-content\s*\{([^}]*)\}/,
+        ".settings-content"
+    );
+    assert.ok(
+        settingsContentBody.includes("min-height: 0;"),
+        ".settings-content must declare min-height: 0 so .settings-body scrolls inside column-flex modals"
+    );
+    const modalsCompactBody = extractRuleBody(
+        modalsStyles,
+        MAX_WIDTH_900_MEDIA_PATTERN,
+        "@media (max-width: 900px) in modals.css"
+    );
+    const compactNavItemBody = extractRuleBody(
+        modalsCompactBody,
+        /\.settings-nav-item\s*\{([^}]*)\}/,
+        ".settings-nav-item inside @media (max-width: 900px)"
+    );
+    assert.ok(
+        compactNavItemBody.includes("width: auto;") &&
+            compactNavItemBody.includes("flex-shrink: 0;") &&
+            compactNavItemBody.includes("white-space: nowrap;"),
+        "@media (max-width: 900px) .settings-nav-item must use width: auto, flex-shrink: 0, and white-space: nowrap"
+    );
+
+    // No literal rgba shadows on flat resting elements (.vault-manager-logo, .toggle-switch-thumb).
+    const logoBody = extractRuleBody(
+        modalsStyles,
+        /(?:^|\n)\.vault-manager-logo\s*\{([^}]*)\}/,
+        ".vault-manager-logo"
+    );
+    assert.equal(
+        logoBody.includes("drop-shadow") || logoBody.includes("rgba("),
+        false,
+        ".vault-manager-logo must not use literal rgba drop-shadow"
+    );
+    const thumbBody = extractRuleBody(
+        primitivesStyles,
+        /(?:^|\n)\.toggle-switch-thumb\s*\{([^}]*)\}/,
+        ".toggle-switch-thumb"
+    );
+    assert.equal(
+        thumbBody.includes("box-shadow") || thumbBody.includes("rgba("),
+        false,
+        ".toggle-switch-thumb must not use literal rgba box-shadow"
+    );
+
+    // Declarative views and shell stylesheets must never reference undefined tokens or dead selectors.
+    assert.equal(
+        shellStyles.includes("var(--muted)") || uiKitStyles.includes("var(--muted)"),
+        false,
+        "stylesheets must not reference undefined var(--muted)"
+    );
+    assert.equal(
+        shellStyles.includes("var(--radius-md)") || uiKitStyles.includes("var(--radius-md)"),
+        false,
+        "stylesheets must not reference undefined var(--radius-md)"
+    );
+    assert.equal(
+        viewsStyles.includes(".plugins-row-runtime-error"),
+        false,
+        "views.css must omit dead .plugins-row-runtime-error selector"
+    );
+
+    const dviewRootBody = extractRuleBody(
+        viewsStyles,
+        /(?:^|\n)\.dview-root\s*\{([^}]*)\}/,
+        ".dview-root"
+    );
+    assert.ok(
+        dviewRootBody.includes("background: var(--workspace-bg);"),
+        ".dview-root must bind its canvas background to var(--workspace-bg)"
+    );
+    assert.equal(
+        /(?:^|\n)\.dview-toolbar\s*\{/.test(viewsStyles),
+        false,
+        "views.css must scope .dview-toolbar as .skit-toolbar.dview-toolbar to beat later stratomicon-ui.css .skit-toolbar"
+    );
+    const dviewToolbarBody = extractRuleBody(
+        viewsStyles,
+        /(?:^|\n)\.skit-toolbar\.dview-toolbar\s*\{([^}]*)\}/,
+        ".skit-toolbar.dview-toolbar"
+    );
+    assert.ok(
+        dviewToolbarBody.includes("gap: 10px;") &&
+            dviewToolbarBody.includes("padding-bottom: 10px;") &&
+            dviewToolbarBody.includes("border-bottom: 1px solid var(--border);"),
+        ".skit-toolbar.dview-toolbar must preserve declarative toolbar spacing and border overrides"
+    );
+
+    const pluginDetailActionsBody = extractRuleBody(
+        viewsStyles,
+        /(?:^|\n)\.plugin-detail-actions\s*\{([^}]*)\}/,
+        ".plugin-detail-actions"
+    );
+    assert.ok(
+        pluginDetailActionsBody.includes("flex-wrap: wrap;"),
+        ".plugin-detail-actions must wrap cleanly on narrow screens"
+    );
+    const dviewPaginationBody = extractRuleBody(
+        viewsStyles,
+        /(?:^|\n)\.dview-pagination\s*\{([^}]*)\}/,
+        ".dview-pagination"
+    );
+    assert.ok(
+        dviewPaginationBody.includes("flex-wrap: wrap;"),
+        ".dview-pagination must wrap cleanly on narrow screens"
+    );
+    const viewsMobileBody = extractRuleBody(
+        viewsStyles,
+        /@media\s*\(max-width:\s*639px\)\s*\{([\s\S]*?\n)\}/,
+        "@media (max-width: 639px) in views.css"
+    );
+    assert.ok(
+        viewsMobileBody.includes(".file-handling-row") &&
+            viewsMobileBody.includes("flex-direction: column;") &&
+            viewsMobileBody.includes(".file-handling-select") &&
+            viewsMobileBody.includes("min-width: 0;") &&
+            viewsMobileBody.includes("width: 100%;"),
+        "views.css @media (max-width: 639px) must stack .file-handling-row and stretch .file-handling-select"
+    );
+
+    // UI Kit solid buttons and checked toggle thumb must use polarity-matched --on-accent / --on-danger.
+    const skitSolidBody = extractRuleBody(
+        uiKitStyles,
+        /(?:^|\n)\.skit-btn-solid\s*\{([^}]*)\}/,
+        ".skit-btn-solid"
+    );
+    assert.ok(
+        skitSolidBody.includes("color: var(--on-accent);"),
+        ".skit-btn-solid must use color: var(--on-accent)"
+    );
+    const skitDangerSolidBody = extractRuleBody(
+        uiKitStyles,
+        /(?:^|\n)\.skit-btn-danger-solid\s*\{([^}]*)\}/,
+        ".skit-btn-danger-solid"
+    );
+    assert.ok(
+        skitDangerSolidBody.includes("color: var(--on-danger);"),
+        ".skit-btn-danger-solid must use color: var(--on-danger)"
+    );
+    const skitToggleCheckedThumbBody = extractRuleBody(
+        uiKitStyles,
+        /(?:^|\n)\.skit-toggle\[aria-checked="true"\]\s+\.skit-toggle-thumb\s*\{([^}]*)\}/,
+        '.skit-toggle[aria-checked="true"] .skit-toggle-thumb'
+    );
+    assert.ok(
+        skitToggleCheckedThumbBody.includes("background: var(--on-accent);"),
+        "checked .skit-toggle-thumb must use background: var(--on-accent)"
+    );
+});
+
+test("Pass 3 style regressions: bottom ribbon overflow padding, safe-centered vault manager main, and scoped .skit-card.dview-board-card", () => {
+    const tileShellStyles = readFileSync(TILE_SHELL_CSS_URL, "utf8");
+    const modalsStyles = readFileSync(MODALS_CSS_URL, "utf8");
+    const viewsStyles = readFileSync(VIEWS_CSS_URL, "utf8");
+
+    // 1. Mobile bottom ribbon actions must reserve vertical/horizontal padding for active bar and count badges.
+    const bottomActionsBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon-actions\s*\{([^}]*)\}/,
+        "bottom ribbon actions"
+    );
+    assert.ok(
+        bottomActionsBody.includes("padding: 4px 3px;") &&
+            bottomActionsBody.includes("margin: -4px 0;"),
+        "mobile bottom .tile-ribbon-actions must set padding: 4px 3px and margin: -4px 0 so top active bar and badges are not clipped"
+    );
+
+    // 2. .vault-manager-main must use flex-start fallback + safe center instead of unsafe center.
+    const vaultManagerMainBody = extractRuleBody(
+        modalsStyles,
+        /(?:^|\n)\.vault-manager-main\s*\{([^}]*)\}/,
+        ".vault-manager-main"
+    );
+    assert.ok(
+        vaultManagerMainBody.includes("justify-content: flex-start;") &&
+            vaultManagerMainBody.includes("justify-content: safe center;"),
+        ".vault-manager-main must declare justify-content: flex-start followed by justify-content: safe center"
+    );
+    assert.equal(
+        vaultManagerMainBody.includes("justify-content: center;"),
+        false,
+        ".vault-manager-main must not use unsafe justify-content: center"
+    );
+
+    // 3. Board cards must scope spacing under .skit-card.dview-board-card without forcing cursor: pointer.
+    assert.equal(
+        /(?:^|\n)\.dview-board-card\s*\{/.test(viewsStyles),
+        false,
+        "views.css must replace bare .dview-board-card rule with .skit-card.dview-board-card"
+    );
+    const boardCardBody = extractRuleBody(
+        viewsStyles,
+        /(?:^|\n)\.skit-card\.dview-board-card\s*\{([^}]*)\}/,
+        ".skit-card.dview-board-card"
+    );
+    assert.ok(
+        boardCardBody.includes("gap: 8px;"),
+        ".skit-card.dview-board-card must override .skit-card gap to 8px"
+    );
+    assert.equal(
+        boardCardBody.includes("cursor: pointer;"),
+        false,
+        ".skit-card.dview-board-card must not force cursor: pointer on non-interactive cards"
     );
 });

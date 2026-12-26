@@ -164,9 +164,11 @@ export function resolveMenuCoordinates(triggerElement, event) {
             return { x: bounds.right + 4, y: bounds.top };
         }
     }
+    const clientX = event?.clientX;
+    const clientY = event?.clientY;
     return {
-        x: Number.isFinite(event?.clientX) ? event.clientX : 260,
-        y: Number.isFinite(event?.clientY) ? event.clientY : 120,
+        x: typeof clientX === "number" && Number.isFinite(clientX) ? clientX : 260,
+        y: typeof clientY === "number" && Number.isFinite(clientY) ? clientY : 120,
     };
 }
 

@@ -4,8 +4,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { handleExternalFileDropInPane } from "../../plugins/core/app-docs/ui/app_docs_registrations.js";
 import { renderVaultFileTree } from "../../plugins/core/app-docs/ui/file_tree_view.js";
 import {
+    isWindowsReservedDeviceName,
     normalizeVaultRelativePath,
     uncollapseAncestorFolders,
     validateVaultFileNameStem,
@@ -444,4 +446,186 @@ test("renderVaultFileTree keeps O(1) active-row fast path for collapsed folders 
     const revealedFileButton = container.querySelector('[data-vault-file-path="big/Zebra.txt"]');
     assert.ok(revealedFileButton, "hidden vault file inside expanded truncated folder must be revealed");
     assert.equal(revealedFileButton.classList.contains("tree-file-item-active"), true);
+});
+
+test("isWindowsReservedDeviceName and vault segment validators reject trailing-space DOS device stems", () => {
+    for (const reservedSegment of ["CON .nom", "NUL .txt", "COM1 .md", "lpt9   .pdf", "prn "]) {
+        assert.equal(
+            isWindowsReservedDeviceName(reservedSegment),
+            true,
+            `${JSON.stringify(reservedSegment)} must be detected as a Windows reserved device name`
+        );
+        const fileResult = validateVaultFileNameStem(reservedSegment);
+        assert.equal(
+            fileResult.valid,
+            false,
+            `${JSON.stringify(reservedSegment)} must be rejected by validateVaultFileNameStem`
+        );
+        assert.equal(fileResult.message, "File name uses a reserved system name.");
+
+        const folderResult = validateVaultFolderName(reservedSegment);
+        assert.equal(
+            folderResult.valid,
+            false,
+            `${JSON.stringify(reservedSegment)} must be rejected by validateVaultFolderName`
+        );
+        assert.equal(folderResult.message, "Folder name uses a reserved system name.");
+    }
+
+    assert.equal(isWindowsReservedDeviceName("CONTEST.nom"), false);
+    assert.equal(isWindowsReservedDeviceName("CON 1.nom"), false);
+    assert.equal(isWindowsReservedDeviceName("Notes .nom"), false);
+});
+
+test("handleExternalFileDropInPane strips Windows verbatim prefixes and resolves canonical vault casing on Windows roots", () => {
+    const createDropContext = (vaultPath, vaultFilePaths, entityPaths = []) => {
+        const opened = [];
+        const notices = [];
+        const runtime = {
+            shell: {
+                getVaultSnapshot: () => ({ vaultPath }),
+            },
+            state: {
+                entityPathLookup: new Map(
+                    entityPaths.map((relativePath) => [relativePath, { id: "eNt1234567", relativePath }])
+                ),
+                vaultFiles: vaultFilePaths.map((relativePath) => ({ relativePath })),
+            },
+        };
+        const controllers = {
+            navigation: {
+                async openVaultFileByPath(relativePath, options) {
+                    opened.push({ options, relativePath });
+                },
+            },
+            save: {
+                setNotice(message, tone) {
+                    notices.push({ message, tone });
+                },
+            },
+        };
+        const pane = { paneId: "win-docs-drop" };
+        return { controllers, notices, opened, pane, runtime };
+    };
+
+    // 1. Verbatim \\?\C:\... drop against C:\... root opens exact vault file.
+    {
+        const context = createDropContext(
+            "C:\\Users\\Alice\\Vault",
+            ["Notes/Welcome.nom"],
+            ["Notes/Welcome.nom"]
+        );
+        handleExternalFileDropInPane(context.runtime, context.controllers, context.pane, {
+            paths: ["\\\\?\\C:\\Users\\Alice\\Vault\\Notes\\Welcome.nom"],
+        });
+        assert.deepEqual(context.opened, [
+            {
+                options: { inNewWindow: false, paneId: "win-docs-drop" },
+                relativePath: "Notes/Welcome.nom",
+            },
+        ]);
+        assert.equal(context.notices.length, 0);
+    }
+
+    // 2. Case-differing Windows drop under verbatim vaultPath resolves canonical vault casing.
+    {
+        const context = createDropContext(
+            "\\\\?\\C:\\Users\\Alice\\Vault\\",
+            ["Notes/Welcome.nom", "Docs/Spec.txt"],
+            ["Notes/Welcome.nom"]
+        );
+        handleExternalFileDropInPane(context.runtime, context.controllers, context.pane, {
+            paths: [
+                "c:\\users\\alice\\vault\\notes\\welcome.nom",
+                "//?/C:/Users/Alice/Vault/DOCS/SPEC.TXT",
+            ],
+        });
+        assert.deepEqual(context.opened, [
+            {
+                options: { inNewWindow: false, paneId: "win-docs-drop" },
+                relativePath: "Notes/Welcome.nom",
+            },
+            {
+                options: { inNewWindow: true, paneId: "win-docs-drop" },
+                relativePath: "Docs/Spec.txt",
+            },
+        ]);
+    }
+
+    // 3. Verbatim UNC paths (\\?\UNC\... and //?/UNC/...) resolve canonical vault paths.
+    {
+        const context = createDropContext(
+            "\\\\?\\UNC\\fileserver\\share\\Vault\\",
+            ["Docs/Spec.nom"],
+            ["Docs/Spec.nom"]
+        );
+        handleExternalFileDropInPane(context.runtime, context.controllers, context.pane, {
+            paths: ["\\\\fileserver\\SHARE\\vault\\DOCS\\spec.nom"],
+        });
+        assert.deepEqual(context.opened, [
+            {
+                options: { inNewWindow: false, paneId: "win-docs-drop" },
+                relativePath: "Docs/Spec.nom",
+            },
+        ]);
+    }
+    {
+        const context = createDropContext(
+            "\\\\fileserver\\share\\Vault",
+            ["Docs/Spec.nom"],
+            ["Docs/Spec.nom"]
+        );
+        handleExternalFileDropInPane(context.runtime, context.controllers, context.pane, {
+            paths: ["//?/UNC/fileserver/share/Vault/docs/spec.nom"],
+        });
+        assert.deepEqual(context.opened, [
+            {
+                options: { inNewWindow: false, paneId: "win-docs-drop" },
+                relativePath: "Docs/Spec.nom",
+            },
+        ]);
+    }
+
+    // 4. Case-differing relative drop under Windows vault root resolves canonical casing; exact match wins first.
+    {
+        const context = createDropContext(
+            "C:\\Users\\Alice\\Vault",
+            ["Notes/Welcome.nom", "notes/welcome.nom"],
+            ["Notes/Welcome.nom"]
+        );
+        handleExternalFileDropInPane(context.runtime, context.controllers, context.pane, {
+            paths: ["notes\\welcome.nom", "NOTES\\WELCOME.NOM"],
+        });
+        assert.deepEqual(context.opened, [
+            {
+                options: { inNewWindow: false, paneId: "win-docs-drop" },
+                relativePath: "notes/welcome.nom",
+            },
+            {
+                options: { inNewWindow: true, paneId: "win-docs-drop" },
+                relativePath: "Notes/Welcome.nom",
+            },
+        ]);
+    }
+
+    // 5. Sibling directory outside vault root is rejected with an info notice.
+    {
+        const context = createDropContext("C:\\Users\\Alice\\Vault", ["Notes/Welcome.nom"]);
+        handleExternalFileDropInPane(context.runtime, context.controllers, context.pane, {
+            paths: ["\\\\?\\C:\\Users\\Alice\\VaultOther\\Notes\\Welcome.nom"],
+        });
+        assert.equal(context.opened.length, 0);
+        assert.equal(context.notices.length, 1);
+        assert.equal(context.notices[0].tone, "info");
+    }
+
+    // 6. POSIX vault root keeps strict case sensitivity.
+    {
+        const context = createDropContext("/home/alice/Vault", ["Notes/Welcome.nom"]);
+        handleExternalFileDropInPane(context.runtime, context.controllers, context.pane, {
+            paths: ["/home/alice/vault/Notes/Welcome.nom", "notes/welcome.nom"],
+        });
+        assert.equal(context.opened.length, 0, "POSIX drops must not match case-differing vault roots or relative paths");
+        assert.equal(context.notices.length, 1);
+    }
 });

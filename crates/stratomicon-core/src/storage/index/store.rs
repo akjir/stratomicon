@@ -998,6 +998,7 @@ fn initialize_index_schema(connection: &Connection) -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use stratomicon_library::nom_base::parse_nom_base_str;
@@ -1008,12 +1009,18 @@ mod tests {
     use super::super::schema::INDEX_FILE_NAME;
     use super::*;
 
+    static TEST_INDEX_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     fn temp_index_path(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_INDEX_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir()
-            .join(format!("stratomicon-index-{tag}-{nanos}"))
+            .join(format!(
+                "stratomicon-index-{tag}-{}-{nanos}-{sequence}",
+                std::process::id()
+            ))
             .join(INDEX_FILE_NAME)
     }
 

@@ -14,12 +14,13 @@ import { MAX_WORKSPACES } from "./types.js";
 
 /**
  * Creates the Region B Top Bar controller bound to static skeleton containers in `index.html`.
- * @param {{ container: HTMLElement, documentObject: Document, onExpandWorkspaces: () => void, onOpenFastSwitcher: () => void, onOpenShortcuts: () => void, onRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, onSwitchWorkspace: (workspaceId: number) => void, onToggleHeaderVisibility: () => void, onToggleMaximizeMode: () => void, onToggleTheme: () => void, store: TileWorkspaceStore }} options Controller dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, onCycleWindow?: (delta: -1 | 1) => void, onExpandWorkspaces: () => void, onOpenFastSwitcher: () => void, onOpenShortcuts: () => void, onRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, onSwitchWorkspace: (workspaceId: number) => void, onToggleHeaderVisibility: () => void, onToggleMaximizeMode: () => void, onToggleTheme: () => void, onWorkspaceContextMenu?: (workspaceId: number, event: MouseEvent) => void, store: TileWorkspaceStore }} options Controller dependencies.
  */
 export function createTopBar(options) {
     const {
         container,
         documentObject,
+        onCycleWindow = null,
         onExpandWorkspaces,
         onOpenFastSwitcher,
         onOpenShortcuts,
@@ -28,6 +29,7 @@ export function createTopBar(options) {
         onToggleHeaderVisibility,
         onToggleMaximizeMode,
         onToggleTheme,
+        onWorkspaceContextMenu = null,
         store,
     } = options;
 
@@ -67,13 +69,51 @@ export function createTopBar(options) {
     /** @type {Map<number, { countSpan: HTMLSpanElement, element: HTMLButtonElement, isActive: boolean | null, label: string | null, nameSpan: HTMLSpanElement, numSpan: HTMLSpanElement, occupied: boolean | null, title: string, windowCount: number }>} */
     const workspacePills = new Map();
 
+    let activeConnectionRetry = /** @type {(() => void) | null} */ (null);
     let lastAddWorkspaceHidden = /** @type {boolean | null} */ (null);
+    let lastConnectionKey = "connected\0";
     let lastHeaderPinned = /** @type {boolean | null} */ (null);
     let lastModeKey = "";
     let lastShowCustomControls = /** @type {boolean | null} */ (null);
+    let lastShowMobileCycle = /** @type {boolean | null} */ (null);
     let lastSwitcherKey = "";
     let lastThemeIcon = "";
     let lastWindowMaximized = /** @type {boolean | null} */ (null);
+
+    const prevWindowBtn = createCycleButton(documentObject, -1, "Previous window", "arrow-left");
+    const nextWindowBtn = createCycleButton(documentObject, 1, "Next window", "arrow-right");
+    const centerCluster =
+        container.querySelector(".tile-topbar-center") ?? switcherPill.parentNode ?? container;
+    if (switcherPill.parentNode === centerCluster) {
+        insertChildBefore(centerCluster, prevWindowBtn, switcherPill);
+        const switcherChildren = Array.from(centerCluster.childNodes ?? []);
+        const switcherIndex = switcherChildren.indexOf(switcherPill);
+        const afterSwitcher =
+            switcherIndex >= 0 ? (switcherChildren[switcherIndex + 1] ?? null) : null;
+        insertChildBefore(centerCluster, nextWindowBtn, afterSwitcher);
+    } else {
+        centerCluster.append(prevWindowBtn, nextWindowBtn);
+    }
+
+    const connectionPill = documentObject.createElement("button");
+    connectionPill.type = "button";
+    connectionPill.className = "tile-connection-pill";
+    connectionPill.dataset.state = "connected";
+    connectionPill.hidden = true;
+    connectionPill.setAttribute("role", "status");
+    connectionPill.setAttribute("aria-live", "polite");
+    const rightCluster =
+        container.querySelector(".tile-topbar-right") ??
+        shortcutsBtn.parentNode ??
+        themeBtn.parentNode ??
+        container;
+    const rightAnchor =
+        shortcutsBtn.parentNode === rightCluster
+            ? shortcutsBtn
+            : themeBtn.parentNode === rightCluster
+              ? themeBtn
+              : null;
+    insertChildBefore(rightCluster, connectionPill, rightAnchor);
 
     const bind = (target, eventName, handler) => {
         if (!target || typeof target.addEventListener !== "function") {
@@ -91,6 +131,9 @@ export function createTopBar(options) {
     }
 
     bind(addWorkspaceBtn, "click", onExpandWorkspaces);
+    bind(prevWindowBtn, "click", () => onCycleWindow?.(-1));
+    bind(nextWindowBtn, "click", () => onCycleWindow?.(1));
+    bind(connectionPill, "click", () => activeConnectionRetry?.());
     bind(switcherPill, "click", onOpenFastSwitcher);
     bind(modeToggleBtn, "click", onToggleMaximizeMode);
     bind(headerModeBtn, "click", onToggleHeaderVisibility);
@@ -120,6 +163,16 @@ export function createTopBar(options) {
         pill.addEventListener(
             "dblclick",
             () => onRenameWorkspace(workspaceId, store.getWorkspace(workspaceId)?.label ?? null),
+            { signal: abortController.signal }
+        );
+        pill.addEventListener(
+            "contextmenu",
+            (event) => {
+                if (typeof onWorkspaceContextMenu === "function") {
+                    event.preventDefault();
+                    onWorkspaceContextMenu(workspaceId, event);
+                }
+            },
             { signal: abortController.signal }
         );
 
@@ -276,6 +329,12 @@ export function createTopBar(options) {
         }
 
         const isMaximized = policy.effectiveMode !== "tiled";
+        const showMobileCycle = openWindows.length > 1 && isMaximized;
+        if (lastShowMobileCycle !== showMobileCycle) {
+            prevWindowBtn.hidden = !showMobileCycle;
+            nextWindowBtn.hidden = !showMobileCycle;
+            lastShowMobileCycle = showMobileCycle;
+        }
         const isAutoMax = policy.effectiveMode === "maximized-auto";
         const modeLabel = isAutoMax
             ? policy.autoMaximizeReason === "mobile"
@@ -323,17 +382,52 @@ export function createTopBar(options) {
         }
     };
 
+    const setConnectionState = (state, onRetry = null) => {
+        const normalized =
+            state === "reconnecting" || state === "disconnected" ? state : "connected";
+        activeConnectionRetry = typeof onRetry === "function" ? onRetry : null;
+        if (normalized === "connected") {
+            if (lastConnectionKey !== "connected\0") {
+                connectionPill.hidden = true;
+                connectionPill.dataset.state = "connected";
+                connectionPill.title = "";
+                connectionPill.setAttribute("aria-label", "");
+                lastConnectionKey = "connected\0";
+            }
+            return;
+        }
+        const label = normalized === "reconnecting" ? "Reconnecting..." : "Disconnected";
+        const titleText = activeConnectionRetry ? `${label} Click to retry` : label;
+        const nextKey = `${normalized}\0${titleText}`;
+        if (nextKey !== lastConnectionKey) {
+            connectionPill.dataset.state = normalized;
+            connectionPill.hidden = false;
+            connectionPill.title = titleText;
+            connectionPill.setAttribute("aria-label", titleText);
+            connectionPill.replaceChildren(
+                createShellIcon(documentObject, "refresh", "ui-icon-xs"),
+                createSpan(documentObject, "tile-connection-pill-label", label)
+            );
+            lastConnectionKey = nextKey;
+        }
+    };
+
     return {
         dispose() {
             abortController.abort();
+            activeConnectionRetry = null;
             workspacePills.clear();
             for (const dispose of disposers) {
                 dispose();
             }
             disposers.length = 0;
+            prevWindowBtn.remove();
+            nextWindowBtn.remove();
+            connectionPill.remove();
         },
         render,
         renderStatusItems,
+        setConnectionState,
         syncWindowControls,
     };
 }
@@ -344,9 +438,41 @@ function createChild(documentObject, tagName, className) {
     return node;
 }
 
+function createCycleButton(documentObject, direction, label, iconName) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = "tile-mobile-cycle-btn";
+    button.dataset.cycleDirection = String(direction);
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.hidden = true;
+    button.appendChild(createShellIcon(documentObject, iconName, "ui-icon-xs"));
+    return button;
+}
+
 function createSpan(documentObject, className, text) {
     const span = documentObject.createElement("span");
     span.className = className;
     span.textContent = text;
     return span;
+}
+
+function insertChildBefore(parent, node, referenceNode) {
+    if (!parent) {
+        return;
+    }
+    if (referenceNode && referenceNode.parentNode === parent) {
+        if (typeof parent.insertBefore === "function") {
+            parent.insertBefore(node, referenceNode);
+            return;
+        }
+        const siblings = [...(parent.childNodes ?? [])];
+        const refIndex = siblings.indexOf(referenceNode);
+        if (refIndex >= 0) {
+            siblings.splice(refIndex, 0, node);
+            parent.replaceChildren(...siblings);
+            return;
+        }
+    }
+    parent.appendChild(node);
 }

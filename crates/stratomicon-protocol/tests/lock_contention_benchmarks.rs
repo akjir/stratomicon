@@ -15,6 +15,7 @@ mod tests {
     use std::fmt::Write as _;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -29,12 +30,15 @@ mod tests {
         b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     const FOLDER_COUNT: usize = 50;
 
+    static TEST_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     fn unique_temp_vault(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_VAULT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "stratomicon-protocol-bench-{label}-{}-{nanos}",
+            "stratomicon-protocol-bench-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ))
     }

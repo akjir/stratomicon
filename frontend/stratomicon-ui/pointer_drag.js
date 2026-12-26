@@ -122,6 +122,7 @@ export function createPointerDragController(options) {
             return false;
         }
         const scrollContainer = allowAutoScroll ? (resolved?.scrollContainer ?? null) : null;
+        /** @type {{ nextScrollLeft: number | null, nextScrollTop: number | null } | null} */
         let scrollDelta = null;
         if (scrollContainer !== null) {
             const elapsedMs =

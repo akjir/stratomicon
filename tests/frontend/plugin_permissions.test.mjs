@@ -13,6 +13,9 @@ import test from "node:test";
 import { mountApp } from "../../frontend/app.js";
 import { mountPluginHostView } from "../../frontend/plugin-host/file_views.js";
 import { createPluginLogApi } from "../../frontend/plugin-host/helpers.js";
+import {
+    activateSandboxedExternalPlugin,
+} from "../../frontend/plugin-host/iframe_host.js";
 import { createPluginBridgeRpcDispatcher } from "../../frontend/plugin-host/iframe_rpc.js";
 import {
     createScopedPluginConfigApi,
@@ -23,7 +26,7 @@ import {
 import { PLUGIN_BRIDGE_PROTOCOL } from "../../frontend/plugin-host/sandbox_bootstrap.js";
 import { createHttpTransport, createTauriTransport } from "../../frontend/transport/index.js";
 import { TransportError } from "../../frontend/transport/normalizers.js";
-import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+import { createMockDocument, createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
@@ -1013,14 +1016,14 @@ test("createBinaryVaultFile enforces file:write and pluginId pinning while impor
     assert.equal(rawCallInvocations[0].args.relativePath, "assets/pinned.png");
 
     // External iframe bootstrap script must expose `transport.createBinaryVaultFile`.
-    const bootstrapSource = fs.readFileSync(
-        new URL("../../frontend/plugin-host/sandbox_bootstrap.js", import.meta.url),
-        "utf8"
+    const { buildSandboxBootstrapScriptSource } = await import(
+        "../../frontend/plugin-host/sandbox_bootstrap.js"
     );
+    const bootstrapSource = buildSandboxBootstrapScriptSource();
     assert.ok(
         bootstrapSource.includes("createBinaryVaultFile: (relativePath, bytesBase64 = \"\") =>") &&
             bootstrapSource.includes('"transport.createBinaryVaultFile"'),
-        "plugin_sandbox_bootstrap.js must expose transport.createBinaryVaultFile"
+        "sandbox bootstrap script must expose transport.createBinaryVaultFile"
     );
 });
 
@@ -1143,4 +1146,282 @@ test("app-log 0.10.0 permissions: Core-only log/telemetry/reveal routes stay blo
         await failingLog.batch([{ event: "ext.fail", level: "warn" }]),
         { droppedCount: 1, recordedCount: 0 }
     );
+});
+
+test("revealFileInExplorer enforces file:read and Core origin or approved os:launch host permission", async () => {
+    const revealedPaths = [];
+    const rawTransport = {
+        kind: "tauri",
+        async revealFileInExplorer(relativePath) {
+            revealedPaths.push(relativePath);
+            return null;
+        },
+        resolvePluginAssetUrl: () => null,
+    };
+
+    // Core plugin with file:read succeeds; Core plugin without file:read is denied.
+    const coreAllowed = createScopedPluginTransport(rawTransport, {
+        approvedHostPermissions: [],
+        id: "app-base",
+        origin: "core",
+        permissions: ["file:read"],
+    });
+    await coreAllowed.revealFileInExplorer("notes/guide.nom");
+    assert.deepEqual(revealedPaths, ["notes/guide.nom"]);
+
+    const coreNoRead = createScopedPluginTransport(rawTransport, {
+        approvedHostPermissions: [],
+        id: "app-log",
+        origin: "core",
+        permissions: ["log:read"],
+    });
+    await assert.rejects(
+        () => coreNoRead.revealFileInExplorer("notes/guide.nom"),
+        (error) => error instanceof TransportError && error.code === "permission_denied",
+        "Core plugin without file:read must be denied revealFileInExplorer"
+    );
+
+    // External plugin lacking file:read or declared+approved os:launch is denied.
+    const blockedExternalDescriptors = [
+        { approvedHostPermissions: [], id: "ext-read-only", origin: "external", permissions: ["file:read"] },
+        {
+            approvedHostPermissions: [],
+            id: "ext-unapproved-launch",
+            origin: "external",
+            permissions: ["file:read", "os:launch"],
+        },
+        {
+            approvedHostPermissions: ["os:launch"],
+            id: "ext-undeclared-launch",
+            origin: "external",
+            permissions: ["file:read"],
+        },
+        {
+            approvedHostPermissions: ["os:launch"],
+            id: "ext-launch-no-read",
+            origin: "external",
+            permissions: ["os:launch"],
+        },
+    ];
+    for (const descriptor of blockedExternalDescriptors) {
+        const scoped = createScopedPluginTransport(rawTransport, descriptor);
+        await assert.rejects(
+            () => scoped.revealFileInExplorer("notes/secret.nom"),
+            (error) => error instanceof TransportError && error.code === "permission_denied",
+            `${descriptor.id} must be denied revealFileInExplorer`
+        );
+    }
+
+    // External plugin with file:read AND declared+approved os:launch succeeds.
+    const externalApproved = createScopedPluginTransport(rawTransport, {
+        approvedHostPermissions: ["os:launch"],
+        id: "ext-approved-reveal",
+        origin: "external",
+        permissions: ["file:read", "os:launch"],
+    });
+    await externalApproved.revealFileInExplorer("notes/allowed.nom");
+    assert.deepEqual(revealedPaths, ["notes/guide.nom", "notes/allowed.nom"]);
+});
+
+test("Pass 2 audit regressions (interactive modal authorization): iframe_slots and iframe_rpc_methods enforce modal gating with settings-tab precedence", async () => {
+    const launchedPaths = [];
+    const plugin = {
+        approvedHostPermissions: ["os:launch"],
+        id: "ext-modal-auth",
+        origin: "external",
+        permissions: ["file:read", "os:launch"],
+        ui: { entry: "ui/main.js" },
+        uiSlots: [{ id: "main", region: "window", title: "Modal Auth" }],
+    };
+    const rawTransport = {
+        kind: "tauri",
+        async openFileExternally(relativePath) {
+            launchedPaths.push(relativePath);
+            return null;
+        },
+        resolvePluginAssetUrl: (id, path) => `mock-plugin://${id}/${path}`,
+    };
+    const scopedTransport = createScopedPluginTransport(rawTransport, plugin);
+    const scopedConfig = createScopedPluginConfigApi(scopedTransport, plugin);
+    const scopedLog = createPluginLogApi(scopedTransport, plugin.id);
+
+    // 1. iframe_rpc_methods shellApi.getFocusedWindowId() fallback must be gated by isModalOpen().
+    let explicitModalOpen = true;
+    let shellModalOpen = false;
+    const mockGlobal = { navigator: { userActivation: { isActive: true } } };
+    const explicitModalDispatcher = createPluginBridgeRpcDispatcher({
+        globalObject: mockGlobal,
+        isAlive: () => true,
+        isModalOpen: () => explicitModalOpen,
+        plugin,
+        scopedConfig,
+        scopedLog,
+        scopedTransport,
+        shellApi: {
+            getFocusedWindowId: () => "win-1",
+            isModalOpen: () => shellModalOpen,
+        },
+    });
+    try {
+        const blockedByExplicitModal = await explicitModalDispatcher.handleRequest({
+            id: 1,
+            method: "transport.openFileExternally",
+            params: { relativePath: "docs/blocked-explicit.pdf" },
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "rpc:request",
+        });
+        assert.equal(blockedByExplicitModal.ok, false);
+        assert.equal(
+            blockedByExplicitModal.error.code,
+            "permission_denied",
+            "shellApi.getFocusedWindowId fallback must reject when options.isModalOpen() is true"
+        );
+
+        explicitModalOpen = false;
+        shellModalOpen = true;
+        const blockedByShellModal = await explicitModalDispatcher.handleRequest({
+            id: 2,
+            method: "transport.openFileExternally",
+            params: { relativePath: "docs/blocked-shell.pdf" },
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "rpc:request",
+        });
+        assert.equal(blockedByShellModal.ok, false);
+        assert.equal(
+            blockedByShellModal.error.code,
+            "permission_denied",
+            "shellApi.getFocusedWindowId fallback must reject when shellApi.isModalOpen() is true"
+        );
+
+        shellModalOpen = false;
+        const allowedWithoutModal = await explicitModalDispatcher.handleRequest({
+            id: 3,
+            method: "transport.openFileExternally",
+            params: { relativePath: "docs/allowed-fallback.pdf" },
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "rpc:request",
+        });
+        assert.equal(
+            allowedWithoutModal.ok,
+            true,
+            "shellApi.getFocusedWindowId fallback must allow when no modal is open"
+        );
+        assert.deepEqual(launchedPaths, ["docs/allowed-fallback.pdf"]);
+    } finally {
+        explicitModalDispatcher.dispose();
+    }
+
+    // 2. iframe_slots isAuthorizedInteractive mirrors plugin_api.js:
+    //    settings tab active -> true; else modal open -> false; else focused plugin -> true.
+    let contextModalOpen = true;
+    let settingsTabActive = false;
+    let focusedPluginId = plugin.id;
+    let capturedContext = null;
+    let registeredWindowMount = null;
+    const doc = createMockDocument();
+    const harness = createSandboxTestHarness({
+        baseGlobal: { navigator: { userActivation: { isActive: true } } },
+        modulesByPluginId: {
+            [plugin.id]: {
+                activate(ctx) {
+                    capturedContext = ctx;
+                    ctx.shell.registerWindowType({
+                        id: "main",
+                        mount() {},
+                    });
+                },
+            },
+        },
+    });
+    const disposers = new Set();
+    const abortController = new AbortController();
+    const activation = activateSandboxedExternalPlugin(
+        {
+            documentObject: doc,
+            fetchPluginAssetText: async () => "mock-modal-auth",
+            getFocusedPluginId: () => focusedPluginId,
+            getWindowShell: () => ({ setExternalDrawerMirror() {} }),
+            globalObject: harness.globalObject,
+            isModalOpen: () => contextModalOpen,
+            isPluginSettingsTabActive: (id) => settingsTabActive && id === plugin.id,
+            on: () => () => {},
+            onSandboxIframeMounted: harness.onSandboxIframeMounted,
+            state: {
+                activeVaultEpoch: 1,
+                disposed: false,
+                pluginDescriptors: new Map([[plugin.id, plugin]]),
+                restoreWorkspaceState: true,
+                transport: rawTransport,
+                vaultSnapshot: { vaultPath: "/vault" },
+            },
+            workspaceStore: {
+                getWindow: () => null,
+                updateWindowDrawerState: () => {},
+            },
+        },
+        plugin,
+        () => ({
+            isModalOpen: () => false,
+            registerWindowType(spec) {
+                registeredWindowMount = spec.mount;
+                return () => {};
+            },
+        }),
+        disposers,
+        abortController,
+        () => true
+    );
+    const mountContainer = doc.createElement("div");
+    doc.body.appendChild(mountContainer);
+    const unmountWindow = registeredWindowMount({
+        container: mountContainer,
+        windowId: "w-modal-auth",
+        windowShell: {
+            close() {},
+            focus() {},
+            getMetrics: () => ({ drawerMode: "docked", height: 600, sizeClass: "wide", width: 800 }),
+            onBeforeClose: () => () => {},
+            onExternalFileDrop: () => () => {},
+            setDirty() {},
+            setHeaderActions() {},
+            setHeaderBadge() {},
+            setIcon() {},
+            setSubtitle() {},
+            setTitle() {},
+        },
+        workspaceId: 1,
+    });
+    try {
+        await settleSandboxMessages(30);
+        assert.ok(capturedContext, "sandboxed plugin context must be captured");
+
+        // Focused plugin while an unrelated host modal is open -> must be DENIED.
+        await assert.rejects(
+            () => capturedContext.transport.openFileExternally("docs/denied-during-modal.pdf"),
+            (error) => error.code === "permission_denied",
+            "focused external plugin must be blocked from interactive launch while a host modal is open"
+        );
+
+        // Plugin's own settings tab is active (even while Settings modal is open) -> ALLOWED.
+        settingsTabActive = true;
+        focusedPluginId = "other-plugin";
+        await capturedContext.transport.openFileExternally("docs/allowed-in-settings.pdf");
+        assert.equal(launchedPaths.at(-1), "docs/allowed-in-settings.pdf");
+
+        // Settings tab closed and no modal open: focused plugin -> ALLOWED, unfocused -> DENIED.
+        settingsTabActive = false;
+        contextModalOpen = false;
+        focusedPluginId = "other-plugin";
+        await assert.rejects(
+            () => capturedContext.transport.openFileExternally("docs/denied-unfocused.pdf"),
+            (error) => error.code === "permission_denied",
+            "unfocused external plugin must remain blocked when settings tab is inactive"
+        );
+        focusedPluginId = plugin.id;
+        await capturedContext.transport.openFileExternally("docs/allowed-focused.pdf");
+        assert.equal(launchedPaths.at(-1), "docs/allowed-focused.pdf");
+    } finally {
+        await unmountWindow();
+        activation.dispose();
+    }
 });

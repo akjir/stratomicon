@@ -58,6 +58,19 @@ pub(super) fn decode_proc_mount_path(raw: &str) -> String {
     decoded
 }
 
+/// Returns the first candidate path that is both absolute and an existing directory.
+#[must_use]
+pub(super) fn first_valid_directory_candidate<I, P>(candidates: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = P>,
+    P: Into<PathBuf>,
+{
+    candidates
+        .into_iter()
+        .map(Into::into)
+        .find(|path| path.is_absolute() && path.is_dir())
+}
+
 /// Lists standard desktop OS places: Home, user directories, and local drives or mounts.
 pub(super) fn list_places() -> Vec<SystemPlaceEntryDto> {
     let mut places = Vec::new();
@@ -412,10 +425,12 @@ fn read_proc_mounts_bounded() -> Option<String> {
 
 /// Resolves the current desktop user's home directory from platform environment variables.
 fn resolve_home_directory() -> Option<PathBuf> {
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_dir())
+    #[cfg(windows)]
+    let keys = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let keys = ["HOME", "USERPROFILE"];
+
+    first_valid_directory_candidate(keys.into_iter().filter_map(env::var_os))
 }
 
 /// Resolves Linux XDG `recently-used.xbel` file path.

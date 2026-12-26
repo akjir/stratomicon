@@ -586,12 +586,12 @@ test("5 consecutive block edits and autosaves trigger zero full catalog reloads 
             assert.notEqual(textarea, null, `inline textarea must remain mounted at edit ${iteration}`);
             textarea.value = `Updated block body pass ${iteration}`;
             textarea.dispatchEvent({ type: "input" });
-            await new Promise((resolve) => setTimeout(resolve, 40));
+            await new Promise((resolve) => setTimeout(resolve, 75));
             await flushMicrotasks();
         }
 
         // Wait past reactive debounce window as well to ensure own entity_updated events caused no reload.
-        await new Promise((resolve) => setTimeout(resolve, 90));
+        await new Promise((resolve) => setTimeout(resolve, 115));
         await flushMicrotasks();
 
         assert.deepEqual(

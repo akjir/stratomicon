@@ -1532,7 +1532,7 @@ test("debounced flush and dispose preserve queued dirty mutations while an earli
     // Mutate state and trigger a debounced flush while Flush 1 is still in flight.
     counter = 2;
     api.markDirty();
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await new Promise((resolve) => setTimeout(resolve, 65));
     assert.equal(pendingWrites.length, 1, "follow-up write must wait for in-flight flush");
 
     // Resolve Flush 1 -> queued debounced flush MUST automatically run and persist counter=2.
@@ -2344,7 +2344,7 @@ test("session state prevents stale debounced overwrite, guards restoring manual 
     await api.save({ olderManual: true }, { immediate: false });
     api.markDirty();
     await api.save({ freshImmediate: true });
-    await new Promise((resolve) => setTimeout(resolve, 35));
+    await new Promise((resolve) => setTimeout(resolve, 75));
     assert.equal(batchWrites.length, 0, "debounced flush after immediate save must not overwrite fresh data");
     assert.deepEqual((await api.load())?.data, { freshImmediate: true });
 

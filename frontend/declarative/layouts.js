@@ -7,6 +7,7 @@
  */
 
 import { STRATOMICON_UI } from "../stratomicon-ui/index.js";
+import { isInnerInteractiveNode } from "./controller_helpers.js";
 import {
     extractHitNavigationTarget,
     extractViewHitFieldValue,
@@ -22,6 +23,7 @@ const FALLBACK_BOARD_GROUP_LABEL = "Uncategorized";
  *   activeSort: QuerySort | null,
  *   mutatingEntityIds: Set<string>,
  *   onFieldAction: (hit: QueryResultItem, action: DeclarativeViewActionSpec) => void,
+ *   onMoveCardToGroup?: (item: QueryResultItem, targetGroupValue: string) => void,
  *   onNextPage: () => void,
  *   onOpenEntity: (entityId: string, blockId: string | null, openOptions?: { newWindow?: boolean }) => void,
  *   onPreviousPage: () => void,
@@ -84,6 +86,7 @@ export function renderBoardLayout(documentObject, viewSpec, items, callbacks) {
                     buildBoardCard(
                         documentObject,
                         item,
+                        columnGroup.key,
                         primaryColumn,
                         detailColumns,
                         fieldActions,
@@ -117,6 +120,9 @@ export function renderListLayout(documentObject, viewSpec, items, callbacks) {
     const primaryColumn = columns.find((col) => col.field === "title") ?? columns[0] ?? null;
     const secondaryColumns = columns.filter((col) => col !== primaryColumn);
     const fieldActions = collectSetFieldActions(viewSpec);
+    /** @type {Map<HTMLElement, { blockId: string | null, entityId: string }>} */
+    const rowTargets = new Map();
+    let hasFocusedTabStop = false;
 
     for (const item of items) {
         const target = extractHitNavigationTarget(item);
@@ -161,11 +167,23 @@ export function renderListLayout(documentObject, viewSpec, items, callbacks) {
         });
         row.setAttribute("role", "listitem");
         if (target !== null) {
+            row.tabIndex = hasFocusedTabStop ? -1 : 0;
+            hasFocusedTabStop = true;
             row.setAttribute("data-entity-id", target.entityId);
+            rowTargets.set(row, target);
+            row.addEventListener("keydown", (event) => {
+                if (event.target === row && event.key === "Enter") {
+                    event.preventDefault();
+                    callbacks.onOpenEntity(target.entityId, target.blockId, {
+                        newWindow: Boolean(event.ctrlKey || event.metaKey),
+                    });
+                }
+            });
         }
         list.appendChild(row);
     }
 
+    attachKeyboardRowNavigation(list, rowTargets, callbacks);
     return list;
 }
 
@@ -254,26 +272,124 @@ export function renderTableLayout(documentObject, viewSpec, items, callbacks) {
     thead.appendChild(headerRow);
 
     const tbody = documentObject.createElement("tbody");
+    /** @type {Map<HTMLElement, { blockId: string | null, entityId: string }>} */
+    const rowTargets = new Map();
+    let hasFocusedTabStop = false;
     for (const item of items) {
-        tbody.appendChild(buildTableBodyRow(documentObject, item, columns, fieldActions, callbacks));
+        const { row, target } = buildTableBodyRow(
+            documentObject,
+            item,
+            columns,
+            fieldActions,
+            callbacks,
+            !hasFocusedTabStop
+        );
+        if (target !== null) {
+            hasFocusedTabStop = true;
+            rowTargets.set(row, target);
+        }
+        tbody.appendChild(row);
     }
 
     table.append(thead, tbody);
     wrapper.appendChild(table);
+    attachKeyboardRowNavigation(wrapper, rowTargets, callbacks);
     return wrapper;
+}
+
+/**
+ * Attaches roving-tabindex keyboard navigation (`ArrowDown`, `ArrowUp`, `Home`, `End`, `Enter`)
+ * across clickable `[data-entity-id]` rows inside a table or list container.
+ * @param {HTMLElement} container Enclosing table wrapper or list element.
+ * @param {Map<HTMLElement, { blockId: string | null, entityId: string }>} rowTargets Navigation targets keyed by row element.
+ * @param {DeclarativeLayoutCallbacks} callbacks Interaction callbacks.
+ */
+function attachKeyboardRowNavigation(container, rowTargets, callbacks) {
+    const rows = [...rowTargets.keys()];
+    if (rows.length === 0) {
+        return;
+    }
+    const syncRovingTabIndex = (focusedIndex) => {
+        for (let index = 0; index < rows.length; index += 1) {
+            rows[index].tabIndex = index === focusedIndex ? 0 : -1;
+        }
+    };
+
+    container.addEventListener("focusin", (event) => {
+        const targetElement = /** @type {HTMLElement | null} */ (event.target ?? null);
+        const matchedRow = findOwningRow(targetElement, rowTargets, container);
+        const matchedIndex = matchedRow ? rows.indexOf(matchedRow) : -1;
+        if (matchedIndex >= 0) {
+            syncRovingTabIndex(matchedIndex);
+        }
+    });
+
+    container.addEventListener("keydown", (event) => {
+        if (event.defaultPrevented) {
+            return;
+        }
+        const rawTarget = /** @type {HTMLElement | null} */ (event.target ?? null);
+        const activeElement = /** @type {HTMLElement | null} */ (
+            container.ownerDocument?.activeElement ?? null
+        );
+        const rawTargetRow = findOwningRow(rawTarget, rowTargets, container);
+        const effectiveTarget = rawTargetRow ? rawTarget : activeElement;
+        const currentRow = rawTargetRow ?? findOwningRow(activeElement, rowTargets, container);
+        if (isEditableFormTag(rawTarget) || isEditableFormTag(effectiveTarget)) {
+            return;
+        }
+        if (event.key === "Enter") {
+            if (currentRow && !isInnerInteractiveNode(effectiveTarget, currentRow)) {
+                const target = rowTargets.get(currentRow) ?? null;
+                if (target !== null) {
+                    event.preventDefault();
+                    callbacks.onOpenEntity(target.entityId, target.blockId, {
+                        newWindow: Boolean(event.ctrlKey || event.metaKey),
+                    });
+                }
+            }
+            return;
+        }
+        const currentIndex = currentRow ? rows.indexOf(currentRow) : -1;
+        let nextIndex = -1;
+        if (event.key === "ArrowDown") {
+            nextIndex = currentIndex < 0 ? 0 : Math.min(rows.length - 1, currentIndex + 1);
+        } else if (event.key === "ArrowUp") {
+            nextIndex = currentIndex < 0 ? rows.length - 1 : Math.max(0, currentIndex - 1);
+        } else if (event.key === "Home") {
+            nextIndex = 0;
+        } else if (event.key === "End") {
+            nextIndex = rows.length - 1;
+        }
+        if (nextIndex < 0) {
+            return;
+        }
+        event.preventDefault();
+        syncRovingTabIndex(nextIndex);
+        rows[nextIndex]?.focus?.();
+    });
 }
 
 /**
  * Builds one board card displaying item title, metadata fields, and optional OCC field buttons.
  * @param {Document} documentObject DOM document factory.
  * @param {QueryResultItem} item Query hit item.
+ * @param {string} groupKey Owning board column group key.
  * @param {DeclarativeViewColumnSpec | null} primaryColumn Pre-resolved primary title column.
  * @param {Array<DeclarativeViewColumnSpec>} detailColumns Pre-resolved detail metadata columns.
  * @param {Array<DeclarativeViewActionSpec>} fieldActions Allowlisted `set_entity_field` actions.
  * @param {DeclarativeLayoutCallbacks} callbacks Interaction callbacks.
  * @returns {HTMLElement}
  */
-function buildBoardCard(documentObject, item, primaryColumn, detailColumns, fieldActions, callbacks) {
+function buildBoardCard(
+    documentObject,
+    item,
+    groupKey,
+    primaryColumn,
+    detailColumns,
+    fieldActions,
+    callbacks
+) {
     const target = extractHitNavigationTarget(item);
     const titleText = resolvePrimaryTitleText(item, primaryColumn);
 
@@ -282,11 +398,15 @@ function buildBoardCard(documentObject, item, primaryColumn, detailColumns, fiel
         interactive: target !== null,
         padding: "sm",
     });
+    card.setAttribute("data-group-key", groupKey);
     if (target !== null) {
         card.tabIndex = 0;
         card.setAttribute("data-entity-id", target.entityId);
+        if (typeof callbacks.onMoveCardToGroup === "function" && item.kind === "entity") {
+            card.setAttribute("data-draggable-card", "true");
+        }
         card.addEventListener("click", (event) => {
-            if (isInnerInteractiveTarget(event.target, card)) {
+            if (isInnerInteractiveNode(event.target, card)) {
                 return;
             }
             callbacks.onOpenEntity(target.entityId, target.blockId, {
@@ -390,17 +510,25 @@ function buildFieldActionGroup(documentObject, item, fieldActions, callbacks) {
  * @param {Array<DeclarativeViewColumnSpec>} columns Declared table columns.
  * @param {Array<DeclarativeViewActionSpec>} fieldActions Allowlisted `set_entity_field` actions.
  * @param {DeclarativeLayoutCallbacks} callbacks Interaction callbacks.
- * @returns {HTMLTableRowElement}
+ * @param {boolean} isInitialTabStop True when this row owns the initial `tabIndex = 0`.
+ * @returns {{ row: HTMLTableRowElement, target: { blockId: string | null, entityId: string } | null }}
  */
-function buildTableBodyRow(documentObject, item, columns, fieldActions, callbacks) {
+function buildTableBodyRow(
+    documentObject,
+    item,
+    columns,
+    fieldActions,
+    callbacks,
+    isInitialTabStop
+) {
     const tr = documentObject.createElement("tr");
     tr.className = "dview-table-row";
     const target = extractHitNavigationTarget(item);
     if (target !== null) {
-        tr.tabIndex = 0;
+        tr.tabIndex = isInitialTabStop ? 0 : -1;
         tr.setAttribute("data-entity-id", target.entityId);
         tr.addEventListener("click", (event) => {
-            if (isInnerInteractiveTarget(event.target, tr)) {
+            if (isInnerInteractiveNode(event.target, tr)) {
                 return;
             }
             callbacks.onOpenEntity(target.entityId, target.blockId, {
@@ -439,7 +567,7 @@ function buildTableBodyRow(documentObject, item, columns, fieldActions, callback
         }
         tr.appendChild(td);
     }
-    return tr;
+    return { row: tr, target };
 }
 
 /**
@@ -504,6 +632,24 @@ function buildTableHeaderCell(documentObject, column, callbacks) {
 function collectSetFieldActions(viewSpec) {
     const actions = Array.isArray(viewSpec?.actions) ? viewSpec.actions : [];
     return actions.filter((action) => action?.kind === "set_entity_field");
+}
+
+/**
+ * Walks ancestors from `node` up to `container` and returns the registered row element in `rowTargets`.
+ * @param {Node | null} node Starting event target or active element.
+ * @param {Map<HTMLElement, { blockId: string | null, entityId: string }>} rowTargets Registered navigation rows.
+ * @param {HTMLElement} container Enclosing list or table wrapper.
+ * @returns {HTMLElement | null}
+ */
+function findOwningRow(node, rowTargets, container) {
+    let current = node;
+    while (current && current !== container) {
+        if (rowTargets.has(/** @type {HTMLElement} */ (current))) {
+            return /** @type {HTMLElement} */ (current);
+        }
+        current = current.parentNode;
+    }
+    return null;
 }
 
 /**
@@ -575,22 +721,13 @@ function groupItemsForBoard(items, groupField, groupOrder) {
     return orderedColumns;
 }
 
-/**
- * Returns true when an event target is an interactive button/input nested inside `container`.
- * @param {EventTarget | null} target Event target node.
- * @param {HTMLElement} container Outer clickable row or card element.
- * @returns {boolean}
- */
-function isInnerInteractiveTarget(target, container) {
-    let current = /** @type {Node | null} */ (target);
-    while (current && current !== container) {
-        const tag = /** @type {HTMLElement} */ (current).tagName;
-        if (tag === "A" || tag === "BUTTON" || tag === "INPUT" || tag === "SELECT") {
-            return true;
-        }
-        current = current.parentNode;
-    }
-    return false;
+function isEditableFormTag(element) {
+    return (
+        element !== null &&
+        (element.tagName === "INPUT" ||
+            element.tagName === "TEXTAREA" ||
+            element.tagName === "SELECT")
+    );
 }
 
 /**

@@ -637,7 +637,7 @@ export function createShellIcon(documentObject, iconName, extraClass = "") {
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("aria-hidden", "true");
 
-    const shapes = ICON_DEFINITIONS.get(iconName) ?? ICON_DEFINITIONS.get("plug");
+    const shapes = ICON_DEFINITIONS.get(iconName) ?? ICON_DEFINITIONS.get("plug") ?? [];
     for (const [tag, attributes] of shapes) {
         const element = createSvgNode(tag);
         for (const [key, value] of Object.entries(attributes)) {

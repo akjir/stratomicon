@@ -1,0 +1,317 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 820" width="1200" height="820" role="img" aria-labelledby="title desc">
+  <title id="title">Stratomicon Frontend Layered Architecture and Enforced Module DAG</title>
+  <desc id="desc">Visual map of Stratomicon's vanilla ES-module frontend architecture across five enforced dependency ranks (stratomicon-ui and transport foundations, shared primitives, four peer domain subsystems declarative, tiling, views, and plugin-host, the shell orchestrator, and app.js bootstrap), plus the ordered eight-file CSS cascade, ambient TypeScript contracts, plugin execution realms, and automated check-rules.py guardrails.</desc>
+  <defs>
+    <style>
+      .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
+      .panel { fill: #161b22; stroke: #2a3442; stroke-width: 1.2; }
+      .sub-card { fill: #12171f; stroke: #2c3747; stroke-width: 1.2; }
+      .card-rank0 { fill: rgba(70, 190, 138, 0.11); stroke: #46be8a; stroke-width: 1.5; }
+      .card-shared { fill: #151d28; stroke: #5e9ff8; stroke-width: 1.4; }
+      .card-domain { fill: rgba(94, 159, 248, 0.11); stroke: #5e9ff8; stroke-width: 1.4; }
+      .card-plug { fill: rgba(227, 170, 79, 0.12); stroke: #e3aa4f; stroke-width: 1.5; }
+      .card-shell { fill: rgba(181, 137, 255, 0.13); stroke: #b589ff; stroke-width: 1.6; }
+      .pill-rank { fill: #1c232d; stroke: #3a4759; stroke-width: 1; }
+      .css-pill { fill: #17202b; stroke: #355070; stroke-width: 1.1; }
+      .css-pill-kit { fill: rgba(70, 190, 138, 0.13); stroke: #46be8a; stroke-width: 1.2; }
+      .pipe-green { stroke: #46be8a; stroke-width: 1.8; fill: none; }
+      .pipe-blue { stroke: #5e9ff8; stroke-width: 1.8; fill: none; }
+      .pipe-amber { stroke: #e3aa4f; stroke-width: 1.8; fill: none; }
+      .pipe-purple { stroke: #b589ff; stroke-width: 1.8; fill: none; }
+      .pipe-dashed { stroke: #93a1b5; stroke-width: 1.4; stroke-dasharray: 4 3; fill: none; }
+      .title-lg { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 18px; font-weight: 700; fill: #e8edf4; }
+      .title-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 14px; font-weight: 700; fill: #e8edf4; }
+      .title-sm { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12.5px; font-weight: 700; fill: #e8edf4; }
+      .label-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11.2px; font-weight: 600; fill: #d8e1ec; }
+      .label-muted { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 10.6px; fill: #93a1b5; }
+      .mono { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.4px; fill: #cfe2ff; }
+      .mono-green { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.4px; fill: #9be7c4; }
+      .mono-amber { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.4px; fill: #f4d08c; }
+      .mono-purple { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.4px; fill: #decbff; }
+      .mono-muted { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.2px; fill: #93a1b5; }
+    </style>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#46be8a" />
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#5e9ff8" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e3aa4f" />
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b589ff" />
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#93a1b5" />
+    </marker>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="804" rx="12" class="bg-canvas" />
+
+  <!-- Title & Legend -->
+  <text x="28" y="38" class="title-lg">Stratomicon Frontend Layered Architecture and Enforced Module DAG</text>
+  <text x="28" y="57" class="label-muted">107 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
+
+  <g transform="translate(28, 70)">
+    <rect x="0" y="0" width="14" height="14" rx="3" class="card-rank0" />
+    <text x="20" y="11" class="label-muted">Rank 0 Foundations (0 deps)</text>
+
+    <rect x="196" y="0" width="14" height="14" rx="3" class="card-shared" />
+    <text x="216" y="11" class="label-muted">Rank 1 Shared Primitives</text>
+
+    <rect x="372" y="0" width="14" height="14" rx="3" class="card-domain" />
+    <text x="392" y="11" class="label-muted">Rank 2 Domain Subsystems</text>
+
+    <rect x="564" y="0" width="14" height="14" rx="3" class="card-plug" />
+    <text x="584" y="11" class="label-muted">Rank 2 Plugin Host &amp; Sandbox</text>
+
+    <rect x="768" y="0" width="14" height="14" rx="3" class="card-shell" />
+    <text x="788" y="11" class="label-muted">Rank 3/4 Shell &amp; Bootstrap</text>
+  </g>
+
+  <!-- ================= RANK HEADERS ================= -->
+  <rect x="28" y="94" width="202" height="22" rx="4" class="pill-rank" />
+  <text x="129" y="109" text-anchor="middle" class="mono-muted">RANK 0: FOUNDATIONS</text>
+
+  <rect x="252" y="94" width="168" height="22" rx="4" class="pill-rank" />
+  <text x="336" y="109" text-anchor="middle" class="mono-muted">RANK 1: SHARED</text>
+
+  <rect x="442" y="94" width="276" height="22" rx="4" class="pill-rank" />
+  <text x="580" y="109" text-anchor="middle" class="mono-muted">RANK 2: PEER SUBSYSTEMS</text>
+
+  <rect x="740" y="94" width="226" height="22" rx="4" class="pill-rank" />
+  <text x="853" y="109" text-anchor="middle" class="mono-muted">RANK 3: APP SHELL</text>
+
+  <rect x="988" y="94" width="184" height="22" rx="4" class="pill-rank" />
+  <text x="1080" y="109" text-anchor="middle" class="mono-muted">RANK 4: ENTRY &amp; REALMS</text>
+
+  <!-- ================= RANK 0: stratomicon-ui & transport ================= -->
+  <rect x="28" y="132" width="202" height="194" rx="8" class="card-rank0" />
+  <text x="40" y="154" class="title-sm">stratomicon-ui/</text>
+  <text x="40" y="170" class="mono-green">13 JS + 1 CSS (0 cross-deps)</text>
+  <line x1="40" y1="179" x2="218" y2="179" stroke="#2c5345" />
+  <text x="40" y="197" class="label-muted">• Frozen context.ui v1.0.0</text>
+  <text x="40" y="213" class="label-muted">• dom / theme (28 UI_TOKENS)</text>
+  <text x="40" y="229" class="label-muted">• components (19 builders)</text>
+  <text x="40" y="245" class="label-muted">• overlays / selection_engine</text>
+  <text x="40" y="261" class="label-muted">• pointer_drag / shortcuts</text>
+  <rect x="40" y="276" width="178" height="38" rx="5" class="sub-card" />
+  <text x="50" y="292" class="mono-green">STRAT-UIKIT (.skit-*, 19 UI)</text>
+  <text x="50" y="306" class="mono-muted">Tabs, Progress, VirtualList</text>
+
+  <rect x="28" y="340" width="202" height="218" rx="8" class="card-rank0" />
+  <text x="40" y="362" class="title-sm">transport/</text>
+  <text x="40" y="378" class="mono-green">18 JS (0 cross-deps)</text>
+  <line x1="40" y1="387" x2="218" y2="387" stroke="#2c5345" />
+  <text x="40" y="405" class="label-muted">• index.js + SHARED_RPC</text>
+  <text x="40" y="421" class="label-muted">• tauri / tauri_events / fs</text>
+  <text x="40" y="437" class="label-muted">• http.js + sse (reconnect)</text>
+  <text x="40" y="453" class="label-muted">• norm_* (6 domain modules)</text>
+  <text x="40" y="469" class="label-muted">• plugin_assets / clipboard</text>
+  <text x="40" y="485" class="label-muted">• errors.js / system_fs.js</text>
+  <rect x="40" y="502" width="178" height="44" rx="5" class="sub-card" />
+  <text x="50" y="520" class="mono-green">Sole I/O Boundary</text>
+  <text x="50" y="535" class="mono-muted">Only __TAURI__ / fetch layer</text>
+
+  <!-- ================= RANK 1: shared/ ================= -->
+  <rect x="252" y="270" width="168" height="202" rx="8" class="card-shared" />
+  <text x="264" y="292" class="title-sm">shared/</text>
+  <text x="264" y="308" class="mono">6 JS (deps: transport)</text>
+  <line x1="264" y1="317" x2="408" y2="317" stroke="#2c4461" />
+  <text x="264" y="333" class="label-muted">• dom.js (focus trap)</text>
+  <text x="264" y="347" class="label-muted">• i18n.js (en/en-GB/de)</text>
+  <text x="264" y="361" class="label-muted">• icons.js (24px SVG)</text>
+  <text x="264" y="375" class="label-muted">• clipboard.js (fallback)</text>
+  <text x="264" y="389" class="label-muted">• context_menu.js</text>
+  <text x="264" y="403" class="label-muted">• brand_logo.js</text>
+  <rect x="264" y="420" width="144" height="40" rx="5" class="sub-card" />
+  <text x="274" y="437" class="mono">Shell-Wide Helpers</text>
+  <text x="274" y="451" class="mono-muted">Zero domain/tile state</text>
+
+  <!-- ================= RANK 2: FOUR PEER SUBSYSTEMS ================= -->
+  <!-- 2A: declarative/ -->
+  <rect x="442" y="132" width="276" height="84" rx="8" class="card-domain" />
+  <text x="454" y="153" class="title-sm">declarative/ (5 JS)</text>
+  <text x="706" y="153" text-anchor="end" class="mono">deps: stratomicon-ui</text>
+  <line x1="454" y1="162" x2="706" y2="162" stroke="#2c4461" />
+  <text x="454" y="180" class="label-muted">• query.js + renderers.js (6 cell types)</text>
+  <text x="454" y="196" class="label-muted">• layouts (Kanban DnD, keys) + ctrl</text>
+  <text x="454" y="210" class="mono-muted">Zero-code .nom views + saved filter/sort</text>
+
+  <!-- 2B: tiling/ -->
+  <rect x="442" y="226" width="276" height="108" rx="8" class="card-domain" />
+  <text x="454" y="247" class="title-sm">tiling/ (16 JS)</text>
+  <text x="706" y="247" text-anchor="end" class="mono">deps: shared</text>
+  <line x1="454" y1="256" x2="706" y2="256" stroke="#2c4461" />
+  <text x="454" y="274" class="label-muted">• Pure: bsp_tree, layout_solver, policy</text>
+  <text x="454" y="290" class="label-muted">• State: store/codec (presets, undo/redo)</text>
+  <text x="454" y="306" class="label-muted">• Window: shell/header/drawers, stage</text>
+  <text x="454" y="322" class="label-muted">• Chrome: top_bar (SSE), palette, toasts</text>
+
+  <!-- 2C: views/ -->
+  <rect x="442" y="348" width="276" height="84" rx="8" class="card-domain" />
+  <text x="454" y="369" class="title-sm">views/ (11 JS)</text>
+  <text x="706" y="369" text-anchor="end" class="mono">deps: shared</text>
+  <line x1="454" y1="378" x2="706" y2="378" stroke="#2c4461" />
+  <text x="454" y="396" class="label-muted">• vault.js, vault_lists, vault_subviews</text>
+  <text x="454" y="412" class="label-muted">• settings, nav, server_pane, actions</text>
+  <text x="454" y="426" class="label-muted">• plugins, card, trust, file_handling</text>
+
+  <!-- 2D: plugin-host/ -->
+  <rect x="442" y="442" width="276" height="116" rx="8" class="card-plug" />
+  <text x="454" y="463" class="title-sm">plugin-host/ (21 JS)</text>
+  <text x="706" y="463" text-anchor="end" class="mono-amber">shared, ui, transport</text>
+  <line x1="454" y1="472" x2="706" y2="472" stroke="#5a4926" />
+  <text x="454" y="490" class="label-muted">• sandbox, dispatch, system_fs, crypto</text>
+  <text x="454" y="506" class="label-muted">• iframe_host (retry), rpc/methods/slots</text>
+  <text x="454" y="522" class="label-muted">• sandbox_bootstrap, context, ui_*, win</text>
+  <text x="454" y="538" class="label-muted">• lazy_runtime, styles, nom/file_views</text>
+
+  <!-- ================= RANK 3: shell/ ================= -->
+  <rect x="740" y="132" width="226" height="426" rx="8" class="card-shell" />
+  <text x="752" y="154" class="title-sm">shell/ (16 JS)</text>
+  <text x="752" y="170" class="mono-purple">Tile App Shell Orchestrator</text>
+  <line x1="752" y1="179" x2="954" y2="179" stroke="#4a3a66" />
+  <text x="752" y="197" class="label-md">Allowed deps: all Rank 0-2</text>
+  <text x="752" y="212" class="mono-muted">(except direct transport/)</text>
+  <text x="752" y="236" class="label-muted">• host.js + actions / observers</text>
+  <text x="752" y="255" class="label-muted">• command_registry (Palette)</text>
+  <text x="752" y="274" class="label-muted">• plugins.js (load/reconcile)</text>
+  <text x="752" y="293" class="label-muted">• plugin_api + registrars</text>
+  <text x="752" y="312" class="label-muted">• declarative_views (state)</text>
+  <text x="752" y="331" class="label-muted">• events.js (CoreEvent/resync)</text>
+  <text x="752" y="350" class="label-muted">• vault_lifecycle.js (epoch)</text>
+  <text x="752" y="369" class="label-muted">• session_state/persist/restore</text>
+  <text x="752" y="388" class="label-muted">• overlays.js (Tier 4 + Back)</text>
+  <text x="752" y="407" class="label-muted">• chrome_bindings.js + dom.js</text>
+  <text x="752" y="426" class="label-muted">• startup recovery + live i18n</text>
+  <text x="752" y="445" class="label-muted">• system theme/density/motion</text>
+
+  <rect x="752" y="490" width="202" height="56" rx="5" class="sub-card" />
+  <text x="762" y="508" class="mono-purple">Zero Core Plugin Hardcodes</text>
+  <text x="762" y="523" class="mono-muted">Bare shell survives with</text>
+  <text x="762" y="537" class="mono-muted">DISABLE_APP_PLUGINS=1</text>
+
+  <!-- ================= RANK 4: app.js & PLUGIN REALMS ================= -->
+  <rect x="988" y="132" width="184" height="130" rx="8" class="card-shell" />
+  <text x="1000" y="154" class="title-sm">app.js + index.html</text>
+  <text x="1000" y="170" class="mono-purple">deps: shell, transport</text>
+  <line x1="1000" y1="179" x2="1160" y2="179" stroke="#4a3a66" />
+  <text x="1000" y="197" class="label-muted">• mountApp() entry point</text>
+  <text x="1000" y="213" class="label-muted">• splash + recovery screen</text>
+  <text x="1000" y="229" class="label-muted">• createTransport() wiring</text>
+  <text x="1000" y="245" class="label-muted">• pagehide clean dispose</text>
+
+  <rect x="988" y="278" width="184" height="140" rx="8" class="card-domain" />
+  <text x="1000" y="300" class="title-sm">Core Plugins (Realm)</text>
+  <text x="1000" y="316" class="mono">plugins/core/ (SHA-256)</text>
+  <line x1="1000" y1="325" x2="1160" y2="325" stroke="#2c4461" />
+  <text x="1000" y="343" class="label-muted">• app-docs / app-images</text>
+  <text x="1000" y="359" class="label-muted">• app-sync / app-log</text>
+  <text x="1000" y="375" class="label-muted">• mermaid / pdf</text>
+  <text x="1000" y="395" class="mono">0 frontend/ imports</text>
+  <text x="1000" y="409" class="mono-muted">Frozen context.* only</text>
+
+  <rect x="988" y="434" width="184" height="124" rx="8" class="card-plug" />
+  <text x="1000" y="456" class="title-sm">External Plugins</text>
+  <text x="1000" y="472" class="mono-amber">Hard Isolation Walls</text>
+  <line x1="1000" y1="481" x2="1160" y2="481" stroke="#5a4926" />
+  <text x="1000" y="499" class="label-muted">• &lt;iframe allow-scripts&gt;</text>
+  <text x="1000" y="515" class="label-muted">• plugin-bridge/1 RPC</text>
+  <text x="1000" y="531" class="label-muted">• Zero-JS .nom views</text>
+  <text x="1000" y="547" class="mono-amber">Injected context.ui</text>
+
+  <!-- ================= DEPENDENCY ARROWS (PROVIDER -> CONSUMER) ================= -->
+  <!-- stratomicon-ui -> declarative -->
+  <path d="M 230 168 L 440 168" class="pipe-green" marker-end="url(#arrow-green)" />
+  <!-- stratomicon-ui -> plugin-host & shell (routed cleanly in top corridor y=124) -->
+  <path d="M 230 222 L 431 222 L 431 472 L 440 472" class="pipe-green" marker-end="url(#arrow-green)" />
+  <path d="M 431 222 L 431 124 L 729 124 L 729 148 L 738 148" class="pipe-green" marker-end="url(#arrow-green)" />
+
+  <!-- transport -> shared -->
+  <path d="M 230 392 L 250 392" class="pipe-green" marker-end="url(#arrow-green)" />
+  <!-- transport -> plugin-host -->
+  <path d="M 230 518 L 440 518" class="pipe-green" marker-end="url(#arrow-green)" />
+  <!-- transport -> app.js (routed cleanly below all cards in dedicated bottom corridor y=572) -->
+  <path d="M 129 558 L 129 572 L 977 572 L 977 166 L 986 166" class="pipe-green" marker-end="url(#arrow-green)" />
+
+  <!-- shared -> tiling, views, plugin-host, shell (routed in clean gap y=341 between tiling and views) -->
+  <path d="M 420 298 L 440 298" class="pipe-blue" marker-end="url(#arrow-blue)" />
+  <path d="M 420 390 L 440 390" class="pipe-blue" marker-end="url(#arrow-blue)" />
+  <path d="M 420 452 L 431 452 L 431 496 L 440 496" class="pipe-blue" marker-end="url(#arrow-blue)" />
+  <path d="M 420 341 L 729 341 L 729 318 L 738 318" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- Rank 2 -> Rank 3 (shell) -->
+  <line x1="718" y1="174" x2="738" y2="174" class="pipe-blue" marker-end="url(#arrow-blue)" />
+  <line x1="718" y1="280" x2="738" y2="280" class="pipe-blue" marker-end="url(#arrow-blue)" />
+  <line x1="718" y1="390" x2="738" y2="390" class="pipe-blue" marker-end="url(#arrow-blue)" />
+  <line x1="718" y1="500" x2="738" y2="500" class="pipe-amber" marker-end="url(#arrow-amber)" />
+
+  <!-- Rank 3 (shell) -> Rank 4 (app.js) and runtime plugin realms -->
+  <line x1="966" y1="198" x2="986" y2="198" class="pipe-purple" marker-end="url(#arrow-purple)" />
+  <line x1="966" y1="348" x2="986" y2="348" class="pipe-dashed" marker-end="url(#arrow-muted)" />
+  <line x1="966" y1="496" x2="986" y2="496" class="pipe-dashed" marker-end="url(#arrow-muted)" />
+
+  <!-- ================= BOTTOM PANEL: CSS CASCADE, TYPES & GUARDRAILS ================= -->
+  <rect x="28" y="590" width="1144" height="204" rx="10" class="panel" />
+  <text x="44" y="614" class="title-md">Supporting Layers: Ordered CSS Cascade, Ambient Type Contracts, and Automated Enforcement</text>
+
+  <!-- Bottom Left: CSS Load Order -->
+  <rect x="44" y="628" width="550" height="152" rx="7" class="sub-card" />
+  <text x="58" y="649" class="title-sm">1. Ordered Stylesheet Cascade (frontend/index.html)</text>
+
+  <!-- Row 1 of CSS pills -->
+  <rect x="58" y="661" width="114" height="24" rx="4" class="css-pill" />
+  <text x="115" y="677" text-anchor="middle" class="mono">1. tokens.css</text>
+  <line x1="172" y1="673" x2="184" y2="673" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <rect x="188" y="661" width="124" height="24" rx="4" class="css-pill" />
+  <text x="250" y="677" text-anchor="middle" class="mono">2. tile_shell.css</text>
+  <line x1="312" y1="673" x2="324" y2="673" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <rect x="328" y="661" width="132" height="24" rx="4" class="css-pill" />
+  <text x="394" y="677" text-anchor="middle" class="mono">3. window_shell</text>
+  <line x1="460" y1="673" x2="472" y2="673" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <rect x="476" y="661" width="104" height="24" rx="4" class="css-pill" />
+  <text x="528" y="677" text-anchor="middle" class="mono">4. primitives</text>
+
+  <!-- Row 2 of CSS pills -->
+  <rect x="58" y="694" width="114" height="24" rx="4" class="css-pill" />
+  <text x="115" y="710" text-anchor="middle" class="mono">5. overlays.css</text>
+  <line x1="172" y1="706" x2="184" y2="706" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <rect x="188" y="694" width="110" height="24" rx="4" class="css-pill" />
+  <text x="243" y="710" text-anchor="middle" class="mono">6. modals.css</text>
+  <line x1="298" y1="706" x2="310" y2="706" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <rect x="314" y="694" width="100" height="24" rx="4" class="css-pill" />
+  <text x="364" y="710" text-anchor="middle" class="mono">7. views.css</text>
+  <line x1="414" y1="706" x2="426" y2="706" class="pipe-green" marker-end="url(#arrow-green)" />
+
+  <rect x="430" y="694" width="150" height="24" rx="4" class="css-pill-kit" />
+  <text x="505" y="710" text-anchor="middle" class="mono-green">8. stratomicon-ui.css</text>
+
+  <text x="58" y="738" class="label-muted">• tokens.css owns Dark/Light/System tokens, density &amp; motion; kit uses .skit-*.</text>
+  <text x="58" y="755" class="label-muted">• Z-index tiers: Local (1..15) &lt; Stage (20..40) &lt; Kit (1200) &lt; Modals &lt; Top (1350).</text>
+  <text x="58" y="771" class="mono-muted">• Container queries drive per-tile header and drawer adaptation.</text>
+
+  <!-- Bottom Right: Static Types & Automated Guardrails -->
+  <rect x="608" y="628" width="548" height="152" rx="7" class="sub-card" />
+  <text x="622" y="649" class="title-sm">2. Ambient Type Contracts (types/) and Automated CI Guardrails</text>
+
+  <rect x="622" y="661" width="254" height="56" rx="5" class="card-shared" />
+  <text x="634" y="679" class="label-md">types/*.d.ts + jsconfig.strict.json</text>
+  <text x="634" y="695" class="mono">5 .d.ts + strictNullChecks: true</text>
+  <text x="634" y="709" class="mono-muted">tsc --noEmit (0 build step)</text>
+
+  <rect x="888" y="661" width="254" height="56" rx="5" class="card-rank0" />
+  <text x="900" y="679" class="label-md">scripts/check-rules.py + Tests</text>
+  <text x="900" y="695" class="mono-green">FRONTEND_LAYER_ALLOWED_DEPS</text>
+  <text x="900" y="709" class="mono-muted">49 suites (560 tests) + Chromium E2E</text>
+
+  <text x="622" y="738" class="label-muted">• Zero cross-peer imports inside Rank 2 (declarative/tiling/views/plugin-host).</text>
+  <text x="622" y="755" class="label-muted">• Blocks innerHTML/eval/export * from and isolates __TAURI__/fetch in transport/.</text>
+  <text x="622" y="771" class="mono-muted">• Only app.js may live at frontend/ root; all other JS lives in a layer.</text>
+</svg>

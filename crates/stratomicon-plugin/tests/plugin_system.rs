@@ -9,6 +9,7 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,6 +24,8 @@ use stratomicon_plugin::{
     WasmEngine, WasmFileInput, WasmMode, WasmModuleCacheKey, WasmModuleLoader, WasmPluginInfo,
     WasmSandboxLimits, KNOWN_HANDLED_EXTENSIONS, WASM_ABI_VERSION,
 };
+
+static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct MockSyncWasmEngine;
 
@@ -1000,8 +1003,9 @@ fn unique_temp_dir(label: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     env::temp_dir().join(format!(
-        "stratomicon-plugin-test-{label}-{}-{nanos}",
+        "stratomicon-plugin-test-{label}-{}-{nanos}-{sequence}",
         std::process::id()
     ))
 }

@@ -7,6 +7,8 @@
 #[cfg(unix)]
 use std::fs::File;
 use std::fs::{self, FileType, OpenOptions};
+#[cfg(windows)]
+use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(windows)]
@@ -242,10 +244,42 @@ const fn is_windows_symlink_dir(_file_type: FileType) -> bool {
 /// Removes a non-directory entry or symlink using `remove_dir` for Windows directory symlinks/junctions.
 fn remove_leaf_or_symlink(path: &Path, file_type: FileType) -> Result<(), IpcError> {
     if is_windows_symlink_dir(file_type) {
-        fs::remove_dir(path).map_sysfs_io()
-    } else {
+        return fs::remove_dir(path).map_sysfs_io();
+    }
+    #[cfg(windows)]
+    {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                if !file_type.is_symlink() {
+                    if let Ok(metadata) = fs::symlink_metadata(path) {
+                        let permissions = metadata.permissions();
+                        if permissions.readonly() {
+                            update_windows_readonly_attribute(path, permissions, false);
+                            return fs::remove_file(path).map_sysfs_io();
+                        }
+                    }
+                }
+                Err(map_io_error(&error))
+            }
+            Err(error) => Err(map_io_error(&error)),
+        }
+    }
+    #[cfg(not(windows))]
+    {
         fs::remove_file(path).map_sysfs_io()
     }
+}
+
+/// Updates the Windows DOS read-only file attribute (`FILE_ATTRIBUTE_READONLY`) without altering ACLs.
+#[cfg(windows)]
+fn update_windows_readonly_attribute(
+    path: &Path,
+    mut permissions: fs::Permissions,
+    readonly: bool,
+) {
+    permissions.set_readonly(readonly);
+    let _ = fs::set_permissions(path, permissions);
 }
 
 /// Performs a two-step sibling rename (`source -> temp -> target`) with rollback so case-only

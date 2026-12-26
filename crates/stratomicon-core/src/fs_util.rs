@@ -68,6 +68,15 @@ impl FileStatSignature {
     }
 }
 
+/// Root classification used by [`strip_path_prefix_with_case`] when matching path prefixes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PathPrefixRoot {
+    Posix,
+    Relative,
+    Unc,
+    WindowsDrive,
+}
+
 /// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] of a regular non-symlink file
 /// by streaming its exact on-disk bytes in bounded `8 KiB` chunks while enforcing `max_bytes`.
 ///
@@ -327,6 +336,27 @@ pub(crate) fn remove_file_if_exists(path: &Path) -> Result<(), CoreError> {
     }
 }
 
+/// Atomically renames `source` to `target`, retrying brief Windows sharing or access locks with
+/// bounded exponential backoff.
+///
+/// # Errors
+///
+/// Returns [`IoError`] when renaming fails immediately (non-retryable) or after all retries.
+pub(crate) fn rename_with_retry(source: &Path, target: &Path) -> Result<(), IoError> {
+    #[cfg(windows)]
+    {
+        rename_with_retry_impl(
+            WINDOWS_RENAME_MAX_ATTEMPTS,
+            || fs::rename(source, target),
+            thread::sleep,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(source, target)
+    }
+}
+
 /// Reads a single `lstat` on a non-symlink regular file and returns `(weak_etag, size_bytes)`
 /// without reading or hashing the file body.
 ///
@@ -349,6 +379,39 @@ pub(crate) fn stat_regular_file_etag(path: &Path) -> Result<(String, u64), CoreE
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .map_or(0_u128, |duration| duration.as_nanos());
     Ok((format!("W/\"{mtime_ns:x}-{size_bytes:x}\""), size_bytes))
+}
+
+/// Strips `prefix` from `path` on path-segment boundaries, optionally folding ASCII case and
+/// normalizing `/` vs `\` separators and Windows verbatim prefixes for case-insensitive filesystems.
+#[must_use]
+pub(crate) fn strip_path_prefix_with_case(
+    path: &Path,
+    prefix: &Path,
+    ignore_ascii_case: bool,
+) -> Option<PathBuf> {
+    if !ignore_ascii_case {
+        return path.strip_prefix(prefix).ok().map(Path::to_path_buf);
+    }
+    let (Some(path_str), Some(prefix_str)) = (path.to_str(), prefix.to_str()) else {
+        return path.strip_prefix(prefix).ok().map(Path::to_path_buf);
+    };
+    let (path_root, path_segments) = split_comparable_path_segments(path_str);
+    let (prefix_root, prefix_segments) = split_comparable_path_segments(prefix_str);
+    if path_root != prefix_root || prefix_segments.len() > path_segments.len() {
+        return None;
+    }
+    let prefix_matches = prefix_segments
+        .iter()
+        .zip(path_segments.iter())
+        .all(|(expected, actual)| expected.eq_ignore_ascii_case(actual));
+    if !prefix_matches {
+        return None;
+    }
+    let mut suffix = PathBuf::new();
+    for segment in &path_segments[prefix_segments.len()..] {
+        suffix.push(segment);
+    }
+    Some(suffix)
 }
 
 /// Writes raw `bytes` atomically to `target_path` via an exclusively created (`create_new`)
@@ -427,7 +490,7 @@ where
         return Err(verify_error);
     }
 
-    if let Err(rename_error) = rename_temp_file(&temp_path, target_path) {
+    if let Err(rename_error) = rename_with_retry(&temp_path, target_path) {
         let _ = fs::remove_file(&temp_path);
         return Err(CoreError::Io(rename_error));
     }
@@ -497,108 +560,11 @@ pub(crate) fn write_bytes_atomically_new(
         }
     }
 
-    if let Err(rename_error) = rename_temp_file(&temp_path, target_path) {
+    if let Err(rename_error) = rename_with_retry(&temp_path, target_path) {
         let _ = fs::remove_file(&temp_path);
         return Err(CoreError::Io(rename_error));
     }
     Ok(())
-}
-
-/// Stages `bytes` into an exclusively created (`create_new`) sibling temporary file and calls `sync_all`.
-fn stage_sibling_temp_file(
-    target_path: &Path,
-    temp_prefix: &str,
-    temp_suffix: &str,
-    bytes: &[u8],
-    create_parent_dirs: bool,
-    missing_parent_error: CoreError,
-) -> Result<PathBuf, CoreError> {
-    let Some(parent_directory) = target_path.parent() else {
-        return Err(missing_parent_error);
-    };
-    if create_parent_dirs && !parent_directory.as_os_str().is_empty() {
-        fs::create_dir_all(parent_directory)?;
-    }
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u128, |duration| duration.as_nanos());
-    let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temp_name = format!(
-        ".{temp_prefix}.{}.{nanos}.{sequence}{temp_suffix}",
-        process::id()
-    );
-    let temp_path = if parent_directory.as_os_str().is_empty() {
-        target_path.with_file_name(temp_name)
-    } else {
-        parent_directory.join(temp_name)
-    };
-
-    let mut temp_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)?;
-    if let Err(write_error) = temp_file
-        .write_all(bytes)
-        .and_then(|()| temp_file.sync_all())
-    {
-        drop(temp_file);
-        let _ = fs::remove_file(&temp_path);
-        return Err(CoreError::Io(write_error));
-    }
-    drop(temp_file);
-    Ok(temp_path)
-}
-
-/// Returns true when an atomic rename I/O error reflects a transient Windows sharing or access lock.
-#[cfg(any(test, windows))]
-fn is_retryable_windows_rename_error(error: &IoError) -> bool {
-    error.kind() == ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32))
-}
-
-/// Atomically replaces `target_path` with `temp_path`, retrying brief Windows sharing locks.
-fn rename_temp_file(temp_path: &Path, target_path: &Path) -> Result<(), IoError> {
-    #[cfg(windows)]
-    {
-        rename_with_retry_impl(
-            WINDOWS_RENAME_MAX_ATTEMPTS,
-            || fs::rename(temp_path, target_path),
-            thread::sleep,
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(temp_path, target_path)
-    }
-}
-
-/// Executes `rename_fn` with bounded exponential backoff on retryable Windows sharing errors.
-#[cfg(any(test, windows))]
-fn rename_with_retry_impl<F, S>(
-    max_attempts: usize,
-    mut rename_fn: F,
-    mut sleep_fn: S,
-) -> Result<(), IoError>
-where
-    F: FnMut() -> Result<(), IoError>,
-    S: FnMut(Duration),
-{
-    let total_attempts = max_attempts.max(1);
-    let mut attempt = 0_usize;
-    loop {
-        match rename_fn() {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                attempt += 1;
-                if attempt >= total_attempts || !is_retryable_windows_rename_error(&error) {
-                    return Err(error);
-                }
-                let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(4).min(4);
-                let delay_ms = WINDOWS_RENAME_BASE_BACKOFF_MS.saturating_mul(1_u64 << shift);
-                sleep_fn(Duration::from_millis(delay_ms));
-            }
-        }
-    }
 }
 
 /// Writes UTF-8 `content` atomically to `target_path` via [`write_bytes_atomically`].
@@ -655,6 +621,129 @@ where
     )
 }
 
+/// Returns true when an atomic rename I/O error reflects a transient Windows sharing or access lock.
+#[cfg(any(test, windows))]
+fn is_retryable_windows_rename_error(error: &IoError) -> bool {
+    error.kind() == ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+/// Executes `rename_fn` with bounded exponential backoff on retryable Windows sharing errors.
+#[cfg(any(test, windows))]
+fn rename_with_retry_impl<F, S>(
+    max_attempts: usize,
+    mut rename_fn: F,
+    mut sleep_fn: S,
+) -> Result<(), IoError>
+where
+    F: FnMut() -> Result<(), IoError>,
+    S: FnMut(Duration),
+{
+    let total_attempts = max_attempts.max(1);
+    let mut attempt = 0_usize;
+    loop {
+        match rename_fn() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= total_attempts || !is_retryable_windows_rename_error(&error) {
+                    return Err(error);
+                }
+                let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(4).min(4);
+                let delay_ms = WINDOWS_RENAME_BASE_BACKOFF_MS.saturating_mul(1_u64 << shift);
+                sleep_fn(Duration::from_millis(delay_ms));
+            }
+        }
+    }
+}
+
+/// Splits `raw` into its root classification and normalized non-empty path segments.
+fn split_comparable_path_segments(raw: &str) -> (PathPrefixRoot, Vec<&str>) {
+    let (root, body) = if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        if rest.len() >= 4
+            && rest.as_bytes()[..3].eq_ignore_ascii_case(b"UNC")
+            && matches!(rest.as_bytes()[3], b'\\' | b'/')
+        {
+            (PathPrefixRoot::Unc, &rest[4..])
+        } else if starts_with_windows_drive(rest) {
+            (PathPrefixRoot::WindowsDrive, rest)
+        } else {
+            (PathPrefixRoot::Relative, raw)
+        }
+    } else if raw.starts_with(r"\\") || (raw.starts_with("//") && !raw.starts_with("///")) {
+        (PathPrefixRoot::Unc, &raw[2..])
+    } else if starts_with_windows_drive(raw) {
+        (PathPrefixRoot::WindowsDrive, raw)
+    } else if raw.starts_with('/') {
+        (PathPrefixRoot::Posix, raw)
+    } else {
+        (PathPrefixRoot::Relative, raw)
+    };
+
+    let segments = body
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    (root, segments)
+}
+
+/// Stages `bytes` into an exclusively created (`create_new`) sibling temporary file and calls `sync_all`.
+fn stage_sibling_temp_file(
+    target_path: &Path,
+    temp_prefix: &str,
+    temp_suffix: &str,
+    bytes: &[u8],
+    create_parent_dirs: bool,
+    missing_parent_error: CoreError,
+) -> Result<PathBuf, CoreError> {
+    let Some(parent_directory) = target_path.parent() else {
+        return Err(missing_parent_error);
+    };
+    if create_parent_dirs && !parent_directory.as_os_str().is_empty() {
+        fs::create_dir_all(parent_directory)?;
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u128, |duration| duration.as_nanos());
+    let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(
+        ".{temp_prefix}.{}.{nanos}.{sequence}{temp_suffix}",
+        process::id()
+    );
+    let temp_path = if parent_directory.as_os_str().is_empty() {
+        target_path.with_file_name(temp_name)
+    } else {
+        parent_directory.join(temp_name)
+    };
+
+    let mut temp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)?;
+    if let Err(write_error) = temp_file
+        .write_all(bytes)
+        .and_then(|()| temp_file.sync_all())
+    {
+        drop(temp_file);
+        let _ = fs::remove_file(&temp_path);
+        return Err(CoreError::Io(write_error));
+    }
+    drop(temp_file);
+    Ok(temp_path)
+}
+
+/// Returns true when `raw` begins with a Windows drive designator (`C:`, `C:\`, or `C:/`).
+fn starts_with_windows_drive(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -666,7 +755,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
         let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("stratomicon-fs-util-{tag}-{nanos}-{sequence}"))
+        std::env::temp_dir().join(format!(
+            "stratomicon-fs-util-{tag}-{}-{nanos}-{sequence}",
+            process::id()
+        ))
     }
 
     #[test]
@@ -842,5 +934,61 @@ mod tests {
         assert!(exhausted.is_err());
         assert_eq!(exhausted_attempts, 3);
         assert_eq!(exhausted_sleeps, 2);
+
+        let directory = unique_temp_dir("rename-retry-live");
+        fs::create_dir_all(&directory).expect("create temp dir");
+        let source = directory.join("source.txt");
+        let target = directory.join("target.txt");
+        fs::write(&source, "payload").expect("write source");
+        rename_with_retry(&source, &target).expect("rename_with_retry must move file");
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "payload");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn strip_path_prefix_with_case_handles_windows_casing_separators_and_boundaries() {
+        let windows_file = Path::new(r"c:\Vaults\Work\.stratomicon\config.nom");
+        let windows_prefix = Path::new(r"C:\vaults\work");
+        assert_eq!(
+            strip_path_prefix_with_case(windows_file, windows_prefix, true),
+            Some(PathBuf::from(".stratomicon").join("config.nom"))
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(windows_file, windows_prefix, false),
+            None
+        );
+
+        let verbatim_file = Path::new(r"\\?\C:\Vaults\Work\.stratomicon\logs");
+        let slash_prefix = Path::new("c:/vaults/work");
+        assert_eq!(
+            strip_path_prefix_with_case(verbatim_file, slash_prefix, true),
+            Some(PathBuf::from(".stratomicon").join("logs"))
+        );
+
+        let unc_file = Path::new(r"\\FileServer\Share\Vault\.stratomicon\config.nom");
+        let unc_prefix = Path::new("//fileserver/share/vault");
+        assert_eq!(
+            strip_path_prefix_with_case(unc_file, unc_prefix, true),
+            Some(PathBuf::from(".stratomicon").join("config.nom"))
+        );
+
+        let sibling = Path::new(r"c:\Vaults\WorkTwo\.stratomicon\config.nom");
+        assert_eq!(
+            strip_path_prefix_with_case(sibling, windows_prefix, true),
+            None,
+            "partial folder name prefix must never match"
+        );
+
+        let posix_file = Path::new("/home/User/Vault/.stratomicon/config.nom");
+        let posix_prefix = Path::new("/home/user/vault");
+        assert_eq!(
+            strip_path_prefix_with_case(posix_file, posix_prefix, false),
+            None
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(posix_file, Path::new("/home/User/Vault"), false),
+            Some(PathBuf::from(".stratomicon").join("config.nom"))
+        );
     }
 }

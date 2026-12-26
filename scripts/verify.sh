@@ -101,7 +101,7 @@ check_pinned_rust_toolchain() {
         return 1
     fi
     local actual_version
-    actual_version="$(rustc --version | awk '{print $2}')"
+    actual_version="$(rustc --version | tr -d '\r' | awk '{print $2}')"
     if [[ "$actual_version" != "$expected_channel" ]]; then
         if [[ "$FULL_MODE" == "true" || "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
             echo "Active rustc (${actual_version}) does not match pinned rust-toolchain.toml (${expected_channel})." >&2
@@ -119,6 +119,15 @@ require_node() {
 }
 
 run_python_rules_check() {
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            if command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+                python scripts/check-rules.py
+                python -m unittest discover -s tests/scripts -p "test_*.py"
+                return 0
+            fi
+            ;;
+    esac
     if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
         python3 scripts/check-rules.py
         python3 -m unittest discover -s tests/scripts -p "test_*.py"
@@ -284,10 +293,10 @@ run_rustdoc_checks() {
 }
 
 run_rust_tests() {
-    cargo test --workspace
+    cargo test --workspace --no-fail-fast
     local manifest
     for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
-        cargo test --manifest-path "$manifest"
+        cargo test --manifest-path "$manifest" --no-fail-fast
     done
 }
 
@@ -327,6 +336,10 @@ run_js_typecheck() {
     fi
     if command -v tsc >/dev/null 2>&1 && tsc --version >/dev/null 2>&1; then
         tsc --noEmit -p jsconfig.json
+        return 0
+    fi
+    if command -v tsc.cmd >/dev/null 2>&1 && tsc.cmd --version >/dev/null 2>&1; then
+        tsc.cmd --noEmit -p jsconfig.json
         return 0
     fi
     if [[ "$REQUIRE_TSC" == "true" ]]; then

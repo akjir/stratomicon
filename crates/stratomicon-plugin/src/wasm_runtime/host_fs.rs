@@ -309,8 +309,11 @@ fn read_exact_or_eof<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use std::io::{self, Cursor};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+
+    static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     struct InterruptedReader {
         cursor: Cursor<Vec<u8>>,
@@ -370,8 +373,9 @@ mod tests {
 
     #[test]
     fn opened_scoped_file_enforces_canonical_root_containment_and_rejects_escape() {
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "stratomicon-host-fs-contained-{}",
+            "stratomicon-host-fs-contained-{}-{sequence}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -394,6 +398,7 @@ mod tests {
         })
         .expect("contained file inside canonical root must open");
         assert_eq!(opened.byte_length(), Some(14));
+        drop(opened);
 
         assert!(matches!(
             OpenedScopedFile::open(&WasmFileInput::ContainedFile {

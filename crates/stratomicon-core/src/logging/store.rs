@@ -15,6 +15,7 @@ use std::sync::Arc;
 use stratomicon_library::UtcTimestamp;
 
 use crate::error::CoreError;
+use crate::fs_util::strip_path_prefix_with_case;
 use crate::runtime::CORE_VERSION;
 
 use super::files::{
@@ -514,10 +515,21 @@ impl LogStore {
         }
     }
 
+    /// Flushes and releases the cached active file writer handle without disabling logging.
+    pub(crate) fn flush_and_close_active_file(&mut self) {
+        self.flush_active_file();
+        self.active_file = None;
+    }
+
     /// Returns true when plugin log emission is currently enabled without allocating a [`LogSource`].
     #[must_use]
     pub(crate) const fn includes_plugins(&self) -> bool {
         self.include_plugins
+    }
+
+    /// Updates configured local log paths when a parent vault directory moved or renamed.
+    pub(crate) fn remap_log_directory_prefix(&mut self, old_prefix: &Path, new_prefix: &Path) {
+        self.remap_log_directory_prefix_with_case(old_prefix, new_prefix, cfg!(windows));
     }
 
     /// Returns true when a plugin log entry at `level` passes active gates without allocating `plugin_id`.
@@ -691,12 +703,6 @@ impl LogStore {
             self.mark_stream_reset();
         }
         removed
-    }
-
-    /// Flushes and releases the cached active file writer handle.
-    fn flush_and_close_active_file(&mut self) {
-        self.flush_active_file();
-        self.active_file = None;
     }
 
     /// Initializes or reloads today's dated log file, pruning expired files first.
@@ -896,6 +902,36 @@ impl LogStore {
             .map(|directory| directory.join(file_name));
     }
 
+    /// Updates configured local log paths using configurable ASCII case folding.
+    fn remap_log_directory_prefix_with_case(
+        &mut self,
+        old_prefix: &Path,
+        new_prefix: &Path,
+        ignore_ascii_case: bool,
+    ) {
+        let Some(current_dir) = self.log_directory.as_deref() else {
+            return;
+        };
+        let Some(suffix) = strip_path_prefix_with_case(current_dir, old_prefix, ignore_ascii_case)
+        else {
+            return;
+        };
+        let remapped_dir = new_prefix.join(suffix);
+        self.flush_and_close_active_file();
+        self.log_directory = Some(remapped_dir);
+        if self.active_file_path.is_some() {
+            self.refresh_active_file_path();
+        }
+        if let DisabledCleanupState::Cleaned(Some(cleaned)) = &self.cleaned_disabled_directory {
+            if let Some(cleaned_suffix) =
+                strip_path_prefix_with_case(cleaned, old_prefix, ignore_ascii_case)
+            {
+                self.cleaned_disabled_directory =
+                    DisabledCleanupState::Cleaned(Some(new_prefix.join(cleaned_suffix)));
+            }
+        }
+    }
+
     /// Replaces any existing leading `@meta` header lines with a fresh header block.
     fn replace_header_block(&mut self) {
         let body_entries: Vec<LogLineEntry> = self
@@ -945,17 +981,21 @@ impl Drop for LogStore {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::super::types::{MAX_PLUGIN_LOG_EVENTS_PER_SECOND, MAX_RETAINED_LOG_FILES};
     use super::*;
 
+    static TEST_LOG_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     fn unique_log_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_LOG_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "stratomicon-log-store-{label}-{}-{nanos}",
+            "stratomicon-log-store-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ))
     }
@@ -1043,6 +1083,7 @@ mod tests {
         );
         assert_eq!(store.snapshot().lines, Vec::new());
 
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1099,6 +1140,7 @@ mod tests {
             remaining_demo_files.len()
         );
 
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1350,6 +1392,7 @@ mod tests {
         assert_eq!(reloaded_summary.warning_count, 1);
         assert_eq!(reloaded_summary.error_count, 2);
         assert_eq!(reloaded_snapshot.crash_count, 1);
+        drop(reloaded);
 
         for index in 0..(MAX_LOG_LINES + 50) {
             let level = if index % 7 == 0 {
@@ -1383,6 +1426,7 @@ mod tests {
         assert_eq!(cleared_summary.error_count, 0);
         assert_eq!(cleared.total_entries, 0);
 
+        drop(store);
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -1456,6 +1500,90 @@ mod tests {
             "repeated disabled sync for already-cleaned directory must be a no-op"
         );
 
+        drop(store);
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn flush_and_close_active_file_and_remap_log_directory_prefix_move_stream_cleanly() {
+        let workspace = unique_log_dir("remap-relocate");
+        let source_vault = workspace.join("vault-a");
+        let target_vault = workspace.join("vault-b");
+        let source_logs = source_vault.join(".stratomicon").join("logs");
+        let target_logs = target_vault.join(".stratomicon").join("logs");
+
+        let mut store = LogStore::new();
+        store.configure_directory(&source_logs);
+        let _ = store.set_vault_context(Some(&source_vault.to_string_lossy()));
+        store.configure_from_settings(true, LogLevel::Info, true);
+        assert!(store.record(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "before.move",
+            &BTreeMap::new(),
+            None,
+        ));
+        assert!(
+            store.active_file.is_some(),
+            "active log file handle must be open after recording"
+        );
+
+        store.flush_and_close_active_file();
+        assert!(
+            store.active_file.is_none(),
+            "flush_and_close_active_file must release open OS file handle"
+        );
+
+        fs::rename(&source_vault, &target_vault)
+            .expect("renaming vault directory must succeed after closing active log file");
+        store.remap_log_directory_prefix(&source_vault, &target_vault);
+        assert_eq!(store.log_directory(), Some(target_logs.as_path()));
+        assert!(store
+            .active_file_path
+            .as_deref()
+            .is_some_and(|path| path.starts_with(&target_logs)));
+
+        assert!(store.record(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "after.move",
+            &BTreeMap::new(),
+            None,
+        ));
+        assert!(
+            !source_vault.exists(),
+            "post-move log writes must not recreate moved source directory"
+        );
+        let active_path = store
+            .active_file_path
+            .clone()
+            .expect("remapped active file path");
+        let disk_text = fs::read_to_string(&active_path).expect("read remapped log file");
+        assert!(disk_text.contains("before.move"));
+        assert!(disk_text.contains("after.move"));
+
+        // Verify case-insensitive Windows prefix remapping as well.
+        let mut windows_store = LogStore::new();
+        windows_store.log_directory = Some(PathBuf::from(r"c:\Vaults\Work\.stratomicon\logs"));
+        windows_store.active_file_path = Some(PathBuf::from(
+            r"c:\Vaults\Work\.stratomicon\logs\stratomicon_2026-12-26_windows_work.log",
+        ));
+        windows_store.remap_log_directory_prefix_with_case(
+            Path::new(r"C:\vaults\work"),
+            Path::new("D:/Archive/Work"),
+            true,
+        );
+        assert_eq!(
+            windows_store.log_directory(),
+            Some(
+                Path::new("D:/Archive/Work")
+                    .join(".stratomicon")
+                    .join("logs")
+                    .as_path()
+            )
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&workspace);
     }
 }

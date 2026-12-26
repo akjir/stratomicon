@@ -13,7 +13,7 @@ export const MAX_CLIPBOARD_TEXT_BYTES = 1_048_576;
  * `1 MiB` UTF-8 byte limits matching `stratomicon-app`'s `validate_clipboard_text` contract
  * without allocating temporary encoded buffers.
  * @param {unknown} text Candidate clipboard payload.
- * @returns {{ code: "clipboard_text_too_large" | "invalid_clipboard_text" | null, message: string | null, ok: boolean }}
+ * @returns {{ code: null, message: null, ok: true } | { code: "clipboard_text_too_large" | "invalid_clipboard_text", message: string, ok: false }}
  */
 export function validateClipboardText(text) {
     if (typeof text !== "string") {

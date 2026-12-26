@@ -255,7 +255,8 @@ export function matchesSessionPointer(session, event) {
 export function normalizeDragConfig(options) {
     const globalObject = options.globalObject ?? globalThis;
     const enableCopyMode = Boolean(options.enableCopyMode);
-    const hasExplicitNow = typeof options.now === "function";
+    const explicitNow = typeof options.now === "function" ? options.now : null;
+    const hasExplicitNow = explicitNow !== null;
     return {
         cancelAnimationFrameFn:
             typeof globalObject.cancelAnimationFrame === "function"
@@ -277,7 +278,7 @@ export function normalizeDragConfig(options) {
             typeof options.modeLabels?.move === "string" && options.modeLabels.move.length > 0
                 ? options.modeLabels.move
                 : "Move",
-        now: hasExplicitNow ? options.now : () => Date.now(),
+        now: explicitNow ?? (() => Date.now()),
         onDragStateChange: options.onDragStateChange,
         onDrop: options.onDrop,
         requestAnimationFrameFn:

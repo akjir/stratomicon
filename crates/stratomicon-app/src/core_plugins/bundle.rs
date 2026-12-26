@@ -13,6 +13,11 @@ use std::io::{self, Error as IoError, ErrorKind, Read};
 use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
+use std::thread;
+#[cfg(any(test, windows))]
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::read::DeflateDecoder;
@@ -32,6 +37,17 @@ const MAX_BUNDLE_MARKER_BYTES: usize = 128;
 
 /// Prefix for temporary sibling staging directories prior to atomic promotion.
 const STAGING_DIR_PREFIX: &str = ".staging-";
+
+/// Base exponential backoff delay in milliseconds between Windows atomic rename retries.
+#[cfg(any(test, windows))]
+const WINDOWS_RENAME_BASE_BACKOFF_MS: u64 = 10;
+
+/// Maximum atomic rename attempts on Windows to survive brief Defender or indexer sharing locks.
+#[cfg(any(test, windows))]
+const WINDOWS_RENAME_MAX_ATTEMPTS: usize = 5;
+
+/// Monotonic sequence counter preventing sibling temporary directory collisions across rapid writes.
+static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Single runtime asset belonging to a compile-time embedded Core plugin package.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,7 +124,11 @@ fn build_sibling_temp_directory_path(bundle_root: &Path, prefix: &str) -> PathBu
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    bundle_root.join(format!("{prefix}{digest_prefix}-{}-{nanos}", process::id()))
+    let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    bundle_root.join(format!(
+        "{prefix}{digest_prefix}-{}-{nanos}-{sequence}",
+        process::id()
+    ))
 }
 
 /// Stream-decompresses `compressed_stream` into `staging_root`, validating exact entry bounds.
@@ -194,6 +214,12 @@ fn is_bundle_ready(target_directory: &Path) -> bool {
     }
 }
 
+/// Returns true when a Windows atomic rename failure reflects a transient sharing/access lock.
+#[cfg(any(test, windows))]
+fn is_retryable_windows_rename_error(error: &IoError) -> bool {
+    error.kind() == ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32))
+}
+
 /// Validates a Core plugin identifier segment before joining it onto a filesystem path.
 fn is_safe_plugin_id(plugin_id: &str) -> bool {
     is_valid_plugin_id(plugin_id)
@@ -216,7 +242,7 @@ fn promote_staged_bundle(
             IoError::new(ErrorKind::InvalidInput, "Missing bundle parent directory.")
         })?;
         let candidate = build_sibling_temp_directory_path(parent_directory, BACKUP_DIR_PREFIX);
-        match fs::rename(target_directory, &candidate) {
+        match rename_bundle_directory(target_directory, &candidate) {
             Ok(()) => Some(candidate),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error),
@@ -225,7 +251,7 @@ fn promote_staged_bundle(
         None
     };
 
-    match fs::rename(staging_directory, target_directory) {
+    match rename_bundle_directory(staging_directory, target_directory) {
         Ok(()) => {
             if let Some(backup) = backup_directory {
                 let _ = remove_path_if_exists(&backup);
@@ -241,7 +267,7 @@ fn promote_staged_bundle(
                 return Ok(());
             }
             if let Some(backup) = backup_directory {
-                let _ = fs::rename(&backup, target_directory);
+                let _ = rename_bundle_directory(&backup, target_directory);
             }
             Err(rename_error)
         }
@@ -303,6 +329,51 @@ fn remove_path_if_exists(path: &Path) -> Result<(), IoError> {
         fs::remove_file(path)
     } else {
         fs::remove_dir_all(path)
+    }
+}
+
+/// Atomically renames a bundle directory, retrying brief Windows sharing locks.
+fn rename_bundle_directory(source: &Path, target: &Path) -> Result<(), IoError> {
+    #[cfg(windows)]
+    {
+        rename_with_retry_impl(
+            WINDOWS_RENAME_MAX_ATTEMPTS,
+            || fs::rename(source, target),
+            thread::sleep,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(source, target)
+    }
+}
+
+/// Executes `rename_fn` with bounded exponential backoff on retryable Windows sharing locks.
+#[cfg(any(test, windows))]
+fn rename_with_retry_impl<F, S>(
+    max_attempts: usize,
+    mut rename_fn: F,
+    mut sleep_fn: S,
+) -> Result<(), IoError>
+where
+    F: FnMut() -> Result<(), IoError>,
+    S: FnMut(Duration),
+{
+    let total_attempts = max_attempts.max(1);
+    let mut attempt = 0_usize;
+    loop {
+        match rename_fn() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= total_attempts || !is_retryable_windows_rename_error(&error) {
+                    return Err(error);
+                }
+                let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(4).min(4);
+                let delay_ms = WINDOWS_RENAME_BASE_BACKOFF_MS.saturating_mul(1_u64 << shift);
+                sleep_fn(Duration::from_millis(delay_ms));
+            }
+        }
     }
 }
 
@@ -376,10 +447,76 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos();
+        let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "stratomicon-core-bundle-{label}-{}-{nanos}",
+            "stratomicon-core-bundle-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn sibling_temp_paths_are_unique_and_windows_rename_retry_uses_bounded_backoff() {
+        let root = Path::new("bundle-root");
+        let first = build_sibling_temp_directory_path(root, STAGING_DIR_PREFIX);
+        let second = build_sibling_temp_directory_path(root, STAGING_DIR_PREFIX);
+        assert_ne!(
+            first, second,
+            "consecutive sibling staging paths must never collide"
+        );
+
+        let mut attempts = 0_usize;
+        let mut sleeps = Vec::new();
+        rename_with_retry_impl(
+            WINDOWS_RENAME_MAX_ATTEMPTS,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(IoError::new(ErrorKind::PermissionDenied, "sharing lock"))
+                } else {
+                    Ok(())
+                }
+            },
+            |delay| sleeps.push(delay),
+        )
+        .expect("transient sharing lock must recover within retry budget");
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(WINDOWS_RENAME_BASE_BACKOFF_MS),
+                Duration::from_millis(WINDOWS_RENAME_BASE_BACKOFF_MS * 2),
+            ]
+        );
+
+        let mut non_retryable_attempts = 0_usize;
+        let mut non_retryable_sleeps = Vec::new();
+        let non_retryable_err = rename_with_retry_impl(
+            WINDOWS_RENAME_MAX_ATTEMPTS,
+            || {
+                non_retryable_attempts += 1;
+                Err(IoError::new(ErrorKind::NotFound, "missing"))
+            },
+            |delay| non_retryable_sleeps.push(delay),
+        )
+        .expect_err("NotFound must not retry");
+        assert_eq!(non_retryable_err.kind(), ErrorKind::NotFound);
+        assert_eq!(non_retryable_attempts, 1);
+        assert_eq!(non_retryable_sleeps, Vec::<Duration>::new());
+
+        let mut exhausted_attempts = 0_usize;
+        let mut exhausted_sleeps = Vec::new();
+        let exhausted_err = rename_with_retry_impl(
+            3,
+            || {
+                exhausted_attempts += 1;
+                Err(IoError::new(ErrorKind::PermissionDenied, "persistent lock"))
+            },
+            |delay| exhausted_sleeps.push(delay),
+        )
+        .expect_err("persistent sharing lock must fail after max attempts");
+        assert_eq!(exhausted_err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(exhausted_attempts, 3);
+        assert_eq!(exhausted_sleeps.len(), 2);
     }
 
     #[test]

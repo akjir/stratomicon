@@ -118,7 +118,7 @@
 .skit-btn-solid {
     border-color: var(--accent);
     background: var(--accent);
-    color: var(--bg);
+    color: var(--on-accent);
     font-weight: 600;
 }
 
@@ -144,7 +144,7 @@
 .skit-btn-danger-solid {
     border-color: var(--danger);
     background: var(--danger);
-    color: var(--bg);
+    color: var(--on-danger);
     font-weight: 600;
 }
 
@@ -386,7 +386,7 @@
 }
 
 .skit-toggle[aria-checked="true"] .skit-toggle-thumb {
-    background: var(--bg);
+    background: var(--on-accent);
     transform: translateX(16px);
 }
 
@@ -829,6 +829,195 @@
     margin-top: 4px;
 }
 
+/* Tabs, Segmented Controls, Progress Bars & Virtual Lists */
+.skit-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    max-width: 100%;
+    overflow-x: auto;
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.skit-tab {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border: 1px solid transparent;
+    border-bottom: 2px solid transparent;
+    border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.4;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.skit-tab:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--surface-hover);
+}
+
+.skit-tab[aria-selected="true"] {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+    font-weight: 600;
+}
+
+.skit-tab:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+.skit-tab:disabled {
+    opacity: 0.42;
+    cursor: default;
+}
+
+.skit-tab-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--surface-alt);
+    color: var(--text-muted);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.4;
+}
+
+.skit-tab[aria-selected="true"] .skit-tab-badge {
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.skit-tabs-segmented {
+    padding: 2px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--chrome-bg);
+}
+
+.skit-tabs-segmented .skit-tab {
+    padding: 4px 10px;
+    border: 1px solid transparent;
+    border-radius: calc(var(--radius-sm) - 2px);
+}
+
+.skit-tabs-segmented .skit-tab[aria-selected="true"] {
+    border-color: var(--border);
+    background: var(--surface);
+    color: var(--text);
+}
+
+.skit-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    font-family: var(--font-sans);
+}
+
+.skit-progress-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.skit-progress-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+}
+
+.skit-progress-track {
+    position: relative;
+    width: 100%;
+    height: 6px;
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    background: var(--surface-alt);
+}
+
+.skit-progress-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 140ms ease, background-color 140ms ease;
+}
+
+.skit-progress-success .skit-progress-fill {
+    background: var(--success);
+}
+
+.skit-progress-warn .skit-progress-fill {
+    background: var(--warn);
+}
+
+.skit-progress-danger .skit-progress-fill {
+    background: var(--danger);
+}
+
+.skit-progress-indeterminate {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 38%;
+    animation: skit-progress-indeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes skit-progress-indeterminate {
+    0% {
+        transform: translateX(-100%);
+    }
+    100% {
+        transform: translateX(300%);
+    }
+}
+
+.skit-virtual-list {
+    position: relative;
+    overflow-y: auto;
+    min-width: 0;
+    min-height: 0;
+    contain: layout paint;
+}
+
+.skit-virtual-list-spacer {
+    position: relative;
+    width: 100%;
+    min-width: 0;
+}
+
+.skit-virtual-list-items {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    will-change: transform;
+}
+
+.skit-virtual-list-empty {
+    padding: 16px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--text-muted);
+}
+
 /* Overlays: Tier 2 Extension Popovers & Local Fallback Modals (STRAT-UI-009, STRAT-UI-013) */
 .skit-popover {
     position: fixed;
@@ -1042,15 +1231,43 @@ body.skit-is-dragging {
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .skit-btn,
-    .skit-icon-btn,
-    .skit-input,
-    .skit-select,
-    .skit-textarea,
-    .skit-toggle,
-    .skit-toggle-thumb,
-    .skit-card,
-    .skit-list-row {
+    html:not([data-motion="no-preference"]) .skit-btn,
+    html:not([data-motion="no-preference"]) .skit-icon-btn,
+    html:not([data-motion="no-preference"]) .skit-input,
+    html:not([data-motion="no-preference"]) .skit-select,
+    html:not([data-motion="no-preference"]) .skit-textarea,
+    html:not([data-motion="no-preference"]) .skit-toggle,
+    html:not([data-motion="no-preference"]) .skit-toggle-thumb,
+    html:not([data-motion="no-preference"]) .skit-card,
+    html:not([data-motion="no-preference"]) .skit-list-row,
+    html:not([data-motion="no-preference"]) .skit-tab,
+    html:not([data-motion="no-preference"]) .skit-progress-fill {
         transition: none;
     }
+
+    html:not([data-motion="no-preference"]) .skit-progress-indeterminate {
+        animation: none;
+        width: 40%;
+        transform: none;
+    }
+}
+
+html[data-motion="reduce"] .skit-btn,
+html[data-motion="reduce"] .skit-icon-btn,
+html[data-motion="reduce"] .skit-input,
+html[data-motion="reduce"] .skit-select,
+html[data-motion="reduce"] .skit-textarea,
+html[data-motion="reduce"] .skit-toggle,
+html[data-motion="reduce"] .skit-toggle-thumb,
+html[data-motion="reduce"] .skit-card,
+html[data-motion="reduce"] .skit-list-row,
+html[data-motion="reduce"] .skit-tab,
+html[data-motion="reduce"] .skit-progress-fill {
+    transition: none;
+}
+
+html[data-motion="reduce"] .skit-progress-indeterminate {
+    animation: none;
+    width: 40%;
+    transform: none;
 }

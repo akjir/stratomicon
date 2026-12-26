@@ -195,18 +195,20 @@ export function createInput(documentObject, options = {}) {
         input.readOnly = true;
     }
     if (typeof safeOptions.onInput === "function") {
+        const onInput = safeOptions.onInput;
         attachOptionalSignalListener(
             input,
             "input",
-            (event) => safeOptions.onInput(input.value, event),
+            (event) => onInput(input.value, event),
             safeOptions.signal
         );
     }
     if (typeof safeOptions.onChange === "function") {
+        const onChange = safeOptions.onChange;
         attachOptionalSignalListener(
             input,
             "change",
-            (event) => safeOptions.onChange(input.value, event),
+            (event) => onChange(input.value, event),
             safeOptions.signal
         );
     }
@@ -259,10 +261,11 @@ export function createSelect(documentObject, options) {
         select.value = safeOptions.value;
     }
     if (typeof safeOptions.onChange === "function") {
+        const onChange = safeOptions.onChange;
         attachOptionalSignalListener(
             select,
             "change",
-            (event) => safeOptions.onChange(select.value, event),
+            (event) => onChange(select.value, event),
             safeOptions.signal
         );
     }
@@ -282,7 +285,7 @@ export function createTextarea(documentObject, options = {}) {
     if (typeof safeOptions.ariaLabel === "string" && safeOptions.ariaLabel.length > 0) {
         requiredAttrs["aria-label"] = safeOptions.ariaLabel;
     }
-    if (Number.isSafeInteger(safeOptions.rows) && safeOptions.rows > 0) {
+    if (typeof safeOptions.rows === "number" && Number.isSafeInteger(safeOptions.rows) && safeOptions.rows > 0) {
         requiredAttrs.rows = String(safeOptions.rows);
     }
 
@@ -306,10 +309,11 @@ export function createTextarea(documentObject, options = {}) {
         textarea.readOnly = true;
     }
     if (typeof safeOptions.onInput === "function") {
+        const onInput = safeOptions.onInput;
         attachOptionalSignalListener(
             textarea,
             "input",
-            (event) => safeOptions.onInput(textarea.value, event),
+            (event) => onInput(textarea.value, event),
             safeOptions.signal
         );
     }

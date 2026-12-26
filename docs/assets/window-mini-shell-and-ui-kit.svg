@@ -176,7 +176,7 @@
   <!-- Row 1 -->
   <rect x="676" y="332" width="234" height="36" rx="5" class="ns-tile" />
   <text x="688" y="348" class="mono">components</text>
-  <text x="688" y="362" class="label-muted">16 .skit-* widgets &amp; framed cards</text>
+  <text x="688" y="362" class="label-muted">19 .skit-* (Tabs, Progress, VList)</text>
 
   <rect x="922" y="332" width="234" height="36" rx="5" class="ns-tile" />
   <text x="934" y="348" class="mono">theme</text>
@@ -215,7 +215,7 @@
 
   <rect x="676" y="600" width="480" height="26" rx="4" class="z-modal" />
   <text x="688" y="617" class="mono-amber">1220  hostModal</text>
-  <text x="1144" y="617" text-anchor="end" class="label-muted">Settings, Vault switcher, Fast Switcher</text>
+  <text x="1144" y="617" text-anchor="end" class="label-muted">Settings, Vault, Fast Switcher / Palette</text>
 
   <rect x="676" y="632" width="480" height="26" rx="4" class="z-ext" />
   <text x="688" y="649" class="mono-purple">&lt;=1200 extensionOverlay</text>

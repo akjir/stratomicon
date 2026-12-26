@@ -242,13 +242,17 @@ export function computeSubtreeMinSize(node, constraints = {}) {
  * @returns {string | null}
  */
 export function findSpatialNeighbor(leafRects, focusedWindowId, direction) {
-    if (!focusedWindowId || !leafRects || !leafRects.has(focusedWindowId)) {
+    if (!focusedWindowId || !leafRects) {
         return null;
     }
     const origin = leafRects.get(focusedWindowId);
+    if (!origin) {
+        return null;
+    }
     const originCenterX = origin.x + origin.width / 2;
     const originCenterY = origin.y + origin.height / 2;
 
+    /** @type {string | null} */
     let bestWindowId = null;
     let bestScore = Number.POSITIVE_INFINITY;
 

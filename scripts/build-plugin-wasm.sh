@@ -5,9 +5,11 @@
 set -euo pipefail
 
 REPOSITORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MANIFEST_PATH="${REPOSITORY_ROOT}/plugins/core/pdf/wasm/Cargo.toml"
-WASM_TARGET_DIR="${REPOSITORY_ROOT}/build/wasm"
-OUTPUT_WASM="${REPOSITORY_ROOT}/plugins/core/pdf/pdf_inspector.wasm"
+cd "${REPOSITORY_ROOT}"
+
+MANIFEST_PATH="plugins/core/pdf/wasm/Cargo.toml"
+WASM_TARGET_DIR="build/wasm"
+OUTPUT_WASM="plugins/core/pdf/pdf_inspector.wasm"
 
 cargo build \
     --manifest-path "${MANIFEST_PATH}" \

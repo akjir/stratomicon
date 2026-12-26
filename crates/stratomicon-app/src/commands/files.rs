@@ -599,50 +599,82 @@ fn validate_external_import_source_path(raw: &str) -> Result<&Path, IpcError> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
-    #[test]
-    fn read_bounded_external_import_file_validates_bounds_paths_and_regular_files() {
-        assert!(matches!(
-            read_bounded_external_import_file("", 128),
-            Err(IpcError::SystemFsInvalidPath)
-        ));
-        assert!(matches!(
-            read_bounded_external_import_file("relative/photo.png", 128),
-            Err(IpcError::SystemFsInvalidPath)
-        ));
-        assert!(matches!(
-            read_bounded_external_import_file("/bad\0path.png", 128),
-            Err(IpcError::SystemFsInvalidPath)
-        ));
-        assert!(matches!(
-            read_bounded_external_import_file("/tmp/../etc/passwd", 128),
-            Err(IpcError::SystemFsInvalidPath)
-        ));
-        assert!(matches!(
-            read_bounded_external_import_file("/tmp/bad\u{202E}name.png", 128),
-            Err(IpcError::SystemFsInvalidPath)
-        ));
-        assert!(matches!(
-            read_bounded_external_import_file("/tmp/bad\nname.png", 128),
-            Err(IpcError::SystemFsInvalidPath)
-        ));
-        let overly_long_path = format!("/{}", "a".repeat(MAX_EXTERNAL_IMPORT_PATH_BYTES + 8));
-        assert!(matches!(
-            read_bounded_external_import_file(&overly_long_path, 128),
-            Err(IpcError::SystemFsInvalidPath)
-        ));
+    static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+    fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let temp_dir = std::env::temp_dir().join(format!(
-            "stratomicon-import-test-{}-{nanos}",
+        let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "stratomicon-import-test-{label}-{}-{nanos}-{sequence}",
             std::process::id()
-        ));
+        ))
+    }
+
+    #[test]
+    fn read_bounded_external_import_file_validates_bounds_paths_and_regular_files() {
+        #[cfg(windows)]
+        let (nul_path, traversal_path, bidi_path, newline_path, overly_long_path) = (
+            "C:\\temp\\bad\0path.png",
+            r"C:\temp\..\Windows\win.ini",
+            "C:\\temp\\bad\u{202E}name.png",
+            "C:\\temp\\bad\nname.png",
+            format!(r"C:\{}", "a".repeat(MAX_EXTERNAL_IMPORT_PATH_BYTES + 8)),
+        );
+        #[cfg(not(windows))]
+        let (nul_path, traversal_path, bidi_path, newline_path, overly_long_path) = (
+            "/bad\0path.png",
+            "/tmp/../etc/passwd",
+            "/tmp/bad\u{202E}name.png",
+            "/tmp/bad\nname.png",
+            format!("/{}", "a".repeat(MAX_EXTERNAL_IMPORT_PATH_BYTES + 8)),
+        );
+
+        for invalid in [
+            "",
+            "relative/photo.png",
+            nul_path,
+            traversal_path,
+            bidi_path,
+            newline_path,
+            overly_long_path.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    read_bounded_external_import_file(invalid, 128),
+                    Err(IpcError::SystemFsInvalidPath)
+                ),
+                "expected SystemFsInvalidPath for `{invalid:?}`"
+            );
+        }
+
+        #[cfg(windows)]
+        for windows_invalid in [
+            r"\\server\share\photo.png",
+            r"\\?\UNC\server\share\photo.png",
+            r"\\.\pipe\test",
+            r"C:\temp\CON.png",
+            r"C:\temp\NUL .txt",
+            r"C:\temp\COM1.jpg",
+        ] {
+            assert!(
+                matches!(
+                    read_bounded_external_import_file(windows_invalid, 128),
+                    Err(IpcError::SystemFsInvalidPath)
+                ),
+                "expected Windows SystemFsInvalidPath for `{windows_invalid:?}`"
+            );
+        }
+
+        let temp_dir = unique_temp_dir("bounds");
         fs::create_dir_all(&temp_dir).expect("create temp dir");
 
         let missing = temp_dir.join("missing.png");

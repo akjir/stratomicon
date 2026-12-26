@@ -33,6 +33,20 @@ pub(super) const MAX_BLOCKS_PER_PLUGIN: usize = 8;
 /// Maximum combined canonical UTF-8 bytes owned by one External plugin per tier file (`STRAT-CONFIG-012`).
 pub(super) const MAX_PLUGIN_CONFIG_BYTES: usize = 16_384;
 
+/// Forbidden ASCII case-insensitive key substrings inside `config.nom` `sync` (`P-SECRET-HYGIENE`).
+const FORBIDDEN_SYNC_SECRET_KEYS: [&str; 10] = [
+    "api_key",
+    "apikey",
+    "authorization",
+    "bearer",
+    "credential",
+    "passwd",
+    "password",
+    "private_key",
+    "secret",
+    "token",
+];
+
 /// Maximum total Block nodes (Top-Level plus Nested Sub-Blocks) in one config file (`STRAT-CONFIG-012`).
 const MAX_CONFIG_BLOCKS_TOTAL: usize = 1_024;
 
@@ -130,21 +144,12 @@ pub(super) fn is_tier_allowed_for_option(tier: ConfigTier, directive: &str, key:
 /// Returns `true` when `key` looks like a credential or secret forbidden inside `config.nom` `sync`.
 #[must_use]
 pub(super) fn is_forbidden_sync_secret_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    [
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "credential",
-        "authorization",
-        "api_key",
-        "apikey",
-        "bearer",
-        "private_key",
-    ]
-    .iter()
-    .any(|forbidden| lower.contains(forbidden))
+    let key_bytes = key.as_bytes();
+    FORBIDDEN_SYNC_SECRET_KEYS.iter().any(|forbidden| {
+        key_bytes
+            .windows(forbidden.len())
+            .any(|window| window.eq_ignore_ascii_case(forbidden.as_bytes()))
+    })
 }
 
 /// Validates a `STRAT-CONFIG 0.8.0` option key (`[a-z][a-z0-9_-]{0,63}`).
@@ -201,10 +206,10 @@ pub(super) fn is_valid_file_handling_key(key: &str) -> bool {
 pub(super) fn is_valid_option_key_for_directive(directive: &str, key: &str) -> bool {
     if directive == "file-handling" {
         is_valid_file_handling_key(key)
-    } else if directive == "sync" && is_forbidden_sync_secret_key(key) {
+    } else if !is_valid_config_key(key) {
         false
     } else {
-        is_valid_config_key(key)
+        directive != "sync" || !is_forbidden_sync_secret_key(key)
     }
 }
 
@@ -306,6 +311,14 @@ pub(super) fn validate_config_bounds(file_node: &FileNode) -> Result<(), CoreErr
             length: file_node.deleted.len(),
             max_length: MAX_CONFIG_DELETED_RECORDS,
         });
+    }
+    if file_node.entity.fields.len() > MAX_CONFIG_STMTS_PER_BLOCK {
+        return Err(CoreError::ConfigMaxOptionsExceeded {
+            max_options: MAX_CONFIG_STMTS_PER_BLOCK,
+        });
+    }
+    for field in &file_node.entity.fields {
+        validate_config_field_bounds(field)?;
     }
     if file_node.entity.blocks.len() > MAX_CONFIG_SCOPES {
         return Err(CoreError::ConfigMaxScopesExceeded {
@@ -426,6 +439,22 @@ pub(super) fn validate_core_option_value(
             }
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
+        ("app", "reduced_motion") => match value {
+            ConfigValue::String(mode)
+                if matches!(mode.as_str(), "system" | "reduce" | "no-preference") =>
+            {
+                Ok(())
+            }
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("app", "ui_density") => match value {
+            ConfigValue::String(density)
+                if matches!(density.as_str(), "comfortable" | "compact") =>
+            {
+                Ok(())
+            }
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
         ("app", "window_frame") => match value {
             ConfigValue::String(mode) if matches!(mode.as_str(), "custom" | "native") => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
@@ -450,7 +479,9 @@ pub(super) fn validate_core_option_value(
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
         ("global", "theme") => match value {
-            ConfigValue::String(theme) if matches!(theme.as_str(), "dark" | "light") => Ok(()),
+            ConfigValue::String(theme) if matches!(theme.as_str(), "dark" | "light" | "system") => {
+                Ok(())
+            }
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
         ("logging", "level") => match value {
@@ -660,7 +691,7 @@ fn validate_config_block_member(
     }
 }
 
-/// Validates list cardinality and decoded UTF-8 string byte cap on one config Field.
+/// Validates list cardinality and decoded UTF-8 argument byte cap on one config Field.
 fn validate_config_field_bounds(field: &FieldNode) -> Result<(), CoreError> {
     if field.arguments.len() > MAX_CONFIG_LIST_ITEMS {
         return Err(CoreError::ConfigValueTooLarge {
@@ -669,12 +700,10 @@ fn validate_config_field_bounds(field: &FieldNode) -> Result<(), CoreError> {
         });
     }
     for argument in &field.arguments {
-        let ArgumentToken::QuotedString(text) = argument else {
-            continue;
-        };
-        if text.len() > MAX_CONFIG_STRING_BYTES {
+        let byte_length = argument.as_str().len();
+        if byte_length > MAX_CONFIG_STRING_BYTES {
             return Err(CoreError::ConfigValueTooLarge {
-                length: text.len(),
+                length: byte_length,
                 max_length: MAX_CONFIG_STRING_BYTES,
             });
         }
@@ -709,4 +738,345 @@ fn validate_single_scope_block<'a>(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use stratomicon_library::nom_base::{EntityNode, NOM_BASE_VERSION};
+    use stratomicon_library::NomUtcTimestamp;
+
+    use super::*;
+
+    fn build_test_config_file(fields: Vec<FieldNode>) -> FileNode {
+        FileNode {
+            deleted: Vec::new(),
+            entity: EntityNode {
+                blocks: Vec::new(),
+                directive: "config".to_owned(),
+                fields,
+                id: "0123456789".to_owned(),
+                modified: NomUtcTimestamp::parse_strict("2026-01-01T00:00:00Z")
+                    .expect("valid timestamp"),
+                span: None,
+            },
+            nom_version: NOM_BASE_VERSION.to_owned(),
+        }
+    }
+
+    #[test]
+    fn global_theme_accepts_dark_light_system_and_rejects_invalid_values() {
+        let global_scope = ConfigScope::module("global").expect("global scope");
+        for valid_theme in ["dark", "light", "system"] {
+            assert!(
+                validate_option_entry(
+                    &global_scope,
+                    "theme",
+                    &ConfigValue::String(valid_theme.to_owned()),
+                )
+                .is_ok(),
+                "global.theme must accept {valid_theme}"
+            );
+        }
+
+        for invalid_theme in ["auto", "DARK", "System", "", "sepia"] {
+            assert!(
+                matches!(
+                    validate_option_entry(
+                        &global_scope,
+                        "theme",
+                        &ConfigValue::String(invalid_theme.to_owned()),
+                    ),
+                    Err(CoreError::ConfigInvalidValue { .. })
+                ),
+                "global.theme must reject invalid string {invalid_theme:?}"
+            );
+        }
+        assert!(matches!(
+            validate_option_entry(&global_scope, "theme", &ConfigValue::Bool(true)),
+            Err(CoreError::ConfigInvalidValue { .. })
+        ));
+        assert!(matches!(
+            validate_option_entry(&global_scope, "theme", &ConfigValue::Integer(0)),
+            Err(CoreError::ConfigInvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn app_ui_density_and_reduced_motion_validate_enum_values_and_reject_invalid_values() {
+        let app_scope = ConfigScope::module("app").expect("app scope");
+
+        for valid_density in ["comfortable", "compact"] {
+            assert!(
+                validate_option_entry(
+                    &app_scope,
+                    "ui_density",
+                    &ConfigValue::String(valid_density.to_owned()),
+                )
+                .is_ok(),
+                "app.ui_density must accept {valid_density}"
+            );
+        }
+        for invalid_density in ["dense", "COMFORTABLE", "cozy", ""] {
+            assert!(
+                matches!(
+                    validate_option_entry(
+                        &app_scope,
+                        "ui_density",
+                        &ConfigValue::String(invalid_density.to_owned()),
+                    ),
+                    Err(CoreError::ConfigInvalidValue { .. })
+                ),
+                "app.ui_density must reject invalid string {invalid_density:?}"
+            );
+        }
+        assert!(matches!(
+            validate_option_entry(&app_scope, "ui_density", &ConfigValue::Bool(false)),
+            Err(CoreError::ConfigInvalidValue { .. })
+        ));
+
+        for valid_motion in ["system", "reduce", "no-preference"] {
+            assert!(
+                validate_option_entry(
+                    &app_scope,
+                    "reduced_motion",
+                    &ConfigValue::String(valid_motion.to_owned()),
+                )
+                .is_ok(),
+                "app.reduced_motion must accept {valid_motion}"
+            );
+        }
+        for invalid_motion in ["off", "reduced", "no_preference", "SYSTEM", ""] {
+            assert!(
+                matches!(
+                    validate_option_entry(
+                        &app_scope,
+                        "reduced_motion",
+                        &ConfigValue::String(invalid_motion.to_owned()),
+                    ),
+                    Err(CoreError::ConfigInvalidValue { .. })
+                ),
+                "app.reduced_motion must reject invalid string {invalid_motion:?}"
+            );
+        }
+        assert!(matches!(
+            validate_option_entry(&app_scope, "reduced_motion", &ConfigValue::Integer(1)),
+            Err(CoreError::ConfigInvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn app_ui_density_and_reduced_motion_are_enforced_as_device_only() {
+        for key in ["ui_density", "reduced_motion"] {
+            assert!(
+                ensure_tier_allows_option(ConfigTier::Device, "app", key).is_ok(),
+                "app.{key} must be allowed in Device tier"
+            );
+            assert!(
+                matches!(
+                    ensure_tier_allows_option(ConfigTier::VaultLocal, "app", key),
+                    Err(CoreError::ConfigScopeForbidden)
+                ),
+                "app.{key} must be forbidden in VaultLocal tier"
+            );
+            assert!(
+                matches!(
+                    ensure_tier_allows_option(ConfigTier::VaultShared, "app", key),
+                    Err(CoreError::ConfigScopeForbidden)
+                ),
+                "app.{key} must be forbidden in VaultShared tier"
+            );
+        }
+
+        assert!(ensure_tier_allows_option(
+            ConfigTier::VaultLocal,
+            "app",
+            "restore_workspace_state"
+        )
+        .is_ok());
+        assert!(matches!(
+            ensure_tier_allows_option(ConfigTier::VaultShared, "app", "restore_workspace_state"),
+            Err(CoreError::ConfigScopeForbidden)
+        ));
+        for tier in [
+            ConfigTier::Device,
+            ConfigTier::VaultLocal,
+            ConfigTier::VaultShared,
+        ] {
+            assert!(
+                ensure_tier_allows_option(tier, "global", "theme").is_ok(),
+                "global.theme must remain portable across all tiers"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_config_field_bounds_enforces_byte_limit_on_bare_words_and_quoted_strings() {
+        let exact_bare = FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::BareWord("x".repeat(MAX_CONFIG_STRING_BYTES))],
+            name: "token".to_owned(),
+            span: None,
+        };
+        assert!(validate_config_field_bounds(&exact_bare).is_ok());
+
+        let oversized_bare = FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::BareWord(
+                "x".repeat(MAX_CONFIG_STRING_BYTES + 1),
+            )],
+            name: "token".to_owned(),
+            span: None,
+        };
+        assert!(matches!(
+            validate_config_field_bounds(&oversized_bare),
+            Err(CoreError::ConfigValueTooLarge {
+                length,
+                max_length: MAX_CONFIG_STRING_BYTES,
+            }) if length == MAX_CONFIG_STRING_BYTES + 1
+        ));
+
+        let oversized_quoted = FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::QuotedString(
+                "y".repeat(MAX_CONFIG_STRING_BYTES + 1),
+            )],
+            name: "label".to_owned(),
+            span: None,
+        };
+        assert!(matches!(
+            validate_config_field_bounds(&oversized_quoted),
+            Err(CoreError::ConfigValueTooLarge {
+                length,
+                max_length: MAX_CONFIG_STRING_BYTES,
+            }) if length == MAX_CONFIG_STRING_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn validate_config_bounds_enforces_direct_entity_field_count_and_argument_limits() {
+        let exact_fields: Vec<FieldNode> = (0..MAX_CONFIG_STMTS_PER_BLOCK)
+            .map(|index| FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord("ok".to_owned())],
+                name: format!("field_{index}"),
+                span: None,
+            })
+            .collect();
+        assert!(validate_config_bounds(&build_test_config_file(exact_fields)).is_ok());
+
+        let too_many_fields: Vec<FieldNode> = (0..=MAX_CONFIG_STMTS_PER_BLOCK)
+            .map(|index| FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord("ok".to_owned())],
+                name: format!("field_{index}"),
+                span: None,
+            })
+            .collect();
+        assert!(matches!(
+            validate_config_bounds(&build_test_config_file(too_many_fields)),
+            Err(CoreError::ConfigMaxOptionsExceeded {
+                max_options: MAX_CONFIG_STMTS_PER_BLOCK,
+            })
+        ));
+
+        let oversized_entity_quoted = build_test_config_file(vec![FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::QuotedString(
+                "z".repeat(MAX_CONFIG_STRING_BYTES + 1),
+            )],
+            name: "custom_header".to_owned(),
+            span: None,
+        }]);
+        assert!(matches!(
+            validate_config_bounds(&oversized_entity_quoted),
+            Err(CoreError::ConfigValueTooLarge {
+                length,
+                max_length: MAX_CONFIG_STRING_BYTES,
+            }) if length == MAX_CONFIG_STRING_BYTES + 1
+        ));
+
+        let oversized_entity_bare = build_test_config_file(vec![FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::BareWord(
+                "w".repeat(MAX_CONFIG_STRING_BYTES + 1),
+            )],
+            name: "custom_header".to_owned(),
+            span: None,
+        }]);
+        assert!(matches!(
+            validate_config_bounds(&oversized_entity_bare),
+            Err(CoreError::ConfigValueTooLarge {
+                length,
+                max_length: MAX_CONFIG_STRING_BYTES,
+            }) if length == MAX_CONFIG_STRING_BYTES + 1
+        ));
+
+        let oversized_entity_list = build_test_config_file(vec![FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::BareWord("a".to_owned()); MAX_CONFIG_LIST_ITEMS + 1],
+            name: "custom_list".to_owned(),
+            span: None,
+        }]);
+        assert!(matches!(
+            validate_config_bounds(&oversized_entity_list),
+            Err(CoreError::ConfigValueTooLarge {
+                length,
+                max_length: MAX_CONFIG_LIST_ITEMS,
+            }) if length == MAX_CONFIG_LIST_ITEMS + 1
+        ));
+    }
+
+    #[test]
+    fn sync_secret_key_validation_rejects_case_insensitive_secrets_and_oversized_keys() {
+        for forbidden_key in [
+            "password",
+            "WebDav_PassWord",
+            "AUTH_Passwd",
+            "My_SeCrEt",
+            "API_TOKEN",
+            "User_Credential",
+            "Authorization_Header",
+            "client_API_KEY",
+            "myApiKey",
+            "BEARER_auth",
+            "ssh_Private_Key",
+        ] {
+            assert!(
+                is_forbidden_sync_secret_key(forbidden_key),
+                "is_forbidden_sync_secret_key must match {forbidden_key:?}"
+            );
+        }
+
+        for safe_key in [
+            "",
+            "a",
+            "key",
+            "webdav_url",
+            "webdav_username",
+            "tombstone_retention_days",
+        ] {
+            assert!(
+                !is_forbidden_sync_secret_key(safe_key),
+                "is_forbidden_sync_secret_key must allow {safe_key:?}"
+            );
+        }
+
+        assert!(is_valid_option_key_for_directive("sync", "webdav_url"));
+        assert!(is_valid_option_key_for_directive("file-handling", "3gp"));
+        assert!(!is_valid_option_key_for_directive(
+            "sync",
+            "webdav_password"
+        ));
+        assert!(!is_valid_option_key_for_directive(
+            "sync",
+            "WebDav_PassWord"
+        ));
+        let oversized_key = "a".repeat(65);
+        assert!(!is_valid_option_key_for_directive("sync", &oversized_key));
+        let oversized_secret_key = format!("{}password", "a".repeat(4_096));
+        assert!(!is_valid_option_key_for_directive(
+            "sync",
+            &oversized_secret_key
+        ));
+    }
 }

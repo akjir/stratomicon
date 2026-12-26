@@ -420,12 +420,14 @@ fn read_packed_guest_output(
 mod tests {
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use serde_json::json;
 
     use super::*;
+
+    static TEST_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     fn minimal_valid_wasm(label: &str) -> Vec<u8> {
         let mut custom_wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
@@ -566,8 +568,9 @@ mod tests {
         assert_eq!(mem_result["pdfVersion"], json!("1.7"));
         assert_eq!(mem_result["estimatedPageCount"], json!(2));
 
+        let sequence = TEST_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp_pdf = std::env::temp_dir().join(format!(
-            "stratomicon-abi-v2-test-{}.pdf",
+            "stratomicon-abi-v2-test-{}-{sequence}.pdf",
             std::process::id()
         ));
         fs::write(&temp_pdf, sample_pdf.as_bytes()).expect("write temp pdf");

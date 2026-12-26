@@ -125,8 +125,9 @@ test("index.html defines a pure 3-region Tile App Shell skeleton without legacy 
 
     assert.ok(
         html.includes('id="tile-header-mode-btn"') &&
-            html.indexOf('<option value="pinned">') !== -1 &&
-            html.indexOf('<option value="pinned">') < html.indexOf('<option value="auto">'),
+            html.indexOf('<option value="pinned" data-i18n="settings.appearance.windowHeadersPinned">') !== -1 &&
+            html.indexOf('<option value="pinned" data-i18n="settings.appearance.windowHeadersPinned">') <
+                html.indexOf('<option value="auto" data-i18n="settings.appearance.windowHeadersAuto">'),
         "index.html must list pinned window headers as the default option"
     );
 

@@ -3,10 +3,12 @@
 
 /**
  * Conflict-safe keyboard shortcut dispatcher using dedicated `Alt+` bindings (`Alt+1..9`,
- * `Alt+Shift+1..9`, `Alt+P`, `Alt+M`, `Alt+Arrow`, `Alt+\`, `Alt+R`, `Alt+B`, `Alt+[`,
- * `Alt+]`, `Alt+H`, `Alt+Q`, `Alt+Z`) plus `?` cheat-sheet modal rendering.
+ * `Alt+Shift+1..9`, `Alt+P`, `Alt+Shift+P`, `Alt+M`, `Alt+Arrow`, `Alt+Shift+Arrow`,
+ * `Alt+Ctrl+Arrow`, `Alt+\`, `Alt+D`, `Alt+R`, `Alt+B`, `Alt+[`, `Alt+]`, `Alt+/`, `Alt+H`,
+ * `Alt+Q`, `Alt+Z`, `Alt+Shift+Z`) plus `?` cheat-sheet modal rendering.
  */
 
+import { collectFocusableElements, isEditableTarget, restoreFocusSafely } from "../shared/dom.js";
 import { createShellIcon } from "../shared/icons.js";
 
 export const SHORTCUT_CHEAT_SHEET = Object.freeze([
@@ -18,6 +20,7 @@ export const SHORTCUT_CHEAT_SHEET = Object.freeze([
                 keys: ["Alt+Shift+1..9"],
             },
             { description: "Open fast window switcher", keys: ["Alt+P"] },
+            { description: "Open command palette", keys: ["Alt+Shift+P"] },
             { description: "Toggle Maximum Mode", keys: ["Alt+M"] },
         ],
         title: "Workspaces and navigation",
@@ -26,7 +29,9 @@ export const SHORTCUT_CHEAT_SHEET = Object.freeze([
         items: [
             { description: "Focus spatial neighbor tile", keys: ["Alt+Arrow"] },
             { description: "Swap focused tile with neighbor", keys: ["Alt+Shift+Arrow"] },
+            { description: "Resize focused tile split", keys: ["Alt+Ctrl+Arrow"] },
             { description: "Split focused tile horizontally", keys: ["Alt+\\"] },
+            { description: "Duplicate focused window", keys: ["Alt+D"] },
             { description: "Flip split direction (row / column)", keys: ["Alt+R"] },
             { description: "Balance all split ratios to 50/50", keys: ["Alt+B"] },
             { description: "Drag any tile directly (Hyprland move)", keys: ["Alt+Drag"] },
@@ -41,6 +46,7 @@ export const SHORTCUT_CHEAT_SHEET = Object.freeze([
             { description: "Toggle pinned vs hover-reveal window headers", keys: ["Alt+H"] },
             { description: "Close focused window", keys: ["Alt+Q"] },
             { description: "Undo last layout or close action", keys: ["Alt+Z"] },
+            { description: "Redo last undone layout action", keys: ["Alt+Shift+Z"] },
             { description: "Show this shortcut reference", keys: ["?"] },
         ],
         title: "Window shell and actions",
@@ -69,10 +75,24 @@ export function bindTileShortcuts(options) {
             return;
         }
 
-        const inEditable = isEditableElement(event);
+        const inEditable = isEditableTarget(
+            typeof event.composedPath === "function" ? event : event.target
+        );
         if (!inEditable && !event.ctrlKey && !event.metaKey && !event.altKey && event.key === "?") {
             event.preventDefault();
             actions.openShortcuts();
+            return;
+        }
+
+        if (
+            Boolean(event.altKey) &&
+            Boolean(event.ctrlKey) &&
+            !event.metaKey &&
+            !event.shiftKey &&
+            isArrowKey(event.key)
+        ) {
+            event.preventDefault();
+            actions.resizeFocused?.(mapArrowToDirection(event.key));
             return;
         }
 
@@ -94,9 +114,19 @@ export function bindTileShortcuts(options) {
 
         const lowerKey = String(event.key ?? "").toLowerCase();
 
-        if (!event.shiftKey && lowerKey === "p") {
+        if (lowerKey === "p") {
             event.preventDefault();
-            actions.openFastSwitcher();
+            if (event.shiftKey) {
+                actions.openCommandPalette?.();
+            } else {
+                actions.openFastSwitcher();
+            }
+            return;
+        }
+
+        if (!event.shiftKey && lowerKey === "d") {
+            event.preventDefault();
+            actions.duplicateFocused?.();
             return;
         }
 
@@ -165,9 +195,13 @@ export function bindTileShortcuts(options) {
             return;
         }
 
-        if (!event.shiftKey && lowerKey === "z") {
+        if (lowerKey === "z") {
             event.preventDefault();
-            actions.undoLayout();
+            if (event.shiftKey) {
+                actions.redoLayout?.();
+            } else {
+                actions.undoLayout();
+            }
         }
     };
 
@@ -278,13 +312,7 @@ export function createShortcutsModal(documentObject, options = {}) {
         onModalStateChange?.();
         const restoreTarget = previousFocusElement;
         previousFocusElement = null;
-        if (
-            restoreTarget &&
-            typeof restoreTarget.focus === "function" &&
-            restoreTarget.isConnected !== false
-        ) {
-            restoreTarget.focus();
-        }
+        restoreFocusSafely(restoreTarget);
     };
 
     closeBtn.addEventListener("click", close);
@@ -346,51 +374,8 @@ export function createShortcutsModal(documentObject, options = {}) {
     };
 }
 
-function collectFocusableElements(container) {
-    const candidates = container.querySelectorAll?.(
-        "button, [href], input, select, textarea, [tabindex]"
-    );
-    if (!candidates) {
-        return [];
-    }
-    /** @type {Array<HTMLElement>} */
-    const focusable = [];
-    for (const candidate of candidates) {
-        if (
-            candidate.disabled ||
-            candidate.hidden ||
-            candidate.getAttribute?.("tabindex") === "-1"
-        ) {
-            continue;
-        }
-        focusable.push(candidate);
-    }
-    return focusable;
-}
-
 function isArrowKey(key) {
     return key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown";
-}
-
-function isEditableElement(eventOrTarget) {
-    if (!eventOrTarget || typeof eventOrTarget !== "object") {
-        return false;
-    }
-    const resolvedTarget =
-        typeof eventOrTarget.composedPath === "function"
-            ? (eventOrTarget.composedPath()[0] ?? eventOrTarget.target)
-            : "target" in eventOrTarget
-              ? eventOrTarget.target
-              : eventOrTarget;
-    if (!resolvedTarget || typeof resolvedTarget !== "object") {
-        return false;
-    }
-    const element = /** @type {HTMLElement} */ (resolvedTarget);
-    const tag = element.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-        return true;
-    }
-    return Boolean(element.isContentEditable || element.parentElement?.isContentEditable);
 }
 
 function mapArrowToDirection(key) {

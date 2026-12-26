@@ -1,0 +1,743 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Shell Host viewport observers, responsive presentation-policy reconciliation, lifecycle/unload
+ * hooks, rate-limited global UI error handlers, workspace store subscriber, and transport streams.
+ */
+
+import { isEditableTarget } from "../shared/dom.js";
+import { computeSubtreeMinSize } from "../tiling/layout_solver.js";
+import { resolvePresentationPolicy } from "../tiling/responsive_policy.js";
+import { ULTRAWIDE_BREAKPOINT_PX } from "../tiling/types.js";
+import { formatShellError } from "./dom.js";
+
+const CLOSING_PRUNE_REASONS = new Set(["hydrate", "plugin-unloaded", "reset", "window-closed"]);
+const DEFAULT_IDLE_MEMORY_TRIM_DELAY_MS = 30_000;
+const DIRTY_SESSION_REASONS = new Set([
+    "layout",
+    "mode",
+    "redo",
+    "undo",
+    "window-closed",
+    "window-meta",
+    "window-opened",
+    "workspace",
+]);
+const FALLBACK_STAGE_HEIGHT_PX = 800;
+const FALLBACK_STAGE_WIDTH_PX = 1280;
+const MAX_UI_ERRORS_PER_SECOND = 10;
+const POPOVER_CLOSE_REASONS = new Set(["hydrate", "reset", "workspace"]);
+const PRESET_SYNC_REASONS = new Set(["hydrate", "layout", "redo", "reset", "undo", "workspace"]);
+const RIBBON_DESKTOP_WIDTH_PX = 44;
+const STRUCTURAL_CANCEL_REASONS = new Set([
+    "hydrate",
+    "layout",
+    "mode",
+    "plugin-unloaded",
+    "redo",
+    "reset",
+    "undo",
+    "window-closed",
+    "window-opened",
+    "workspace",
+]);
+const TOPBAR_HEIGHT_PX = 36;
+
+/**
+ * Binds `visibilitychange`, `pagehide`, `beforeunload`, idle memory trimming, and global UI error listeners.
+ * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, disposers: Array<() => void>, documentObject: Document, globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, pluginManager: ShellPluginManager, sessionStateController: any, state: ShellHostState }} context Lifecycle observer context.
+ */
+export function bindLifecycleUnloadListeners(context) {
+    const {
+        addListener,
+        disposers,
+        documentObject,
+        globalObject,
+        idleMemoryTrimDelayMs,
+        pluginManager,
+        sessionStateController,
+        state,
+    } = context;
+    const delayMs =
+        typeof idleMemoryTrimDelayMs === "number" &&
+        Number.isFinite(idleMemoryTrimDelayMs) &&
+        idleMemoryTrimDelayMs >= 0
+            ? idleMemoryTrimDelayMs
+            : DEFAULT_IDLE_MEMORY_TRIM_DELAY_MS;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let idleMemoryTrimTimer = null;
+
+    const clearIdleMemoryTrimTimer = () => {
+        if (idleMemoryTrimTimer !== null) {
+            clearTimeout(idleMemoryTrimTimer);
+            idleMemoryTrimTimer = null;
+        }
+    };
+
+    const scheduleIdleMemoryTrim = () => {
+        clearIdleMemoryTrimTimer();
+        if (documentObject.visibilityState !== "hidden") {
+            return;
+        }
+        idleMemoryTrimTimer = setTimeout(() => {
+            idleMemoryTrimTimer = null;
+            if (documentObject.visibilityState === "hidden") {
+                pluginManager.trimLazyPluginRuntimes();
+                if (typeof state.transport?.trimMemory === "function") {
+                    void state.transport.trimMemory().catch(() => {});
+                }
+            }
+        }, delayMs);
+    };
+
+    addListener(documentObject, "visibilitychange", () => {
+        if (documentObject.visibilityState === "hidden") {
+            void sessionStateController.flush({ immediate: true });
+            scheduleIdleMemoryTrim();
+        } else {
+            clearIdleMemoryTrimTimer();
+        }
+    });
+    addListener(globalObject, "pagehide", () => {
+        void sessionStateController.flush({ immediate: true, keepalive: true });
+    });
+    addListener(globalObject, "beforeunload", () => {
+        void sessionStateController.flush({ immediate: true, keepalive: true });
+    });
+
+    bindGlobalUiErrorHandlers(addListener, globalObject, state);
+    disposers.push(clearIdleMemoryTrimTimer);
+}
+
+/**
+ * Attaches rAF-coalesced `resize`, `ResizeObserver`, `(pointer: coarse)`, and lazy
+ * `(prefers-color-scheme: light)` media-query observers.
+ * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, disposers: Array<() => void>, globalObject: StratomiconGlobalObject, isDisposed: () => boolean, onCoarsePointerChange: (isCoarse: boolean) => void, onColorSchemeChange?: (isLight: boolean) => void, onReconcile: () => void, onStageRectChange: (nextRect: TileRect | null) => void, stageElement: HTMLElement | null }} context Viewport observer context.
+ * @returns {{ ensureColorSchemeObserver: () => MediaQueryList | null }}
+ */
+export function bindViewportObservers(context) {
+    const {
+        addListener,
+        disposers,
+        globalObject,
+        isDisposed,
+        onCoarsePointerChange,
+        onColorSchemeChange,
+        onReconcile,
+        onStageRectChange,
+        stageElement,
+    } = context;
+    /** @type {number | null} */
+    let pendingFrameId = null;
+    let observerDisposed = false;
+
+    const cancelScheduledReconcile = () => {
+        observerDisposed = true;
+        if (pendingFrameId !== null) {
+            if (typeof globalObject?.cancelAnimationFrame === "function") {
+                globalObject.cancelAnimationFrame(pendingFrameId);
+            }
+            pendingFrameId = null;
+        }
+    };
+    disposers.push(cancelScheduledReconcile);
+
+    const scheduleReconcile = () => {
+        if (observerDisposed || isDisposed?.()) {
+            return;
+        }
+        if (typeof globalObject?.requestAnimationFrame !== "function") {
+            onReconcile();
+            return;
+        }
+        if (pendingFrameId !== null) {
+            return;
+        }
+        pendingFrameId = globalObject.requestAnimationFrame(() => {
+            pendingFrameId = null;
+            if (!observerDisposed && !isDisposed?.()) {
+                onReconcile();
+            }
+        });
+    };
+
+    addListener(globalObject, "resize", () => {
+        onStageRectChange?.(null);
+        scheduleReconcile();
+    });
+
+    const ResizeObserverCtor = globalObject?.ResizeObserver;
+    if (typeof ResizeObserverCtor === "function" && stageElement) {
+        try {
+            const observer = new ResizeObserverCtor((entries) => {
+                const lastEntry =
+                    Array.isArray(entries) && entries.length > 0
+                        ? entries[entries.length - 1]
+                        : null;
+                const contentRect = lastEntry?.contentRect ?? null;
+                if (
+                    contentRect &&
+                    Number.isFinite(contentRect.width) &&
+                    Number.isFinite(contentRect.height) &&
+                    contentRect.width > 0 &&
+                    contentRect.height > 0
+                ) {
+                    onStageRectChange?.({
+                        height: contentRect.height,
+                        width: contentRect.width,
+                        x: 0,
+                        y: 0,
+                    });
+                } else {
+                    onStageRectChange?.(null);
+                }
+                scheduleReconcile();
+            });
+            observer.observe(stageElement);
+            disposers.push(() => observer.disconnect());
+        } catch {
+            // Ignore ResizeObserver restrictions in minimal environments.
+        }
+    }
+
+    if (typeof globalObject?.matchMedia === "function") {
+        const mediaQuery = globalObject.matchMedia("(pointer: coarse)");
+        onCoarsePointerChange?.(mediaQuery?.matches === true);
+        if (mediaQuery && typeof mediaQuery.addEventListener === "function") {
+            const handleMediaChange = (event) => {
+                onCoarsePointerChange?.(
+                    typeof event?.matches === "boolean"
+                        ? event.matches
+                        : mediaQuery.matches === true
+                );
+                scheduleReconcile();
+            };
+            mediaQuery.addEventListener("change", handleMediaChange);
+            disposers.push(() => mediaQuery.removeEventListener("change", handleMediaChange));
+        }
+    }
+
+    /** @type {MediaQueryList | null} */
+    let colorSchemeQuery = null;
+    /** @type {unknown} */
+    let colorSchemeMatchMediaRef = null;
+    /** @type {(() => void) | null} */
+    let detachColorSchemeListener = null;
+
+    const clearColorSchemeListener = () => {
+        if (detachColorSchemeListener !== null) {
+            detachColorSchemeListener();
+            detachColorSchemeListener = null;
+        }
+        colorSchemeQuery = null;
+        colorSchemeMatchMediaRef = null;
+    };
+    disposers.push(clearColorSchemeListener);
+
+    const ensureColorSchemeObserver = () => {
+        if (observerDisposed || isDisposed?.() || typeof globalObject?.matchMedia !== "function") {
+            return null;
+        }
+        if (colorSchemeQuery !== null && colorSchemeMatchMediaRef === globalObject.matchMedia) {
+            return colorSchemeQuery;
+        }
+        clearColorSchemeListener();
+        const nextQuery = globalObject.matchMedia("(prefers-color-scheme: light)");
+        colorSchemeQuery = nextQuery ?? null;
+        colorSchemeMatchMediaRef = globalObject.matchMedia;
+        if (nextQuery && typeof nextQuery.addEventListener === "function") {
+            const handleColorSchemeChange = (event) => {
+                if (observerDisposed || isDisposed?.()) {
+                    return;
+                }
+                const isLight =
+                    typeof event?.matches === "boolean"
+                        ? event.matches
+                        : nextQuery.matches === true;
+                onColorSchemeChange?.(isLight);
+            };
+            nextQuery.addEventListener("change", handleColorSchemeChange);
+            detachColorSchemeListener = () =>
+                nextQuery.removeEventListener("change", handleColorSchemeChange);
+        }
+        return colorSchemeQuery;
+    };
+
+    return { ensureColorSchemeObserver };
+}
+
+/**
+ * Creates the viewport measurement, responsive presentation-policy, and stage/chrome reconciler.
+ * @param {{ documentObject: Document, elements: Record<string, any>, getRibbonBar: () => any, getTilingStage: () => any, getTopBar: () => any, globalObject: StratomiconGlobalObject, state: ShellHostState, syncAppShellInert: () => void, workspaceStore: any }} context Viewport controller dependencies.
+ */
+export function createShellViewportController(context) {
+    const {
+        documentObject,
+        elements,
+        getRibbonBar,
+        getTilingStage,
+        getTopBar,
+        globalObject,
+        state,
+        syncAppShellInert,
+        workspaceStore,
+    } = context;
+
+    /** @type {TileRect | null} */
+    let cachedStageRect = null;
+    let cachedIsCoarsePointer = false;
+    let previousEffectiveMode = /** @type {string | null} */ (null);
+    let baselineStageWidth = FALLBACK_STAGE_WIDTH_PX;
+    let baselineStageHeight = FALLBACK_STAGE_HEIGHT_PX;
+    let softKeyboardShrinkActive = false;
+    /** @type {TilePresentationPolicy | null} */
+    let latestPolicy = null;
+    let reconciling = false;
+    let pendingReconcile = false;
+
+    const getStageRect = () => {
+        if (cachedStageRect !== null) {
+            return cachedStageRect;
+        }
+        const measured = measureStageElementRect(elements.stage);
+        if (measured !== null) {
+            cachedStageRect = measured;
+            return measured;
+        }
+        return fallbackStageRect(globalObject);
+    };
+
+    const computeEffectivePolicy = (stageRect, activeTree) => {
+        const activeWorkspace = workspaceStore.getActiveWorkspace();
+        const rawInnerWidth = globalObject.innerWidth;
+        const viewportWidth =
+            typeof rawInnerWidth === "number" && Number.isFinite(rawInnerWidth) && rawInnerWidth > 0
+                ? rawInnerWidth
+                : stageRect.width + RIBBON_DESKTOP_WIDTH_PX;
+        const isAndroid = state.windowState?.platform === "android";
+        const isEditableFocused = isEditableTarget(documentObject.activeElement);
+
+        let layoutExceedsBounds = false;
+        const stageWidthPx = Math.max(
+            0,
+            Math.round(Number.isFinite(stageRect?.width) ? stageRect.width : 0)
+        );
+        const stageHeightPx = Math.max(
+            0,
+            Math.round(Number.isFinite(stageRect?.height) ? stageRect.height : 0)
+        );
+        if (activeTree && stageWidthPx > 0 && stageHeightPx > 0) {
+            const gapPx = viewportWidth >= ULTRAWIDE_BREAKPOINT_PX ? 8 : 6;
+            const innerWidth = Math.max(0, stageWidthPx - gapPx * 2);
+            const innerHeight = Math.max(0, stageHeightPx - gapPx * 2);
+            const requiredSize = computeSubtreeMinSize(activeTree, {
+                gapPx,
+                minSizeByWindowId: workspaceStore.getMinSizeMap(),
+            });
+            layoutExceedsBounds =
+                requiredSize.width > innerWidth || requiredSize.height > innerHeight;
+        }
+
+        const policy = resolvePresentationPolicy(
+            /** @type {any} */ ({
+                baselineStageHeight,
+                baselineStageWidth,
+                headerVisibility: workspaceStore.getHeaderVisibility(),
+                isAndroid,
+                isCoarsePointer: cachedIsCoarsePointer,
+                isEditableFocused,
+                layoutExceedsBounds,
+                previousEffectiveMode,
+                previousSoftKeyboardShrinkActive: softKeyboardShrinkActive,
+                previousStageHeight: baselineStageHeight,
+                previousStageWidth: baselineStageWidth,
+                stageHeight: stageRect.height,
+                stageWidth: stageRect.width,
+                userLayoutMode: activeWorkspace?.layoutMode ?? "tiled",
+                viewportWidth,
+            })
+        );
+
+        previousEffectiveMode = policy.effectiveMode;
+        const nextSoftKeyboardShrinkActive = Boolean(
+            /** @type {{ softKeyboardShrinkActive?: boolean }} */ (policy).softKeyboardShrinkActive
+        );
+        softKeyboardShrinkActive = nextSoftKeyboardShrinkActive;
+        if (!nextSoftKeyboardShrinkActive) {
+            baselineStageWidth = stageRect.width;
+            baselineStageHeight = stageRect.height;
+        }
+        latestPolicy = policy;
+        return policy;
+    };
+
+    const runReconcilePass = (liveSplitOverride) => {
+        const tilingStage = getTilingStage();
+        const topBar = getTopBar();
+        const ribbonBar = getRibbonBar();
+        if (!tilingStage || !topBar || !ribbonBar) {
+            return;
+        }
+        const stageRect = getStageRect();
+        if (liveSplitOverride !== null && latestPolicy !== null) {
+            tilingStage.reconcile(stageRect, latestPolicy, liveSplitOverride);
+            return;
+        }
+        const activeTree = liveSplitOverride ?? workspaceStore.getActiveWorkspace()?.root ?? null;
+        const policy = computeEffectivePolicy(stageRect, activeTree);
+
+        if (elements.appShell?.dataset) {
+            elements.appShell.dataset.breakpoint = policy.breakpoint;
+            elements.appShell.dataset.effectiveMode = policy.effectiveMode;
+            elements.appShell.dataset.ribbonPlacement = policy.ribbonPlacement;
+        }
+
+        tilingStage.reconcile(stageRect, policy, liveSplitOverride);
+        topBar.render({
+            policy,
+            theme: state.theme,
+            windowState: state.windowState,
+        });
+        ribbonBar.render({
+            ribbonActions: state.ribbonActions,
+            ribbonBottomActions: state.ribbonBottomActions,
+        });
+        syncAppShellInert();
+    };
+
+    const reconcileShellView = (liveSplitOverride = null) => {
+        if (state.disposed) {
+            return;
+        }
+        if (reconciling) {
+            pendingReconcile = true;
+            return;
+        }
+        reconciling = true;
+        try {
+            runReconcilePass(liveSplitOverride);
+            while (pendingReconcile && !state.disposed) {
+                pendingReconcile = false;
+                runReconcilePass(null);
+            }
+        } finally {
+            reconciling = false;
+        }
+    };
+
+    const renderTopBar = (renderOptions = {}) => {
+        const topBar = getTopBar();
+        if (!topBar || state.disposed) {
+            return;
+        }
+        const includeTopBarItems = renderOptions.includeTopBarItems !== false;
+        if (latestPolicy === null) {
+            reconcileShellView();
+            if (includeTopBarItems) {
+                topBar.renderStatusItems?.(state.topBarItems);
+            }
+            return;
+        }
+        topBar.render(
+            includeTopBarItems
+                ? {
+                      policy: latestPolicy,
+                      theme: state.theme,
+                      topBarItems: state.topBarItems,
+                      windowState: state.windowState,
+                  }
+                : {
+                      policy: latestPolicy,
+                      theme: state.theme,
+                      windowState: state.windowState,
+                  }
+        );
+    };
+
+    const renderRibbon = () => {
+        const ribbonBar = getRibbonBar();
+        if (!ribbonBar || state.disposed) {
+            return;
+        }
+        ribbonBar.render({
+            ribbonActions: state.ribbonActions,
+            ribbonBottomActions: state.ribbonBottomActions,
+        });
+        syncAppShellInert();
+    };
+
+    return {
+        getLatestPolicy: () => latestPolicy,
+        getStageRect,
+        invalidateStageRect: () => {
+            cachedStageRect = null;
+        },
+        reconcileShellView,
+        renderRibbon,
+        renderTopBar,
+        setCoarsePointer: (isCoarse) => {
+            cachedIsCoarsePointer = Boolean(isCoarse);
+        },
+        setStageRect: (nextRect) => {
+            cachedStageRect = nextRect;
+        },
+    };
+}
+
+/**
+ * Fetches optional `config.nom` snapshot during shell bootstrap, returning `null` if unavailable.
+ * @param {StratomiconTransport} transport Active transport adapter.
+ * @returns {Promise<ConfigSnapshot | null>}
+ */
+export async function fetchOptionalBootstrapConfig(transport) {
+    if (typeof transport?.getConfig !== "function") {
+        return null;
+    }
+    try {
+        return await transport.getConfig();
+    } catch {
+        // Preserve default shell preferences when config endpoint is unavailable.
+        return null;
+    }
+}
+
+/**
+ * Subscribes to reactive backend core events, external file drop events, and desktop window events.
+ * @param {Record<string, any>} hostDeps Shell host dependency bag.
+ * @param {StratomiconTransport} transport Active transport adapter.
+ */
+export function subscribeTransportStreams(hostDeps, transport) {
+    const { eventController, externalFileDrop, state, topBar, vaultLifecycle, windowChrome } =
+        hostDeps;
+    if (typeof transport.subscribeEvents === "function") {
+        if (typeof state.coreEventUnsubscribe === "function") {
+            state.coreEventUnsubscribe();
+        }
+        state.coreEventUnsubscribe = transport.subscribeEvents(
+            (envelope) => eventController.handleCoreEvent(envelope),
+            {
+                onConnectionStateChange: (connectionState) => {
+                    if (!state.disposed) {
+                        topBar?.setConnectionState?.(connectionState, () => {
+                            state.coreEventUnsubscribe?.reconnectNow?.();
+                        });
+                    }
+                },
+                since: state.lastCoreEventSeq,
+            }
+        );
+    }
+    if (typeof transport.subscribeExternalFileDrop === "function") {
+        if (typeof state.externalFileDropUnsubscribe === "function") {
+            state.externalFileDropUnsubscribe();
+        }
+        state.externalFileDropUnsubscribe = transport.subscribeExternalFileDrop((dropEvent) =>
+            externalFileDrop.handleEvent(dropEvent)
+        );
+    }
+    if (typeof transport.subscribeWindowCloseRequested === "function") {
+        if (typeof state.windowCloseRequestedUnsubscribe === "function") {
+            state.windowCloseRequestedUnsubscribe();
+        }
+        state.windowCloseRequestedUnsubscribe = transport.subscribeWindowCloseRequested(() => {
+            void vaultLifecycle.flushAndCloseWindow();
+        });
+    }
+    if (typeof transport.subscribeWindowStateChanged === "function") {
+        if (typeof state.windowStateChangedUnsubscribe === "function") {
+            state.windowStateChangedUnsubscribe();
+        }
+        state.windowStateChangedUnsubscribe = transport.subscribeWindowStateChanged(
+            (nextWindowState) => {
+                if (state.disposed || !nextWindowState) {
+                    return;
+                }
+                state.windowState = nextWindowState;
+                windowChrome.syncWindowChrome();
+            }
+        );
+    }
+    if (typeof transport.logEvent === "function") {
+        void transport
+            .logEvent("info", "ui", "shell.bootstrap", { transport: transport.kind }, null)
+            .catch(() => {});
+    }
+}
+
+/**
+ * Subscribes shell drag cleanup, popover dismissal, session persistence, and `window:focused`
+ * emissions to `workspaceStore` mutations.
+ * @param {{ emit: (eventName: string, payload?: unknown) => void, getDragController: () => any, getExternalFileDrop: () => any, getSessionStateController: () => any, getTilingStage: () => any, isModalOpen: () => boolean, overlayController: any, pruneClosingWindowIds: () => void, reconcileShellView: () => void, syncPresetCommands?: () => void, workspaceStore: any }} context Workspace store subscription context.
+ * @returns {() => void}
+ */
+export function subscribeWorkspaceStore(context) {
+    const {
+        emit,
+        getDragController,
+        getExternalFileDrop,
+        getSessionStateController,
+        getTilingStage,
+        isModalOpen,
+        overlayController,
+        pruneClosingWindowIds,
+        reconcileShellView,
+        syncPresetCommands,
+        workspaceStore,
+    } = context;
+
+    let lastEmittedFocusedWorkspaceId = workspaceStore.getActiveWorkspaceId();
+    let lastEmittedFocusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+
+    return workspaceStore.subscribe(({ reason }) => {
+        if (STRUCTURAL_CANCEL_REASONS.has(reason)) {
+            getDragController()?.cancel();
+            getExternalFileDrop()?.clearHighlight();
+        }
+        if (POPOVER_CLOSE_REASONS.has(reason)) {
+            overlayController.closePopover();
+        }
+        if (CLOSING_PRUNE_REASONS.has(reason)) {
+            pruneClosingWindowIds();
+        }
+        if (PRESET_SYNC_REASONS.has(reason)) {
+            syncPresetCommands?.();
+        }
+        reconcileShellView();
+        if (DIRTY_SESSION_REASONS.has(reason)) {
+            getSessionStateController()?.markShellDirty();
+        }
+        const nextWorkspaceId = workspaceStore.getActiveWorkspaceId();
+        const nextFocusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        if (
+            nextWorkspaceId !== lastEmittedFocusedWorkspaceId ||
+            nextFocusedWindowId !== lastEmittedFocusedWindowId
+        ) {
+            lastEmittedFocusedWorkspaceId = nextWorkspaceId;
+            lastEmittedFocusedWindowId = nextFocusedWindowId;
+            if (nextFocusedWindowId !== null && !isModalOpen()) {
+                getTilingStage()?.getWindowShell(nextFocusedWindowId)?.focusTile?.();
+            }
+            emit("window:focused", {
+                windowId: nextFocusedWindowId,
+                workspaceId: nextWorkspaceId,
+            });
+        }
+    });
+}
+
+/**
+ * Attaches rate-limited global `error` and `unhandledrejection` listeners on `globalObject` so
+ * uncaught UI exceptions reach the diagnostic log stream without causing recursive logging loops.
+ * @param {(target: any, eventName: string, handler: Function, useCapture?: boolean) => void} addListener Scoped listener helper.
+ * @param {StratomiconGlobalObject} globalObject Host window/global object.
+ * @param {ShellHostState} state Shared shell host state.
+ */
+function bindGlobalUiErrorHandlers(addListener, globalObject, state) {
+    let windowSecond = 0;
+    let windowCount = 0;
+    let reentrant = false;
+
+    const recordGlobalError = (eventName, fields, message) => {
+        if (state.disposed || reentrant || typeof state.transport?.logEvent !== "function") {
+            return;
+        }
+        const nowSecond = Math.floor(Date.now() / 1000);
+        if (nowSecond !== windowSecond) {
+            windowSecond = nowSecond;
+            windowCount = 0;
+        }
+        if (windowCount >= MAX_UI_ERRORS_PER_SECOND) {
+            return;
+        }
+        windowCount += 1;
+        reentrant = true;
+        try {
+            void state.transport
+                .logEvent("error", "ui", eventName, fields, message)
+                .catch(() => {});
+        } finally {
+            reentrant = false;
+        }
+    };
+
+    addListener(globalObject, "error", (errorEvent) => {
+        const rawFilename = typeof errorEvent?.filename === "string" ? errorEvent.filename : "";
+        const basename = rawFilename.split(/[/?#\\]/).filter(Boolean).pop() ?? "";
+        /** @type {Record<string, unknown>} */
+        const fields = {};
+        if (basename.length > 0) {
+            fields.source = basename.slice(0, 64);
+        }
+        if (Number.isFinite(errorEvent?.lineno) && errorEvent.lineno > 0) {
+            fields.line = errorEvent.lineno;
+        }
+        if (Number.isFinite(errorEvent?.colno) && errorEvent.colno > 0) {
+            fields.col = errorEvent.colno;
+        }
+        const message =
+            typeof errorEvent?.message === "string" && errorEvent.message.trim().length > 0
+                ? errorEvent.message.trim().slice(0, 320)
+                : formatShellError(errorEvent?.error);
+        recordGlobalError("ui.unhandled_error", fields, message);
+    });
+
+    addListener(globalObject, "unhandledrejection", (rejectionEvent) => {
+        const reason = rejectionEvent?.reason;
+        const message =
+            reason instanceof Error && typeof reason.message === "string" && reason.message.length > 0
+                ? reason.message.trim().slice(0, 320)
+                : typeof reason === "string" && reason.trim().length > 0
+                  ? reason.trim().slice(0, 320)
+                  : "Unhandled promise rejection.";
+        /** @type {Record<string, unknown>} */
+        const fields = {};
+        if (reason && typeof reason === "object" && typeof reason.code === "string") {
+            fields.code = reason.code.slice(0, 64);
+        }
+        recordGlobalError("ui.unhandled_rejection", fields, message);
+    });
+}
+
+/**
+ * Derives a fallback stage bounding rectangle from `globalObject.innerWidth`/`innerHeight`.
+ * @param {StratomiconGlobalObject} globalObject Host window/global object.
+ * @returns {TileRect}
+ */
+function fallbackStageRect(globalObject) {
+    const rawInnerWidth = globalObject?.innerWidth;
+    const rawInnerHeight = globalObject?.innerHeight;
+    const width =
+        typeof rawInnerWidth === "number" &&
+        Number.isFinite(rawInnerWidth) &&
+        rawInnerWidth > RIBBON_DESKTOP_WIDTH_PX
+            ? rawInnerWidth - RIBBON_DESKTOP_WIDTH_PX
+            : FALLBACK_STAGE_WIDTH_PX;
+    const height =
+        typeof rawInnerHeight === "number" &&
+        Number.isFinite(rawInnerHeight) &&
+        rawInnerHeight > TOPBAR_HEIGHT_PX
+            ? rawInnerHeight - TOPBAR_HEIGHT_PX
+            : FALLBACK_STAGE_HEIGHT_PX;
+    return { height, width, x: 0, y: 0 };
+}
+
+/**
+ * Measures the live client rectangle of `stageElement`, returning `null` when hidden or zero-sized.
+ * @param {HTMLElement | null | undefined} stageElement Tiling stage root container.
+ * @returns {TileRect | null}
+ */
+function measureStageElementRect(stageElement) {
+    if (stageElement && typeof stageElement.getBoundingClientRect === "function") {
+        const rect = stageElement.getBoundingClientRect();
+        if (
+            Number.isFinite(rect?.width) &&
+            Number.isFinite(rect?.height) &&
+            rect.width > 0 &&
+            rect.height > 0
+        ) {
+            return { height: rect.height, width: rect.width, x: 0, y: 0 };
+        }
+    }
+    return null;
+}

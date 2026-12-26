@@ -44,7 +44,13 @@ import {
 } from "./workspace_pane_state.js";
 
 export const APP_DOCS_WINDOW_TYPE_ID = "app-docs:documents";
+const ASCII_UPPERCASE_PATTERN = /[A-Z]/g;
+const DUPLICATE_SLASH_PATTERN = /\/{2,}/g;
 const PREFERRED_STARTER_ENTITY_ID = "4wElC0mE1a";
+const TRAILING_SLASH_PATTERN = /\/+$/;
+const WINDOWS_OS_PATH_PATTERN = /^(?:[A-Za-z]:(?:\/|$)|\/\/[^/])/;
+const WINDOWS_VERBATIM_PREFIX_PATTERN = /^\/\/\?\//;
+const WINDOWS_VERBATIM_UNC_PREFIX_PATTERN = /^\/\/\?\/UNC\//i;
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseContextMenuActions} AppBaseContextMenuActions
@@ -224,6 +230,101 @@ export function buildContextMenuActions(runtime, controllers) {
         toggleColorTheme: () => runtime.shell.toggleTheme(),
         toggleFolder: (folderPath) => controllers.explorer.toggleFolderCollapsed(folderPath),
     };
+}
+
+/**
+ * Handles OS external file drops onto a mounted `app-docs` window by opening matching vault files.
+ * Strips Windows extended-length verbatim prefixes (`\\?\`, `\\?\UNC\`) and falls back to ASCII
+ * case-insensitive vault path resolution when the active vault root is a Windows drive or UNC path.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @param {ExternalFileDropEvent} dropEvent Host-delivered file drop payload.
+ */
+export function handleExternalFileDropInPane(runtime, controllers, pane, dropEvent) {
+    const paths = Array.isArray(dropEvent?.paths) ? dropEvent.paths : [];
+    if (paths.length === 0) {
+        return;
+    }
+    const vaultPath = runtime.shell.getVaultSnapshot?.()?.vaultPath ?? "";
+    const normalizedVaultRoot = normalizeOsPathForVaultMatch(vaultPath).replace(
+        TRAILING_SLASH_PATTERN,
+        ""
+    );
+    const caseInsensitiveVault = WINDOWS_OS_PATH_PATTERN.test(normalizedVaultRoot);
+    const rootPrefix = normalizedVaultRoot.length > 0 ? `${normalizedVaultRoot}/` : "";
+    const loweredRootPrefix = caseInsensitiveVault ? toAsciiLowerCase(rootPrefix) : "";
+    /** @type {Map<string, string> | null} */
+    let canonicalPathByLower = null;
+
+    /**
+     * Resolves a normalized candidate path to its canonical vault path (exact first, then Windows ASCII fold).
+     * @param {string} candidate Normalized vault-relative candidate path.
+     * @returns {string | null}
+     */
+    const resolveExistingVaultPath = (candidate) => {
+        if (candidate.length === 0) {
+            return null;
+        }
+        if (runtime.state.entityPathLookup?.has(candidate)) {
+            return candidate;
+        }
+        const exactFile = runtime.state.vaultFiles.find((file) => file.relativePath === candidate);
+        if (exactFile) {
+            return exactFile.relativePath;
+        }
+        if (!caseInsensitiveVault) {
+            return null;
+        }
+        if (canonicalPathByLower === null) {
+            canonicalPathByLower = buildCanonicalVaultPathMap(
+                runtime.state.vaultFiles,
+                runtime.state.entityPathLookup
+            );
+        }
+        return canonicalPathByLower.get(toAsciiLowerCase(candidate)) ?? null;
+    };
+
+    let openedAny = false;
+    for (const rawPath of paths) {
+        if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+            continue;
+        }
+        const normalizedDrop = normalizeOsPathForVaultMatch(rawPath);
+        const matchesVaultRoot =
+            rootPrefix.length > 0 &&
+            (caseInsensitiveVault
+                ? toAsciiLowerCase(normalizedDrop).startsWith(loweredRootPrefix)
+                : normalizedDrop.startsWith(rootPrefix));
+        /** @type {string | null} */
+        let relativePath = null;
+        if (matchesVaultRoot) {
+            const extracted = normalizeVaultRelativePath(
+                normalizedDrop.slice(rootPrefix.length).replace(DUPLICATE_SLASH_PATTERN, "/")
+            );
+            if (extracted.length > 0) {
+                relativePath = resolveExistingVaultPath(extracted) ?? extracted;
+            }
+        } else {
+            const candidate = normalizeVaultRelativePath(
+                normalizedDrop.replace(DUPLICATE_SLASH_PATTERN, "/")
+            );
+            relativePath = resolveExistingVaultPath(candidate);
+        }
+        if (relativePath !== null && relativePath.length > 0) {
+            void controllers.navigation.openVaultFileByPath(relativePath, {
+                inNewWindow: openedAny,
+                paneId: pane.paneId,
+            });
+            openedAny = true;
+        }
+    }
+    if (!openedAny) {
+        controllers.save.setNotice(
+            "Dropped files must be located inside the active vault to open them.",
+            "info"
+        );
+    }
 }
 
 /**
@@ -447,59 +548,6 @@ function extractWindowSeedFromContext(launchParams, restoredState) {
         return null;
     }
     return record;
-}
-
-/**
- * Handles OS external file drops onto a mounted `app-docs` window by opening matching vault files.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {AppBasePaneRuntime} pane Target window runtime.
- * @param {ExternalFileDropEvent} dropEvent Host-delivered file drop payload.
- */
-function handleExternalFileDropInPane(runtime, controllers, pane, dropEvent) {
-    const paths = Array.isArray(dropEvent?.paths) ? dropEvent.paths : [];
-    if (paths.length === 0) {
-        return;
-    }
-    const vaultPath = runtime.shell.getVaultSnapshot?.()?.vaultPath ?? "";
-    const normalizedVaultRoot = vaultPath.replace(/\\/g, "/").replace(/\/+$/, "");
-    let openedAny = false;
-    for (const rawPath of paths) {
-        if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
-            continue;
-        }
-        const normalizedDrop = rawPath.replace(/\\/g, "/");
-        let relativePath = null;
-        if (
-            normalizedVaultRoot.length > 0 &&
-            normalizedDrop.toLowerCase().startsWith(`${normalizedVaultRoot.toLowerCase()}/`)
-        ) {
-            relativePath = normalizeVaultRelativePath(
-                normalizedDrop.slice(normalizedVaultRoot.length + 1)
-            );
-        } else {
-            const candidate = normalizeVaultRelativePath(normalizedDrop);
-            if (
-                runtime.state.vaultFiles.some((file) => file.relativePath === candidate) ||
-                runtime.state.entityPathLookup?.has(candidate)
-            ) {
-                relativePath = candidate;
-            }
-        }
-        if (relativePath !== null && relativePath.length > 0) {
-            void controllers.navigation.openVaultFileByPath(relativePath, {
-                inNewWindow: openedAny,
-                paneId: pane.paneId,
-            });
-            openedAny = true;
-        }
-    }
-    if (!openedAny) {
-        controllers.save.setNotice(
-            "Dropped files must be located inside the active vault to open them.",
-            "info"
-        );
-    }
 }
 
 /**
@@ -1002,4 +1050,66 @@ async function updateEditorConfigOption(runtime, controllers, key, value, succes
         controllers.save.setNotice(formatErrorMessage(error), "error");
         await controllers.save.refreshEditorConfig();
     }
+}
+
+/**
+ * Builds an ASCII-lowercased lookup map from vault files and indexed entity paths to canonical paths.
+ * @param {Array<VaultFileEntry>} vaultFiles Discovered vault files.
+ * @param {Map<string, EntitySummary> | null | undefined} entityPathLookup Indexed entity map keyed by relative path.
+ * @returns {Map<string, string>}
+ */
+function buildCanonicalVaultPathMap(vaultFiles, entityPathLookup) {
+    /** @type {Map<string, string>} */
+    const lookup = new Map();
+    if (entityPathLookup) {
+        for (const key of entityPathLookup.keys()) {
+            const normalizedKey = normalizeVaultRelativePath(key);
+            if (normalizedKey.length > 0) {
+                const lowered = toAsciiLowerCase(normalizedKey);
+                if (!lookup.has(lowered)) {
+                    lookup.set(lowered, normalizedKey);
+                }
+            }
+        }
+    }
+    for (const file of vaultFiles ?? []) {
+        const normalizedFile = normalizeVaultRelativePath(file?.relativePath);
+        if (normalizedFile.length > 0) {
+            const lowered = toAsciiLowerCase(normalizedFile);
+            if (!lookup.has(lowered)) {
+                lookup.set(lowered, normalizedFile);
+            }
+        }
+    }
+    return lookup;
+}
+
+/**
+ * Normalizes an OS path for vault-root prefix matching, stripping Windows verbatim `\\?\` / `\\?\UNC\` prefixes.
+ * @param {unknown} rawPath Candidate host filesystem path.
+ * @returns {string}
+ */
+function normalizeOsPathForVaultMatch(rawPath) {
+    if (typeof rawPath !== "string" || rawPath.length === 0) {
+        return "";
+    }
+    const slashPath = rawPath.replace(/\\/g, "/");
+    if (WINDOWS_VERBATIM_UNC_PREFIX_PATTERN.test(slashPath)) {
+        return `//${slashPath.slice(8)}`;
+    }
+    if (WINDOWS_VERBATIM_PREFIX_PATTERN.test(slashPath)) {
+        return slashPath.slice(4);
+    }
+    return slashPath;
+}
+
+/**
+ * Lowercases ASCII letters (`A-Z`) without locale-dependent Unicode case folding.
+ * @param {string} value Candidate path text.
+ * @returns {string}
+ */
+function toAsciiLowerCase(value) {
+    return value.replace(ASCII_UPPERCASE_PATTERN, (character) =>
+        String.fromCharCode(character.charCodeAt(0) + 32)
+    );
 }

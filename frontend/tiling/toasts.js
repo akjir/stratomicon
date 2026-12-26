@@ -114,6 +114,11 @@ export function createShellToastController(options) {
         }
     };
 
+    /**
+     * @param {string} message
+     * @param {string} [tone]
+     * @param {(() => void) | null} [undoHandler]
+     */
     const show = (message, tone = "info", undoHandler = null) => {
         if (disposed) {
             return;

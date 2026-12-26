@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
+import { deriveExternalPluginsPath } from "../../frontend/shell/dom.js";
 import { createShellSettingsController } from "../../frontend/views/settings.js";
 import { createVaultViewController } from "../../frontend/views/vault.js";
 import {
@@ -1877,4 +1878,50 @@ test("createVault, moveVault, and renameVault route through openingVaultPath gua
     } finally {
         app.dispose();
     }
+});
+
+test("deriveExternalPluginsPath preserves Windows backslash separators and trims trailing slashes across path styles", () => {
+    assert.equal(deriveExternalPluginsPath(null), null);
+    assert.equal(deriveExternalPluginsPath(undefined), null);
+    assert.equal(deriveExternalPluginsPath(""), null);
+    assert.equal(deriveExternalPluginsPath("   "), null);
+    assert.equal(deriveExternalPluginsPath("/"), null);
+    assert.equal(deriveExternalPluginsPath("\\\\"), null);
+
+    assert.equal(
+        deriveExternalPluginsPath("/home/alice/vault"),
+        "/home/alice/vault/.stratomicon/plugins"
+    );
+    assert.equal(
+        deriveExternalPluginsPath("/home/alice/vault///"),
+        "/home/alice/vault/.stratomicon/plugins"
+    );
+    assert.equal(
+        deriveExternalPluginsPath("C:/Users/Alice/Vault"),
+        "C:/Users/Alice/Vault/.stratomicon/plugins"
+    );
+    assert.equal(
+        deriveExternalPluginsPath("C:/Users/Alice/Vault/"),
+        "C:/Users/Alice/Vault/.stratomicon/plugins"
+    );
+    assert.equal(
+        deriveExternalPluginsPath("C:\\Users\\Alice\\Vault"),
+        "C:\\Users\\Alice\\Vault\\.stratomicon\\plugins"
+    );
+    assert.equal(
+        deriveExternalPluginsPath("C:\\Users\\Alice\\Vault\\"),
+        "C:\\Users\\Alice\\Vault\\.stratomicon\\plugins"
+    );
+    assert.equal(
+        deriveExternalPluginsPath("C:\\Users\\Alice\\Vault\\\\"),
+        "C:\\Users\\Alice\\Vault\\.stratomicon\\plugins"
+    );
+    assert.equal(
+        deriveExternalPluginsPath("C:\\"),
+        "C:\\.stratomicon\\plugins"
+    );
+    assert.equal(
+        deriveExternalPluginsPath("\\\\fileserver\\share\\Vault\\"),
+        "\\\\fileserver\\share\\Vault\\.stratomicon\\plugins"
+    );
 });

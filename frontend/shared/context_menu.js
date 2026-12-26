@@ -190,6 +190,12 @@ export function createContextMenu(options) {
         };
     };
 
+    /**
+     * @param {number} clientX
+     * @param {number} clientY
+     * @param {Array<ContextMenuItem>} rawItems
+     * @param {string | null} [ownerPluginId]
+     */
     const open = (clientX, clientY, rawItems, ownerPluginId = null) => {
         const cleanedItems = normalizeMenuItems(rawItems);
         if (cleanedItems.length === 0) {
@@ -432,8 +438,12 @@ function normalizeMenuItems(rawItems) {
 function positionContextMenu(menuElement, rawClientX, rawClientY, itemCount, globalObject) {
     const clientX = Number.isFinite(rawClientX) ? rawClientX : MENU_MARGIN_PX;
     const clientY = Number.isFinite(rawClientY) ? rawClientY : MENU_MARGIN_PX;
-    const viewportWidth = Number.isFinite(globalObject.innerWidth) ? globalObject.innerWidth : 1024;
-    const viewportHeight = Number.isFinite(globalObject.innerHeight) ? globalObject.innerHeight : 768;
+    const rawInnerWidth = globalObject.innerWidth;
+    const rawInnerHeight = globalObject.innerHeight;
+    const viewportWidth =
+        typeof rawInnerWidth === "number" && Number.isFinite(rawInnerWidth) ? rawInnerWidth : 1024;
+    const viewportHeight =
+        typeof rawInnerHeight === "number" && Number.isFinite(rawInnerHeight) ? rawInnerHeight : 768;
 
     const { menuHeight, menuWidth } = measureMenuDimensions(menuElement, itemCount);
     const clampedLeft = Math.max(
@@ -457,8 +467,12 @@ function positionContextMenu(menuElement, rawClientX, rawClientY, itemCount, glo
  * @param {StratomiconGlobalObject} globalObject Window or global scope.
  */
 function positionSubmenuPanel(submenuElement, parentButton, itemCount, globalObject) {
-    const viewportWidth = Number.isFinite(globalObject.innerWidth) ? globalObject.innerWidth : 1024;
-    const viewportHeight = Number.isFinite(globalObject.innerHeight) ? globalObject.innerHeight : 768;
+    const rawInnerWidth = globalObject.innerWidth;
+    const rawInnerHeight = globalObject.innerHeight;
+    const viewportWidth =
+        typeof rawInnerWidth === "number" && Number.isFinite(rawInnerWidth) ? rawInnerWidth : 1024;
+    const viewportHeight =
+        typeof rawInnerHeight === "number" && Number.isFinite(rawInnerHeight) ? rawInnerHeight : 768;
     const parentRect =
         typeof parentButton.getBoundingClientRect === "function"
             ? parentButton.getBoundingClientRect()

@@ -2,17 +2,17 @@
 
 This practical guide shows plugin authors how to build safe, responsive, Stratomicon-native user interfaces using the built-in `stratomicon-ui` library (`context.ui` v`1.0.0`) inside both **verified Core Tile Windows** and **isolated External `<iframe sandbox="allow-scripts">` Tile Windows**.
 
-For normative rules, see [`docs/specs/strat-ui-kit-spec-0.1.0.md`](../specs/strat-ui-kit-spec-0.1.0.md), [`docs/specs/strat-ui-design-spec-0.1.0.md`](../specs/strat-ui-design-spec-0.1.0.md), and [`docs/specs/strat-ui-framework-spec-0.2.0.md`](../specs/strat-ui-framework-spec-0.2.0.md). For the exact signature of every function across all Shell and Plugin APIs, see [Shell and Plugin API Reference](shell-and-plugin-api-reference.md).
+For normative rules, see [`docs/specs/strat-ui-kit-spec-0.1.0.md`](../specs/strat-ui-kit-spec-0.1.0.md), working draft [`docs/specs/strat-ui-kit-spec-0.2.0-draft.md`](../specs/strat-ui-kit-spec-0.2.0-draft.md), [`docs/specs/strat-ui-design-spec-0.1.0.md`](../specs/strat-ui-design-spec-0.1.0.md), and [`docs/specs/strat-ui-framework-spec-0.2.0.md`](../specs/strat-ui-framework-spec-0.2.0.md). For the exact signature of every function across all Shell and Plugin APIs, see [Shell and Plugin API Reference](shell-and-plugin-api-reference.md).
 
 ## 1. Visual Overview: How `context.ui` Fits Inside a Tile Window
 
 ![Inside a Tile Window: mini-shell anatomy, STRAT-UI tokens, context.ui, and z-index tiers](../assets/window-mini-shell-and-ui-kit.svg)
 
-Every plugin entrypoint receives a deeply frozen `context.ui` namespace (`ShellPluginContext` in Core `activate(context)`, sandboxed `<iframe>` `context.ui` in External plugins, `NomPluginContext` in `.nom` entity/block handlers, and `PluginFileHostContext` in file handlers), backed by host-loaded `stratomicon-ui/stratomicon-ui.css`:
+Every plugin entrypoint receives a deeply frozen `context.ui` namespace (`ShellPluginContext` in Core `activate(context)`, sandboxed `<iframe>` `context.ui` in External plugins, `NomPluginContext` in `.nom` entity/block handlers, and `PluginFileHostContext` in file handlers), backed by host-loaded `stratomicon-ui/stratomicon-ui.css` (which automatically honors Dark/Light/System polarity, compact density, and reduced-motion `html[data-motion="reduce"]` across both Core and External iframes):
 
 | Namespace | Available In | Use When You Need |
 | :--- | :--- | :--- |
-| `context.ui.components` | Core, External iframe, Handlers | Ready-made buttons, icon buttons, inputs, selects, textareas, toggles, fields, badges, banners, cards, Archetype 5 framed cards, list rows, toolbars, sections, surfaces, and empty states. |
+| `context.ui.components` | Core, External iframe, Handlers | 19 ready-made safe-DOM builders: buttons, icon buttons, inputs, selects, textareas, toggles, fields, badges, banners, cards, Archetype 5 framed cards, list rows, toolbars, sections, surfaces, empty states, ARIA tabs/segmented strips (`createTabs`), determinate/indeterminate progress bars (`createProgressBar`), and windowed virtual lists (`createVirtualList`). |
 | `context.ui.theme` | Core, External iframe, Handlers | 28 canonical Tier 2 token names (`UI_TOKENS`), z-index tiers (`UI_Z_INDEX`), validated plugin class scoping (`createStyleScope`), polarity checks (`getActiveTheme`), `tokenVar`, and live camelCase computed tokens for Canvas/SVG/Shadow DOM (`readThemeSnapshot`, `readToken`). |
 | `context.ui.dom` | Core, External iframe, Handlers | Safe DOM node builders (`createElement` blocking executable tags and unsafe/ARIA-overriding attributes, `appendChildren`, `replaceChildrenSafe`, `composeClasses`, `createSvgIcon`, `createKbdBadge`, Shadow-DOM-safe `isEditableTarget`, `readBoundingRect`, `clampNumber`). |
 | `context.ui.overlays` | Core, External iframe, Handlers | `confirm`, `prompt`, multi-action `choose`, `showCustomModal`, `showShortcutsModal`, and anchored `showPopover` (delegating `confirm`/`prompt` to host `shell` when present, or rendering safe-DOM local overlays inside the window). |
@@ -199,8 +199,11 @@ function drawChart(canvas, documentObject, globalObject, ui) {
 }
 ```
 
-## 4. Multi-Selection and Generalized Pointer Drag
+## 4. Tabs, Progress Bars, Virtual Lists, Multi-Selection, and Pointer Drag
 
+- **ARIA tabs and segmented controls (`createTabs`):** Pass `tabs: [{ id, label, icon?, badge?, disabled? }]`, optional `variant: "tabs" | "segmented"`, `activeId`, `onChange(id)`, and `signal`. Supports roving `tabindex` (`ArrowLeft`/`ArrowRight`/`Home`/`End`, skipping disabled tabs) and returns `{ root, getActiveId, setActiveId, dispose }`.
+- **Progress bars (`createProgressBar`):** Pass `value: number | null` (`null`/`undefined` renders indeterminate sweep, frozen cleanly under `prefers-reduced-motion` and `html[data-motion="reduce"]`), optional `max` (default `100`), `tone` (`"accent" | "success" | "warn" | "danger"`), and `label`. Returns `{ root, setValue, setLabel, setTone }`.
+- **Windowed virtual lists (`createVirtualList`):** Pass `items`, `itemHeight` (default `32`), `renderItem(item, index)`, optional `overscan` (default `4`), `emptyState`, and `signal` to render only visible rows via one spacer and `transform: translateY(...)`. Returns `{ root, setItems, scrollToIndex, refresh, getVisibleRange, dispose }`.
 - **Reorder-only drag (default):** Leave `enableCopyMode` unset (`false`). Holding `Control` does not toggle copy mode, and the ghost stays minimal unless your `resolveDropTarget` returns a `label`.
 - **Move/Copy drag (opt-in):** Pass `enableCopyMode: true` (plus optional `modeLabels: { move: "Move", copy: "Copy" }`) to enable live `Control` toggling and `.skit-drag-ghost-copy` feedback.
 - **Arbitrary zones:** Pass any `sourceZone` identifier (such as `"lane-todo"`, `"left"`, or `"sidebar"`).
@@ -213,5 +216,5 @@ Before publishing a plugin built on `context.ui`:
 1. Never use `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval`, or `new Function`; pass plain text to `textContent` or `components.create*` options.
 2. Never hardcode hex/RGB/HSL UI colors in plugin CSS; use Tier 2 tokens (`UI_TOKENS`) and `.skit-*` base classes.
 3. Pass `windowContext.signal` (for per-window listeners) or `context.signal` (for plugin-wide listeners) to every `components.create*` event handler and `shortcuts.attach(...)`.
-4. Call `overlay.dispose()` and `dragController.dispose()` inside your window or plugin cleanup hook.
+4. Call `dispose()` on stateful helpers (`overlay`, `dragController`, `tabs`, `virtualList`) inside your window or plugin cleanup hook.
 5. Keep `z-index` on custom plugin overlays within `<= 1200` (`UI_Z_INDEX.extensionOverlay`) so Shell modals, Fast Switcher, toasts, and context menus always layer cleanly above plugin chrome.

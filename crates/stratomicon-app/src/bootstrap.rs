@@ -664,6 +664,20 @@ mod tests {
 
     use super::*;
 
+    static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "stratomicon-app-{label}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ))
+    }
+
     #[test]
     fn event_bridge_overflow_emits_synthetic_resync_required_after_draining() {
         let (sender, receiver) = mpsc::sync_channel::<CoreEventEnvelopeDto>(2);
@@ -983,14 +997,7 @@ mod tests {
 
     #[test]
     fn load_verified_core_plugins_recovers_automatically_from_tampered_materialized_bundle() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let storage_root = std::env::temp_dir().join(format!(
-            "stratomicon-app-bundle-heal-{}-{nanos}",
-            std::process::id()
-        ));
+        let storage_root = unique_temp_dir("bundle-heal");
         let directory = materialize_embedded_core_plugins(&storage_root, false)
             .expect("materialize embedded bundle");
         std::fs::write(directory.join("app-docs").join("plugin.nom"), b"corrupted")

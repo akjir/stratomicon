@@ -6,7 +6,12 @@
  */
 
 import { STRATOMICON_UI } from "../stratomicon-ui/index.js";
-import { appendPackageVersionQuery, createPluginLogApi } from "./helpers.js";
+import {
+    appendPackageVersionQuery,
+    createPluginLogApi,
+    defaultDynamicImport,
+    detachAndDisconnectElement,
+} from "./helpers.js";
 import { mountSandboxedPluginIframe } from "./iframe_host.js";
 import {
     disposeUnregisteredLazyModule,
@@ -20,7 +25,8 @@ import {
 } from "./sandbox.js";
 import { acquirePluginStylesheet } from "./style_registry.js";
 
-const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9-]*-[a-z0-9-]+$/;
+const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9]*-[a-z0-9-]+$/;
+const MAX_CUSTOM_ELEMENT_TAG_CHARS = 128;
 
 /**
  * Extracts the full relative parent folder path from a vault file path (`""` at vault root).
@@ -122,7 +128,12 @@ export async function mountPluginHostView(container, openedFile, options) {
     };
 
     const uiEntry = openedFile.uiEntry ?? null;
-    if (!CUSTOM_ELEMENT_TAG_PATTERN.test(tagName) || typeof uiEntry !== "string") {
+    if (
+        tagName.length === 0 ||
+        tagName.length > MAX_CUSTOM_ELEMENT_TAG_CHARS ||
+        !CUSTOM_ELEMENT_TAG_PATTERN.test(tagName) ||
+        typeof uiEntry !== "string"
+    ) {
         renderPluginUnavailableCard(
             container,
             openedFile,
@@ -132,7 +143,7 @@ export async function mountPluginHostView(container, openedFile, options) {
         return { dispose };
     }
 
-    const packageSha256 = options.plugin?.packageSha256 ?? null;
+    const packageSha256 = targetPlugin.packageSha256 ?? null;
     const rawEntryUrl =
         typeof options.transport?.resolvePluginAssetUrl === "function"
             ? options.transport.resolvePluginAssetUrl(openedFile.pluginId, uiEntry)
@@ -148,6 +159,7 @@ export async function mountPluginHostView(container, openedFile, options) {
         return { dispose };
     }
 
+    const openExternally = options.onOpenExternally;
     if (!isCore) {
         if (isStale()) {
             disposed = true;
@@ -159,9 +171,9 @@ export async function mountPluginHostView(container, openedFile, options) {
             entrySource: options.entrySource,
             fetchAssetText: options.fetchAssetText,
             fileCallbacks:
-                typeof options.onOpenExternally === "function"
+                typeof openExternally === "function"
                     ? {
-                          onOpenExternally: () => options.onOpenExternally(openedFile.relativePath),
+                          onOpenExternally: () => openExternally(openedFile.relativePath),
                       }
                     : null,
             fileContext: {
@@ -214,9 +226,22 @@ export async function mountPluginHostView(container, openedFile, options) {
         );
         return {
             dispose: disposeSandbox,
-            element: sandboxHandle.element,
-            ready: sandboxHandle.ready,
+            get element() {
+                return sandboxHandle.element;
+            },
+            get ready() {
+                return sandboxHandle.ready;
+            },
         };
+    }
+
+    if (entryUrl === null) {
+        return { dispose };
+    }
+
+    if (isStale()) {
+        disposed = true;
+        return { dispose };
     }
 
     if (typeof openedFile.uiStyles === "string" && openedFile.uiStyles.length > 0) {
@@ -355,13 +380,14 @@ export function renderBinaryUnsupportedView(container, openedFile, callbacks) {
     });
     actions.appendChild(openButton);
 
-    const canConfigureExternal =
+    const extension = openedFile.extension;
+    const onToggleAlwaysOpenExternally = callbacks?.onToggleAlwaysOpenExternally;
+    if (
         Boolean(openedFile.isKnownExtension) &&
-        typeof openedFile.extension === "string" &&
-        openedFile.extension.length > 0 &&
-        typeof callbacks?.onToggleAlwaysOpenExternally === "function";
-    if (canConfigureExternal) {
-        const extension = openedFile.extension;
+        typeof extension === "string" &&
+        extension.length > 0 &&
+        typeof onToggleAlwaysOpenExternally === "function"
+    ) {
         const alwaysLabel = documentObject.createElement("label");
         alwaysLabel.className = "file-fallback-checkbox";
 
@@ -371,7 +397,7 @@ export function renderBinaryUnsupportedView(container, openedFile, callbacks) {
         alwaysCheckbox.setAttribute("data-action", "always-open-externally");
         alwaysCheckbox.setAttribute("data-extension", extension);
         alwaysCheckbox.addEventListener("change", () => {
-            callbacks.onToggleAlwaysOpenExternally(
+            onToggleAlwaysOpenExternally(
                 extension,
                 Boolean(alwaysCheckbox.checked),
                 alwaysCheckbox
@@ -464,7 +490,7 @@ export function renderRawTextFileView(container, openedFile, callbacks) {
         isDirty,
         markSaved(nextContent, nextSizeBytes) {
             savedContent = nextContent ?? "";
-            if (Number.isFinite(nextSizeBytes)) {
+            if (typeof nextSizeBytes === "number" && Number.isFinite(nextSizeBytes)) {
                 pathMeta.textContent =
                     `${openedFile.relativePath} · ${formatVaultFileSize(nextSizeBytes)}`;
             }
@@ -496,50 +522,15 @@ function appendMetadataRow(documentObject, listElement, label, value) {
 }
 
 /**
- * Performs standard browser ES-module dynamic import.
- * @param {string} moduleUrl Resolved plugin script URL.
- * @returns {Promise<unknown>}
- */
-function defaultDynamicImport(moduleUrl) {
-    return import(moduleUrl);
-}
-
-/**
- * Detaches `activeElement` from `container` and invokes `disconnectedCallback()` only when the
- * browser Custom Elements runtime did not already fire it natively on detach.
- * @param {PluginHostElement | null} activeElement Mounted custom element instance.
- * @param {HTMLElement} container Host mount container.
- * @param {StratomiconGlobalObject} globalObject Target window or test global scope.
- * @param {string} tagName Registered custom element tag name.
- */
-function detachAndDisconnectElement(activeElement, container, globalObject, tagName) {
-    if (activeElement === null) {
-        return;
-    }
-    const wasConnected = Boolean(activeElement.isConnected);
-    const isNativeConnectedCustomElement =
-        wasConnected &&
-        typeof globalObject?.HTMLElement === "function" &&
-        activeElement instanceof globalObject.HTMLElement &&
-        Boolean(globalObject?.customElements?.get?.(tagName));
-    if (activeElement.parentNode === container) {
-        container.removeChild(activeElement);
-    }
-    if (!isNativeConnectedCustomElement && typeof activeElement.disconnectedCallback === "function") {
-        try {
-            activeElement.disconnectedCallback();
-        } catch {
-            // Isolate custom element teardown errors so cleanup completes cleanly.
-        }
-    }
-}
-
-/**
  * Clones and freezes a `FileHandlerSpec` including its `extensions` and `mimeTypes` arrays.
  * @param {FileHandlerSpec | null | undefined} handler Source file handler specification.
  * @returns {Readonly<FileHandlerSpec>}
  */
 function freezeFileHandlerSpec(handler) {
+    const priority =
+        handler && typeof handler.priority === "number" && Number.isFinite(handler.priority)
+            ? handler.priority
+            : 100;
     return /** @type {Readonly<FileHandlerSpec>} */ (
         Object.freeze({
             extensions: Object.freeze(
@@ -549,7 +540,7 @@ function freezeFileHandlerSpec(handler) {
                 Array.isArray(handler?.mimeTypes) ? [...handler.mimeTypes] : []
             ),
             mode: String(handler?.mode ?? "view"),
-            priority: Number.isFinite(handler?.priority) ? handler.priority : 100,
+            priority,
         })
     );
 }

@@ -269,9 +269,10 @@ fn core_api_keeps_session_and_open_vault_synchronized_on_path_changes_and_errors
     let switched_status = core
         .set_vault_path(vault_two_str)
         .expect("setting second vault path must succeed");
+    let expected_vault_two = vault_two_str.replace('\\', "/");
     assert_eq!(
         switched_status.vault_path.as_deref(),
-        Some(vault_two_str.trim_end_matches('/'))
+        Some(expected_vault_two.trim_end_matches('/'))
     );
     assert!(matches!(
         core.list_entities(&EntityFilter::default()),

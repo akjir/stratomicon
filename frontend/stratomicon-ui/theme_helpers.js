@@ -9,6 +9,77 @@
 const ALLOWED_TOKEN_VARS = new Set();
 const PLUGIN_CLASS_PART_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const PLUGIN_PREFIX_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const SHARED_THEME_TOKENS = Object.freeze({
+    "--font-mono": 'ui-monospace, "JetBrains Mono", "Cascadia Code", monospace',
+    "--font-sans": 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+    "--radius": "8px",
+    "--radius-sm": "6px",
+});
+
+export const UI_THEME_PALETTES = Object.freeze({
+    dark: Object.freeze({
+        "--accent": "#5e9ff8",
+        "--accent-soft": "rgba(94, 159, 248, 0.15)",
+        "--bg": "#0f1318",
+        "--border": "#2a3442",
+        "--border-subtle": "rgba(152, 164, 181, 0.14)",
+        "--chrome-bg": "var(--surface)",
+        "--danger": "#f27474",
+        "--danger-soft": "rgba(242, 116, 116, 0.15)",
+        "--font-mono": SHARED_THEME_TOKENS["--font-mono"],
+        "--font-sans": SHARED_THEME_TOKENS["--font-sans"],
+        "--on-accent": "#0f1318",
+        "--on-danger": "#0f1318",
+        "--radius": SHARED_THEME_TOKENS["--radius"],
+        "--radius-sm": SHARED_THEME_TOKENS["--radius-sm"],
+        "--select-chevron":
+            "url(\"data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2016%2016'%20fill='none'%20stroke='%2393a1b5'%20stroke-width='1.8'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpolyline%20points='4%206%208%2010%2012%206'/%3E%3C/svg%3E\")",
+        "--shadow-popover": "0 10px 28px rgba(0, 0, 0, 0.42)",
+        "--success": "#46be8a",
+        "--success-soft": "rgba(70, 190, 138, 0.14)",
+        "--surface": "#161b22",
+        "--surface-alt": "#1c232d",
+        "--surface-hover": "#232c39",
+        "--template": "#ae89fa",
+        "--template-soft": "rgba(174, 137, 250, 0.15)",
+        "--text": "#e8edf4",
+        "--text-muted": "#93a1b5",
+        "--warn": "#e3aa4f",
+        "--warn-soft": "rgba(227, 170, 79, 0.15)",
+        "--workspace-bg": "var(--bg)",
+    }),
+    light: Object.freeze({
+        "--accent": "#2260c4",
+        "--accent-soft": "rgba(34, 96, 196, 0.11)",
+        "--bg": "#f1f4f8",
+        "--border": "#d5dde8",
+        "--border-subtle": "rgba(24, 32, 44, 0.08)",
+        "--chrome-bg": "var(--bg)",
+        "--danger": "#c63939",
+        "--danger-soft": "rgba(198, 57, 57, 0.11)",
+        "--font-mono": SHARED_THEME_TOKENS["--font-mono"],
+        "--font-sans": SHARED_THEME_TOKENS["--font-sans"],
+        "--on-accent": "#ffffff",
+        "--on-danger": "#ffffff",
+        "--radius": SHARED_THEME_TOKENS["--radius"],
+        "--radius-sm": SHARED_THEME_TOKENS["--radius-sm"],
+        "--select-chevron":
+            "url(\"data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2016%2016'%20fill='none'%20stroke='%235a677a'%20stroke-width='1.8'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpolyline%20points='4%206%208%2010%2012%206'/%3E%3C/svg%3E\")",
+        "--shadow-popover": "0 10px 26px rgba(15, 23, 42, 0.14)",
+        "--success": "#157347",
+        "--success-soft": "rgba(21, 115, 71, 0.11)",
+        "--surface": "#ffffff",
+        "--surface-alt": "#f7f9fc",
+        "--surface-hover": "#eef2f8",
+        "--template": "#6942bf",
+        "--template-soft": "rgba(105, 66, 191, 0.11)",
+        "--text": "#161e2a",
+        "--text-muted": "#5a677a",
+        "--warn": "#8f5808",
+        "--warn-soft": "rgba(143, 88, 8, 0.12)",
+        "--workspace-bg": "var(--surface)",
+    }),
+});
 
 export const UI_TOKENS = Object.freeze({
     accent: "--accent",

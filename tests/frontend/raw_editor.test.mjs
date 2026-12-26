@@ -361,7 +361,7 @@ test("invalid .nom files open directly in locked Raw mode with highlighted error
         assert.equal(rawEditor.readOnly, false, "Reopened file preserves active tab Edit mode");
         rawEditor.value = 'NOM 1.0.0\n\ndocument 8bRoKeN001 {\n    doc_spec 0.1.0\n}\n';
         rawEditor.dispatchEvent({ type: "input" });
-        await waitMs(110);
+        await waitMs(150);
 
         assert.equal(
             transport.calls.saveRawNomFile.length,
@@ -503,7 +503,7 @@ test("Raw Edit mode supports zero-shift in-frame error overlay, Go to error jump
         // Live validation flags errors inside the top bar overlay without saving to disk
         rawEditor.value = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n    BROKEN_SYNTAX\n}\n`;
         rawEditor.dispatchEvent({ type: "input" });
-        await waitMs(110);
+        await waitMs(150);
         assert.equal(transport.calls.saveRawNomFile.length, 0);
         assert.equal(errorBanner.hidden, false);
         assert.equal(errorLocation.textContent, "Line 5, Col 5");

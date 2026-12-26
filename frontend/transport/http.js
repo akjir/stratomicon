@@ -20,6 +20,7 @@ import {
     resolveVaultFileUrl,
 } from "./shared.js";
 
+const BINARY_UPLOAD_DEFAULT_TIMEOUT_MS = 30_000;
 const BROWSER_PLATFORM_CAPABILITIES = Object.freeze({
     externalOpenSupported: false,
     fileChooserSupported: false,
@@ -48,7 +49,6 @@ const BROWSER_WINDOW_STATE = Object.freeze({
     maximized: false,
     platform: "browser",
 });
-const BINARY_UPLOAD_DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_HTTP_KEEPALIVE_BODY_BYTES = 60_000;
 const UTF8_ENCODER = new TextEncoder();
 
@@ -74,6 +74,13 @@ export function createHttpTransport(configuration) {
             : rawFetchFunction;
 
     const hasExplicitTimeout = configuration?.timeoutMs !== undefined;
+    /**
+     * @param {string} method
+     * @param {string} routePath
+     * @param {object} [body]
+     * @param {{ keepalive?: boolean, minTimeoutMs?: number } | null} [requestOptions]
+     * @returns {Promise<unknown>}
+     */
     const sendJson = (method, routePath, body, requestOptions = null) =>
         requestHttpJson({
             body,
@@ -150,7 +157,11 @@ export function createHttpTransport(configuration) {
                 baseUrl: normalizedBaseUrl,
                 fetchFunction,
                 handler,
-                options: subscribeOptions,
+                options: {
+                    onConnectionStateChange: subscribeOptions?.onConnectionStateChange,
+                    retryDelayMs: subscribeOptions?.retryDelayMs,
+                    since: subscribeOptions?.since,
+                },
             });
         },
         subscribeExternalFileDrop() {
@@ -322,6 +333,34 @@ function createHttpCoreExecutors(sendJson) {
 }
 
 /**
+ * Normalizes a non-2xx HTTP response payload while preserving standard status-code fallbacks
+ * when an intermediate response body is non-JSON or lacks a structured `code`.
+ * @param {unknown} payload Parsed JSON body or null.
+ * @param {number} status HTTP status code.
+ * @returns {TransportError}
+ */
+function normalizeHttpStatusError(payload, status) {
+    if (
+        typeof payload === "object" &&
+        payload !== null &&
+        typeof (/** @type {Record<string, unknown>} */ (payload).code) === "string" &&
+        /** @type {string} */ (/** @type {Record<string, unknown>} */ (payload).code).length > 0
+    ) {
+        return normalizeTransportError(payload, "http");
+    }
+    if (status === 413) {
+        return new TransportError("payload_too_large", "HTTP request payload is too large.", "http");
+    }
+    if (status === 408) {
+        return new TransportError("request_timeout", "HTTP request timed out.", "http");
+    }
+    if (status === 400) {
+        return new TransportError("invalid_request", "HTTP request was rejected.", "http");
+    }
+    return normalizeTransportError(payload, "http");
+}
+
+/**
  * Safely parses a JSON response body without throwing on malformed payloads.
  * @param {Response} response Fetch response object.
  * @returns {Promise<unknown>}
@@ -348,16 +387,18 @@ async function requestHttpJson(request) {
     }, request.timeoutMs);
 
     try {
+        /** @type {Record<string, string>} */
+        const headers = {
+            accept: "application/json",
+        };
         /** @type {RequestInit} */
         const init = {
-            headers: {
-                accept: "application/json",
-            },
+            headers,
             method: request.method,
             signal: controller.signal,
         };
         if (request.body !== undefined) {
-            init.headers["content-type"] = "application/json";
+            headers["content-type"] = "application/json";
             init.body = JSON.stringify(request.body);
         }
         if (
@@ -371,6 +412,9 @@ async function requestHttpJson(request) {
         const { fetchFunction } = request;
         const response = await fetchFunction(request.url, init);
         const payload = await parseJsonSafely(response);
+        if (timedOut || controller.signal.aborted) {
+            throw new TransportError("request_timeout", "HTTP request timed out.", "http");
+        }
         if (!response.ok) {
             throw normalizeHttpStatusError(payload, response.status);
         }
@@ -383,32 +427,4 @@ async function requestHttpJson(request) {
     } finally {
         clearTimeout(timerId);
     }
-}
-
-/**
- * Normalizes a non-2xx HTTP response payload while preserving standard status-code fallbacks
- * when an intermediate response body is non-JSON or lacks a structured `code`.
- * @param {unknown} payload Parsed JSON body or null.
- * @param {number} status HTTP status code.
- * @returns {TransportError}
- */
-function normalizeHttpStatusError(payload, status) {
-    if (
-        typeof payload === "object" &&
-        payload !== null &&
-        typeof (/** @type {Record<string, unknown>} */ (payload).code) === "string" &&
-        /** @type {string} */ (/** @type {Record<string, unknown>} */ (payload).code).length > 0
-    ) {
-        return normalizeTransportError(payload, "http");
-    }
-    if (status === 413) {
-        return new TransportError("payload_too_large", "HTTP request payload is too large.", "http");
-    }
-    if (status === 408) {
-        return new TransportError("request_timeout", "HTTP request timed out.", "http");
-    }
-    if (status === 400) {
-        return new TransportError("invalid_request", "HTTP request was rejected.", "http");
-    }
-    return normalizeTransportError(payload, "http");
 }

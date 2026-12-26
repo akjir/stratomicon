@@ -1,0 +1,832 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Self-contained in-iframe Tile Window drawer layout, resize handle, tab switcher, overlay scrim,
+ * and `windowShell` API controller factory. Captures zero module-level bindings so
+ * `createSandboxWindowController.toString()` executes directly inside isolated
+ * `<iframe sandbox="allow-scripts">` documents.
+ */
+
+/**
+ * Builds the in-iframe window body layout (left, right, and bottom drawers plus main surface)
+ * and frozen `windowShell` API bound to host RPC and resize synchronization.
+ * @param {{
+ *   documentObject: any,
+ *   getDimensions: () => { height: number, width: number },
+ *   initialDrawerState?: Record<string, any> | null,
+ *   lifecycleSignal: AbortSignal,
+ *   mountedCleanups: Array<() => void>,
+ *   reportPluginError: (rawError: unknown, fatal: boolean) => void,
+ *   rootElement: any,
+ *   sendRpcRequest: (method: string, params?: Record<string, any>) => Promise<any>,
+ *   windowObject?: any,
+ * }} runtimeDeps Bound sandbox DOM, dimension reader, RPC sender, and cleanup bucket.
+ */
+export function createSandboxWindowController(runtimeDeps) {
+    const {
+        documentObject,
+        getDimensions,
+        initialDrawerState = null,
+        lifecycleSignal,
+        mountedCleanups,
+        reportPluginError,
+        rootElement,
+        sendRpcRequest,
+        windowObject = null,
+    } = runtimeDeps;
+
+    const DRAWER_MIN_WIDTH = 160;
+    const DRAWER_MAX_WIDTH = 360;
+    const DRAWER_MIN_HEIGHT = 100;
+    const DRAWER_MAX_HEIGHT = 340;
+    const clampRange = (value, min, max, fallback) => {
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+            return fallback;
+        }
+        return Math.min(max, Math.max(min, Math.round(value)));
+    };
+
+    const body = documentObject.createElement("div");
+    body.className = "tile-sandbox-window-body";
+    body.dataset.drawerMode = getDimensions().width < 520 ? "overlay" : "docked";
+
+    const makeDrawer = (side) => {
+        const root = documentObject.createElement("aside");
+        root.className = `tile-sandbox-drawer tile-sandbox-drawer-${side}`;
+        root.hidden = true;
+        const tabs = documentObject.createElement("div");
+        tabs.className = "tile-sandbox-drawer-tabs";
+        tabs.setAttribute("role", "tablist");
+        const content = documentObject.createElement("div");
+        content.className = "tile-sandbox-drawer-body";
+        root.append(tabs, content);
+        return { body: content, root, tabs };
+    };
+
+    const makeResizeHandle = (side) => {
+        const handle = documentObject.createElement("div");
+        handle.className = `tile-sandbox-drawer-resize tile-sandbox-drawer-resize-${side}`;
+        handle.dataset.drawerResizeSide = side;
+        handle.hidden = true;
+        return handle;
+    };
+
+    const leftDrawer = makeDrawer("left");
+    const leftResize = makeResizeHandle("left");
+    const center = documentObject.createElement("div");
+    center.className = "tile-sandbox-center";
+    const surface = documentObject.createElement("div");
+    surface.className = "tile-sandbox-surface";
+    const bottomResize = makeResizeHandle("bottom");
+    const bottomDrawer = makeDrawer("bottom");
+    center.append(surface, bottomResize, bottomDrawer.root);
+    const rightResize = makeResizeHandle("right");
+    const rightDrawer = makeDrawer("right");
+    const scrim = documentObject.createElement("div");
+    scrim.className = "tile-sandbox-scrim";
+    scrim.hidden = true;
+
+    body.append(leftDrawer.root, leftResize, center, rightResize, rightDrawer.root, scrim);
+    rootElement.replaceChildren(body);
+
+    const drawerViews = { bottom: [], left: [], right: [] };
+    const mountedPanesBySide = { bottom: new Map(), left: new Map(), right: new Map() };
+    const beforeCloseGuards = new Set();
+    const externalFileDropHandlers = new Set();
+    const captureCloseStateHandlers = new Set();
+    const headerActionHandlers = new Map();
+    const initial =
+        initialDrawerState && typeof initialDrawerState === "object" ? initialDrawerState : {};
+    const drawerState = {
+        activeBottomViewId:
+            typeof initial.activeBottomViewId === "string" ? initial.activeBottomViewId : null,
+        activeLeftViewId:
+            typeof initial.activeLeftViewId === "string" ? initial.activeLeftViewId : null,
+        activeRightViewId:
+            typeof initial.activeRightViewId === "string" ? initial.activeRightViewId : null,
+        bottomHeightPx: clampRange(
+            initial.bottomHeightPx,
+            DRAWER_MIN_HEIGHT,
+            DRAWER_MAX_HEIGHT,
+            156
+        ),
+        bottomOpen: Boolean(initial.bottomOpen),
+        leftOpen: Boolean(initial.leftOpen),
+        leftWidthPx: clampRange(initial.leftWidthPx, DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH, 224),
+        rightOpen: Boolean(initial.rightOpen),
+        rightWidthPx: clampRange(initial.rightWidthPx, DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH, 232),
+    };
+    const drawersBySide = { bottom: bottomDrawer, left: leftDrawer, right: rightDrawer };
+    const explicitActiveSide = {
+        bottom: drawerState.activeBottomViewId !== null,
+        left: drawerState.activeLeftViewId !== null,
+        right: drawerState.activeRightViewId !== null,
+    };
+    const lastTabSignatures = { bottom: "", left: "", right: "" };
+    const activeRenderedViewIds = { bottom: null, left: null, right: null };
+    const drawerSides = /** @type {const} */ (["left", "right", "bottom"]);
+    let disposed = false;
+    const isDisposed = () => disposed || Boolean(lifecycleSignal?.aborted);
+    let lastSyncedSignature = "";
+    /** @type {((shouldSync: boolean) => void) | null} */
+    let activeDragCleanup = null;
+    /** @type {Array<() => void>} */
+    const handlePointerDownCleanups = [];
+    /** @type {Array<() => void>} */
+    const tabClickCleanups = [];
+    const isValidSide = (side) => typeof side === "string" && Object.hasOwn(drawersBySide, side);
+
+    const applyDrawerDimensionVars = () => {
+        body.style?.setProperty?.("--tile-sandbox-left-width", `${drawerState.leftWidthPx}px`);
+        body.style?.setProperty?.("--tile-sandbox-right-width", `${drawerState.rightWidthPx}px`);
+        body.style?.setProperty?.("--tile-sandbox-bottom-height", `${drawerState.bottomHeightPx}px`);
+    };
+    applyDrawerDimensionVars();
+
+    const computeOverlayMode = (leftOpen, rightOpen) => {
+        const { width } = getDimensions();
+        return width < 520 || (leftOpen && rightOpen && width < 760);
+    };
+
+    const syncToHost = () => {
+        if (isDisposed()) {
+            return;
+        }
+        const availability = {
+            bottom: drawerViews.bottom.length > 0,
+            left: drawerViews.left.length > 0,
+            right: drawerViews.right.length > 0,
+        };
+        const stateSnapshot = {
+            activeBottomViewId: drawerState.activeBottomViewId,
+            activeLeftViewId: drawerState.activeLeftViewId,
+            activeRightViewId: drawerState.activeRightViewId,
+            bottomHeightPx: drawerState.bottomHeightPx,
+            bottomOpen: availability.bottom && drawerState.bottomOpen,
+            leftOpen: availability.left && drawerState.leftOpen,
+            leftWidthPx: drawerState.leftWidthPx,
+            rightOpen: availability.right && drawerState.rightOpen,
+            rightWidthPx: drawerState.rightWidthPx,
+        };
+        const drawerMode = body.dataset.drawerMode === "overlay" ? "overlay" : "docked";
+        const signature = JSON.stringify({ availability, drawerMode, stateSnapshot });
+        if (signature === lastSyncedSignature) {
+            return;
+        }
+        lastSyncedSignature = signature;
+        void sendRpcRequest("windowShell.syncDrawers", {
+            availability,
+            drawerMode,
+            state: stateSnapshot,
+        }).catch(() => {});
+    };
+
+    const disposeDrawerView = (side, viewId) => {
+        const paneMap = mountedPanesBySide[side];
+        const entry = paneMap?.get(viewId);
+        if (!entry) {
+            return;
+        }
+        paneMap.delete(viewId);
+        if (typeof entry.cleanup === "function") {
+            try {
+                const result = entry.cleanup();
+                if (
+                    result !== null &&
+                    result !== undefined &&
+                    typeof result.then === "function"
+                ) {
+                    void Promise.resolve(result).catch(() => {});
+                }
+            } catch {
+                // Isolate drawer cleanup errors.
+            }
+        }
+        entry.container?.remove?.();
+        if (activeRenderedViewIds[side] === viewId) {
+            activeRenderedViewIds[side] = null;
+        }
+    };
+
+    const disposeAllDrawersForSide = (side) => {
+        if (!isValidSide(side)) {
+            return;
+        }
+        const paneMap = mountedPanesBySide[side];
+        for (const viewId of [...paneMap.keys()]) {
+            disposeDrawerView(side, viewId);
+        }
+        drawersBySide[side].body.replaceChildren();
+    };
+
+    const renderSide = (side, isOpen) => {
+        if (!isValidSide(side)) {
+            return;
+        }
+        const list = drawerViews[side];
+        const dom = drawersBySide[side];
+        const paneMap = mountedPanesBySide[side];
+        const activeKey =
+            side === "left"
+                ? "activeLeftViewId"
+                : side === "right"
+                  ? "activeRightViewId"
+                  : "activeBottomViewId";
+        let activeId = drawerState[activeKey];
+        const hasActiveMatch = list.some((view) => view.id === activeId);
+        if (!hasActiveMatch || !explicitActiveSide[side]) {
+            const defaultView = list.find((view) => view.default) ?? list[0] ?? null;
+            activeId = defaultView?.id ?? null;
+            drawerState[activeKey] = activeId;
+        }
+        const tabSignature =
+            list.length <= 1
+                ? "single"
+                : `${activeId ?? ""}|${list.map((view) => `${view.id}:${view.icon}:${view.title}`).join("\u001f")}`;
+        if (lastTabSignatures[side] !== tabSignature) {
+            lastTabSignatures[side] = tabSignature;
+            dom.tabs.hidden = list.length <= 1;
+            if (list.length > 1) {
+                const frag = documentObject.createDocumentFragment();
+                for (const view of list) {
+                    const btn = documentObject.createElement("button");
+                    btn.type = "button";
+                    btn.className = "tile-sandbox-drawer-tab";
+                    btn.setAttribute("role", "tab");
+                    btn.setAttribute("aria-selected", String(view.id === activeId));
+                    btn.setAttribute("data-drawer-view-id", view.id);
+                    if (typeof view.icon === "string" && view.icon.length > 0) {
+                        const iconDot = documentObject.createElement("span");
+                        iconDot.className = "tile-sandbox-drawer-tab-icon";
+                        iconDot.setAttribute("data-icon", view.icon);
+                        iconDot.setAttribute("aria-hidden", "true");
+                        btn.appendChild(iconDot);
+                    }
+                    const labelEl = documentObject.createElement("span");
+                    labelEl.textContent = view.title;
+                    btn.appendChild(labelEl);
+                    frag.appendChild(btn);
+                }
+                dom.tabs.replaceChildren(frag);
+            } else {
+                dom.tabs.replaceChildren();
+            }
+        }
+        if (!isOpen || activeId === null) {
+            activeRenderedViewIds[side] = null;
+            for (const entry of paneMap.values()) {
+                entry.container.hidden = true;
+            }
+            return;
+        }
+        const spec = list.find((view) => view.id === activeId);
+        if (!spec) {
+            return;
+        }
+        const alreadyActive = activeRenderedViewIds[side] === activeId;
+        activeRenderedViewIds[side] = activeId;
+        for (const [entryId, entry] of paneMap.entries()) {
+            entry.container.hidden = entryId !== activeId;
+        }
+        if (!paneMap.has(activeId)) {
+            const pane = documentObject.createElement("div");
+            pane.className = "tile-sandbox-drawer-pane";
+            pane.setAttribute("data-drawer-view-id", activeId);
+            dom.body.appendChild(pane);
+            try {
+                const cleanup = spec.mount(pane, { signal: lifecycleSignal });
+                paneMap.set(activeId, {
+                    cleanup:
+                        typeof cleanup === "function"
+                            ? cleanup
+                            : cleanup && typeof cleanup.dispose === "function"
+                              ? () => cleanup.dispose()
+                              : null,
+                    container: pane,
+                });
+            } catch (error) {
+                if (typeof pane.remove === "function") {
+                    pane.remove();
+                } else if (pane.parentNode === dom.body) {
+                    dom.body.removeChild(pane);
+                }
+                if (activeRenderedViewIds[side] === activeId) {
+                    activeRenderedViewIds[side] = null;
+                }
+                reportPluginError(error, false);
+                return;
+            }
+        }
+        if (!alreadyActive && typeof spec.onActivate === "function") {
+            try {
+                spec.onActivate();
+            } catch (error) {
+                reportPluginError(error, false);
+            }
+        }
+    };
+
+    const syncDrawersLayout = () => {
+        if (isDisposed()) {
+            return;
+        }
+        const leftOpen = drawerViews.left.length > 0 && drawerState.leftOpen;
+        const rightOpen = drawerViews.right.length > 0 && drawerState.rightOpen;
+        const bottomOpen = drawerViews.bottom.length > 0 && drawerState.bottomOpen;
+        const overlay = computeOverlayMode(leftOpen, rightOpen);
+        body.dataset.drawerMode = overlay ? "overlay" : "docked";
+        applyDrawerDimensionVars();
+        leftDrawer.root.hidden = !leftOpen;
+        rightDrawer.root.hidden = !rightOpen;
+        bottomDrawer.root.hidden = !bottomOpen;
+        leftResize.hidden = !leftOpen || overlay;
+        rightResize.hidden = !rightOpen || overlay;
+        bottomResize.hidden = !bottomOpen;
+        scrim.hidden = !(overlay && (leftOpen || rightOpen));
+        renderSide("left", leftOpen);
+        renderSide("right", rightOpen);
+        renderSide("bottom", bottomOpen);
+        syncToHost();
+    };
+
+    for (const side of drawerSides) {
+        const activeKey =
+            side === "left"
+                ? "activeLeftViewId"
+                : side === "right"
+                  ? "activeRightViewId"
+                  : "activeBottomViewId";
+        const tabsElement = drawersBySide[side].tabs;
+        const onTabClick = (event) => {
+            if (isDisposed()) {
+                return;
+            }
+            const target = event?.target ?? null;
+            const tabButton =
+                target?.closest?.(".tile-sandbox-drawer-tab[data-drawer-view-id]") ?? null;
+            const nextViewId =
+                tabButton?.dataset?.drawerViewId ??
+                tabButton?.getAttribute?.("data-drawer-view-id") ??
+                "";
+            if (!tabButton || nextViewId.length === 0) {
+                return;
+            }
+            explicitActiveSide[side] = true;
+            drawerState[activeKey] = nextViewId;
+            syncDrawersLayout();
+        };
+        tabsElement.addEventListener("click", onTabClick);
+        tabClickCleanups.push(() => tabsElement.removeEventListener("click", onTabClick));
+    }
+
+    const bindDrawerResize = (handleElement, side) => {
+        const onPointerDown = (startEvent) => {
+            if (isDisposed() || startEvent?.button !== 0) {
+                return;
+            }
+            startEvent.preventDefault?.();
+            if (activeDragCleanup !== null) {
+                activeDragCleanup(false);
+            }
+            const activePointerId = Number.isFinite(startEvent.pointerId)
+                ? startEvent.pointerId
+                : null;
+            const startX = Number(startEvent.clientX) || 0;
+            const startY = Number(startEvent.clientY) || 0;
+            const sizeKey =
+                side === "left"
+                    ? "leftWidthPx"
+                    : side === "right"
+                      ? "rightWidthPx"
+                      : "bottomHeightPx";
+            const cssVarName =
+                side === "left"
+                    ? "--tile-sandbox-left-width"
+                    : side === "right"
+                      ? "--tile-sandbox-right-width"
+                      : "--tile-sandbox-bottom-height";
+            const minimumSize = side === "bottom" ? DRAWER_MIN_HEIGHT : DRAWER_MIN_WIDTH;
+            const maximumSize = side === "bottom" ? DRAWER_MAX_HEIGHT : DRAWER_MAX_WIDTH;
+            const fallbackSize = side === "left" ? 224 : side === "right" ? 232 : 156;
+            const startSize = drawerState[sizeKey];
+            const hostView =
+                windowObject ??
+                documentObject?.defaultView ??
+                (typeof globalThis !== "undefined" ? globalThis : null);
+            const hasRequestAnimationFrame = typeof hostView?.requestAnimationFrame === "function";
+            let animationFrameScheduled = false;
+            /** @type {number | null} */
+            let pendingAnimationFrameId = null;
+            /** @type {number | null} */
+            let pendingCssSize = null;
+            let lastAppliedCssSize = startSize;
+            let finished = false;
+
+            const flushPendingCssSize = () => {
+                if (pendingCssSize === null) {
+                    return;
+                }
+                const sizeToApply = pendingCssSize;
+                pendingCssSize = null;
+                if (sizeToApply !== lastAppliedCssSize) {
+                    lastAppliedCssSize = sizeToApply;
+                    body.style?.setProperty?.(cssVarName, `${sizeToApply}px`);
+                }
+            };
+
+            const matchesActivePointer = (pointerEvent) =>
+                activePointerId === null ||
+                !Number.isFinite(pointerEvent?.pointerId) ||
+                pointerEvent.pointerId === activePointerId;
+            const onMove = (moveEvent) => {
+                if (isDisposed()) {
+                    finishDrag(false);
+                    return;
+                }
+                if (!matchesActivePointer(moveEvent)) {
+                    return;
+                }
+                const deltaX = (Number(moveEvent.clientX) || 0) - startX;
+                const deltaY = (Number(moveEvent.clientY) || 0) - startY;
+                const rawNextSize =
+                    side === "left"
+                        ? startSize + deltaX
+                        : side === "right"
+                          ? startSize - deltaX
+                          : startSize - deltaY;
+                const nextSize = clampRange(rawNextSize, minimumSize, maximumSize, fallbackSize);
+                if (nextSize === drawerState[sizeKey]) {
+                    return;
+                }
+                drawerState[sizeKey] = nextSize;
+                pendingCssSize = nextSize;
+                if (!hasRequestAnimationFrame) {
+                    flushPendingCssSize();
+                    return;
+                }
+                if (!animationFrameScheduled) {
+                    animationFrameScheduled = true;
+                    let ranSynchronously = false;
+                    const frameId = hostView.requestAnimationFrame(() => {
+                        ranSynchronously = true;
+                        animationFrameScheduled = false;
+                        pendingAnimationFrameId = null;
+                        if (finished) {
+                            return;
+                        }
+                        flushPendingCssSize();
+                    });
+                    if (!ranSynchronously && animationFrameScheduled) {
+                        pendingAnimationFrameId = frameId ?? null;
+                    }
+                }
+            };
+            const finishDrag = (shouldSync) => {
+                if (finished) {
+                    return;
+                }
+                finished = true;
+                if (animationFrameScheduled) {
+                    animationFrameScheduled = false;
+                    const frameId = pendingAnimationFrameId;
+                    pendingAnimationFrameId = null;
+                    if (frameId !== null && typeof hostView?.cancelAnimationFrame === "function") {
+                        hostView.cancelAnimationFrame(frameId);
+                    }
+                }
+                if (shouldSync) {
+                    flushPendingCssSize();
+                } else {
+                    pendingCssSize = null;
+                }
+                if (activeDragCleanup === finishDrag) {
+                    activeDragCleanup = null;
+                }
+                documentObject?.removeEventListener?.("pointermove", onMove);
+                documentObject?.removeEventListener?.("pointerup", onEnd);
+                documentObject?.removeEventListener?.("pointercancel", onEnd);
+                if (shouldSync) {
+                    syncToHost();
+                }
+            };
+            const onEnd = (endEvent) => {
+                if (!matchesActivePointer(endEvent)) {
+                    return;
+                }
+                finishDrag(!isDisposed());
+            };
+            activeDragCleanup = finishDrag;
+            documentObject?.addEventListener?.("pointermove", onMove, { passive: true });
+            documentObject?.addEventListener?.("pointerup", onEnd);
+            documentObject?.addEventListener?.("pointercancel", onEnd);
+        };
+        handleElement.addEventListener("pointerdown", onPointerDown);
+        handlePointerDownCleanups.push(() =>
+            handleElement.removeEventListener("pointerdown", onPointerDown)
+        );
+    };
+    bindDrawerResize(leftResize, "left");
+    bindDrawerResize(rightResize, "right");
+    bindDrawerResize(bottomResize, "bottom");
+
+    /**
+     * @param {string} side
+     * @param {boolean | null} [explicitOpen]
+     */
+    const toggleSide = (side, explicitOpen = null) => {
+        if (isDisposed() || !isValidSide(side) || drawerViews[side].length === 0) {
+            return;
+        }
+        const openKey =
+            side === "left" ? "leftOpen" : side === "right" ? "rightOpen" : "bottomOpen";
+        const nextOpen = explicitOpen === null ? !drawerState[openKey] : Boolean(explicitOpen);
+        const nextLeft =
+            side === "left" ? nextOpen : drawerViews.left.length > 0 && drawerState.leftOpen;
+        const nextRight =
+            side === "right" ? nextOpen : drawerViews.right.length > 0 && drawerState.rightOpen;
+        const postToggleOverlay = computeOverlayMode(nextLeft, nextRight);
+        drawerState[openKey] = nextOpen;
+        if (nextOpen && postToggleOverlay) {
+            if (side === "left") {
+                drawerState.rightOpen = false;
+            } else if (side === "right") {
+                drawerState.leftOpen = false;
+            }
+        }
+        syncDrawersLayout();
+    };
+
+    const onScrimClick = () => {
+        if (isDisposed()) {
+            return;
+        }
+        drawerState.leftOpen = false;
+        drawerState.rightOpen = false;
+        syncDrawersLayout();
+    };
+    scrim.addEventListener("click", onScrimClick);
+
+    const notifyBeforeCloseGuardState = () => {
+        void sendRpcRequest("windowShell.setBeforeCloseGuardActive", {
+            active: beforeCloseGuards.size > 0,
+        }).catch(() => {});
+    };
+
+    const windowShellApi = Object.freeze({
+        activateDrawerView(side, viewId) {
+            if (isDisposed() || !isValidSide(side)) {
+                return;
+            }
+            const activeKey =
+                side === "left"
+                    ? "activeLeftViewId"
+                    : side === "right"
+                      ? "activeRightViewId"
+                      : "activeBottomViewId";
+            explicitActiveSide[side] = true;
+            drawerState[activeKey] = viewId;
+            syncDrawersLayout();
+        },
+        close: () => sendRpcRequest("windowShell.close", {}),
+        focus: () => sendRpcRequest("windowShell.focus", {}),
+        getMetrics: () => {
+            const { height, width } = getDimensions();
+            return {
+                drawerMode: body.dataset.drawerMode === "overlay" ? "overlay" : "docked",
+                height,
+                sizeClass: width >= 760 ? "wide" : width >= 520 ? "medium" : "compact",
+                width,
+            };
+        },
+        onBeforeClose(guard) {
+            if (typeof guard !== "function") {
+                return () => {};
+            }
+            const wasEmpty = beforeCloseGuards.size === 0;
+            beforeCloseGuards.add(guard);
+            if (wasEmpty) {
+                notifyBeforeCloseGuardState();
+            }
+            return () => {
+                const removed = beforeCloseGuards.delete(guard);
+                if (removed && beforeCloseGuards.size === 0) {
+                    notifyBeforeCloseGuardState();
+                }
+            };
+        },
+        onCaptureCloseState(handler) {
+            if (typeof handler !== "function") {
+                return () => {};
+            }
+            captureCloseStateHandlers.add(handler);
+            return () => {
+                captureCloseStateHandlers.delete(handler);
+            };
+        },
+        onExternalFileDrop(handler) {
+            if (typeof handler !== "function") {
+                return () => {};
+            }
+            externalFileDropHandlers.add(handler);
+            return () => {
+                externalFileDropHandlers.delete(handler);
+            };
+        },
+        registerDrawerView(side, spec) {
+            if (
+                isDisposed() ||
+                !isValidSide(side) ||
+                !spec ||
+                typeof spec.id !== "string" ||
+                typeof spec.mount !== "function"
+            ) {
+                return () => {};
+            }
+            const list = drawerViews[side];
+            if (list.length >= 12 || list.some((entry) => entry.id === spec.id)) {
+                return () => {};
+            }
+            const entry = {
+                default: Boolean(spec.default),
+                icon: spec.icon ?? "folder",
+                id: spec.id,
+                mount: spec.mount,
+                onActivate: typeof spec.onActivate === "function" ? spec.onActivate : null,
+                order: Number.isFinite(spec.order) ? spec.order : 100,
+                title: spec.title ?? spec.id,
+            };
+            list.push(entry);
+            list.sort(
+                (leftView, rightView) =>
+                    leftView.order - rightView.order || leftView.id.localeCompare(rightView.id)
+            );
+            syncDrawersLayout();
+            let removed = false;
+            return () => {
+                if (removed) {
+                    return;
+                }
+                removed = true;
+                const index = list.indexOf(entry);
+                if (index >= 0) {
+                    list.splice(index, 1);
+                    disposeDrawerView(side, entry.id);
+                    if (!isDisposed()) {
+                        syncDrawersLayout();
+                    }
+                }
+            };
+        },
+        setDirty: (dirty) => sendRpcRequest("windowShell.setDirty", { dirty: Boolean(dirty) }),
+        setDrawerOpen: (side, open) => toggleSide(side, Boolean(open)),
+        setHeaderActions(actions) {
+            headerActionHandlers.clear();
+            const descriptors = [];
+            if (Array.isArray(actions)) {
+                for (const item of actions) {
+                    if (!item || typeof item !== "object" || typeof item.id !== "string") {
+                        continue;
+                    }
+                    const id = item.id.trim();
+                    if (id.length === 0) {
+                        continue;
+                    }
+                    if (typeof item.onClick === "function") {
+                        headerActionHandlers.set(id, item.onClick);
+                    }
+                    const descriptor = { id };
+                    if (typeof item.icon === "string" && item.icon.length > 0) {
+                        descriptor.icon = item.icon;
+                    }
+                    if (typeof item.label === "string" && item.label.length > 0) {
+                        descriptor.label = item.label;
+                    }
+                    if (typeof item.title === "string" && item.title.length > 0) {
+                        descriptor.title = item.title;
+                    }
+                    if (typeof item.pressed === "boolean") {
+                        descriptor.pressed = item.pressed;
+                    }
+                    descriptors.push(descriptor);
+                }
+            }
+            return sendRpcRequest("windowShell.setHeaderActions", { actions: descriptors });
+        },
+        setHeaderBadge: (text, tone = "info") =>
+            sendRpcRequest("windowShell.setHeaderBadge", { text, tone }),
+        setIcon: (icon) => sendRpcRequest("windowShell.setIcon", { icon: String(icon ?? "") }),
+        setSubtitle: (subtitle) =>
+            sendRpcRequest("windowShell.setSubtitle", {
+                subtitle: typeof subtitle === "string" ? subtitle : null,
+            }),
+        setTitle: (title) => sendRpcRequest("windowShell.setTitle", { title: String(title ?? "") }),
+    });
+
+    mountedCleanups.push(() => {
+        disposed = true;
+        if (activeDragCleanup !== null) {
+            const cancelDrag = activeDragCleanup;
+            activeDragCleanup = null;
+            try {
+                cancelDrag(false);
+            } catch {
+                // Ignore active drag teardown errors.
+            }
+        }
+        for (const cleanupHandle of [...handlePointerDownCleanups, ...tabClickCleanups]) {
+            try {
+                cleanupHandle();
+            } catch {
+                // Ignore resize handle and tab click teardown errors.
+            }
+        }
+        handlePointerDownCleanups.length = 0;
+        tabClickCleanups.length = 0;
+        try {
+            scrim.removeEventListener("click", onScrimClick);
+        } catch {
+            // Ignore scrim click teardown errors.
+        }
+        beforeCloseGuards.clear();
+        externalFileDropHandlers.clear();
+        captureCloseStateHandlers.clear();
+        headerActionHandlers.clear();
+        for (const side of drawerSides) {
+            drawerViews[side].length = 0;
+            disposeAllDrawersForSide(side);
+            drawersBySide[side].tabs.replaceChildren();
+            lastTabSignatures[side] = "";
+        }
+    });
+
+    return {
+        captureCloseState() {
+            let captured = null;
+            for (const handler of [...captureCloseStateHandlers]) {
+                try {
+                    const nextState = handler();
+                    if (nextState !== undefined) {
+                        captured = nextState;
+                    }
+                } catch (error) {
+                    reportPluginError(error, false);
+                }
+            }
+            return captured;
+        },
+        async checkBeforeClose() {
+            for (const guard of [...beforeCloseGuards]) {
+                try {
+                    const allowed = await guard();
+                    if (allowed === false) {
+                        return false;
+                    }
+                } catch (error) {
+                    reportPluginError(error, false);
+                    return false;
+                }
+            }
+            return true;
+        },
+        deliverExternalFileDrop(payload) {
+            for (const handler of [...externalFileDropHandlers]) {
+                try {
+                    handler(payload);
+                } catch (error) {
+                    reportPluginError(error, false);
+                }
+            }
+        },
+        handleDrawerCommand(command) {
+            if (isDisposed() || !command || typeof command !== "object") {
+                return;
+            }
+            if (command.type === "toggle") {
+                toggleSide(command.side);
+            } else if (command.type === "set-open") {
+                toggleSide(command.side, Boolean(command.open));
+            } else if (command.type === "activate-view" && typeof command.viewId === "string") {
+                windowShellApi.activateDrawerView(command.side, command.viewId);
+            }
+        },
+        onResize() {
+            if (isDisposed()) {
+                return;
+            }
+            syncDrawersLayout();
+        },
+        surface,
+        triggerHeaderAction(actionId) {
+            const handler = headerActionHandlers.get(actionId);
+            if (typeof handler === "function") {
+                try {
+                    handler();
+                } catch (error) {
+                    reportPluginError(error, false);
+                }
+            }
+        },
+        windowShellApi,
+    };
+}

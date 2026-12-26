@@ -10,6 +10,7 @@
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use axum::body::Body;
@@ -76,12 +77,15 @@ ruleset 9aCmErUl02 2026-12-01T00:00:00Z {
 }
 ";
 
+    static TEST_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     fn unique_temp_vault(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_VAULT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "stratomicon-server-query-{label}-{}-{nanos}",
+            "stratomicon-server-query-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ))
     }

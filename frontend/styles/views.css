@@ -85,11 +85,17 @@
 
 .plugins-search-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     padding: 10px 12px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--surface);
+}
+
+.plugins-search-row .btn {
+    flex-shrink: 0;
+    margin-left: auto;
 }
 
 .plugins-search-row:focus-within {
@@ -103,7 +109,7 @@
 }
 
 .plugins-search-input {
-    flex: 1;
+    flex: 1 1 160px;
     min-width: 0;
     border: none;
     background: transparent;
@@ -223,6 +229,10 @@
 
 .plugin-options-btn:hover:not(:disabled) {
     color: var(--text);
+}
+
+.plugin-runtime-error {
+    margin-top: 8px;
 }
 
 .plugin-row-details {
@@ -373,6 +383,7 @@
 
 .plugin-detail-actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     padding-top: 2px;
@@ -640,62 +651,6 @@
     width: 100%;
 }
 
-@media (hover: none) {
-    .workspace-tab-close {
-        opacity: 1;
-    }
-}
-
-@media (max-width: 900px) {
-    .settings-modal-dialog {
-        flex-direction: column;
-        height: min(620px, 90vh);
-        height: min(620px, 90dvh);
-    }
-
-    .settings-nav {
-        width: 100%;
-        flex-direction: row;
-        border-right: none;
-        border-bottom: 1px solid var(--border);
-        overflow-x: auto;
-    }
-
-    .settings-nav-heading {
-        display: none;
-    }
-
-    .settings-nav-plugin-section {
-        margin-top: 0;
-        padding-top: 0;
-        border-top: none;
-        flex-direction: row;
-    }
-
-    .settings-core-nav-list,
-    .settings-plugin-nav-list {
-        flex-direction: row;
-    }
-
-    .vault-modal-dialog {
-        flex-direction: column;
-        height: min(640px, 90vh);
-        height: min(640px, 90dvh);
-    }
-
-    .vault-manager-sidebar {
-        width: 100%;
-        max-height: 170px;
-        border-right: none;
-        border-bottom: 1px solid var(--border);
-    }
-
-    .vault-manager-main {
-        justify-content: flex-start;
-        padding: 20px 16px;
-    }
-}
-
 /* ==========================================================================
    Declarative .nom Views (Table, List, Board)
    ========================================================================== */
@@ -708,10 +663,10 @@
     padding: 16px 20px;
     overflow: auto;
     color: var(--text);
-    background: var(--bg);
+    background: var(--workspace-bg);
 }
 
-.dview-toolbar {
+.skit-toolbar.dview-toolbar {
     flex-wrap: wrap;
     gap: 10px;
     padding-bottom: 10px;
@@ -736,7 +691,7 @@
     flex-basis: 100%;
     margin: 0;
     font-size: 12.5px;
-    color: var(--muted);
+    color: var(--text-muted);
 }
 
 .dview-filter-input {
@@ -758,14 +713,14 @@
     padding: 24px 12px;
     text-align: center;
     font-size: 13px;
-    color: var(--muted);
+    color: var(--text-muted);
 }
 
 .dview-table-wrap {
     width: 100%;
     overflow-x: auto;
     border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius);
     background: var(--surface);
 }
 
@@ -780,7 +735,7 @@
     text-align: left;
     font-size: 12px;
     font-weight: 600;
-    color: var(--muted);
+    color: var(--text-muted);
     background: var(--surface-alt);
     border-bottom: 1px solid var(--border);
     white-space: nowrap;
@@ -816,10 +771,14 @@
     border-bottom: none;
 }
 
-.dview-table-row:hover,
+.dview-table-row:hover {
+    background: var(--surface-alt);
+}
+
 .dview-table-row:focus-visible {
     background: var(--surface-alt);
-    outline: none;
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
 }
 
 .dview-td {
@@ -836,6 +795,12 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+}
+
+.dview-list-row:focus-visible {
+    background: var(--surface-hover);
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
 }
 
 .dview-list-meta {
@@ -860,8 +825,13 @@
     gap: 8px;
     padding: 10px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius);
     background: var(--surface-alt);
+}
+
+.dview-board-column-drop-target {
+    border-color: var(--accent);
+    background: var(--accent-soft);
 }
 
 .dview-board-column-header {
@@ -887,14 +857,23 @@
 .dview-board-column-empty {
     margin: 4px 0;
     font-size: 12px;
-    color: var(--muted);
+    color: var(--text-muted);
 }
 
-.dview-board-card {
-    display: flex;
-    flex-direction: column;
+.skit-card.dview-board-card {
     gap: 8px;
-    cursor: pointer;
+}
+
+.dview-board-card:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.dview-board-card[data-dragging="true"],
+.dview-board-card.skit-dragging-source {
+    opacity: 0.5;
+    border-color: var(--accent);
+    cursor: grabbing;
 }
 
 .dview-board-card-title {
@@ -918,7 +897,7 @@
 }
 
 .dview-board-card-field-label {
-    color: var(--muted);
+    color: var(--text-muted);
 }
 
 .dview-row-actions {
@@ -953,11 +932,12 @@
 }
 
 .dview-value-empty {
-    color: var(--muted);
+    color: var(--text-muted);
 }
 
 .dview-pagination {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
@@ -967,10 +947,25 @@
 
 .dview-pagination-summary {
     font-size: 12.5px;
-    color: var(--muted);
+    color: var(--text-muted);
 }
 
 .dview-pagination-controls {
     display: inline-flex;
+    flex-wrap: wrap;
     gap: 6px;
+}
+
+@media (max-width: 639px) {
+    .file-handling-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+    }
+
+    .file-handling-select {
+        min-width: 0;
+        max-width: 100%;
+        width: 100%;
+    }
 }

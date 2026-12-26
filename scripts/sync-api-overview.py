@@ -144,7 +144,7 @@ def main() -> int:
 
     if args.write:
         OVERVIEW_PATH.parent.mkdir(parents=True, exist_ok=True)
-        OVERVIEW_PATH.write_text(expected, encoding="utf-8")
+        OVERVIEW_PATH.write_text(expected, encoding="utf-8", newline="\n")
         print(f"Updated {OVERVIEW_PATH.relative_to(ROOT).as_posix()}.")
         return 0
 

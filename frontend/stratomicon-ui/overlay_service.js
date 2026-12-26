@@ -149,6 +149,7 @@ export function createOverlayService(options) {
         const bodyHost = createElement(documentObject, "div", { className: "skit-dialog-body" });
         dialog.append(header, bodyHost);
 
+        /** @type {(() => void) | null} */
         let bodyCleanup = null;
         let closedDuringMount = false;
         const runBodyCleanup = () => {
@@ -237,8 +238,9 @@ export function createOverlayService(options) {
                 finish(null);
                 return;
             }
-            if (defaultFocusButton && typeof defaultFocusButton.focus === "function") {
-                defaultFocusButton.focus();
+            const focusButton = /** @type {HTMLButtonElement | null} */ (defaultFocusButton);
+            if (focusButton && typeof focusButton.focus === "function") {
+                focusButton.focus();
             }
         });
     };
@@ -249,7 +251,8 @@ export function createOverlayService(options) {
         }
         closeActivePopover();
         if (typeof shell.showConfirm === "function") {
-            return trackDelegatedModal(() => shell.showConfirm(spec));
+            const showConfirm = shell.showConfirm;
+            return trackDelegatedModal(() => showConfirm.call(shell, spec));
         }
         return openLocalConfirm(documentObject, spec, openLocalModal);
     };
@@ -260,7 +263,8 @@ export function createOverlayService(options) {
         }
         closeActivePopover();
         if (typeof shell.showPrompt === "function") {
-            return trackDelegatedModal(() => shell.showPrompt(spec));
+            const showPrompt = shell.showPrompt;
+            return trackDelegatedModal(() => showPrompt.call(shell, spec));
         }
         return openLocalPrompt(documentObject, spec, openLocalModal);
     };
@@ -332,6 +336,7 @@ export function createOverlayService(options) {
  * @returns {boolean}
  */
 function isTopMostModal(activeModalClosers, closer) {
+    /** @type {(() => void) | null} */
     let topMostCloser = null;
     for (const candidate of activeModalClosers) {
         topMostCloser = candidate;
@@ -347,6 +352,11 @@ function isTopMostModal(activeModalClosers, closer) {
  * @returns {{ close: () => void }}
  */
 function openDelegatedModal(shell, spec, activeModalClosers) {
+    const showDialog = shell.showDialog;
+    if (typeof showDialog !== "function") {
+        return { close() {} };
+    }
+    /** @type {(() => void) | null} */
     let closeRef = null;
     let closed = false;
     let dismissed = false;
@@ -354,9 +364,11 @@ function openDelegatedModal(shell, spec, activeModalClosers) {
 
     const mountBody = (container) => {
         mounted = true;
+        /** @type {(() => void) | null} */
         let userCleanup = null;
         if (typeof spec.body === "function") {
-            userCleanup = spec.body(container) ?? null;
+            const rawCleanup = spec.body(container);
+            userCleanup = typeof rawCleanup === "function" ? rawCleanup : null;
         } else if (spec.body !== undefined && spec.body !== null) {
             container.textContent = String(spec.body);
         }
@@ -374,20 +386,21 @@ function openDelegatedModal(shell, spec, activeModalClosers) {
         };
     };
 
-    const handle = shell.showDialog({ ...spec, body: mountBody });
+    const handle = showDialog.call(shell, { ...spec, body: mountBody });
     if (!mounted || dismissed) {
         return { close() {} };
     }
-    closeRef = () => {
+    const close = () => {
         if (closed) {
             return;
         }
         closed = true;
-        activeModalClosers.delete(closeRef);
+        activeModalClosers.delete(close);
         handle?.close?.();
     };
-    activeModalClosers.add(closeRef);
-    return { close: closeRef };
+    closeRef = close;
+    activeModalClosers.add(close);
+    return { close };
 }
 
 /**
@@ -399,6 +412,11 @@ function openDelegatedModal(shell, spec, activeModalClosers) {
  * @returns {{ close: () => void }}
  */
 function openDelegatedPopover(shell, spec, getActivePopoverClose, setActivePopoverClose) {
+    const showPopover = shell.showPopover;
+    if (typeof showPopover !== "function") {
+        return { close() {} };
+    }
+    /** @type {(() => void) | null} */
     let closeRef = null;
     let closed = false;
     let dismissed = false;
@@ -406,6 +424,7 @@ function openDelegatedPopover(shell, spec, getActivePopoverClose, setActivePopov
 
     const mountPopover = (container, shellClose) => {
         mounted = true;
+        /** @type {(() => void) | null} */
         let userCleanup = null;
         const wrappedShellClose = () => {
             closed = true;
@@ -415,7 +434,8 @@ function openDelegatedPopover(shell, spec, getActivePopoverClose, setActivePopov
             }
             shellClose?.();
         };
-        userCleanup = spec.mount(container, wrappedShellClose) ?? null;
+        const rawCleanup = spec.mount(container, wrappedShellClose);
+        userCleanup = typeof rawCleanup === "function" ? rawCleanup : null;
         if (dismissed && typeof userCleanup === "function") {
             const cleanup = userCleanup;
             userCleanup = null;
@@ -435,22 +455,23 @@ function openDelegatedPopover(shell, spec, getActivePopoverClose, setActivePopov
         };
     };
 
-    const handle = shell.showPopover({ ...spec, mount: mountPopover });
+    const handle = showPopover.call(shell, { ...spec, mount: mountPopover });
     if (!mounted || dismissed) {
         return { close() {} };
     }
-    closeRef = () => {
+    const close = () => {
         if (closed) {
             return;
         }
         closed = true;
-        if (getActivePopoverClose() === closeRef) {
+        if (getActivePopoverClose() === close) {
             setActivePopoverClose(null);
         }
         handle?.close?.();
     };
-    setActivePopoverClose(closeRef);
-    return { close: closeRef };
+    closeRef = close;
+    setActivePopoverClose(close);
+    return { close };
 }
 
 /**
@@ -520,6 +541,7 @@ function openLocalPopover(
     });
     const placement = spec.placement === "top" ? "top" : "bottom";
     const align = spec.align === "end" ? "end" : "start";
+    /** @type {(() => void) | null} */
     let mountCleanup = null;
     let closed = false;
 
@@ -548,7 +570,8 @@ function openLocalPopover(
     positionPopover(popover, spec.anchor, placement, align, globalObject);
 
     try {
-        mountCleanup = spec.mount(popover, close) ?? null;
+        const rawCleanup = spec.mount(popover, close);
+        mountCleanup = typeof rawCleanup === "function" ? rawCleanup : null;
     } catch (error) {
         close();
         throw error;

@@ -38,8 +38,7 @@ const BLOCKED_TAG_NAMES = new Set([
     "svg",
     "template",
 ]);
-const CONTENT_EDITABLE_SELECTOR =
-    '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
+const CONTENT_EDITABLE_ATTR_SELECTOR = "[contenteditable]";
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const EDITABLE_TAG_NAMES = new Set(["INPUT", "SELECT", "TEXTAREA"]);
 const ICON_SIZE_CLASSES = Object.freeze({
@@ -167,9 +166,12 @@ export function createElement(documentObject, tagName, options = {}) {
     if (resolvedClass.length > 0) {
         element.className = resolvedClass;
     }
-    const hasExplicitType = typeof safeOptions.type === "string" && safeOptions.type.length > 0;
-    if (hasExplicitType) {
-        /** @type {HTMLButtonElement | HTMLInputElement} */ (element).type = safeOptions.type;
+    const explicitType =
+        typeof safeOptions.type === "string" && safeOptions.type.length > 0
+            ? safeOptions.type
+            : null;
+    if (explicitType !== null) {
+        /** @type {HTMLButtonElement | HTMLInputElement} */ (element).type = explicitType;
     }
     if (typeof safeOptions.textContent === "string") {
         element.textContent = safeOptions.textContent;
@@ -190,7 +192,7 @@ export function createElement(documentObject, tagName, options = {}) {
         /** @type {HTMLButtonElement | HTMLInputElement} */ (element).disabled = true;
     }
     if (safeOptions.attrs && typeof safeOptions.attrs === "object") {
-        applyAttributes(element, safeOptions.attrs, { blockTypeAttr: hasExplicitType });
+        applyAttributes(element, safeOptions.attrs, { blockTypeAttr: explicitType !== null });
     }
     if (safeOptions.children !== undefined && safeOptions.children !== null) {
         appendChildren(documentObject, element, safeOptions.children);
@@ -270,24 +272,34 @@ export function isEditableTarget(target) {
     if (!target || typeof target !== "object") {
         return false;
     }
-    const element =
-        /** @type {{ closest?: (selector: string) => Element | null, isContentEditable?: boolean, parentElement?: { closest?: (selector: string) => Element | null, isContentEditable?: boolean } | null, tagName?: string }} */ (
-            target
-        );
-    if (element.isContentEditable === true || element.parentElement?.isContentEditable === true) {
+    const element = /** @type {Record<string, any>} */ (target);
+    const directStatus = classifyNodeEditability(element);
+    if (directStatus === "editable") {
         return true;
     }
-    const closestEditable =
+    if (directStatus === "non_editable") {
+        return false;
+    }
+
+    let ancestor = element.parentElement ?? element.parentNode ?? null;
+    while (ancestor !== null && ancestor !== undefined) {
+        const ancestorStatus = classifyNodeEditability(ancestor);
+        if (ancestorStatus === "editable") {
+            return true;
+        }
+        if (ancestorStatus === "non_editable") {
+            return false;
+        }
+        ancestor = ancestor.parentElement ?? ancestor.parentNode ?? null;
+    }
+
+    const closestContentEditable =
         typeof element.closest === "function"
-            ? element.closest(CONTENT_EDITABLE_SELECTOR)
+            ? element.closest(CONTENT_EDITABLE_ATTR_SELECTOR)
             : typeof element.parentElement?.closest === "function"
-              ? element.parentElement.closest(CONTENT_EDITABLE_SELECTOR)
+              ? element.parentElement.closest(CONTENT_EDITABLE_ATTR_SELECTOR)
               : null;
-    if (closestEditable !== null && closestEditable !== undefined) {
-        return true;
-    }
-    const tagName = typeof element.tagName === "string" ? element.tagName.toUpperCase() : "";
-    return EDITABLE_TAG_NAMES.has(tagName);
+    return classifyNodeEditability(closestContentEditable) === "editable";
 }
 
 /**
@@ -400,6 +412,41 @@ function applyAttributes(element, attributes, options = {}) {
 }
 
 /**
+ * Classifies one DOM node as directly editable, explicitly non-editable, or inheriting from ancestors.
+ * @param {unknown} node Candidate DOM node.
+ * @returns {"editable" | "inherit" | "non_editable"}
+ */
+function classifyNodeEditability(node) {
+    if (!node || typeof node !== "object") {
+        return "inherit";
+    }
+    const candidate = /** @type {Record<string, any>} */ (node);
+    const tagName = typeof candidate.tagName === "string" ? candidate.tagName.toUpperCase() : "";
+    if (EDITABLE_TAG_NAMES.has(tagName)) {
+        return "editable";
+    }
+    if (candidate.isContentEditable === true) {
+        return "editable";
+    }
+    if (candidate.isContentEditable === false) {
+        return "non_editable";
+    }
+    if (typeof candidate.getAttribute === "function") {
+        const contentEditable = candidate.getAttribute("contenteditable");
+        if (typeof contentEditable === "string") {
+            const normalized = contentEditable.toLowerCase();
+            if (normalized === "" || normalized === "true" || normalized === "plaintext-only") {
+                return "editable";
+            }
+            if (normalized === "false") {
+                return "non_editable";
+            }
+        }
+    }
+    return "inherit";
+}
+
+/**
  * Recursively collects safe DOM `Node` instances from a child value, nested array, or iterable.
  * Strings become text nodes and are never parsed as HTML; nesting beyond `MAX_CHILD_DEPTH` or
  * cyclic iterable references are safely ignored.
@@ -477,7 +524,7 @@ function isBlockedAttributeName(trimmedName) {
 /**
  * Returns true when `rawFill` is a safe bounded SVG `fill` token without `url()` or control chars.
  * @param {unknown} rawFill Candidate SVG `fill` attribute value.
- * @returns {boolean}
+ * @returns {rawFill is string}
  */
 function isSafeSvgFill(rawFill) {
     if (typeof rawFill !== "string") {
@@ -496,7 +543,7 @@ function isSafeSvgFill(rawFill) {
 /**
  * Returns true when `rawStrokeWidth` is a safe bounded numeric SVG `stroke-width` token.
  * @param {unknown} rawStrokeWidth Candidate SVG `stroke-width` attribute value.
- * @returns {boolean}
+ * @returns {rawStrokeWidth is string}
  */
 function isSafeSvgStrokeWidth(rawStrokeWidth) {
     if (typeof rawStrokeWidth !== "string") {
@@ -515,7 +562,7 @@ function isSafeSvgStrokeWidth(rawStrokeWidth) {
 /**
  * Returns true when `rawViewBox` matches a valid four-number SVG `viewBox` specification.
  * @param {unknown} rawViewBox Candidate SVG `viewBox` attribute value.
- * @returns {boolean}
+ * @returns {rawViewBox is string}
  */
 function isValidSvgViewBox(rawViewBox) {
     if (typeof rawViewBox !== "string") {

@@ -11,6 +11,7 @@ in a single fast pass using Python stdlib only.
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import defaultdict
 import hashlib
 import importlib.util
@@ -153,8 +154,21 @@ CI_WORKFLOW_REL_PATH = ".github/workflows/ci.yml"
 VERIFY_SCRIPT_REL_PATH = "scripts/verify.sh"
 SEMVER_EXACT_RE = re.compile(r"^\d+\.\d+\.\d+$")
 RUST_PRIVATE_FREE_FN_RE = re.compile(
-    r"^(?:(?:async|const|unsafe)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+    r"^(?:pub\((?:crate|super|in\s+[^)]+)\)\s+)?(?:(?:async|const|unsafe)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
+RUST_SCOPED_HELPER_ITEM_RE = re.compile(
+    r"^(?:pub\((?:crate|super|in\s+[^)]+)\)\s+)?(?:const|static|struct|enum|type|trait)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+RUST_IMPL_TARGET_RE = re.compile(
+    r"^(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_:<>]*\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+RUST_INLINE_MOD_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+)
+RUST_EXTERNAL_MOD_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"
+)
+RUST_PATH_ATTR_RE = re.compile(r'^#\[\s*path\s*=\s*"([^"]+)"\s*\]$')
 RUST_SEMICOLON_ITEM_RE = re.compile(
     r"^(?:pub(?:\([^)]*\))?\s+)?(?:use|type|static|extern\s+crate)\b"
 )
@@ -164,10 +178,72 @@ RUST_CONST_VALUE_ITEM_RE = re.compile(
 RUST_TEST_ATTR_RE = re.compile(
     r"^#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\([^)]*\))?\s*\]$"
 )
+RUST_CFG_ATTR_TEST_RE = re.compile(
+    r"^#\[\s*cfg_attr\s*\((.+),\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\([^)]*\))?\s*\)\s*\]$",
+    re.DOTALL,
+)
 RUST_CFG_ATTR_RE = re.compile(r"^#\[\s*cfg\s*\((.*)\)\s*\]$", re.DOTALL)
 RUST_DEAD_CODE_ALLOW_RE = re.compile(r"^#\[\s*(?:allow|expect)\s*\([^)]*\bdead_code\b[^)]*\)\s*\]$")
 RUST_TOP_LEVEL_TEST_RE = re.compile(r"(?m)^#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test\b")
 RUST_IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+RUST_ASSERT_EQ_RE = re.compile(r"\bassert_(?:eq|ne)!\s*\(")
+RUST_OS_PATH_CALLEE_RE = re.compile(
+    r"\b(?:validate_local_open_path|validate_system_path|read_bounded_external_import_file|"
+    r"sanitize_initial_directory|fs::read|fs::read_to_string|fs::write|fs::metadata|"
+    r"fs::symlink_metadata|fs::canonicalize|fs::create_dir|fs::create_dir_all|"
+    r"fs::remove_file|fs::remove_dir|fs::remove_dir_all|File::open|File::create)\s*\("
+)
+RUST_UNIX_COMMAND_RE = re.compile(
+    r'\bCommand::new\(\s*"(?:sh|bash|chmod|chown|ln|rm|cp|mv|cat|touch|true|false)"\s*\)'
+)
+RUST_HOME_ENV_RE = re.compile(r'\benv::var(?:_os)?\(\s*"HOME"\s*\)')
+JS_URL_PATHNAME_RE = re.compile(r"\bnew\s+URL\s*\([^)]*import\.meta\.url[^)]*\)\.pathname\b")
+RUST_FILE_URL_CALLEE_RE = re.compile(
+    r"\b(?:FilePath::from_str|Url::from_file_path|normalize_dialog_file_path)\s*\("
+)
+RUST_FS_CREATE_CALLEE_RE = re.compile(
+    r"\b(?:fs::write|fs::create_dir|fs::create_dir_all|File::create|create_file|create_directory)\s*\("
+)
+RUST_POSIX_PATH_LITERAL_RE = re.compile(
+    r'(?<!r)(?:"(/(?:tmp|home|etc|var|usr|opt|mnt|private)/[^"]*)"|r#*"(/(?:tmp|home|etc|var|usr|opt|mnt|private)/[^"]*)"#*)'
+)
+RUST_POSIX_FILE_URL_LITERAL_RE = re.compile(r'"file:///(?![A-Za-z]:/)[^"]*"')
+RUST_STRING_LITERAL_RE = re.compile(r'(?:r(#*)"(.*?)"\1|"((?:[^"\\]|\\.)*)")', re.DOTALL)
+RUST_TEMP_HELPER_NAME_RE = re.compile(
+    r"^(?:unique_[a-z0-9_]*(?:dir|vault|path|root)|build_sibling_temp_[a-z0-9_]*)$"
+)
+RUST_RAW_PATH_BINDING_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*([^;]+);"
+)
+WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
+        "LPT9",
+    }
+)
+WINDOWS_FORBIDDEN_FILENAME_CHARS = frozenset('<>:"|?*')
+SH_BARE_PYTHON3_RE = re.compile(r"(?m)^\s*python3\s+")
+SH_RUST_VERSION_OR_TARGET_RE = re.compile(r"\b(?:rustup\s+target\s+list\s+--installed|rustc\s+--version)\b")
 CI_FLOATING_RUST_RE = re.compile(r"dtolnay/rust-toolchain@(?:stable|beta|nightly)\b")
 CI_UNPINNED_TYPESCRIPT_RE = re.compile(r"\bnpm\s+install\s+-g\s+typescript(?:\s|$)")
 CI_DEPRECATED_NODE20_ACTIONS_RE = re.compile(
@@ -477,6 +553,7 @@ def check_rust_rules(files: list[pathlib.Path], errors: list[str], advisories: l
 
     check_rust_module_cycles(files, errors)
     check_rust_platform_gated_test_helpers(files, errors)
+    check_rust_cross_os_portability(files, errors)
 
 
 def mask_rust_non_code(text: str) -> str:
@@ -555,6 +632,9 @@ def mask_rust_non_code(text: str) -> str:
                 output[index] = " "
                 output[index + 1] = " "
                 index += 2
+                if index < length and text[index] != "\n":
+                    output[index] = " "
+                    index += 1
                 while index < length:
                     current = text[index]
                     if current != "\n":
@@ -688,63 +768,103 @@ def _scan_balanced_delimiter(masked: str, open_index: int, open_char: str, close
     return length
 
 
-def _extract_rust_test_regions(text: str, masked: str, rel_path: str) -> list[tuple[int, int]]:
-    """Returns `(start, end)` character spans for cross-platform test modules or test files."""
-    if "/tests/" in f"/{rel_path}":
-        return [(0, len(text))]
+def mask_rust_comments_only(text: str) -> str:
+    """Replaces Rust `//` and `/* ... */` comments with spaces while keeping string literals intact."""
+    length = len(text)
+    output = list(text)
+    index = 0
+    while index < length:
+        character = text[index]
+        next_character = text[index + 1] if index + 1 < length else ""
 
-    regions: list[tuple[int, int]] = []
-    cfg_test_pattern = re.compile(
-        r"#\[\s*cfg\s*\(\s*(test|all\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]"
-    )
-    length = len(masked)
-    for match in cfg_test_pattern.finditer(masked):
-        cfg_expression = text[match.start(1) : match.end(1)]
-        if (
-            eval_rust_cfg_predicate(cfg_expression, "linux") is False
-            or eval_rust_cfg_predicate(cfg_expression, "windows") is False
-        ):
+        if character == "/" and next_character == "/":
+            while index < length and text[index] != "\n":
+                output[index] = " "
+                index += 1
             continue
-        cursor = match.end()
-        extra_attributes: list[str] = []
-        while cursor < length:
-            while cursor < length and masked[cursor].isspace():
-                cursor += 1
-            if masked.startswith("#[", cursor):
-                attr_end = _scan_balanced_delimiter(masked, cursor + 1, "[", "]")
-                extra_attributes.append(text[cursor:attr_end].strip())
-                cursor = attr_end
-                continue
-            break
-        skip_region = False
-        for attribute in extra_attributes:
-            cfg_match = RUST_CFG_ATTR_RE.match(attribute)
-            if cfg_match:
-                extra_expr = cfg_match.group(1)
-                if (
-                    eval_rust_cfg_predicate(extra_expr, "linux") is False
-                    or eval_rust_cfg_predicate(extra_expr, "windows") is False
-                ):
-                    skip_region = True
+
+        if character == "/" and next_character == "*":
+            output[index] = " "
+            output[index + 1] = " "
+            index += 2
+            depth = 1
+            while index < length and depth > 0:
+                if text[index] == "/" and index + 1 < length and text[index + 1] == "*":
+                    output[index] = " "
+                    output[index + 1] = " "
+                    index += 2
+                    depth += 1
+                elif text[index] == "*" and index + 1 < length and text[index + 1] == "/":
+                    output[index] = " "
+                    output[index + 1] = " "
+                    index += 2
+                    depth -= 1
+                else:
+                    if text[index] != "\n":
+                        output[index] = " "
+                    index += 1
+            continue
+
+        raw_start = _match_rust_raw_string_start(text, index)
+        if raw_start is not None:
+            quote_index, hash_count = raw_start
+            index = quote_index + 1
+            closing = '"' + ("#" * hash_count)
+            close_index = text.find(closing, index)
+            index = length if close_index < 0 else close_index + len(closing)
+            continue
+
+        if character == '"':
+            index += 1
+            while index < length:
+                current = text[index]
+                if current == "\\" and index + 1 < length:
+                    index += 2
+                    continue
+                index += 1
+                if current == '"':
                     break
-        if skip_region:
             continue
-        mod_match = re.match(
-            r"(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{",
-            masked[cursor:],
-        )
-        if not mod_match:
-            continue
-        brace_open = cursor + mod_match.end() - 1
-        brace_close_after = _scan_balanced_delimiter(masked, brace_open, "{", "}")
-        if brace_close_after > brace_open + 1:
-            regions.append((brace_open + 1, brace_close_after - 1))
 
-    if regions:
-        return regions
-    if RUST_TOP_LEVEL_TEST_RE.search(masked):
-        return [(0, len(text))]
-    return []
+        index += 1
+
+    return "".join(output)
+
+
+def _eval_cfg_attributes(
+    attributes: list[str],
+    parent_linux: bool = True,
+    parent_windows: bool = True,
+) -> tuple[bool, bool, bool, bool, bool]:
+    """Evaluates attributes on a Rust item: (active_linux, active_windows, is_test, is_cfg_test, allows_dead_code)."""
+    active_linux = parent_linux
+    active_windows = parent_windows
+    is_test = False
+    is_cfg_test = False
+    allows_dead_code = False
+    for attribute in attributes:
+        if RUST_TEST_ATTR_RE.match(attribute):
+            is_test = True
+        cfg_attr_test = RUST_CFG_ATTR_TEST_RE.match(attribute)
+        if cfg_attr_test:
+            is_test = True
+            condition = cfg_attr_test.group(1)
+            if eval_rust_cfg_predicate(condition, "linux") is False:
+                active_linux = False
+            if eval_rust_cfg_predicate(condition, "windows") is False:
+                active_windows = False
+        if RUST_DEAD_CODE_ALLOW_RE.match(attribute):
+            allows_dead_code = True
+        cfg_match = RUST_CFG_ATTR_RE.match(attribute)
+        if cfg_match:
+            cfg_body = cfg_match.group(1)
+            if re.search(r"\btest\b", cfg_body):
+                is_cfg_test = True
+            if eval_rust_cfg_predicate(cfg_body, "linux") is False:
+                active_linux = False
+            if eval_rust_cfg_predicate(cfg_body, "windows") is False:
+                active_windows = False
+    return active_linux, active_windows, is_test, is_cfg_test, allows_dead_code
 
 
 def _parse_rust_top_level_items(
@@ -752,8 +872,10 @@ def _parse_rust_top_level_items(
     masked_text: str,
     region_start: int,
     region_end: int,
+    parent_linux: bool = True,
+    parent_windows: bool = True,
 ) -> list[dict[str, object]]:
-    """Splits a Rust module or file span into top-level items with platform cfg metadata."""
+    """Splits a Rust module or file span into top-level items with platform cfg and nested mod metadata."""
     items: list[dict[str, object]] = []
     cursor = region_start
     while cursor < region_end:
@@ -821,32 +943,51 @@ def _parse_rust_top_level_items(
             cursor += 1
 
         masked_item = masked_text[item_start:item_end]
-        active_linux = True
-        active_windows = True
-        is_test = False
-        allows_dead_code = False
-        for attribute in attributes:
-            if RUST_TEST_ATTR_RE.match(attribute):
-                is_test = True
-            if RUST_DEAD_CODE_ALLOW_RE.match(attribute):
-                allows_dead_code = True
-            cfg_match = RUST_CFG_ATTR_RE.match(attribute)
-            if cfg_match:
-                cfg_body = cfg_match.group(1)
-                if eval_rust_cfg_predicate(cfg_body, "linux") is False:
-                    active_linux = False
-                if eval_rust_cfg_predicate(cfg_body, "windows") is False:
-                    active_windows = False
+        active_linux, active_windows, is_test, is_cfg_test, allows_dead_code = (
+            _eval_cfg_attributes(attributes, parent_linux, parent_windows)
+        )
 
+        inline_mod_match = RUST_INLINE_MOD_RE.match(masked_item)
+        external_mod_match = RUST_EXTERNAL_MOD_RE.match(masked_item)
         fn_match = RUST_PRIVATE_FREE_FN_RE.match(masked_item)
-        if fn_match and not is_test and not allows_dead_code:
+        scoped_item_match = RUST_SCOPED_HELPER_ITEM_RE.match(masked_item)
+        impl_match = RUST_IMPL_TARGET_RE.match(masked_item)
+
+        body_start = item_start
+        body_end = item_end
+        path_attr_value: str | None = None
+        for attribute in attributes:
+            path_match = RUST_PATH_ATTR_RE.match(attribute)
+            if path_match:
+                path_attr_value = path_match.group(1)
+
+        if inline_mod_match:
+            kind = "mod"
+            name = inline_mod_match.group(1)
+            brace_open = item_start + inline_mod_match.end() - 1
+            body_start = brace_open + 1
+            body_end = max(body_start, item_end - 1)
+            scan_code = masked_item
+        elif external_mod_match:
+            kind = "ext_mod"
+            name = external_mod_match.group(1)
+            scan_code = ""
+        elif fn_match and not is_test and not allows_dead_code:
             kind = "helper"
             name = fn_match.group(1)
             scan_code = masked_item[fn_match.end() :]
-        elif masked_item.startswith("use "):
+        elif scoped_item_match and not allows_dead_code and scoped_item_match.group(1) != "_":
+            kind = "helper"
+            name = scoped_item_match.group(1)
+            scan_code = masked_item[scoped_item_match.end() :]
+        elif impl_match:
+            kind = "impl"
+            name = impl_match.group(1)
+            scan_code = masked_item
+        elif masked_item.startswith(("use ", "pub use ", "pub(")) and "use " in masked_item.split("{", 1)[0]:
             kind = "use"
             name = ""
-            scan_code = ""
+            scan_code = masked_item
         else:
             kind = "root"
             name = ""
@@ -857,20 +998,92 @@ def _parse_rust_top_level_items(
                 "kind": kind,
                 "name": name,
                 "line": raw_text.count("\n", 0, item_start) + 1,
+                "start": item_start,
+                "end": item_end,
+                "body_start": body_start,
+                "body_end": body_end,
                 "active_linux": active_linux,
                 "active_windows": active_windows,
+                "is_test": is_test,
+                "is_cfg_test": is_cfg_test,
+                "path_attr": path_attr_value,
                 "scan_code": scan_code,
             }
         )
     return items
 
 
-def check_rust_platform_gated_test_helpers(
+def _collect_external_mod_cfgs(
     files: list[pathlib.Path],
-    errors: list[str],
-    root: pathlib.Path = ROOT,
-) -> None:
-    """Detects ungated private Rust test helpers reachable on only one desktop OS (Linux vs Windows)."""
+    root: pathlib.Path,
+) -> dict[pathlib.Path, tuple[bool, bool, bool]]:
+    """Maps child `mod ...;` target files (with or without `#[path]`) to `(active_linux, active_windows, is_test_mod)`."""
+    external_map: dict[pathlib.Path, tuple[bool, bool, bool]] = {}
+
+    def resolve_child_mod_path(parent_file: pathlib.Path, mod_name: str) -> pathlib.Path | None:
+        if parent_file.name in {"lib.rs", "main.rs", "mod.rs"}:
+            search_dir = parent_file.parent
+        else:
+            search_dir = parent_file.parent / parent_file.stem
+        for candidate in (search_dir / f"{mod_name}.rs", search_dir / mod_name / "mod.rs"):
+            if candidate.is_file():
+                return candidate.resolve()
+        return None
+
+    def record_target(
+        target: pathlib.Path,
+        item_linux: bool,
+        item_windows: bool,
+        item_is_test: bool,
+    ) -> None:
+        previous = external_map.get(target)
+        if previous is None:
+            external_map[target] = (item_linux, item_windows, item_is_test)
+        else:
+            external_map[target] = (
+                previous[0] or item_linux,
+                previous[1] or item_windows,
+                previous[2] and item_is_test,
+            )
+
+    def walk_items(
+        path: pathlib.Path,
+        raw_text: str,
+        masked_text: str,
+        span_start: int,
+        span_end: int,
+        parent_linux: bool,
+        parent_windows: bool,
+        parent_is_test: bool,
+    ) -> None:
+        items = _parse_rust_top_level_items(
+            raw_text, masked_text, span_start, span_end, parent_linux, parent_windows
+        )
+        for item in items:
+            item_linux = bool(item["active_linux"])
+            item_windows = bool(item["active_windows"])
+            item_is_test = parent_is_test or bool(item["is_cfg_test"])
+            if item["kind"] == "ext_mod":
+                path_attr = item["path_attr"]
+                if isinstance(path_attr, str):
+                    target = (path.parent / path_attr).resolve()
+                    record_target(target, item_linux, item_windows, item_is_test)
+                elif not (item_linux and item_windows) or item_is_test:
+                    resolved_child = resolve_child_mod_path(path, str(item["name"]))
+                    if resolved_child is not None:
+                        record_target(resolved_child, item_linux, item_windows, item_is_test)
+            elif item["kind"] == "mod":
+                walk_items(
+                    path,
+                    raw_text,
+                    masked_text,
+                    int(item["body_start"]),
+                    int(item["body_end"]),
+                    item_linux,
+                    item_windows,
+                    item_is_test,
+                )
+
     for path in files:
         if path.suffix != ".rs":
             continue
@@ -878,69 +1091,690 @@ def check_rust_platform_gated_test_helpers(
         if not rel_path.startswith(("crates/", "plugins/")):
             continue
         text = path.read_text(encoding="utf-8")
-        if "#[cfg(" not in text:
+        if "#[path" not in text and "mod " not in text:
             continue
         masked = mask_rust_non_code(text)
-        regions = _extract_rust_test_regions(text, masked, rel_path)
-        for region_start, region_end in regions:
-            items = _parse_rust_top_level_items(text, masked, region_start, region_end)
-            if not any(item["active_linux"] != item["active_windows"] for item in items):
-                continue
-            helpers = [item for item in items if item["kind"] == "helper"]
-            ungated_helpers = [
-                helper
-                for helper in helpers
-                if helper["active_linux"] and helper["active_windows"]
-            ]
-            if not ungated_helpers:
-                continue
+        walk_items(path, text, masked, 0, len(text), True, True, False)
+    return external_map
 
-            helper_patterns = {
-                str(helper["name"]): re.compile(rf"(?<!\.)\b{re.escape(str(helper['name']))}\b")
-                for helper in helpers
-            }
-            reachable_by_os: dict[str, set[str]] = {}
-            for os_name, active_key in (("linux", "active_linux"), ("windows", "active_windows")):
-                active_helpers = {
-                    str(helper["name"]): str(helper["scan_code"])
-                    for helper in helpers
-                    if helper[active_key]
-                }
-                reachable: set[str] = set()
-                for item in items:
-                    if item["kind"] != "root" or not item[active_key]:
-                        continue
-                    code = str(item["scan_code"])
-                    for helper_name in active_helpers:
-                        if helper_patterns[helper_name].search(code):
-                            reachable.add(helper_name)
-                frontier = list(reachable)
-                while frontier:
-                    current_name = frontier.pop()
-                    body_code = active_helpers.get(current_name, "")
-                    for candidate_name in active_helpers:
-                        if candidate_name not in reachable and helper_patterns[candidate_name].search(
-                            body_code
-                        ):
-                            reachable.add(candidate_name)
-                            frontier.append(candidate_name)
-                reachable_by_os[os_name] = reachable
 
-            for helper in ungated_helpers:
-                helper_name = str(helper["name"])
-                on_linux = helper_name in reachable_by_os["linux"]
-                on_windows = helper_name in reachable_by_os["windows"]
-                if on_linux and not on_windows:
+def _check_single_test_region_helpers(
+    rel_path: str,
+    raw_text: str,
+    masked: str,
+    region_start: int,
+    region_end: int,
+    parent_linux: bool,
+    parent_windows: bool,
+    errors: list[str],
+) -> None:
+    """Checks one Rust test module span (recursing into nested mods) for single-OS dead helpers/imports."""
+    items = _parse_rust_top_level_items(
+        raw_text, masked, region_start, region_end, parent_linux, parent_windows
+    )
+
+    for item in items:
+        if item["kind"] == "use":
+            use_code = str(item["scan_code"])
+            if "std::os::unix::" in use_code and bool(item["active_windows"]):
+                errors.append(
+                    f"{rel_path}:{item['line']}: Unix-only import 'std::os::unix::*' is not gated "
+                    "with #[cfg(unix)] (breaks Windows builds)"
+                )
+            elif "std::os::linux::" in use_code and bool(item["active_windows"]):
+                errors.append(
+                    f"{rel_path}:{item['line']}: Linux-only import 'std::os::linux::*' is not gated "
+                    "with #[cfg(target_os = \"linux\")] (breaks Windows builds)"
+                )
+            elif "std::os::windows::" in use_code and bool(item["active_linux"]):
+                errors.append(
+                    f"{rel_path}:{item['line']}: Windows-only import 'std::os::windows::*' is not "
+                    "gated with #[cfg(windows)] (breaks Unix/Linux builds)"
+                )
+        elif item["kind"] == "mod" and bool(item["active_linux"]) and bool(item["active_windows"]):
+            _check_single_test_region_helpers(
+                rel_path,
+                raw_text,
+                masked,
+                int(item["body_start"]),
+                int(item["body_end"]),
+                bool(item["active_linux"]),
+                bool(item["active_windows"]),
+                errors,
+            )
+
+    if not (parent_linux and parent_windows):
+        return
+    if not any(item["active_linux"] != item["active_windows"] for item in items):
+        return
+
+    helpers = [item for item in items if item["kind"] == "helper"]
+    ungated_helpers = [
+        helper for helper in helpers if helper["active_linux"] and helper["active_windows"]
+    ]
+    if not ungated_helpers:
+        return
+
+    helper_patterns = {
+        str(helper["name"]): re.compile(rf"(?<!\.)\b{re.escape(str(helper['name']))}\b")
+        for helper in helpers
+    }
+    impl_code_by_target: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for item in items:
+        if item["kind"] == "impl":
+            target_name = str(item["name"])
+            if item["active_linux"]:
+                impl_code_by_target[("linux", target_name)].append(str(item["scan_code"]))
+            if item["active_windows"]:
+                impl_code_by_target[("windows", target_name)].append(str(item["scan_code"]))
+
+    reachable_by_os: dict[str, set[str]] = {}
+    for os_name, active_key in (("linux", "active_linux"), ("windows", "active_windows")):
+        active_helpers: dict[str, str] = {}
+        for helper in helpers:
+            if not helper[active_key]:
+                continue
+            helper_name = str(helper["name"])
+            combined = str(helper["scan_code"])
+            extra_impls = impl_code_by_target.get((os_name, helper_name))
+            if extra_impls:
+                combined = combined + "\n" + "\n".join(extra_impls)
+            active_helpers[helper_name] = combined
+
+        reachable: set[str] = set()
+        for item in items:
+            if item["kind"] not in {"root", "mod"} or not item[active_key]:
+                continue
+            code = str(item["scan_code"])
+            for helper_name in active_helpers:
+                if helper_patterns[helper_name].search(code):
+                    reachable.add(helper_name)
+        frontier = list(reachable)
+        while frontier:
+            current_name = frontier.pop()
+            body_code = active_helpers.get(current_name, "")
+            for candidate_name in active_helpers:
+                if candidate_name not in reachable and helper_patterns[candidate_name].search(
+                    body_code
+                ):
+                    reachable.add(candidate_name)
+                    frontier.append(candidate_name)
+        reachable_by_os[os_name] = reachable
+
+    for helper in ungated_helpers:
+        helper_name = str(helper["name"])
+        on_linux = helper_name in reachable_by_os["linux"]
+        on_windows = helper_name in reachable_by_os["windows"]
+        if on_linux and not on_windows:
+            errors.append(
+                f"{rel_path}:{helper['line']}: ungated test helper '{helper_name}' is only "
+                "reachable on Unix/Linux (triggers dead_code on Windows under -D warnings); "
+                "gate it with matching #[cfg(...)] or add a cross-platform test caller"
+            )
+        elif on_windows and not on_linux:
+            errors.append(
+                f"{rel_path}:{helper['line']}: ungated test helper '{helper_name}' is only "
+                "reachable on Windows (triggers dead_code on Unix/Linux under -D warnings); "
+                "gate it with matching #[cfg(...)] or add a cross-platform test caller"
+            )
+
+
+def check_rust_platform_gated_test_helpers(
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+) -> None:
+    """Detects ungated test helpers/items/imports reachable on only one desktop OS (Linux vs Windows)."""
+    external_mod_cfgs = _collect_external_mod_cfgs(files, root)
+
+    for path in files:
+        if path.suffix != ".rs":
+            continue
+        rel_path = path.relative_to(root).as_posix()
+        if not rel_path.startswith(("crates/", "plugins/")):
+            continue
+        if "/tests/common/" in f"/{rel_path}":
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "#[cfg" not in text and "std::os::" not in text:
+            continue
+        masked = mask_rust_non_code(text)
+        resolved = path.resolve()
+        inherited = external_mod_cfgs.get(resolved)
+        is_integration_test = "/tests/" in f"/{rel_path}"
+
+        if inherited is not None:
+            parent_linux, parent_windows, is_test_mod = inherited
+            if is_test_mod:
+                _check_single_test_region_helpers(
+                    rel_path, text, masked, 0, len(text), parent_linux, parent_windows, errors
+                )
+            continue
+
+        if is_integration_test:
+            _check_single_test_region_helpers(
+                rel_path, text, masked, 0, len(text), True, True, errors
+            )
+            continue
+
+        top_items = _parse_rust_top_level_items(text, masked, 0, len(text), True, True)
+        checked_inline_test_mod = False
+        for item in top_items:
+            if item["kind"] == "mod" and bool(item["is_cfg_test"]):
+                checked_inline_test_mod = True
+                _check_single_test_region_helpers(
+                    rel_path,
+                    text,
+                    masked,
+                    int(item["body_start"]),
+                    int(item["body_end"]),
+                    bool(item["active_linux"]),
+                    bool(item["active_windows"]),
+                    errors,
+                )
+        if not checked_inline_test_mod and RUST_TOP_LEVEL_TEST_RE.search(masked):
+            _check_single_test_region_helpers(
+                rel_path, text, masked, 0, len(text), True, True, errors
+            )
+
+
+def _blank_span(chars: list[str], start: int, end: int) -> None:
+    """Replaces non-newline characters in `chars[start:end]` with spaces."""
+    for idx in range(start, min(end, len(chars))):
+        if chars[idx] != "\n":
+            chars[idx] = " "
+
+
+def _mask_rust_os_gated_blocks(
+    raw_text: str,
+    masked_text: str,
+    target_os: str,
+) -> tuple[str, str]:
+    """Blanks `#[cfg(...)]` items/blocks inactive on `target_os` while preserving line offsets."""
+    raw_chars = list(raw_text)
+    masked_chars = list(masked_text)
+    length = len(masked_text)
+    cursor = 0
+    while cursor < length:
+        pos = masked_text.find("#[", cursor)
+        if pos < 0:
+            break
+        if pos + 2 < length and masked_text[pos + 2] == "!":
+            cursor = pos + 3
+            continue
+        attr_end = _scan_balanced_delimiter(masked_text, pos + 1, "[", "]")
+        attr_text = raw_text[pos:attr_end].strip()
+        cfg_match = RUST_CFG_ATTR_RE.match(attr_text)
+        if cfg_match is None or eval_rust_cfg_predicate(cfg_match.group(1), target_os) is not False:
+            cursor = attr_end
+            continue
+
+        next_cursor = attr_end
+        while next_cursor < length:
+            while next_cursor < length and masked_text[next_cursor].isspace():
+                next_cursor += 1
+            if masked_text.startswith("#[", next_cursor):
+                next_cursor = _scan_balanced_delimiter(masked_text, next_cursor + 1, "[", "]")
+                continue
+            break
+
+        if next_cursor >= length:
+            _blank_span(raw_chars, pos, length)
+            _blank_span(masked_chars, pos, length)
+            break
+
+        if masked_text[next_cursor] == "{":
+            block_end = _scan_balanced_delimiter(masked_text, next_cursor, "{", "}")
+            _blank_span(raw_chars, pos, block_end)
+            _blank_span(masked_chars, pos, block_end)
+            cursor = block_end
+            continue
+
+        probe = masked_text[next_cursor:]
+        semicolon_only = bool(
+            RUST_SEMICOLON_ITEM_RE.match(probe)
+            or RUST_CONST_VALUE_ITEM_RE.match(probe)
+            or re.match(r"^(?:let|return|assert(?:_eq|_ne)?!)\b", probe)
+        )
+        scan = next_cursor
+        brace_depth = 0
+        paren_depth = 0
+        bracket_depth = 0
+        stmt_end = length
+        while scan < length:
+            ch = masked_text[scan]
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                if brace_depth == 0:
+                    stmt_end = scan
+                    break
+                brace_depth -= 1
+                if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0 and not semicolon_only:
+                    stmt_end = scan + 1
+                    break
+            elif ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+            elif ch == ";" and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                stmt_end = scan + 1
+                break
+            scan += 1
+
+        _blank_span(raw_chars, pos, stmt_end)
+        _blank_span(masked_chars, pos, stmt_end)
+        cursor = max(stmt_end, attr_end)
+
+    return "".join(raw_chars), "".join(masked_chars)
+
+
+def _iter_balanced_calls(
+    raw_text: str,
+    masked_text: str,
+    callee_re: re.Pattern[str],
+) -> list[tuple[int, int, int]]:
+    """Returns `(match_start, arg_start, arg_end)` tuples for every balanced call matching `callee_re`."""
+    results: list[tuple[int, int, int]] = []
+    for match in callee_re.finditer(masked_text):
+        open_paren = match.end() - 1
+        close_after = _scan_balanced_delimiter(masked_text, open_paren, "(", ")")
+        if close_after > open_paren + 1:
+            results.append((match.start(), open_paren + 1, close_after - 1))
+    return results
+
+
+def _split_top_level_commas(raw_slice: str, masked_slice: str) -> list[tuple[str, str]]:
+    """Splits `(raw_slice, masked_slice)` on commas outside nested delimiters."""
+    parts: list[tuple[str, str]] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(masked_slice):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append((raw_slice[start:idx].strip(), masked_slice[start:idx].strip()))
+            start = idx + 1
+    tail_raw = raw_slice[start:].strip()
+    tail_masked = masked_slice[start:].strip()
+    if tail_raw:
+        parts.append((tail_raw, tail_masked))
+    return parts
+
+
+def _is_forbidden_windows_test_segment(segment: str) -> bool:
+    """Returns true when `segment` is invalid as a Windows NTFS file or directory name."""
+    if not segment or segment.endswith((".", " ")):
+        return True
+    if any(ch in WINDOWS_FORBIDDEN_FILENAME_CHARS for ch in segment):
+        return True
+    base = segment.split(".", 1)[0].rstrip(" ").upper()
+    return base in WINDOWS_RESERVED_DEVICE_NAMES
+
+
+def _extract_joined_literal_path(raw_expr: str) -> tuple[str, tuple[str, ...]] | None:
+    """Extracts `(base_expr, (literal_segments...))` from `<base>.join(\"a\").join(\"b\")`."""
+    expr = raw_expr.strip().lstrip("&")
+    if ".join(" not in expr:
+        return None
+    base, rest = expr.split(".join(", 1)
+    base = base.strip()
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", base):
+        return None
+    segments: list[str] = []
+    cursor = f".join({rest}"
+    join_re = re.compile(r'^\.join\(\s*"([^"\\]+)"\s*\)')
+    while cursor:
+        match = join_re.match(cursor)
+        if match is None:
+            return None
+        for piece in match.group(1).replace("\\", "/").split("/"):
+            if piece:
+                segments.append(piece)
+        cursor = cursor[match.end() :].strip()
+    return (base, tuple(segments)) if segments else None
+
+
+def _check_windows_item_portability(
+    rel_path: str,
+    raw_text: str,
+    comment_free: str,
+    masked_text: str,
+    item: dict[str, object],
+    is_test_region: bool,
+    errors: list[str],
+) -> None:
+    """Applies cross-OS Windows portability rules to one active-on-Windows Rust item."""
+    start = int(item["start"])
+    end = int(item["end"])
+    item_raw, item_masked = _mask_rust_os_gated_blocks(
+        comment_free[start:end], masked_text[start:end], "windows"
+    )
+
+    def abs_line(local_offset: int) -> int:
+        return raw_text.count("\n", 0, start + local_offset) + 1
+
+    # Class 2a: POSIX file:/// URLs without Windows drive letter passed to FilePath/Url file-path APIs.
+    for call_start, arg_start, arg_end in _iter_balanced_calls(
+        item_raw, item_masked, RUST_FILE_URL_CALLEE_RE
+    ):
+        arg_raw = item_raw[arg_start:arg_end]
+        if RUST_POSIX_FILE_URL_LITERAL_RE.search(arg_raw):
+            errors.append(
+                f"{rel_path}:{abs_line(call_start)}: POSIX file:/// URL without Windows drive "
+                "letter fails url::Url::to_file_path() on Windows; use cfg-selected platform path "
+                "(CROSS-OS-POSIX-PATH)"
+            )
+
+    # Class 2b: Hardcoded POSIX absolute paths passed to OS-path validators or fs APIs.
+    for call_start, arg_start, arg_end in _iter_balanced_calls(
+        item_raw, item_masked, RUST_OS_PATH_CALLEE_RE
+    ):
+        arg_raw = item_raw[arg_start:arg_end]
+        if RUST_POSIX_PATH_LITERAL_RE.search(arg_raw):
+            errors.append(
+                f"{rel_path}:{abs_line(call_start)}: hardcoded POSIX absolute path in OS path/fs "
+                "call is relative or missing on Windows; use platform-native test fixtures "
+                "(CROSS-OS-POSIX-PATH)"
+            )
+
+    # Class 2c: Unix-only shell/tool Command::new(...) or ungated HOME env lookups on Windows.
+    for cmd_match in RUST_UNIX_COMMAND_RE.finditer(item_raw):
+        errors.append(
+            f"{rel_path}:{abs_line(cmd_match.start())}: Unix-only Command::new(...) call is not "
+            "gated behind #[cfg(unix)] (breaks Windows CI/runtime) (CROSS-OS-UNIX-CMD)"
+        )
+    if RUST_HOME_ENV_RE.search(item_raw) and '"USERPROFILE"' not in item_raw:
+        home_match = RUST_HOME_ENV_RE.search(item_raw)
+        if home_match is not None:
+            errors.append(
+                f"{rel_path}:{abs_line(home_match.start())}: env::var(\"HOME\") in cross-platform "
+                "code lacks USERPROFILE fallback or #[cfg(unix)] gate (CROSS-OS-ENV-HOME)"
+            )
+
+    # Class 5: Temp-directory helpers lacking an atomic sequence counter.
+    item_name = str(item["name"])
+    if item["kind"] in {"helper", "root"}:
+        fn_head = re.match(
+            r"^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+            item_masked,
+        )
+        fn_name = fn_head.group(1) if fn_head else item_name
+        if (
+            fn_name
+            and RUST_TEMP_HELPER_NAME_RE.match(fn_name)
+            and ("temp_dir(" in item_masked or "SystemTime::now(" in item_masked or "process::id(" in item_masked)
+            and "fetch_add" not in item_masked
+        ):
+            errors.append(
+                f"{rel_path}:{item['line']}: temp-directory helper '{fn_name}' lacks an atomic "
+                "sequence counter (fetch_add); concurrent calls can collide under Windows clock "
+                "granularity (CROSS-OS-TEMP-UNIQUE)"
+            )
+
+    if not is_test_region:
+        return
+
+    # Track local bindings derived directly from raw OS Path::to_str() / to_string_lossy().
+    raw_path_vars: set[str] = set()
+    raw_path_rhs_re = re.compile(
+        r"^[A-Za-z_][A-Za-z0-9_.\s()&]*\.(?:to_str|to_string_lossy)\(\)"
+        r"(?:\s*\.(?:expect|unwrap|as_ref|into_owned|to_owned|trim_end_matches)\([^)]*\)|\s*\?)*$"
+    )
+    for bind_match in RUST_RAW_PATH_BINDING_RE.finditer(item_raw):
+        var_name = bind_match.group(1)
+        rhs = bind_match.group(2).strip()
+        if (
+            raw_path_rhs_re.match(rhs)
+            and ".replace(" not in rhs
+            and "VaultPath::parse" not in rhs
+        ):
+            raw_path_vars.add(var_name)
+
+    # Class 1 & Class 4: Canonicalize vs raw path equality & VaultPath `/` vs raw OS `\` equality.
+    for call_start, arg_start, arg_end in _iter_balanced_calls(
+        item_raw, item_masked, RUST_ASSERT_EQ_RE
+    ):
+        args = _split_top_level_commas(item_raw[arg_start:arg_end], item_masked[arg_start:arg_end])
+        if len(args) < 2:
+            continue
+        left_raw, left_masked = args[0]
+        right_raw, right_masked = args[1]
+
+        left_canon = "resolve_vault_file_path(" in left_masked or "canonicalize(" in left_masked
+        right_canon = "resolve_vault_file_path(" in right_masked or "canonicalize(" in right_masked
+        if left_canon != right_canon:
+            other_masked = right_masked if left_canon else left_masked
+            if ".join(" in other_masked or "temp_dir(" in other_masked:
+                errors.append(
+                    f"{rel_path}:{abs_line(call_start)}: comparing canonicalized path against raw "
+                    "non-canonicalized path breaks on Windows (\\\\?\\ verbatim prefix & 8.3 short "
+                    "TEMP names); canonicalize both sides (CROSS-OS-CANONICAL)"
+                )
+
+        def is_normalized_vault_path_expr(expr_raw: str) -> bool:
+            return (
+                ".vault_path" in expr_raw
+                or "preferred_startup_vault_path(" in expr_raw
+                or '["vaultPath"]' in expr_raw
+            )
+
+        def is_raw_os_path_str_expr(expr_raw: str) -> bool:
+            if ".replace(" in expr_raw or "VaultPath::parse" in expr_raw or "Path::new(" in expr_raw:
+                return False
+            if ".to_str(" in expr_raw or ".to_string_lossy(" in expr_raw:
+                return True
+            return any(
+                re.search(rf"(?<!\.)\b{re.escape(var)}\b(?!\.[a-z_]*vault)", expr_raw)
+                for var in raw_path_vars
+            )
+
+        if (is_normalized_vault_path_expr(left_raw) and is_raw_os_path_str_expr(right_raw)) or (
+            is_normalized_vault_path_expr(right_raw) and is_raw_os_path_str_expr(left_raw)
+        ):
+            errors.append(
+                f"{rel_path}:{abs_line(call_start)}: comparing forward-slash normalized VaultPath "
+                "directly against raw OS Path string breaks on Windows backslashes; normalize "
+                "separators via VaultPath::parse or replace('\\\\', \"/\") (CROSS-OS-VAULT-SLASH)"
+            )
+
+    # Class 3: NTFS case-insensitive filename collisions & Windows-forbidden literal filenames in FS writes.
+    created_paths: dict[tuple[str, tuple[str, ...]], tuple[tuple[str, ...], int]] = {}
+    for call_start, arg_start, arg_end in _iter_balanced_calls(
+        item_raw, item_masked, RUST_FS_CREATE_CALLEE_RE
+    ):
+        args = _split_top_level_commas(item_raw[arg_start:arg_end], item_masked[arg_start:arg_end])
+        if not args:
+            continue
+        target_arg = args[0][0]
+        trailing = item_masked[arg_end + 1 : arg_end + 48]
+        expects_error = ".is_err()" in trailing or ".expect_err(" in trailing
+        extracted = _extract_joined_literal_path(target_arg)
+        if extracted is None and len(args) >= 2 and re.match(r"^(?:create_file|create_directory)\s*\(", item_masked[call_start:]):
+            base_candidate = args[0][0].strip().lstrip("&")
+            seg_match = re.match(r'^"([^"\\]+)"$', args[1][0].strip())
+            if seg_match and re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", base_candidate):
+                extracted = (base_candidate, (seg_match.group(1),))
+        if extracted is None:
+            continue
+        base_expr, segments = extracted
+        call_line = abs_line(call_start)
+        if not expects_error:
+            for segment in segments:
+                if _is_forbidden_windows_test_segment(segment):
                     errors.append(
-                        f"{rel_path}:{helper['line']}: ungated test helper '{helper_name}' is only "
-                        "reachable on Unix/Linux (triggers dead_code on Windows under -D warnings); "
-                        "gate it with matching #[cfg(...)] or add a cross-platform test caller"
+                        f"{rel_path}:{call_line}: cross-platform test creates Windows-forbidden "
+                        f"filename '{segment}'; gate behind #[cfg(unix)] or use portable names "
+                        "(CROSS-OS-NTFS-FS)"
                     )
-                elif on_windows and not on_linux:
+        folded_key = (base_expr, tuple(seg.lower() for seg in segments))
+        previous = created_paths.get(folded_key)
+        if previous is not None and previous[0] != segments:
+            prev_joined = "/".join(previous[0])
+            curr_joined = "/".join(segments)
+            errors.append(
+                f"{rel_path}:{call_line}: cross-platform test creates case-colliding paths "
+                f"'{prev_joined}' (line {previous[1]}) and '{curr_joined}' under '{base_expr}', "
+                "which overwrite each other on Windows NTFS; use distinct names or gate case-tie "
+                "tests behind #[cfg(unix)] (CROSS-OS-NTFS-FS)"
+            )
+        else:
+            created_paths[folded_key] = (segments, call_line)
+
+
+def check_rust_cross_os_portability(
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+) -> None:
+    """Enforces cross-OS Windows portability classes across active-on-Windows Rust code and tests."""
+    external_mod_cfgs = _collect_external_mod_cfgs(files, root)
+
+    def walk_region(
+        rel_path: str,
+        raw_text: str,
+        comment_free: str,
+        masked_text: str,
+        span_start: int,
+        span_end: int,
+        parent_linux: bool,
+        parent_windows: bool,
+        in_test: bool,
+    ) -> None:
+        if not parent_windows:
+            return
+        items = _parse_rust_top_level_items(
+            raw_text, masked_text, span_start, span_end, parent_linux, parent_windows
+        )
+        for item in items:
+            item_linux = bool(item["active_linux"])
+            item_windows = bool(item["active_windows"])
+            if not item_windows:
+                continue
+            item_in_test = in_test or bool(item["is_cfg_test"]) or bool(item["is_test"])
+            if item["kind"] == "mod":
+                walk_region(
+                    rel_path,
+                    raw_text,
+                    comment_free,
+                    masked_text,
+                    int(item["body_start"]),
+                    int(item["body_end"]),
+                    item_linux,
+                    item_windows,
+                    item_in_test,
+                )
+            elif item["kind"] in {"root", "helper", "impl"}:
+                _check_windows_item_portability(
+                    rel_path,
+                    raw_text,
+                    comment_free,
+                    masked_text,
+                    item,
+                    item_in_test,
+                    errors,
+                )
+
+    for path in files:
+        if path.suffix != ".rs":
+            continue
+        rel_path = path.relative_to(root).as_posix()
+        if not rel_path.startswith(("crates/", "plugins/")):
+            continue
+        text = path.read_text(encoding="utf-8")
+        comment_free = mask_rust_comments_only(text)
+        masked = mask_rust_non_code(text)
+        inherited = external_mod_cfgs.get(path.resolve())
+        is_integration_test = "/tests/" in f"/{rel_path}"
+        if inherited is not None:
+            parent_linux, parent_windows, is_test_mod = inherited
+        else:
+            parent_linux, parent_windows, is_test_mod = True, True, is_integration_test
+        walk_region(
+            rel_path,
+            text,
+            comment_free,
+            masked,
+            0,
+            len(text),
+            parent_linux,
+            parent_windows,
+            is_test_mod,
+        )
+
+
+def check_script_cross_os_hygiene(
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+) -> None:
+    """Enforces cross-OS LF writes, explicit UTF-8 encoding, and portable shell/JS test idioms."""
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        if path.suffix == ".py" and rel.startswith(("scripts/", "tests/scripts/")):
+            text = path.read_text(encoding="utf-8")
+            try:
+                tree = ast.parse(text, filename=rel)
+            except SyntaxError as error:
+                errors.append(f"{rel}:{error.lineno or 1}: invalid Python syntax ({error.msg})")
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                method = node.func.attr
+                if method not in {"write_text", "read_text"}:
+                    continue
+                keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                line_no = node.lineno
+                if "encoding" not in keywords:
                     errors.append(
-                        f"{rel_path}:{helper['line']}: ungated test helper '{helper_name}' is only "
-                        "reachable on Windows (triggers dead_code on Unix/Linux under -D warnings); "
-                        "gate it with matching #[cfg(...)] or add a cross-platform test caller"
+                        f"{rel}:{line_no}: Path.{method}() must specify encoding=\"utf-8\" "
+                        "(CROSS-OS-SCRIPT-HYGIENE)"
+                    )
+                if method == "write_text":
+                    newline_val = keywords.get("newline")
+                    is_lf = (
+                        isinstance(newline_val, ast.Constant) and newline_val.value == "\n"
+                    )
+                    if not is_lf:
+                        errors.append(
+                            f"{rel}:{line_no}: Path.write_text() must specify newline=\"\\n\" so "
+                            "Windows does not emit CRLF (CROSS-OS-SCRIPT-HYGIENE)"
+                        )
+        elif path.suffix == ".mjs" and rel.startswith("tests/frontend/"):
+            text = path.read_text(encoding="utf-8")
+            for match in JS_URL_PATHNAME_RE.finditer(text):
+                line_no = text.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line_no}: new URL(..., import.meta.url).pathname breaks on Windows "
+                    "drive paths (produces /C:/...); use fileURLToPath(...) instead "
+                    "(CROSS-OS-JS-PATH)"
+                )
+        elif path.suffix == ".sh" and rel.startswith("scripts/") and rel != "scripts/install-linux.sh":
+            text = path.read_text(encoding="utf-8")
+            lines = text.splitlines()
+            for line_no, line in enumerate(lines, 1):
+                stripped = line.lstrip()
+                if stripped.startswith("#"):
+                    continue
+                if SH_BARE_PYTHON3_RE.match(line):
+                    window = "\n".join(lines[max(0, line_no - 5) : line_no])
+                    if "command -v python3" not in window:
+                        errors.append(
+                            f"{rel}:{line_no}: bare 'python3' fails on Windows Git Bash where "
+                            "setup-python provides 'python'; resolve Python portably "
+                            "(CROSS-OS-SCRIPT-HYGIENE)"
+                        )
+                if SH_RUST_VERSION_OR_TARGET_RE.search(line) and "tr -d '\\r'" not in line and 'tr -d "\\r"' not in line:
+                    errors.append(
+                        f"{rel}:{line_no}: rustc/rustup command output must pipe through "
+                        "tr -d '\\r' for Windows CRLF safety (CROSS-OS-SCRIPT-HYGIENE)"
                     )
 
 
@@ -2562,6 +3396,21 @@ def check_verify_script_parity(
                 )
 
 
+    tests_body = extract_brace_block(text, "run_rust_tests()")
+    if not tests_body:
+        errors.append(f"{VERIFY_SCRIPT_REL_PATH}: missing run_rust_tests() function")
+    else:
+        test_commands = _extract_shell_commands(tests_body, "cargo test")
+        if not test_commands:
+            errors.append(f"{VERIFY_SCRIPT_REL_PATH}: run_rust_tests() contains no cargo test call")
+        for command in test_commands:
+            if "--no-fail-fast" not in command:
+                errors.append(
+                    f"{VERIFY_SCRIPT_REL_PATH}: run_rust_tests() command missing '--no-fail-fast' "
+                    f"(hides downstream Windows crate failures): {command}"
+                )
+
+
 def check_toolchain_and_ci_parity(
     errors: list[str],
     root: pathlib.Path = ROOT,
@@ -2575,6 +3424,11 @@ def check_toolchain_and_ci_parity(
 
 def main() -> int:
     """Runs all automated Stratomicon rule checks and reports findings."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="Check Stratomicon engineering rules.")
     parser.add_argument(
         "--show-advisories",
@@ -2598,6 +3452,7 @@ def main() -> int:
     check_api_contract_parity(files, errors)
     check_code_workspace(files, errors)
     check_toolchain_and_ci_parity(errors)
+    check_script_cross_os_hygiene(files, errors)
 
     if args.show_advisories and advisories:
         print(f"Advisories ({len(advisories)}):")

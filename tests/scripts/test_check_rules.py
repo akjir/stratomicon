@@ -36,10 +36,10 @@ class PlatformGatedTestHelperTests(unittest.TestCase):
 
     def _run_helper_check(self, relative_path: str, source: str) -> list[str]:
         with tempfile.TemporaryDirectory(prefix="stratomicon-rules-test-") as temp_dir:
-            root = pathlib.Path(temp_dir)
+            root = pathlib.Path(temp_dir).resolve()
             target = root / relative_path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(source, encoding="utf-8")
+            target.write_text(source, encoding="utf-8", newline="\n")
             errors: list[str] = []
             CHECK_RULES.check_rust_platform_gated_test_helpers([target], errors, root=root)
             return errors
@@ -169,21 +169,314 @@ mod unix_only_tests {
         errors = self._run_helper_check("crates/demo/src/unix_mod.rs", source)
         self.assertEqual(errors, [], f"expected no errors, got: {errors}")
 
+    def test_detects_nested_cfg_test_mod_const_struct_and_os_imports(self) -> None:
+        source = """\
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    const UNIX_ONLY_CONST: usize = 7;
+
+    struct UnixOnlyFixture {
+        value: usize,
+    }
+
+    impl UnixOnlyFixture {
+        fn new() -> Self {
+            Self { value: UNIX_ONLY_CONST }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_test() {
+        let fixture = UnixOnlyFixture::new();
+        assert_eq!(fixture.value, 7);
+    }
+}
+"""
+        errors = self._run_helper_check("crates/demo/src/nested.rs", source)
+        joined = "\n".join(errors)
+        self.assertIn("std::os::unix::*", joined)
+        self.assertIn("UNIX_ONLY_CONST", joined)
+        self.assertIn("UnixOnlyFixture", joined)
+
+    def test_respects_external_path_module_os_gate_and_escaped_quote_char(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-rules-ext-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            parent = root / "crates" / "demo" / "src" / "lib.rs"
+            child = root / "crates" / "demo" / "src" / "unix_tests.rs"
+            parent.parent.mkdir(parents=True, exist_ok=True)
+            parent.write_text(
+                '#[cfg(all(test, unix))]\n#[path = "unix_tests.rs"]\nmod tests;\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            child.write_text(
+                "fn only_linux() -> char { '\\'' }\n"
+                "#[cfg(target_os = \"linux\")]\n"
+                "#[test]\n"
+                "fn run() { assert_eq!(only_linux(), '\\''); }\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errors: list[str] = []
+            CHECK_RULES.check_rust_platform_gated_test_helpers([parent, child], errors, root=root)
+            self.assertEqual(errors, [], f"expected no errors, got: {errors}")
+
+        masked = CHECK_RULES.mask_rust_non_code("let q = '\\''; let after = 1;")
+        self.assertIn("let after = 1;", masked)
+
+
+class RustCrossOsPortabilityTests(unittest.TestCase):
+    """Verifies check_rust_cross_os_portability catches derivable Windows CI failure classes."""
+
+    def _run_portability_check(self, relative_path: str, source: str) -> list[str]:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-cross-os-test-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            target = root / relative_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(source, encoding="utf-8", newline="\n")
+            errors: list[str] = []
+            CHECK_RULES.check_rust_cross_os_portability([target], errors, root=root)
+            return errors
+
+    def test_detects_canonical_vs_raw_path_comparison(self) -> None:
+        bad = """\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bad_canonical_eq() {
+        assert_eq!(
+            state.core().resolve_vault_file_path("a.txt").unwrap(),
+            vault_dir.join("a.txt")
+        );
+    }
+}
+"""
+        errors = self._run_portability_check("crates/demo/src/ipc_tests.rs", bad)
+        self.assertTrue(any("CROSS-OS-CANONICAL" in err for err in errors), errors)
+
+        good = """\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn good_canonical_eq() {
+        assert_eq!(
+            state.core().resolve_vault_file_path("a.txt").unwrap(),
+            fs::canonicalize(vault_dir.join("a.txt")).unwrap()
+        );
+    }
+}
+"""
+        self.assertEqual(
+            self._run_portability_check("crates/demo/src/ipc_tests.rs", good), []
+        )
+
+    def test_detects_posix_file_url_and_posix_absolute_path_in_os_validators(self) -> None:
+        bad = """\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bad_posix_fixtures() {
+        let u = FilePath::from_str("file:///home/alice/Welcome.nom").unwrap();
+        let _ = validate_local_open_path(Path::new("/home/alice/paper.pdf"));
+        let _ = validate_system_path("/tmp/../etc/passwd");
+        let _ = read_bounded_external_import_file("/tmp/file.png", 128);
+    }
+}
+"""
+        errors = self._run_portability_check("crates/demo/src/platform_tests.rs", bad)
+        self.assertEqual(len(errors), 4, f"expected 4 errors, got: {errors}")
+
+        gated = """\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn gated_fixtures() {
+        #[cfg(unix)]
+        {
+            let _ = FilePath::from_str("file:///home/alice/Welcome.nom").unwrap();
+            let _ = validate_local_open_path(Path::new("/home/alice/paper.pdf"));
+        }
+        #[cfg(windows)]
+        {
+            let _ = FilePath::from_str("file:///C:/Users/alice/Welcome.nom").unwrap();
+            let _ = validate_local_open_path(Path::new(r"C:\\Users\\alice\\paper.pdf"));
+        }
+    }
+}
+"""
+        self.assertEqual(
+            self._run_portability_check("crates/demo/src/platform_tests.rs", gated), []
+        )
+
+    def test_detects_ntfs_case_collision_and_windows_forbidden_filenames(self) -> None:
+        bad = """\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bad_ntfs_names() {
+        fs::write(root.join("Apple.txt"), "a").unwrap();
+        fs::write(root.join("apple.txt"), "b").unwrap();
+        fs::write(root.join("CON.txt"), "c").unwrap();
+        fs::write(root.join("note:ads.txt"), "d").unwrap();
+    }
+}
+"""
+        errors = self._run_portability_check("crates/demo/src/fs_tests.rs", bad)
+        joined = "\n".join(errors)
+        self.assertIn("case-colliding paths", joined)
+        self.assertIn("CON.txt", joined)
+        self.assertIn("note:ads.txt", joined)
+
+    def test_detects_vault_path_vs_raw_os_path_str_comparison(self) -> None:
+        bad = """\
+#[test]
+fn bad_slash_compare() {
+    let vault_str = vault_dir.to_str().expect("utf8");
+    assert_eq!(status.vault_path.as_deref(), Some(vault_str));
+    assert_eq!(body["vaultPath"], json!(vault_dir.to_str().expect("utf8")));
+    assert_eq!(core.preferred_startup_vault_path().as_deref(), Some(vault_dir.to_string_lossy().as_ref()));
+}
+"""
+        errors = self._run_portability_check("crates/demo/tests/api.rs", bad)
+        self.assertEqual(len(errors), 3, f"expected 3 errors, got: {errors}")
+
+        good = """\
+#[test]
+fn good_slash_compare() {
+    let expected = vault_dir.to_str().expect("utf8").replace('\\\\', "/");
+    assert_eq!(status.vault_path.as_deref(), Some(expected.as_str()));
+    let moved = state.move_vault(vault_dir.to_str().expect("utf8")).expect("move");
+    assert_eq!(core.preferred_startup_vault_path().as_deref(), Some(moved.vault.path.as_str()));
+}
+"""
+        self.assertEqual(self._run_portability_check("crates/demo/tests/api.rs", good), [])
+
+    def test_detects_temp_helper_missing_atomic_counter(self) -> None:
+        bad = """\
+fn unique_temp_vault(label: &str) -> PathBuf {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    std::env::temp_dir().join(format!("{label}-{nanos}"))
+}
+"""
+        errors = self._run_portability_check("crates/demo/tests/common.rs", bad)
+        self.assertTrue(any("CROSS-OS-TEMP-UNIQUE" in err for err in errors), errors)
+
+        good = """\
+fn unique_temp_vault(label: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{label}-{}-{seq}", std::process::id()))
+}
+"""
+        self.assertEqual(self._run_portability_check("crates/demo/tests/common.rs", good), [])
+
+    def test_detects_unix_command_and_ungated_home_env_on_windows(self) -> None:
+        bad = """\
+fn run_unix_stuff() {
+    let _ = Command::new("chmod").arg("600").status();
+    let _ = env::var_os("HOME");
+}
+"""
+        errors = self._run_portability_check("crates/demo/src/os.rs", bad)
+        joined = "\n".join(errors)
+        self.assertIn("CROSS-OS-UNIX-CMD", joined)
+        self.assertIn("CROSS-OS-ENV-HOME", joined)
+
+        good = """\
+fn run_portable_stuff() {
+    #[cfg(unix)]
+    let _ = Command::new("chmod").arg("600").status();
+    let _ = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
+}
+"""
+        self.assertEqual(self._run_portability_check("crates/demo/src/os.rs", good), [])
+
+    def test_inherits_os_gate_from_parent_mod_declaration(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-mod-cfg-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            mod_file = root / "crates" / "demo" / "src" / "mod.rs"
+            linux_file = root / "crates" / "demo" / "src" / "linux_only.rs"
+            mod_file.parent.mkdir(parents=True, exist_ok=True)
+            mod_file.write_text(
+                '#[cfg(target_os = "linux")]\nmod linux_only;\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            linux_file.write_text(
+                'fn home() { let _ = env::var_os("HOME"); }\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            errors: list[str] = []
+            CHECK_RULES.check_rust_cross_os_portability([mod_file, linux_file], errors, root=root)
+            self.assertEqual(errors, [], f"expected no errors, got: {errors}")
+
+
+class ScriptCrossOsHygieneTests(unittest.TestCase):
+    """Verifies check_script_cross_os_hygiene catches CRLF Python writes and unportable shell calls."""
+
+    def _run_script_check(self, relative_path: str, content: str) -> list[str]:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-script-hygiene-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            target = root / relative_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8", newline="\n")
+            errors: list[str] = []
+            CHECK_RULES.check_script_cross_os_hygiene([target], errors, root=root)
+            return errors
+
+    def test_rejects_python_write_text_without_lf_newline_or_utf8(self) -> None:
+        errors = self._run_script_check(
+            "scripts/gen.py",
+            'path.write_text("hello", encoding="utf-8")\nother.read_text()\n',
+        )
+        self.assertEqual(len(errors), 2, f"expected 2 errors, got: {errors}")
+
+        ok = self._run_script_check(
+            "scripts/gen.py",
+            'path.write_text("hello", encoding="utf-8", newline="\\n")\nother.read_text(encoding="utf-8")\n',
+        )
+        self.assertEqual(ok, [])
+
+    def test_rejects_bare_python3_and_unstripped_rustup_in_cross_platform_shell(self) -> None:
+        errors = self._run_script_check(
+            "scripts/tool.sh",
+            'installed="$(rustup target list --installed)"\npython3 scripts/check-rules.py\n',
+        )
+        self.assertEqual(len(errors), 2, f"expected 2 errors, got: {errors}")
+
+        linux_only_ok = self._run_script_check(
+            "scripts/install-linux.sh",
+            "python3 -c 'print(1)'\n",
+        )
+        self.assertEqual(linux_only_ok, [])
+
+    def test_rejects_url_pathname_in_frontend_tests(self) -> None:
+        errors = self._run_script_check(
+            "tests/frontend/sample.test.mjs",
+            'const dir = new URL("./fixtures", import.meta.url).pathname;\n',
+        )
+        self.assertEqual(len(errors), 1, f"expected 1 error, got: {errors}")
+        self.assertIn("CROSS-OS-JS-PATH", errors[0])
+
 
 class VerifyScriptParityTests(unittest.TestCase):
-    """Verifies check_verify_script_parity enforces --all-targets and -D warnings."""
+    """Verifies check_verify_script_parity enforces --all-targets, -D warnings, and --no-fail-fast."""
 
     def _run_verify_check(self, script_text: str) -> list[str]:
         with tempfile.TemporaryDirectory(prefix="stratomicon-verify-test-") as temp_dir:
-            root = pathlib.Path(temp_dir)
+            root = pathlib.Path(temp_dir).resolve()
             verify_path = root / "scripts" / "verify.sh"
             verify_path.parent.mkdir(parents=True, exist_ok=True)
-            verify_path.write_text(script_text, encoding="utf-8")
+            verify_path.write_text(script_text, encoding="utf-8", newline="\n")
             errors: list[str] = []
             CHECK_RULES.check_verify_script_parity(root, errors)
             return errors
 
-    def test_rejects_cross_clippy_without_all_targets(self) -> None:
+    def test_rejects_cross_clippy_without_all_targets_and_tests_without_no_fail_fast(self) -> None:
         script = """\
 run_clippy_checks() {
     cargo clippy --workspace --all-targets -- -D warnings
@@ -194,10 +487,15 @@ run_cross_clippy_checks() {
         --target x86_64-pc-windows-gnu \\
         -- -D warnings
 }
+run_rust_tests() {
+    cargo test --workspace
+}
 """
         errors = self._run_verify_check(script)
-        self.assertEqual(len(errors), 1, f"expected 1 error, got: {errors}")
-        self.assertIn("--all-targets", errors[0])
+        self.assertEqual(len(errors), 2, f"expected 2 errors, got: {errors}")
+        joined = "\n".join(errors)
+        self.assertIn("--all-targets", joined)
+        self.assertIn("--no-fail-fast", joined)
 
     def test_accepts_host_and_cross_clippy_with_all_targets_and_warnings_denied(self) -> None:
         script = """\
@@ -209,6 +507,9 @@ run_cross_clippy_checks() {
     cargo clippy --workspace --all-targets --target "$target" -- -D warnings
     cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
 }
+run_rust_tests() {
+    cargo test --workspace --no-fail-fast
+}
 """
         errors = self._run_verify_check(script)
         self.assertEqual(errors, [], f"expected no errors, got: {errors}")
@@ -219,12 +520,12 @@ class FrontendLayerBoundaryTests(unittest.TestCase):
 
     def _run_layer_check(self, file_map: dict[str, str]) -> list[str]:
         with tempfile.TemporaryDirectory(prefix="stratomicon-fe-layers-test-") as temp_dir:
-            root = pathlib.Path(temp_dir)
+            root = pathlib.Path(temp_dir).resolve()
             paths: list[pathlib.Path] = []
             for rel_path, content in file_map.items():
                 target = root / rel_path
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
+                target.write_text(content, encoding="utf-8", newline="\n")
                 paths.append(target)
             errors: list[str] = []
             CHECK_RULES.check_frontend_layer_boundaries(paths, errors, root=root)

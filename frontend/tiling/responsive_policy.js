@@ -76,18 +76,26 @@ export function resolvePresentationPolicy(metrics) {
         };
     }
 
-    const baselineStageHeight = Number.isFinite(metrics?.baselineStageHeight)
-        ? metrics.baselineStageHeight
-        : metrics?.previousStageHeight;
-    const baselineStageWidth = Number.isFinite(metrics?.baselineStageWidth)
-        ? metrics.baselineStageWidth
-        : metrics?.previousStageWidth;
+    const baselineStageHeight =
+        typeof metrics?.baselineStageHeight === "number" && Number.isFinite(metrics.baselineStageHeight)
+            ? metrics.baselineStageHeight
+            : typeof metrics?.previousStageHeight === "number" &&
+                Number.isFinite(metrics.previousStageHeight)
+              ? metrics.previousStageHeight
+              : null;
+    const baselineStageWidth =
+        typeof metrics?.baselineStageWidth === "number" && Number.isFinite(metrics.baselineStageWidth)
+            ? metrics.baselineStageWidth
+            : typeof metrics?.previousStageWidth === "number" &&
+                Number.isFinite(metrics.previousStageWidth)
+              ? metrics.previousStageWidth
+              : null;
     const wasKeyboardShrinkActive = Boolean(metrics?.previousSoftKeyboardShrinkActive);
     const widthUnchanged =
-        Number.isFinite(baselineStageWidth) &&
+        baselineStageWidth !== null &&
         Math.abs(stageWidth - baselineStageWidth) <= SOFT_KEYBOARD_WIDTH_TOLERANCE_PX;
     const heightShrunk =
-        Number.isFinite(baselineStageHeight) &&
+        baselineStageHeight !== null &&
         baselineStageHeight - stageHeight >= SOFT_KEYBOARD_HEIGHT_DROP_PX;
     const softKeyboardShrinkActive =
         Boolean(metrics?.isEditableFocused) &&

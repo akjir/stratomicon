@@ -8,7 +8,7 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,10 +18,13 @@ use crate::system_fs::{archive_tar, SystemFsRuntime};
 
 use super::*;
 
+static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn unique_temp_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "stratomicon-sysfs-{label}-{}-{nanos}",
+        "stratomicon-sysfs-{label}-{}-{nanos}-{sequence}",
         std::process::id()
     ));
     fs::create_dir_all(&path)?;
@@ -30,25 +33,136 @@ fn unique_temp_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
 
 #[test]
 fn path_and_segment_validators_reject_traversal_nul_and_bidi_characters() {
-    for invalid_path in [
+    #[cfg(windows)]
+    let invalid_paths = [
+        "",
+        r"relative\path",
+        r"C:\temp\..\Windows",
+        "C:\\temp\\has\0nul",
+        "C:\\temp\\has\u{202E}bidi",
+        "C:\\temp\\has\nnewline",
+        r"\\.\pipe\test",
+    ];
+    #[cfg(not(windows))]
+    let invalid_paths = [
         "",
         "relative/path",
         "/tmp/../etc/passwd",
         "/tmp/has\0nul",
         "/tmp/has\u{202E}bidi",
         "/tmp/has\nnewline",
-    ] {
-        assert!(matches!(
-            shared::validate_system_path(invalid_path),
-            Err(IpcError::SystemFsInvalidPath)
-        ));
+    ];
+    for invalid_path in invalid_paths {
+        assert!(
+            matches!(
+                shared::validate_system_path(invalid_path),
+                Err(IpcError::SystemFsInvalidPath)
+            ),
+            "expected SystemFsInvalidPath for `{invalid_path:?}`"
+        );
     }
     for invalid_segment in ["", ".", "..", "a/b", "a\\b", "bad\0name", "bad\u{202E}name"] {
-        assert!(matches!(
-            shared::validate_single_segment(invalid_segment),
-            Err(IpcError::SystemFsInvalidPath)
-        ));
+        assert!(
+            matches!(
+                shared::validate_single_segment(invalid_segment),
+                Err(IpcError::SystemFsInvalidPath)
+            ),
+            "expected SystemFsInvalidPath for segment `{invalid_segment:?}`"
+        );
     }
+    #[cfg(windows)]
+    for windows_invalid_segment in [
+        "note.txt:ads",
+        "file.",
+        "file ",
+        "CON",
+        "NUL .txt",
+        "com1.log",
+    ] {
+        assert!(
+            matches!(
+                shared::validate_single_segment(windows_invalid_segment),
+                Err(IpcError::SystemFsInvalidPath)
+            ),
+            "expected Windows SystemFsInvalidPath for segment `{windows_invalid_segment:?}`"
+        );
+    }
+}
+
+#[test]
+fn is_forbidden_windows_segment_rejects_ads_trailing_dots_spaces_and_dos_devices() {
+    for forbidden in [
+        "note.txt:ads",
+        "file.",
+        "file ",
+        "CON",
+        "con",
+        "PRN",
+        "AUX",
+        "NUL",
+        "NUL .txt",
+        "com1.log",
+        "LPT9.txt",
+        "bad*name",
+        "a<b",
+        "a>b",
+        "a\"b",
+        "a|b",
+        "a?b",
+    ] {
+        assert!(
+            shared::is_forbidden_windows_segment(forbidden),
+            "expected forbidden Windows segment for `{forbidden:?}`"
+        );
+    }
+    for valid in [
+        "report-1.txt",
+        "COM0.txt",
+        "CON1.txt",
+        ".gitignore",
+        "archive.tar.gz",
+    ] {
+        assert!(
+            !shared::is_forbidden_windows_segment(valid),
+            "expected allowed Windows segment for `{valid:?}`"
+        );
+    }
+}
+
+#[test]
+fn first_valid_directory_candidate_skips_invalid_paths_and_returns_first_existing_dir() {
+    let root = unique_temp_dir("home-candidates").expect("temp dir");
+    let valid_first = root.join("home-a");
+    let valid_second = root.join("home-b");
+    let regular_file = root.join("not-a-dir.txt");
+    let missing_dir = root.join("missing-dir");
+    fs::create_dir_all(&valid_first).expect("create first home");
+    fs::create_dir_all(&valid_second).expect("create second home");
+    fs::write(&regular_file, "file").expect("create regular file");
+
+    let resolved = places_recents::first_valid_directory_candidate([
+        PathBuf::from(""),
+        PathBuf::from("relative/home"),
+        PathBuf::from("/c/Users/gitbash-nonexistent"),
+        regular_file.clone(),
+        missing_dir.clone(),
+        valid_first.clone(),
+        valid_second,
+    ]);
+    assert_eq!(resolved, Some(valid_first));
+
+    let none_valid = places_recents::first_valid_directory_candidate([
+        PathBuf::from("relative/home"),
+        regular_file,
+        missing_dir,
+    ]);
+    assert_eq!(none_valid, None);
+    assert_eq!(
+        places_recents::first_valid_directory_candidate(Vec::<PathBuf>::new()),
+        None
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -446,7 +560,7 @@ fn list_directory_skips_hidden_entries_and_sorts_ascii_case_insensitively() {
     fs::create_dir_all(root.join("Alpha")).expect("create Alpha dir");
     fs::write(root.join("beta.txt"), "b").expect("create beta");
     fs::write(root.join("Apple.txt"), "a").expect("create Apple");
-    fs::write(root.join("apple.txt"), "a2").expect("create apple");
+    fs::write(root.join("cherry.txt"), "c").expect("create cherry");
 
     let root_str = root.to_str().expect("utf8 root");
     let visible = list_directory(root_str, false).expect("list without hidden");
@@ -461,12 +575,50 @@ fn list_directory_skips_hidden_entries_and_sorts_ascii_case_insensitively() {
     );
     assert_eq!(
         visible_names,
-        vec!["Alpha", "zeta", "Apple.txt", "apple.txt", "beta.txt"]
+        vec!["Alpha", "zeta", "Apple.txt", "beta.txt", "cherry.txt"]
     );
 
     let all = list_directory(root_str, true).expect("list with hidden");
     assert!(all.entries.iter().any(|entry| entry.name == ".hidden-dir"));
     assert!(all.entries.iter().any(|entry| entry.name == ".hidden-file"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_list_directory_breaks_case_only_ties_deterministically() {
+    let root = unique_temp_dir("list-case-tie").expect("temp dir");
+    fs::write(root.join("beta.txt"), "b").expect("create beta");
+    fs::write(root.join("apple.txt"), "a2").expect("create apple");
+    fs::write(root.join("Apple.txt"), "a1").expect("create Apple");
+
+    let listing = list_directory(root.to_str().expect("utf8 root"), false).expect("list dir");
+    let names: Vec<&str> = listing
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["Apple.txt", "apple.txt", "beta.txt"]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn delete_permanently_removes_readonly_file_cleanly() {
+    let root = unique_temp_dir("delete-readonly").expect("temp dir");
+    let readonly_file = root.join("locked.txt");
+    fs::write(&readonly_file, "readonly payload").expect("create readonly file");
+    let mut permissions = fs::metadata(&readonly_file)
+        .expect("readonly file metadata")
+        .permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&readonly_file, permissions).expect("mark file readonly");
+
+    let cancel = AtomicBool::new(false);
+    delete_permanently(&[readonly_file.to_string_lossy().into_owned()], &cancel)
+        .expect("delete_permanently must remove readonly files cleanly");
+    assert!(!readonly_file.exists());
 
     let _ = fs::remove_dir_all(&root);
 }

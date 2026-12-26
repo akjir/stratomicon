@@ -27,15 +27,7 @@ export function balanceTree(root) {
     if (!root) {
         return null;
     }
-    if (root.type === "leaf") {
-        return root;
-    }
-    return {
-        ...root,
-        first: balanceTree(root.first),
-        ratio: 0.5,
-        second: balanceTree(root.second),
-    };
+    return balanceNode(root);
 }
 
 /**
@@ -64,27 +56,6 @@ export function createLeaf(windowId, nodeId = nextNodeId("lf")) {
         id: nodeId,
         type: "leaf",
         windowId,
-    };
-}
-
-/**
- * Creates a split node dividing space along `axis` (`"row"` or `"column"`).
- * @param {"row" | "column"} axis Split direction.
- * @param {BspNode} first First child node (left or top).
- * @param {BspNode} second Second child node (right or bottom).
- * @param {number} [ratio] Split ratio in `[0.15, 0.85]`.
- * @param {string} [nodeId] Optional explicit node identifier.
- * @returns {BspSplitNode}
- */
-export function createSplit(axis, first, second, ratio = 0.5, nodeId = nextNodeId("sp")) {
-    return {
-        axis: axis === "column" ? "column" : "row",
-        first,
-        id: nodeId,
-        preserveSplit: true,
-        ratio: clampSplitRatio(ratio),
-        second,
-        type: "split",
     };
 }
 
@@ -127,6 +98,47 @@ export function deserializeTreeFlat(flatPayload, allowedWindowIds) {
 }
 
 /**
+ * Locates the nearest enclosing split node matching `axis` (`"row"` or `"column"`) above `windowId`.
+ * @param {BspNode | null} root Tree root node.
+ * @param {string} windowId Target leaf window identifier.
+ * @param {BspAxis} axis Split axis (`"row"` for horizontal resize, `"column"` for vertical resize).
+ * @returns {{ isFirstBranch: boolean, splitId: string } | null}
+ */
+export function findAncestorSplitForAxis(root, windowId, axis) {
+    if (!root || typeof windowId !== "string" || (axis !== "row" && axis !== "column")) {
+        return null;
+    }
+    const walk = (node) => {
+        if (!node) {
+            return null;
+        }
+        if (node.type === "leaf") {
+            return node.windowId === windowId ? { match: null } : null;
+        }
+        const firstResult = walk(node.first);
+        if (firstResult !== null) {
+            if (firstResult.match !== null) {
+                return firstResult;
+            }
+            return {
+                match: node.axis === axis ? { isFirstBranch: true, splitId: node.id } : null,
+            };
+        }
+        const secondResult = walk(node.second);
+        if (secondResult !== null) {
+            if (secondResult.match !== null) {
+                return secondResult;
+            }
+            return {
+                match: node.axis === axis ? { isFirstBranch: false, splitId: node.id } : null,
+            };
+        }
+        return null;
+    };
+    return walk(root)?.match ?? null;
+}
+
+/**
  * Locates the leaf node referencing `windowId`, or `null` if absent.
  * @param {BspNode | null} root Tree root node.
  * @param {string} windowId Target window identifier.
@@ -140,25 +152,6 @@ export function findLeaf(root, windowId) {
         return root.windowId === windowId ? root : null;
     }
     return findLeaf(root.first, windowId) ?? findLeaf(root.second, windowId);
-}
-
-/**
- * Locates the immediate parent split node of `windowId`, or `null` if `windowId` is root or absent.
- * @param {BspNode | null} root Tree root node.
- * @param {string} windowId Child leaf window identifier.
- * @returns {BspSplitNode | null}
- */
-export function findParentSplit(root, windowId) {
-    if (!root || root.type === "leaf") {
-        return null;
-    }
-    if (
-        (root.first.type === "leaf" && root.first.windowId === windowId) ||
-        (root.second.type === "leaf" && root.second.windowId === windowId)
-    ) {
-        return root;
-    }
-    return findParentSplit(root.first, windowId) ?? findParentSplit(root.second, windowId);
 }
 
 /**
@@ -383,11 +376,11 @@ export function setSplitRatio(root, splitId, nextRatio) {
         return clamped === root.ratio ? root : { ...root, ratio: clamped };
     }
     const nextFirst = setSplitRatio(root.first, splitId, nextRatio);
-    if (nextFirst !== root.first) {
+    if (nextFirst !== null && nextFirst !== root.first) {
         return { ...root, first: nextFirst };
     }
     const nextSecond = setSplitRatio(root.second, splitId, nextRatio);
-    if (nextSecond !== root.second) {
+    if (nextSecond !== null && nextSecond !== root.second) {
         return { ...root, second: nextSecond };
     }
     return root;
@@ -495,6 +488,42 @@ function advanceNodeCounterFromTree(node) {
     }
 }
 
+/**
+ * @param {BspNode} node
+ * @returns {BspNode}
+ */
+function balanceNode(node) {
+    if (node.type === "leaf") {
+        return node;
+    }
+    return {
+        ...node,
+        first: balanceNode(node.first),
+        ratio: 0.5,
+        second: balanceNode(node.second),
+    };
+}
+
+/**
+ * @param {"row" | "column"} axis
+ * @param {BspNode} first
+ * @param {BspNode} second
+ * @param {number} [ratio]
+ * @param {string} [nodeId]
+ * @returns {BspSplitNode}
+ */
+function createSplit(axis, first, second, ratio = 0.5, nodeId = nextNodeId("sp")) {
+    return {
+        axis: axis === "column" ? "column" : "row",
+        first,
+        id: nodeId,
+        preserveSplit: true,
+        ratio: clampSplitRatio(ratio),
+        second,
+        type: "split",
+    };
+}
+
 function deduplicateAndSanitizeNodeIds(node, seenNodeIds) {
     const match = GENERATED_NODE_ID_PATTERN.exec(node.id);
     const unsafeGeneratedId = match !== null && parseSafeRestoredCounter(match[1]) === null;
@@ -522,6 +551,24 @@ function deduplicateAndSanitizeNodeIds(node, seenNodeIds) {
         id: resolvedId,
         second: nextSecond,
     };
+}
+
+/**
+ * @param {BspNode | null} root
+ * @param {string} windowId
+ * @returns {BspSplitNode | null}
+ */
+function findParentSplit(root, windowId) {
+    if (!root || root.type === "leaf") {
+        return null;
+    }
+    if (
+        (root.first.type === "leaf" && root.first.windowId === windowId) ||
+        (root.second.type === "leaf" && root.second.windowId === windowId)
+    ) {
+        return root;
+    }
+    return findParentSplit(root.first, windowId) ?? findParentSplit(root.second, windowId);
 }
 
 function nextNodeId(prefix) {

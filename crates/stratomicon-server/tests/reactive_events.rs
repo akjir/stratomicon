@@ -9,6 +9,7 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,11 +27,17 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tower::ServiceExt;
 
+static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    std::env::temp_dir().join(format!("stratomicon-server-reactive-{label}-{nanos}"))
+    let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "stratomicon-server-reactive-{label}-{}-{nanos}-{sequence}",
+        std::process::id()
+    ))
 }
 
 async fn send_json(
@@ -254,7 +261,7 @@ async fn embedded_mode_blocks_remote_vault_switching_until_config_opt_in() {
     assert_eq!(switched_status, StatusCode::OK);
     assert_eq!(
         switched_snapshot["vaultPath"],
-        json!(vault_two.to_str().expect("utf8"))
+        json!(vault_two.to_str().expect("utf8").replace('\\', "/"))
     );
 
     let (closed_ok, _) = send_json(

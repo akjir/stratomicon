@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,12 +25,18 @@ use crate::core_plugins::build_core_plugin_whitelist;
 
 use super::*;
 
+static TEMP_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn unique_temp_vault(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock after epoch")
         .as_nanos();
-    std::env::temp_dir().join(format!("stratomicon-ipc-{label}-{nanos}"))
+    let sequence = TEMP_VAULT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "stratomicon-ipc-{label}-{}-{nanos}-{sequence}",
+        std::process::id()
+    ))
 }
 
 #[test]
@@ -1092,7 +1099,8 @@ fn move_vault_file_and_plugin_move_vault_file_enforce_file_write_permission() {
             .core()
             .resolve_vault_file_path("archive/final.txt")
             .expect("moved file path must resolve"),
-        vault_dir.join("archive").join("final.txt")
+        fs::canonicalize(vault_dir.join("archive").join("final.txt"))
+            .expect("canonical moved file path")
     );
 
     let denied = state

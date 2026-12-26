@@ -5,11 +5,27 @@
 
 #[cfg(test)]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{CoreError, RuntimeMode};
 use stratomicon_plugin::PluginError;
 
 use super::*;
+
+static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "stratomicon-protocol-{label}-{}-{nanos}-{sequence}",
+        std::process::id()
+    ))
+}
 
 struct TestProtocolResponse {
     body: Vec<u8>,
@@ -390,8 +406,7 @@ fn protocol_status_code_maps_413_409_and_403_ipc_errors() {
 
 #[test]
 fn protocol_http_response_supports_vault_file_range_206_416_and_zero_read_304() {
-    let vault_dir =
-        std::env::temp_dir().join(format!("stratomicon-protocol-range-{}", std::process::id()));
+    let vault_dir = unique_temp_dir("range");
     let _ = std::fs::remove_dir_all(&vault_dir);
     std::fs::create_dir_all(&vault_dir).expect("create vault dir");
     std::fs::write(vault_dir.join("sample.pdf"), b"%PDF-1.7\n0123456789ABCDEF").expect("write");
@@ -564,8 +579,7 @@ fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 #[test]
 fn protocol_resolver_serves_assets_directly_from_nomp_archive_with_version_precedence() {
-    let temp_dir =
-        std::env::temp_dir().join(format!("stratomicon-protocol-nomp-{}", std::process::id()));
+    let temp_dir = unique_temp_dir("nomp");
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(temp_dir.join("sample").join("ui")).expect("create folder");
     std::fs::write(
@@ -791,10 +805,7 @@ fn tauri_csp_allows_all_three_plugin_protocol_origins_across_asset_directives() 
 #[test]
 fn protocol_emits_sandbox_csp_on_active_docs_exempts_core_mermaid_sandbox_and_isolates_vault_cors()
 {
-    let workspace = std::env::temp_dir().join(format!(
-        "stratomicon-protocol-csp-cors-{}",
-        std::process::id()
-    ));
+    let workspace = unique_temp_dir("csp-cors");
     let _ = std::fs::remove_dir_all(&workspace);
     let vault_dir = workspace.join("vault");
     let ext_plugin_dir = vault_dir
@@ -1057,10 +1068,7 @@ fn protocol_emits_sandbox_csp_on_active_docs_exempts_core_mermaid_sandbox_and_is
 
 #[test]
 fn protocol_head_and_416_short_circuit_nomp_and_vault_without_reading_corrupt_payload() {
-    let temp_dir = std::env::temp_dir().join(format!(
-        "stratomicon-protocol-head-shortcircuit-{}",
-        std::process::id()
-    ));
+    let temp_dir = unique_temp_dir("head-shortcircuit");
     let _ = std::fs::remove_dir_all(&temp_dir);
     let plugins_dir = temp_dir.join("plugins");
     let vault_dir = temp_dir.join("vault");

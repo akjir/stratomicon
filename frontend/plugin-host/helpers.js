@@ -51,6 +51,13 @@ export function createPluginLogApi(transport, pluginId, baseFields = null) {
         return normalizeLogFields({ ...defaultFields, ...callFields });
     };
 
+    /**
+     * @param {string} level
+     * @param {string} event
+     * @param {Record<string, unknown>} [fields]
+     * @param {string | null} [message]
+     * @returns {Promise<LogRecordResponse>}
+     */
     const emitPluginLog = (level, event, fields = {}, message = null) => {
         if (typeof transport?.pluginLogEvent !== "function") {
             return Promise.resolve({ recorded: false });
@@ -108,7 +115,8 @@ export function createPluginLogApi(transport, pluginId, baseFields = null) {
         });
     };
 
-    return Object.freeze({
+    /** @type {PluginLogApi} */
+    const logApi = {
         batch: emitPluginBatch,
         debug: (event, fields = {}, message = null) => emitPluginLog("debug", event, fields, message),
         error: (event, fields = {}, message = null) => emitPluginLog("error", event, fields, message),
@@ -117,7 +125,47 @@ export function createPluginLogApi(transport, pluginId, baseFields = null) {
         warn: (event, fields = {}, message = null) => emitPluginLog("warn", event, fields, message),
         withContext: (extraFields) =>
             createPluginLogApi(transport, pluginId, mergeFields(extraFields)),
-    });
+    };
+    return Object.freeze(logApi);
+}
+
+/**
+ * Performs standard browser ES-module dynamic import.
+ * @param {string} moduleUrl Resolved plugin script URL.
+ * @returns {Promise<unknown>}
+ */
+export function defaultDynamicImport(moduleUrl) {
+    return import(moduleUrl);
+}
+
+/**
+ * Detaches `activeElement` from `container` and invokes `disconnectedCallback()` only when the
+ * browser Custom Elements runtime did not already fire it natively on detach.
+ * @param {PluginHostElement | NomPluginHostElement | null} activeElement Mounted custom element instance.
+ * @param {HTMLElement} container Host mount container.
+ * @param {StratomiconGlobalObject} globalObject Target window or test global scope.
+ * @param {string} tagName Registered custom element tag name.
+ */
+export function detachAndDisconnectElement(activeElement, container, globalObject, tagName) {
+    if (activeElement === null) {
+        return;
+    }
+    const wasConnected = Boolean(activeElement.isConnected);
+    const isNativeConnectedCustomElement =
+        wasConnected &&
+        typeof globalObject?.HTMLElement === "function" &&
+        activeElement instanceof globalObject.HTMLElement &&
+        Boolean(globalObject?.customElements?.get?.(tagName));
+    if (activeElement.parentNode === container) {
+        container.removeChild(activeElement);
+    }
+    if (!isNativeConnectedCustomElement && typeof activeElement.disconnectedCallback === "function") {
+        try {
+            activeElement.disconnectedCallback();
+        } catch {
+            // Isolate custom element teardown errors so remaining cleanup completes cleanly.
+        }
+    }
 }
 
 /**

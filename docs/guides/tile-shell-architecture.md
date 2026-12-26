@@ -11,7 +11,7 @@ For normative contracts, see [UI Framework `0.2.0`](../specs/strat-ui-framework-
 Instead of locking you into one main editor surrounded by global sidebars, Stratomicon works like a fast tiling window manager inside the app:
 
 - **Region A (Ribbon):** Launches plugin windows (shows open counts), hosts Core bottom utility icons (like Diagnostic logs), balances splits, and permanently anchors the **Vault switcher** and **Settings** buttons. On phones (`< 640px`), Region A moves to a **Bottom Navigation Bar**.
-- **Region B (Top Bar):** Holds Workspaces `1..5` (expandable via `+` up to `9`), the **Active Window Fast Switcher** pill (`Alt+P`), Tiled vs Maximized mode toggle, Pinned vs Auto window header toggle, right-side plugin status pills (such as sync conflicts), `?` shortcuts, theme toggle, and desktop OS window buttons.
+- **Region B (Top Bar):** Holds Workspaces `1..5` (expandable via `+` up to `9`, with right-click workspace menus and up to 8 saved layout presets), the **Active Window Fast Switcher** pill (`Alt+P`) and **Command Palette** (`Alt+Shift+P` or typing `>`), mobile prev/next window cycle buttons, Tiled vs Maximized mode toggle, Pinned vs Auto window header toggle, HTTP SSE connection status pill (shown on reconnect/disconnect), right-side plugin status pills (such as sync conflicts), `?` shortcuts, theme toggle, and desktop OS window buttons.
 - **Region C (Tiling Stage):** Arranges any combination of plugin windows side by side (for example, a `.nom` document workspace next to a Kanban task board and a live diagnostic log viewer). There is no global bottom status bar: temporary feedback appears as bottom-right floating **Undo toasts**.
 
 ![Stratomicon Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
@@ -47,7 +47,7 @@ Dragging any window by its **header grip** (or holding `Alt+Drag` anywhere insid
 
 ![Tile 6-zone drag-and-drop, window cardinality, and entity-blind routing](../assets/tile-interactions-and-window-modes.svg)
 
-Drag the thin **split gutter** between any two tiles to resize them, or double-click a gutter (or click **Balance** / `Alt+B`) to reset splits evenly to `50/50`.
+Drag the thin **split gutter** between any two tiles to resize them, resize directly from the keyboard with `Alt+Ctrl+Arrow`, duplicate the focused window with `Alt+D`, double-click a gutter (or click **Balance** / `Alt+B`) to reset splits evenly to `50/50`, or step backward/forward through layout history with `Alt+Z` (Undo) and `Alt+Shift+Z` (Redo).
 
 ## 4. Why Windows & Sandboxed Iframes Never Reload (Flat DOM Projection)
 
@@ -94,7 +94,7 @@ flowchart LR
     --> D2["Desktop 1024..1599px\nLeft 44px Ribbon + 38px Top Bar\nStandard BSP (6px gap)"]
     --> D3["Tablet 720..1023px\nLeft 44px Ribbon\nUp to 2-column tiling"]
     --> D4["Compact < 720px\nAuto-Max Mode engages\n1 focused window full-stage +\nFast Switcher pill"]
-    --> D5["Mobile < 640px / Android\nRegion A moves to 54px Bottom Bar\n44px Top Bar + 40px touch headers\nFast Switcher bottom sheet"]
+    --> D5["Mobile < 640px / Android\nRegion A moves to 54px Bottom Bar\n44px Top Bar + prev/next cycle\n40px touch headers + Android Back"]
 ```
 
 ## 7. Plugin Isolation & Why `app-docs` Is a 100% Pure Plugin
@@ -105,8 +105,8 @@ Stratomicon follows one guiding rule for plugins: **"as isolated as necessary, w
 
 From a plugin's viewpoint, **no plugin ever touches Shell DOM, `fetch()`, or Tauri IPC directly**:
 
-1. **External JS UI plugins** sit behind a hard `<iframe sandbox="allow-scripts">` wall (opaque `"null"` origin, SHA-256-pinned CSP, `connect-src 'none'`). Inside their window, they still get full visual freedom (`stratomicon-ui.css`, all 7 safe-DOM `context.ui` namespaces, and `windowShell` drawers coordinated with the host window header over `plugin-bridge/1` RPC).
-2. **Declarative-only plugins** (`task-tracker`) execute zero JavaScript and zero WebAssembly; the Shell renders their `.nom` view definitions natively as multi-window tiles.
+1. **External JS UI plugins** sit behind a hard `<iframe sandbox="allow-scripts">` wall (opaque `"null"` origin, SHA-256-pinned CSP, `connect-src 'none'`). Inside their window, they still get full visual freedom (`stratomicon-ui.css`, all 7 safe-DOM `context.ui` namespaces with 19 component builders, live theme/density/motion sync, Command Palette actions via `context.shell.registerCommand`, and `windowShell` drawers coordinated with the host window header over `plugin-bridge/1` RPC). If an external frame fails or crashes, an in-place crash card offers `"Retry plugin"` (`handle.retry()`) without disturbing BSP tile geometry.
+2. **Declarative-only plugins** (`task-tracker`) execute zero JavaScript and zero WebAssembly; the Shell renders their `.nom` view definitions natively as multi-window tiles with Kanban board drag-and-drop, roving-tabindex keyboard row navigation, and persisted filter/sort state.
 3. **Sandboxed WASM plugins** (`pdf` or external compute) run in a fuel-metered, memory-capped `wasmi` ABI v2 sandbox reading files only via streaming host slices, with hash-pinned user approval for external binaries.
 4. **Verified Core plugins (`app-docs`, `app-images`, `app-log`, `app-sync`, `mermaid`, `pdf`)** are verified at build time by the SHA-256 Core whitelist (`crates/stratomicon-app/build.rs`) and run in the Shell realm for zero-latency 60fps typing. Crucially, `app-docs`, `app-images`, `app-sync`, and `app-log` have **zero hardcoded hooks in `frontend/`**: they use the exact same `context.shell`, `windowShell`, `context.ui`, and `context.state` abstractions as any other plugin.
 
@@ -132,21 +132,30 @@ sequenceDiagram
 
 If you launch Stratomicon with `STRATOMICON_DISABLE_APP_PLUGINS=1`, mandatory Core `app-docs`, `app-images`, `app-log`, and `app-sync` are completely absent and the bare Tile Shell still works cleanly with Workspaces `1..9`, Vault switching, Settings, External plugins, and Declarative views.
 
-## 8. Keyboard Shortcuts Quick Reference
+## 8. Frontend Module Structure and Enforced Layer DAG
+
+The `frontend/` directory contains 107 vanilla ES-module JS files organized into five strict unidirectional dependency ranks (0 circular ES-module SCCs, verified automatically by `scripts/check-rules.py` via `FRONTEND_LAYER_ALLOWED_DEPS`), paired with an eight-file CSS cascade (`frontend/styles/*.css` + `frontend/stratomicon-ui/stratomicon-ui.css`), five ambient static type contracts (`frontend/types/*.d.ts` + `jsconfig.json` + `frontend/jsconfig.strict.json` with `strictNullChecks: true`), 48 Node test suites (500 tests), and a zero-dependency headless Chromium CDP smoke suite (`scripts/run-frontend-e2e.mjs`):
+
+![Stratomicon frontend layered architecture and enforced module DAG](../assets/frontend-module-architecture.svg)
+
+## 9. Keyboard Shortcuts Quick Reference
 
 | Action | Shortcut |
 | :--- | :--- |
 | Switch workspace `1..9` | `Alt+1` .. `Alt+9` |
 | Move focused window to workspace `1..9` | `Alt+Shift+1` .. `9` |
-| Fast Switcher (MRU window picker) | `Alt+P` |
+| Fast Switcher (MRU window picker; type `>` for commands) | `Alt+P` |
+| Unified Command Palette | `Alt+Shift+P` |
 | Toggle Maximum Mode | `Alt+M` |
-| Split window / flip split direction | `Alt+\` / `Alt+R` |
+| Split window (right / below) / flip split direction | `Alt+\` / `Alt+Shift+\` / `Alt+R` |
+| Duplicate focused window | `Alt+D` |
 | Balance all split ratios (`50/50`) | `Alt+B` |
 | Toggle Pinned vs Auto window headers | `Alt+H` |
 | Focus / swap neighboring tile | `Alt+Arrow` / `Alt+Shift+Arrow` |
-| Toggle focused window Left / Right drawer | `Alt+[` / `Alt+]` |
+| Resize focused tile split directly | `Alt+Ctrl+Arrow` |
+| Toggle focused window Left / Right / Bottom drawer | `Alt+[` / `Alt+]` / `Alt+/` |
 | Resize or reset focused split gutter | `Arrow` / `Shift+Arrow` / `Enter` (`0`) |
 | Drag window from anywhere inside tile | `Alt+Drag` |
 | Close focused window | `Alt+Q` |
-| Undo last layout action | `Alt+Z` |
+| Undo / Redo last layout action | `Alt+Z` / `Alt+Shift+Z` |
 | Open shortcuts cheat sheet | `?` |

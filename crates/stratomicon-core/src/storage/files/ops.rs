@@ -559,9 +559,12 @@ fn is_case_only_same_file(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn extract_folder_path_handles_root_single_and_deep_relative_paths() {
@@ -580,8 +583,9 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "stratomicon-case-rename-{}-{nanos}",
+            "stratomicon-case-rename-{}-{nanos}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("create temp dir");

@@ -560,9 +560,12 @@ fn swap_staged_over_existing(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn self_move_through_parent_symlink_is_safe_noop_preserving_file_and_symlink_leaf() {
@@ -570,8 +573,9 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos();
+        let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "stratomicon-self-move-symlink-{}-{nanos}",
+            "stratomicon-self-move-symlink-{}-{nanos}-{sequence}",
             std::process::id()
         ));
         let real_dir = root.join("real");

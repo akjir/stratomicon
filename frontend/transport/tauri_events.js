@@ -19,62 +19,6 @@ const WINDOW_CLOSE_REQUESTED_CHANNEL = "stratomicon://window-close-requested";
 const WINDOW_STATE_CHANGED_CHANNEL = "stratomicon://window-state-changed";
 
 /**
- * Extracts a callable Tauri IPC `event.listen` function when available.
- * @param {unknown} tauriGlobal Candidate Tauri runtime object.
- * @returns {((channel: string, handler: (event: unknown) => void) => Promise<() => void> | (() => void)) | null}
- */
-export function resolveTauriEventListener(tauriGlobal) {
-    if (typeof tauriGlobal !== "object" || tauriGlobal === null) {
-        return null;
-    }
-    const eventBridge = /** @type {Record<string, unknown>} */ (tauriGlobal).event;
-    if (typeof eventBridge !== "object" || eventBridge === null) {
-        return null;
-    }
-    const listen = /** @type {Record<string, unknown>} */ (eventBridge).listen;
-    return typeof listen === "function" ? listen.bind(eventBridge) : null;
-}
-
-/**
- * Subscribes atomically to one or more Tauri event channels.
- * If any channel setup throws synchronously or rejects asynchronously, all acquired unlisteners
- * are immediately invoked so no listener handle leaks, and subscriber errors are isolated.
- * @param {unknown} tauriGlobal Global Tauri bridge object.
- * @param {Array<{ channel: string, onEvent: (tauriEvent: unknown) => void }>} registrations Channel descriptors.
- * @returns {() => void}
- */
-export function subscribeTauriChannel(tauriGlobal, registrations) {
-    const listenFunction = resolveTauriEventListener(tauriGlobal);
-    if (listenFunction === null || registrations.length === 0) {
-        return () => {};
-    }
-
-    const state = {
-        disposed: false,
-        /** @type {Array<() => void>} */
-        unlisteners: [],
-    };
-    const disposeAll = () => {
-        disposeTauriListeners(state);
-    };
-
-    for (const registration of registrations) {
-        let pendingHandle = null;
-        try {
-            pendingHandle = listenFunction(registration.channel, (tauriEvent) => {
-                invokeIsolatedTauriCallback(state, registration.onEvent, tauriEvent);
-            });
-        } catch {
-            disposeAll();
-            return () => {};
-        }
-        registerPendingUnlistener(state, pendingHandle, disposeAll);
-    }
-
-    return disposeAll;
-}
-
-/**
  * Subscribes to Tauri IPC `stratomicon://core-event` notifications and normalizes envelopes.
  * @param {unknown} tauriGlobal Global Tauri bridge object.
  * @param {(envelope: CoreEventEnvelope) => void} handler Reactive event callback.
@@ -257,6 +201,23 @@ function registerPendingUnlistener(state, pendingHandle, onFailure) {
 }
 
 /**
+ * Extracts a callable Tauri IPC `event.listen` function when available.
+ * @param {unknown} tauriGlobal Candidate Tauri runtime object.
+ * @returns {((channel: string, handler: (event: unknown) => void) => Promise<() => void> | (() => void)) | null}
+ */
+function resolveTauriEventListener(tauriGlobal) {
+    if (typeof tauriGlobal !== "object" || tauriGlobal === null) {
+        return null;
+    }
+    const eventBridge = /** @type {Record<string, unknown>} */ (tauriGlobal).event;
+    if (typeof eventBridge !== "object" || eventBridge === null) {
+        return null;
+    }
+    const listen = /** @type {Record<string, unknown>} */ (eventBridge).listen;
+    return typeof listen === "function" ? listen.bind(eventBridge) : null;
+}
+
+/**
  * Invokes a single Tauri unlistener while isolating any teardown error.
  * @param {() => void} unlisten Tauri unlisten callback.
  */
@@ -266,4 +227,44 @@ function safeInvokeUnlisten(unlisten) {
     } catch {
         // Ignore teardown failures so remaining listeners still release cleanly.
     }
+}
+
+/**
+ * Subscribes atomically to one or more Tauri event channels.
+ * If any channel setup throws synchronously or rejects asynchronously, all acquired unlisteners
+ * are immediately invoked so no listener handle leaks, and subscriber errors are isolated.
+ * @param {unknown} tauriGlobal Global Tauri bridge object.
+ * @param {Array<{ channel: string, onEvent: (tauriEvent: unknown) => void }>} registrations Channel descriptors.
+ * @returns {() => void}
+ */
+function subscribeTauriChannel(tauriGlobal, registrations) {
+    const listenFunction = resolveTauriEventListener(tauriGlobal);
+    if (listenFunction === null || registrations.length === 0) {
+        return () => {};
+    }
+
+    const state = {
+        disposed: false,
+        /** @type {Array<() => void>} */
+        unlisteners: [],
+    };
+    const disposeAll = () => {
+        disposeTauriListeners(state);
+    };
+
+    for (const registration of registrations) {
+        /** @type {Promise<() => void> | (() => void) | null} */
+        let pendingHandle = null;
+        try {
+            pendingHandle = listenFunction(registration.channel, (tauriEvent) => {
+                invokeIsolatedTauriCallback(state, registration.onEvent, tauriEvent);
+            });
+        } catch {
+            disposeAll();
+            return () => {};
+        }
+        registerPendingUnlistener(state, pendingHandle, disposeAll);
+    }
+
+    return disposeAll;
 }

@@ -7,6 +7,12 @@
  */
 
 import { isPluginActive } from "../plugin-host/helpers.js";
+import { attachModalFocusTrap } from "../shared/dom.js";
+import {
+    applyDocumentTranslations,
+    normalizeLanguageCode,
+    translateUi,
+} from "../shared/i18n.js";
 
 const INTERACTIVE_TOPBAR_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]);
 const TRAILING_PATH_SEPARATORS_PATTERN = /[/\\]+$/;
@@ -60,6 +66,7 @@ export function createDefaultWindowState() {
  * @returns {ShellHostState}
  */
 export function createInitialShellState(documentObject) {
+    const initialTheme = documentObject.documentElement?.dataset?.theme === "light" ? "light" : "dark";
     return {
         activeVaultEpoch: 0,
         coreEventUnsubscribe: null,
@@ -67,6 +74,7 @@ export function createInitialShellState(documentObject) {
         eventListeners: new Map(),
         externalFileDropUnsubscribe: null,
         externalPluginSessionGeneration: 0,
+        language: "en",
         lastCoreEventSeq: 0,
         loadedPlugins: new Map(),
         loadingPlugins: new Set(),
@@ -74,13 +82,17 @@ export function createInitialShellState(documentObject) {
         openingVaultToken: null,
         platformCapabilities: null,
         pluginDescriptors: new Map(),
+        pluginRuntimeErrors: new Map(),
         pluginSessionGeneration: 0,
+        reducedMotion: "system",
         restoreWorkspaceState: true,
         ribbonActions: [],
         ribbonBottomActions: [],
-        theme: documentObject.documentElement?.dataset?.theme ?? "dark",
+        theme: initialTheme,
+        themePreference: initialTheme,
         topBarItems: [],
         transport: null,
+        uiDensity: "comfortable",
         vaultSnapshot: null,
         vaultTransitionGeneration: 0,
         windowCloseRequestedUnsubscribe: null,
@@ -88,6 +100,448 @@ export function createInitialShellState(documentObject) {
         windowState: createDefaultWindowState(),
         windowStateChangedUnsubscribe: null,
     };
+}
+
+/**
+ * Creates the Shell appearance, reduced-motion, UI density, i18n language, window-header-mode,
+ * and tracked `config.nom` persistence controller.
+ * @param {{ documentObject: Document, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: (() => MediaQueryList | null) | null, getSettingsController: () => ShellSettingsController | null, getVaultController?: (() => ShellVaultController | null) | null, globalObject?: StratomiconGlobalObject, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Appearance controller dependencies.
+ */
+export function createShellAppearanceController(context) {
+    const {
+        documentObject,
+        emit,
+        ensureColorSchemeObserver = null,
+        getSettingsController,
+        getVaultController = null,
+        globalObject = /** @type {StratomiconGlobalObject} */ (globalThis),
+        notify,
+        renderTopBar,
+        state,
+        workspaceStore,
+    } = context;
+
+    /** @type {Set<Promise<unknown>>} */
+    const pendingConfigWrites = new Set();
+    /** @type {Set<Promise<unknown>>} */
+    const pendingHeaderModeWrites = new Set();
+    /** @type {Set<Promise<unknown>>} */
+    const pendingLanguageWrites = new Set();
+    /** @type {Set<Promise<unknown>>} */
+    const pendingReducedMotionWrites = new Set();
+    /** @type {Set<Promise<unknown>>} */
+    const pendingThemeWrites = new Set();
+    /** @type {Set<Promise<unknown>>} */
+    const pendingUiDensityWrites = new Set();
+    /** @type {Map<string, number>} */
+    const configWriteGenerations = new Map();
+    /** @type {Map<string, Promise<unknown>>} */
+    const configWriteQueues = new Map();
+
+    /**
+     * @param {ConfigScope} scope
+     * @param {string} key
+     * @param {ConfigValue} value
+     * @param {string} logEventName
+     * @param {Record<string, unknown>} logFields
+     * @param {Set<Promise<unknown>> | null} [keyBucket]
+     */
+    const persistConfig = (scope, key, value, logEventName, logFields, keyBucket = null) => {
+        persistShellConfigOption(
+            state,
+            pendingConfigWrites,
+            scope,
+            key,
+            value,
+            logEventName,
+            logFields,
+            keyBucket,
+            {
+                writeGenerations: configWriteGenerations,
+                writeQueues: configWriteQueues,
+            }
+        );
+    };
+
+    /**
+     * @param {string} settingKey
+     * @param {Set<Promise<unknown>>} keyBucket
+     * @returns {{ pending: boolean, writeGeneration: number }}
+     */
+    const readSettingWriteState = (settingKey, keyBucket) => ({
+        pending: keyBucket.size > 0,
+        writeGeneration: configWriteGenerations.get(settingKey) ?? 0,
+    });
+
+    const captureConfigWriteState = () => ({
+        headerMode: readSettingWriteState("module:app:window_header_mode", pendingHeaderModeWrites),
+        language: readSettingWriteState("module:global:language", pendingLanguageWrites),
+        reducedMotion: readSettingWriteState("module:app:reduced_motion", pendingReducedMotionWrites),
+        theme: readSettingWriteState("module:global:theme", pendingThemeWrites),
+        uiDensity: readSettingWriteState("module:app:ui_density", pendingUiDensityWrites),
+    });
+
+    const emitThemeChanged = () => {
+        emit("theme:changed", {
+            density: state.uiDensity,
+            motion: state.reducedMotion,
+            preference: state.themePreference,
+            theme: state.theme,
+        });
+    };
+
+    const resolveEffectiveTheme = (preference) => {
+        if (preference === "light" || preference === "dark") {
+            return preference;
+        }
+        const mediaQuery =
+            ensureColorSchemeObserver?.() ??
+            globalObject?.matchMedia?.("(prefers-color-scheme: light)") ??
+            null;
+        return mediaQuery?.matches === true ? "light" : "dark";
+    };
+
+    const setTheme = (nextTheme) => {
+        const preference = nextTheme === "light" || nextTheme === "system" ? nextTheme : "dark";
+        const resolvedTheme = resolveEffectiveTheme(preference);
+        state.themePreference = preference;
+        state.theme = resolvedTheme;
+        if (documentObject.documentElement?.dataset) {
+            documentObject.documentElement.dataset.theme = resolvedTheme;
+        }
+        getSettingsController()?.setTheme(preference);
+        emitThemeChanged();
+        renderTopBar({ includeTopBarItems: false });
+    };
+
+    const handleSystemColorSchemeChange = (isLight) => {
+        if (state.disposed || state.themePreference !== "system") {
+            return;
+        }
+        const resolvedTheme = isLight ? "light" : "dark";
+        if (state.theme === resolvedTheme) {
+            return;
+        }
+        state.theme = resolvedTheme;
+        if (documentObject.documentElement?.dataset) {
+            documentObject.documentElement.dataset.theme = resolvedTheme;
+        }
+        emitThemeChanged();
+        renderTopBar({ includeTopBarItems: false });
+    };
+
+    const persistThemeOption = (nextTheme) => {
+        const preference = nextTheme === "light" || nextTheme === "system" ? nextTheme : "dark";
+        setTheme(preference);
+        persistConfig(
+            { kind: "module", name: "global" },
+            "theme",
+            preference,
+            "shell.theme_config_write_failed",
+            { theme: preference },
+            pendingThemeWrites
+        );
+    };
+
+    const toggleTheme = () => {
+        persistThemeOption(state.theme === "light" ? "dark" : "light");
+    };
+
+    const setUiDensity = (density, densityOptions = {}) => {
+        const normalized = density === "compact" ? "compact" : "comfortable";
+        state.uiDensity = normalized;
+        if (documentObject.documentElement?.dataset) {
+            documentObject.documentElement.dataset.density = normalized;
+        }
+        getSettingsController()?.setUiDensity?.(normalized);
+        if (densityOptions.persist !== false) {
+            persistConfig(
+                { kind: "module", name: "app" },
+                "ui_density",
+                normalized,
+                "shell.ui_density_config_write_failed",
+                { uiDensity: normalized },
+                pendingUiDensityWrites
+            );
+        }
+        emitThemeChanged();
+    };
+
+    const setReducedMotion = (mode, motionOptions = {}) => {
+        const normalized = mode === "reduce" || mode === "no-preference" ? mode : "system";
+        state.reducedMotion = normalized;
+        if (documentObject.documentElement?.dataset) {
+            documentObject.documentElement.dataset.motion = normalized;
+        }
+        getSettingsController()?.setReducedMotion?.(normalized);
+        if (motionOptions.persist !== false) {
+            persistConfig(
+                { kind: "module", name: "app" },
+                "reduced_motion",
+                normalized,
+                "shell.reduced_motion_config_write_failed",
+                { reducedMotion: normalized },
+                pendingReducedMotionWrites
+            );
+        }
+        emitThemeChanged();
+    };
+
+    const setLanguage = (languageCode, languageOptions = {}) => {
+        const normalized = normalizeLanguageCode(languageCode);
+        const shouldApplyDom =
+            normalized !== state.language || documentObject.documentElement?.lang !== normalized;
+        state.language = normalized;
+        getVaultController?.()?.setLanguage?.(normalized);
+        if (shouldApplyDom) {
+            applyDocumentTranslations(documentObject, normalized);
+        }
+        if (languageOptions.persist === true) {
+            persistConfig(
+                { kind: "module", name: "global" },
+                "language",
+                normalized,
+                "shell.language_config_write_failed",
+                { language: normalized },
+                pendingLanguageWrites
+            );
+        }
+        return normalized;
+    };
+
+    const handleLanguageChange = (languageCode) => {
+        const normalized = setLanguage(languageCode, { persist: true });
+        notify(translateUi(normalized, "notify.languageSaved", { language: normalized }), "info");
+    };
+
+    const setWindowHeaderMode = (mode, headerOptions = {}) => {
+        const normalized = mode === "auto" ? "auto" : "pinned";
+        state.windowHeaderMode = normalized;
+        workspaceStore.setHeaderVisibility(normalized);
+        getSettingsController()?.setWindowHeaderMode?.(normalized);
+        if (headerOptions.persist !== false) {
+            persistConfig(
+                { kind: "module", name: "app" },
+                "window_header_mode",
+                normalized,
+                "shell.header_mode_config_write_failed",
+                { mode: normalized },
+                pendingHeaderModeWrites
+            );
+        }
+    };
+
+    const toggleHeaderVisibility = () => {
+        const nextMode = workspaceStore.getHeaderVisibility() === "pinned" ? "auto" : "pinned";
+        setWindowHeaderMode(nextMode, { persist: true });
+    };
+
+    return {
+        captureConfigWriteState,
+        flushPendingShellConfigWrites: async () => {
+            if (pendingConfigWrites.size === 0) {
+                return;
+            }
+            await Promise.allSettled([...pendingConfigWrites]);
+        },
+        handleLanguageChange,
+        handleSystemColorSchemeChange,
+        hasPendingHeaderModeWrite: () => pendingHeaderModeWrites.size > 0,
+        hasPendingLanguageWrite: () => pendingLanguageWrites.size > 0,
+        hasPendingReducedMotionWrite: () => pendingReducedMotionWrites.size > 0,
+        hasPendingThemeWrite: () => pendingThemeWrites.size > 0,
+        hasPendingUiDensityWrite: () => pendingUiDensityWrites.size > 0,
+        persistThemeOption,
+        setLanguage,
+        setReducedMotion,
+        setTheme,
+        setUiDensity,
+        setWindowHeaderMode,
+        toggleHeaderVisibility,
+        toggleTheme,
+    };
+}
+
+/**
+ * Creates the isolated synchronous and asynchronous Shell event bus backed by `state.eventListeners`.
+ * @param {ShellHostState} state Shared shell host state.
+ * @param {(eventName: string, error: unknown) => void} onListenerError Fault-isolation logger.
+ * @returns {{ emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, on: (eventName: string, handler: (payload?: any) => void) => () => void }}
+ */
+export function createShellEventBus(state, onListenerError) {
+    const emit = (eventName, payload) => {
+        const listeners = state.eventListeners.get(eventName);
+        if (!listeners || listeners.size === 0) {
+            return;
+        }
+        for (const handler of [...listeners]) {
+            try {
+                handler(payload);
+            } catch (error) {
+                onListenerError(eventName, error);
+            }
+        }
+    };
+
+    const emitAsync = async (eventName, payload) => {
+        const listeners = state.eventListeners.get(eventName);
+        if (!listeners || listeners.size === 0) {
+            return;
+        }
+        const pending = [];
+        for (const handler of [...listeners]) {
+            pending.push(Promise.resolve().then(() => handler(payload)));
+        }
+        const outcomes = await Promise.allSettled(pending);
+        for (const outcome of outcomes) {
+            if (outcome.status === "rejected") {
+                onListenerError(eventName, outcome.reason);
+            }
+        }
+    };
+
+    const on = (eventName, handler) => {
+        if (typeof eventName !== "string" || eventName.length === 0 || typeof handler !== "function") {
+            return () => {};
+        }
+        const existingBucket = state.eventListeners.get(eventName);
+        const bucket = existingBucket ?? new Set();
+        if (existingBucket === undefined) {
+            state.eventListeners.set(eventName, bucket);
+        }
+        bucket.add(handler);
+        return () => {
+            bucket.delete(handler);
+            if (bucket.size === 0 && state.eventListeners.get(eventName) === bucket) {
+                state.eventListeners.delete(eventName);
+            }
+        };
+    };
+
+    return { emit, emitAsync, on };
+}
+
+/**
+ * Manages the persistent `#startup-error-screen` recovery overlay, retry button locking,
+ * focus trapping, and clipboard error-detail copying when backend startup fails.
+ * @param {{ addListener: (target: any, eventName: string, handler: (...args: any[]) => any, useCapture?: boolean) => void, copyText: (text: string) => Promise<boolean>, documentObject?: Document | null, elements: Record<string, any>, notify: (message: string, tone?: string) => void, state: ShellHostState, syncAppShellInert: () => void }} deps Startup recovery dependencies.
+ * @returns {{ hide: () => void, show: (error: unknown, onRetry?: (() => Promise<void> | void) | null) => void }}
+ */
+export function createStartupErrorController(deps) {
+    const {
+        addListener,
+        copyText,
+        documentObject = null,
+        elements,
+        notify,
+        state,
+        syncAppShellInert,
+    } = deps;
+    let lastErrorText = "";
+    /** @type {(() => Promise<void> | void) | null} */
+    let retryHandler = null;
+    let retrying = false;
+
+    const resolvedDocument = documentObject ?? elements.startupErrorScreen?.ownerDocument ?? null;
+    const startupErrorDialog =
+        elements.startupErrorScreen?.querySelector?.(".startup-error-dialog") ??
+        elements.startupErrorScreen ??
+        null;
+    const startupErrorTrap = attachModalFocusTrap(resolvedDocument, startupErrorDialog, {
+        isActive: () =>
+            !state.disposed &&
+            Boolean(elements.startupErrorScreen && !elements.startupErrorScreen.hidden),
+    });
+
+    const hide = () => {
+        retryHandler = null;
+        lastErrorText = "";
+        if (elements.startupErrorScreen) {
+            elements.startupErrorScreen.hidden = true;
+        }
+        if (elements.startupErrorRetryButton) {
+            elements.startupErrorRetryButton.disabled = false;
+        }
+        syncAppShellInert();
+        startupErrorTrap.deactivate(!state.disposed);
+    };
+
+    /**
+     * @param {unknown} error
+     * @param {(() => Promise<void> | void) | null} [onRetry]
+     */
+    const show = (error, onRetry = null) => {
+        if (state.disposed) {
+            return;
+        }
+        const formatted = formatShellError(error);
+        lastErrorText = formatted;
+        retryHandler = typeof onRetry === "function" ? onRetry : null;
+        if (elements.startupErrorMessage) {
+            elements.startupErrorMessage.textContent = formatted;
+        }
+        if (elements.startupErrorRetryButton) {
+            elements.startupErrorRetryButton.disabled = retrying || retryHandler === null;
+        }
+        if (elements.startupErrorScreen) {
+            elements.startupErrorScreen.hidden = false;
+        }
+        syncAppShellInert();
+        const initialFocusTarget =
+            elements.startupErrorRetryButton && !elements.startupErrorRetryButton.disabled
+                ? elements.startupErrorRetryButton
+                : (elements.startupErrorCopyButton ?? null);
+        startupErrorTrap.activate(initialFocusTarget);
+        notify(formatted, "error");
+    };
+
+    addListener(elements.startupErrorRetryButton, "click", async () => {
+        if (state.disposed || retrying || typeof retryHandler !== "function") {
+            return;
+        }
+        const currentRetry = retryHandler;
+        retrying = true;
+        if (elements.startupErrorRetryButton) {
+            elements.startupErrorRetryButton.disabled = true;
+        }
+        try {
+            await currentRetry();
+            retrying = false;
+            if (!state.disposed) {
+                hide();
+            }
+        } catch (retryError) {
+            retrying = false;
+            if (!state.disposed) {
+                show(retryError, currentRetry);
+            }
+        } finally {
+            retrying = false;
+            if (
+                !state.disposed &&
+                !elements.startupErrorScreen?.hidden &&
+                elements.startupErrorRetryButton
+            ) {
+                elements.startupErrorRetryButton.disabled = retryHandler === null;
+            }
+        }
+    });
+
+    addListener(elements.startupErrorCopyButton, "click", async () => {
+        if (state.disposed) {
+            return;
+        }
+        const details = lastErrorText || elements.startupErrorMessage?.textContent || "Operation failed.";
+        const copied = await copyText(details);
+        if (!state.disposed) {
+            notify(
+                copied ? "Copied error details to clipboard." : "Could not copy error details.",
+                copied ? "success" : "warn"
+            );
+        }
+    });
+
+    return { hide, show };
 }
 
 /**
@@ -100,7 +554,8 @@ export function defaultDynamicImport(moduleUrl) {
 }
 
 /**
- * Computes the canonical `<vault>/.stratomicon/plugins` path from a normalized vault root string.
+ * Computes the canonical `<vault>/.stratomicon/plugins` path from a normalized vault root string,
+ * preserving Windows backslash separators when `vaultPath` uses backslashes.
  * @param {string | null | undefined} vaultPath Normalized local vault directory path.
  * @returns {string | null}
  */
@@ -108,11 +563,16 @@ export function deriveExternalPluginsPath(vaultPath) {
     if (typeof vaultPath !== "string") {
         return null;
     }
-    const trimmed = vaultPath.trim().replace(TRAILING_PATH_SEPARATORS_PATTERN, "");
+    const rawTrimmed = vaultPath.trim();
+    const trimmed = rawTrimmed.replace(TRAILING_PATH_SEPARATORS_PATTERN, "");
     if (trimmed.length === 0) {
         return null;
     }
-    return `${trimmed}/.stratomicon/plugins`;
+    const usesBackslash =
+        (trimmed.includes("\\") && !trimmed.includes("/")) ||
+        (!trimmed.includes("/") && rawTrimmed.includes("\\"));
+    const separator = usesBackslash ? "\\" : "/";
+    return `${trimmed}${separator}.stratomicon${separator}plugins`;
 }
 
 /**
@@ -206,6 +666,7 @@ export function queryShellElements(documentObject) {
         settingsPluginNavList: documentObject.getElementById("settings-plugin-nav-list"),
         settingsPluginNavSection: documentObject.getElementById("settings-plugin-nav-section"),
         settingsPluginPanes: documentObject.getElementById("settings-plugin-panes"),
+        settingsReducedMotionSelect: documentObject.getElementById("settings-reduced-motion-select"),
         settingsResetWorkspaceStateButton: documentObject.getElementById(
             "settings-reset-workspace-state-button"
         ),
@@ -217,12 +678,17 @@ export function queryShellElements(documentObject) {
         settingsTabPlugins: documentObject.getElementById("settings-tab-plugins"),
         settingsTabServer: documentObject.getElementById("settings-tab-server"),
         settingsThemeSelect: documentObject.getElementById("settings-theme-select"),
+        settingsUiDensitySelect: documentObject.getElementById("settings-ui-density-select"),
         settingsWindowFrameRow: documentObject.getElementById("settings-window-frame-row"),
         settingsWindowFrameSelect: documentObject.getElementById("settings-window-frame-select"),
         settingsWindowHeaderModeSelect: documentObject.getElementById(
             "settings-window-header-mode-select"
         ),
         stage: documentObject.getElementById("tile-stage"),
+        startupErrorCopyButton: documentObject.getElementById("startup-error-copy-btn"),
+        startupErrorMessage: documentObject.getElementById("startup-error-message"),
+        startupErrorRetryButton: documentObject.getElementById("startup-error-retry-btn"),
+        startupErrorScreen: documentObject.getElementById("startup-error-screen"),
         toastHost: documentObject.getElementById("tile-toast-host"),
         topBar: documentObject.getElementById("tile-topbar"),
         vaultCreateOpenButton: documentObject.getElementById("vault-create-open-button"),
@@ -353,4 +819,79 @@ export function syncWindowChromeAttributes(documentObject, windowState) {
         rootElement.dataset.platform = windowState?.platform ?? "browser";
         rootElement.dataset.windowMaximized = windowState?.maximized ? "true" : "false";
     }
+}
+
+/**
+ * Persists one `config.nom` option via the active transport, serializing writes per setting key,
+ * advancing monotonic per-setting write generations, tracking pending promises, and recording
+ * failures to the diagnostic log stream without rejecting callers.
+ * @param {ShellHostState} state Shared shell host state.
+ * @param {Set<Promise<unknown>>} pendingConfigWrites Aggregate set of in-flight config writes.
+ * @param {ConfigScope} scope Config scope (`module` or `plugin`).
+ * @param {string} key Option key name.
+ * @param {ConfigValue} value Option value.
+ * @param {string} logEventName Diagnostic log event name on write failure.
+ * @param {Record<string, unknown>} logFields Structured log fields merged with the error message.
+ * @param {Set<Promise<unknown>> | null} [keyBucket] Optional per-setting in-flight write bucket.
+ * @param {{ writeGenerations?: Map<string, number>, writeQueues?: Map<string, Promise<unknown>> } | null} [coordination] Optional per-setting serialization and generation tracker.
+ */
+function persistShellConfigOption(
+    state,
+    pendingConfigWrites,
+    scope,
+    key,
+    value,
+    logEventName,
+    logFields,
+    keyBucket = null,
+    coordination = null
+) {
+    const settingKey = `${scope?.kind ?? "module"}:${scope?.name ?? ""}:${key}`;
+    const writeGenerations = coordination?.writeGenerations ?? null;
+    if (writeGenerations instanceof Map) {
+        writeGenerations.set(settingKey, (writeGenerations.get(settingKey) ?? 0) + 1);
+    }
+    if (typeof state.transport?.setConfigOption !== "function") {
+        return;
+    }
+    const activeTransport = state.transport;
+    const writeQueues = coordination?.writeQueues ?? null;
+    const priorWrite = writeQueues instanceof Map ? (writeQueues.get(settingKey) ?? null) : null;
+    const invokeWrite = () => {
+        if (
+            state.disposed ||
+            state.transport !== activeTransport ||
+            typeof activeTransport.setConfigOption !== "function"
+        ) {
+            return Promise.resolve();
+        }
+        return activeTransport.setConfigOption(scope, key, value).catch((error) => {
+            if (typeof state.transport?.logEvent === "function") {
+                void state.transport
+                    .logEvent(
+                        "warn",
+                        "ui",
+                        logEventName,
+                        { ...logFields, error: formatShellError(error) },
+                        null
+                    )
+                    .catch(() => {});
+            }
+        });
+    };
+    const chainedWrite =
+        priorWrite === null ? invokeWrite() : priorWrite.then(invokeWrite, invokeWrite);
+    /** @type {Promise<unknown>} */
+    const writePromise = chainedWrite.finally(() => {
+        pendingConfigWrites.delete(writePromise);
+        keyBucket?.delete(writePromise);
+        if (writeQueues instanceof Map && writeQueues.get(settingKey) === writePromise) {
+            writeQueues.delete(settingKey);
+        }
+    });
+    if (writeQueues instanceof Map) {
+        writeQueues.set(settingKey, writePromise);
+    }
+    pendingConfigWrites.add(writePromise);
+    keyBucket?.add(writePromise);
 }

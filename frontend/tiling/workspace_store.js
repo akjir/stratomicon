@@ -11,20 +11,19 @@
 import {
     balanceTree,
     countLeaves,
-    deserializeTreeFlat,
-    findLeaf,
+    findAncestorSplitForAxis,
+    findSplitNode,
     getTreeDepth,
     insertLeaf,
     listLeafWindowIds,
     moveLeaf,
     removeLeaf,
-    serializeTreeFlat,
     setSplitRatio,
     swapLeaves,
     toggleSplitAxis,
     wrapRootWithLeaf,
 } from "./bsp_tree.js";
-import { chooseDwindleAxis, computeStageLayout, findSpatialNeighbor } from "./layout_solver.js";
+import { computeStageLayout, findSpatialNeighbor } from "./layout_solver.js";
 import {
     DEFAULT_VISIBLE_WORKSPACES,
     MAX_SPLIT_DEPTH,
@@ -34,21 +33,39 @@ import {
     MAX_WINDOWS_PER_WORKSPACE,
     MAX_WORKSPACE_LABEL_LENGTH,
     MAX_WORKSPACES,
-    SERIALIZED_STATE_VERSION,
-    clampFiniteNumber,
+    areDrawerStatesEqual,
     createDefaultDrawerState,
-    isSafeObjectKey,
     sanitizeLabel,
 } from "./types.js";
+import {
+    MAX_LAYOUT_PRESET_NAME_LENGTH,
+    MAX_LAYOUT_PRESETS,
+    areBadgesEqual,
+    buildLayoutPresetFromWorkspace,
+    buildMinSizeMap,
+    captureSerializedState,
+    compareWindowTypesByOrder,
+    compareWindowTypesForPrecedence,
+    createEmptyWorkspace,
+    findLayoutPresetIndex,
+    hydrateWorkspaceStoreState,
+    normalizeWorkspaceId,
+    prepareLayoutPresetApplication,
+    registerTypeInternal,
+    resolveSpawnTarget,
+    scrubSnapshotWindows,
+    serializeLayoutPresets,
+} from "./workspace_store_codec.js";
 
-const MAX_SAFE_WINDOW_SEQUENCE = Number.MAX_SAFE_INTEGER - 1_000_000;
-const MAX_WINDOW_ID_LENGTH = 64;
-const WINDOW_SEQUENCE_ID_PATTERN = /^win-(\d+)$/;
+export { MAX_LAYOUT_PRESETS };
+
+const MAX_ICON_NAME_LENGTH = 64;
+const WORKSPACE_SWAP_KEYS = Object.freeze(["focusedWindowId", "label", "layoutMode", "mruWindowIds", "root"]);
 
 /**
  * Creates a reactive multi-workspace tiling state store with zero DOM dependencies.
  * @param {{ windowTypes?: Array<Record<string, any>> }} [options] Initial configuration.
- * @returns {TileWorkspaceStore}
+ * @returns {TileWorkspaceStore & { applyLayoutPreset: (presetIdOrName: string, workspaceId?: number) => boolean, canRedo: () => boolean, deleteLayoutPreset: (presetIdOrName: string) => boolean, getLayoutPresets: () => Array<Record<string, any>>, getWorkspaceWindowIds: (workspaceId?: number) => Array<string>, redoLastLayoutAction: () => boolean, resizeFocusedWindow: (direction: "down" | "left" | "right" | "up", delta?: number) => boolean, saveLayoutPreset: (name: string, workspaceId?: number) => Record<string, any> | null, shrinkWorkspaces: () => boolean, swapWorkspaces: (workspaceIdA: number, workspaceIdB: number) => boolean }}
  */
 export function createWorkspaceStore(options = {}) {
     /** @type {Map<string, TileWindowTypeRegistration>} */
@@ -68,9 +85,14 @@ export function createWorkspaceStore(options = {}) {
     /** @type {Set<(change: { reason: string, workspaceId: number }) => void>} */
     const listeners = new Set();
     /** @type {Array<Record<string, unknown>>} */
+    const redoStack = [];
+    /** @type {Array<Record<string, unknown>>} */
     const undoStack = [];
 
     let activeWorkspaceId = 1;
+    /** @type {Array<Record<string, any>>} */
+    let layoutPresets = [];
+    let nextPresetSequence = 1;
     let visibleWorkspaceCount = DEFAULT_VISIBLE_WORKSPACES;
     let nextWindowSequence = 1;
     /** @type {"auto" | "pinned"} */
@@ -82,8 +104,21 @@ export function createWorkspaceStore(options = {}) {
         }
     };
 
+    const serializeCurrentState = () =>
+        captureSerializedState({
+            activeWorkspaceId,
+            headerVisibility,
+            nextWindowSequence,
+            presets: layoutPresets,
+            visibleWorkspaceCount,
+            windows,
+            workspaces,
+        });
+
+    /** @param {Map<string, unknown> | null} [restoredStatesByWindowId] */
     const pushUndoSnapshot = (restoredStatesByWindowId = null) => {
-        const snapshot = captureSerializedState();
+        redoStack.length = 0;
+        const snapshot = serializeCurrentState();
         if (restoredStatesByWindowId && restoredStatesByWindowId.size > 0) {
             snapshot.__restoredStates = restoredStatesByWindowId;
         }
@@ -93,348 +128,229 @@ export function createWorkspaceStore(options = {}) {
         }
     };
 
-    const getMinSizeMap = () => {
-        const minSizeMap = new Map();
-        for (const record of windows.values()) {
-            const typeSpec = windowTypes.get(record.typeId);
-            if (typeSpec && (typeSpec.minWidthPx || typeSpec.minHeightPx)) {
-                minSizeMap.set(record.windowId, {
-                    height: typeSpec.minHeightPx ?? 0,
-                    width: typeSpec.minWidthPx ?? 0,
-                });
-            }
+    const getActiveWorkspaceRecord = () => {
+        const workspace = workspaces.get(activeWorkspaceId);
+        if (workspace) {
+            return workspace;
         }
-        return minSizeMap;
+        const fallback = createEmptyWorkspace(activeWorkspaceId);
+        workspaces.set(activeWorkspaceId, fallback);
+        return fallback;
     };
 
-    const captureSerializedState = () => {
-        const workspaceList = [];
-        for (let id = 1; id <= MAX_WORKSPACES; id += 1) {
-            const workspace = workspaces.get(id);
-            const flatTree = serializeTreeFlat(workspace.root);
-            workspaceList.push({
-                focusedWindowId: workspace.focusedWindowId,
-                id: workspace.id,
-                label: workspace.label,
-                layoutMode: workspace.layoutMode,
-                mruWindowIds: [...workspace.mruWindowIds],
-                nodes: flatTree.nodes,
-                rootNodeId: flatTree.rootNodeId,
-            });
-        }
-        const windowList = [];
-        for (const record of windows.values()) {
-            windowList.push({
-                drawerState: { ...record.drawerState },
-                icon: record.icon,
-                pluginId: record.pluginId,
-                subtitle: typeof record.subtitle === "string" ? record.subtitle : "",
-                title: record.title,
-                typeId: record.typeId,
-                windowId: record.windowId,
-                workspaceId: record.workspaceId,
-            });
-        }
-        return {
-            activeWorkspaceId,
-            headerVisibility,
-            nextWindowSequence,
-            version: SERIALIZED_STATE_VERSION,
-            visibleWorkspaceCount,
-            windows: windowList,
-            workspaces: workspaceList,
-        };
-    };
+    const getMinSizeMap = () => buildMinSizeMap(windows, windowTypes);
 
     const applySerializedState = (rawSnapshot, recordEmitReason, hydrateOptions = {}) => {
-        if (!rawSnapshot || typeof rawSnapshot !== "object") {
+        const hydrated = hydrateWorkspaceStoreState(
+            rawSnapshot,
+            { currentHeaderVisibility: headerVisibility, windowTypes, windows },
+            hydrateOptions
+        );
+        if (!hydrated) {
             return false;
         }
-        if (rawSnapshot.version !== SERIALIZED_STATE_VERSION) {
-            return false;
+        if (hydrateOptions.clearHistory) {
+            undoStack.length = 0;
+            redoStack.length = 0;
         }
-        if (!Array.isArray(rawSnapshot.workspaces) || !Array.isArray(rawSnapshot.windows)) {
-            return false;
-        }
-
-        const nextWindows = new Map();
-        const usedSingletonTypes = new Set();
-        let maxParsedSequence = 1;
-        for (const item of rawSnapshot.windows) {
-            if (!item || typeof item !== "object" || nextWindows.size >= MAX_TOTAL_WINDOWS) {
-                continue;
-            }
-            const typeSpec = windowTypes.get(item.typeId);
-            if (
-                !typeSpec ||
-                !isSafeObjectKey(item.windowId) ||
-                item.windowId.length > MAX_WINDOW_ID_LENGTH ||
-                nextWindows.has(item.windowId)
-            ) {
-                continue;
-            }
-            const workspaceId = normalizeWorkspaceId(item.workspaceId);
-            if (workspaceId === null) {
-                continue;
-            }
-            if (typeof typeSpec.canRestore === "function") {
-                try {
-                    if (typeSpec.canRestore() === false) {
-                        continue;
-                    }
-                } catch {
-                    continue;
-                }
-            }
-            if (
-                typeof hydrateOptions.isWindowEligible === "function" &&
-                !hydrateOptions.isWindowEligible(item, typeSpec)
-            ) {
-                continue;
-            }
-            if (typeSpec.singleton) {
-                if (usedSingletonTypes.has(typeSpec.typeId)) {
-                    continue;
-                }
-                usedSingletonTypes.add(typeSpec.typeId);
-            }
-            const seqMatch = WINDOW_SEQUENCE_ID_PATTERN.exec(item.windowId);
-            if (seqMatch) {
-                const parsed = Number.parseInt(seqMatch[1], 10);
-                if (Number.isSafeInteger(parsed) && parsed > 0 && parsed < MAX_SAFE_WINDOW_SEQUENCE) {
-                    maxParsedSequence = Math.max(maxParsedSequence, parsed + 1);
-                }
-            }
-            const liveRecord = hydrateOptions.preserveLiveWindowMeta
-                ? windows.get(item.windowId) ?? null
-                : null;
-            const preserveLive = liveRecord !== null && liveRecord.typeId === typeSpec.typeId;
-            const restoredStates =
-                rawSnapshot.__restoredStates instanceof Map ? rawSnapshot.__restoredStates : null;
-            const restoredState =
-                !preserveLive && restoredStates?.has(item.windowId)
-                    ? restoredStates.get(item.windowId)
-                    : null;
-            nextWindows.set(item.windowId, {
-                badge: preserveLive ? (liveRecord.badge ? { ...liveRecord.badge } : null) : null,
-                dirty: preserveLive ? Boolean(liveRecord.dirty) : false,
-                drawerState: preserveLive
-                    ? { ...liveRecord.drawerState }
-                    : createDefaultDrawerState(item.drawerState),
-                icon: preserveLive
-                    ? liveRecord.icon
-                    : typeof item.icon === "string" && item.icon
-                      ? item.icon
-                      : typeSpec.icon,
-                launchParams: null,
-                pluginId: typeSpec.pluginId,
-                restoredState,
-                subtitle: preserveLive
-                    ? (liveRecord.subtitle ?? "")
-                    : sanitizeLabel(item.subtitle ?? "", MAX_TITLE_LENGTH, ""),
-                title: preserveLive
-                    ? liveRecord.title
-                    : sanitizeLabel(item.title, MAX_TITLE_LENGTH, typeSpec.title),
-                typeId: typeSpec.typeId,
-                windowId: item.windowId,
-                workspaceId,
-            });
-        }
-
-        const nextWorkspaces = new Map();
-        for (let id = 1; id <= MAX_WORKSPACES; id += 1) {
-            nextWorkspaces.set(id, createEmptyWorkspace(id));
-        }
-
-        for (const rawWorkspace of rawSnapshot.workspaces) {
-            const workspaceId = normalizeWorkspaceId(rawWorkspace?.id);
-            if (workspaceId === null) {
-                continue;
-            }
-            const allowedIds = new Set();
-            for (const record of nextWindows.values()) {
-                if (record.workspaceId === workspaceId) {
-                    allowedIds.add(record.windowId);
-                }
-            }
-            let tree = deserializeTreeFlat(
-                { nodes: rawWorkspace.nodes, rootNodeId: rawWorkspace.rootNodeId },
-                allowedIds
-            );
-            const presentIds = new Set(listLeafWindowIds(tree));
-            for (const missingId of allowedIds) {
-                if (!presentIds.has(missingId) && countLeaves(tree) < MAX_WINDOWS_PER_WORKSPACE) {
-                    const shallowestTargetId = findShallowestLeafWindowId(tree);
-                    const candidateTree = insertLeaf(
-                        tree,
-                        shallowestTargetId,
-                        missingId,
-                        "auto",
-                        "row"
-                    );
-                    if (getTreeDepth(candidateTree) <= MAX_SPLIT_DEPTH) {
-                        tree = candidateTree;
-                        presentIds.add(missingId);
-                    }
-                }
-            }
-            const leafIds = listLeafWindowIds(tree);
-            const leafSet = new Set(leafIds);
-            /** @type {Array<string>} */
-            const mru = [];
-            const seenMruIds = new Set();
-            if (Array.isArray(rawWorkspace.mruWindowIds)) {
-                for (const id of rawWorkspace.mruWindowIds) {
-                    if (leafSet.has(id) && !seenMruIds.has(id)) {
-                        seenMruIds.add(id);
-                        mru.push(id);
-                    }
-                }
-            }
-            for (const leafId of leafIds) {
-                if (!seenMruIds.has(leafId)) {
-                    seenMruIds.add(leafId);
-                    mru.push(leafId);
-                }
-            }
-            const focusedWindowId = leafSet.has(rawWorkspace.focusedWindowId)
-                ? rawWorkspace.focusedWindowId
-                : (mru[0] ?? null);
-            const targetWorkspace = nextWorkspaces.get(workspaceId);
-            targetWorkspace.label =
-                typeof rawWorkspace.label === "string"
-                    ? sanitizeLabel(rawWorkspace.label, MAX_WORKSPACE_LABEL_LENGTH, "") || null
-                    : null;
-            targetWorkspace.layoutMode =
-                rawWorkspace.layoutMode === "maximized" ? "maximized" : "tiled";
-            targetWorkspace.root = tree;
-            targetWorkspace.mruWindowIds = mru;
-            targetWorkspace.focusedWindowId = focusedWindowId;
-        }
-
-        for (const [windowId, record] of [...nextWindows.entries()]) {
-            const ownerWorkspace = nextWorkspaces.get(record.workspaceId);
-            if (!ownerWorkspace || !findLeaf(ownerWorkspace.root, windowId)) {
-                nextWindows.delete(windowId);
-            }
-        }
-
         windows.clear();
-        for (const [id, record] of nextWindows.entries()) {
+        for (const [id, record] of hydrated.windows.entries()) {
             windows.set(id, record);
         }
         workspaces.clear();
-        for (const [id, workspace] of nextWorkspaces.entries()) {
+        for (const [id, workspace] of hydrated.workspaces.entries()) {
             workspaces.set(id, workspace);
         }
-
-        activeWorkspaceId = normalizeWorkspaceId(rawSnapshot.activeWorkspaceId) ?? 1;
-        let maxOccupied = DEFAULT_VISIBLE_WORKSPACES;
-        for (const workspace of workspaces.values()) {
-            if (workspace.root !== null || workspace.label !== null) {
-                maxOccupied = Math.max(maxOccupied, workspace.id);
-            }
+        activeWorkspaceId = hydrated.activeWorkspaceId;
+        visibleWorkspaceCount = hydrated.visibleWorkspaceCount;
+        headerVisibility = hydrated.headerVisibility;
+        nextWindowSequence = hydrated.nextWindowSequence;
+        if (!hydrateOptions.preservePresets) {
+            layoutPresets = hydrated.presets;
         }
-        const savedVisible = clampFiniteNumber(
-            rawSnapshot.visibleWorkspaceCount,
-            DEFAULT_VISIBLE_WORKSPACES,
-            MAX_WORKSPACES,
-            DEFAULT_VISIBLE_WORKSPACES
-        );
-        visibleWorkspaceCount = Math.max(savedVisible, activeWorkspaceId, maxOccupied);
-        if (!hydrateOptions.preserveHeaderVisibility) {
-            headerVisibility = rawSnapshot.headerVisibility === "auto" ? "auto" : "pinned";
-        }
-        const restoredSequence =
-            Number.isSafeInteger(rawSnapshot.nextWindowSequence) &&
-            rawSnapshot.nextWindowSequence > 0 &&
-            rawSnapshot.nextWindowSequence <= MAX_SAFE_WINDOW_SEQUENCE
-                ? rawSnapshot.nextWindowSequence
-                : 1;
-        nextWindowSequence = Math.min(
-            MAX_SAFE_WINDOW_SEQUENCE,
-            Math.max(maxParsedSequence, restoredSequence)
-        );
-
         emit(recordEmitReason, activeWorkspaceId);
         return true;
     };
 
+    const applyHistoryTransition = (sourceStack, targetStack, reason) => {
+        const snapshot = sourceStack.pop();
+        if (!snapshot) {
+            return false;
+        }
+        const reverseSnapshot = serializeCurrentState();
+        if (
+            snapshot.__reverseRestoredStates instanceof Map &&
+            snapshot.__reverseRestoredStates.size > 0
+        ) {
+            reverseSnapshot.__restoredStates = new Map(snapshot.__reverseRestoredStates);
+        }
+        if (snapshot.__restoredStates instanceof Map && snapshot.__restoredStates.size > 0) {
+            reverseSnapshot.__reverseRestoredStates = new Map(snapshot.__restoredStates);
+        }
+        const evicted = targetStack.length >= MAX_UNDO_HISTORY ? targetStack.shift() : null;
+        targetStack.push(reverseSnapshot);
+        const applied = applySerializedState(snapshot, reason, {
+            preserveHeaderVisibility: true,
+            preserveLiveWindowMeta: true,
+            preservePresets: true,
+        });
+        if (!applied) {
+            targetStack.pop();
+            if (evicted !== null && evicted !== undefined) {
+                targetStack.unshift(evicted);
+            }
+            return false;
+        }
+        return true;
+    };
+
     const touchMru = (workspace, windowId) => {
-        workspace.mruWindowIds = [
-            windowId,
-            ...workspace.mruWindowIds.filter((entryId) => entryId !== windowId),
-        ];
+        workspace.mruWindowIds = [windowId, ...workspace.mruWindowIds.filter((id) => id !== windowId)];
         workspace.focusedWindowId = windowId;
+    };
+
+    const commitTreeLayout = (workspace, nextTree, focusedWindowId) => {
+        workspace.root = nextTree;
+        touchMru(workspace, focusedWindowId);
+        emit("layout", workspace.id);
+        return true;
     };
 
     const removeWindowFromWorkspace = (workspace, windowId) => {
         workspace.root = removeLeaf(workspace.root, windowId);
-        workspace.mruWindowIds = workspace.mruWindowIds.filter((entryId) => entryId !== windowId);
+        workspace.mruWindowIds = workspace.mruWindowIds.filter((id) => id !== windowId);
         if (workspace.focusedWindowId === windowId) {
             const survivingIds = listLeafWindowIds(workspace.root);
-            const nextFocused =
-                workspace.mruWindowIds.find((entryId) => survivingIds.includes(entryId)) ??
-                survivingIds[0] ??
-                null;
-            workspace.focusedWindowId = nextFocused;
+            workspace.focusedWindowId =
+                workspace.mruWindowIds.find((id) => survivingIds.includes(id)) ?? survivingIds[0] ?? null;
         }
     };
 
-    const resolveSpawnTarget = (workspace, requestedTargetId, stageRect, splitWidthMultiplier) => {
-        if (!workspace.root) {
-            return { autoAxis: /** @type {BspAxis} */ ("row"), targetWindowId: null };
-        }
-        const defaultTargetId =
-            requestedTargetId && findLeaf(workspace.root, requestedTargetId)
-                ? requestedTargetId
-                : (workspace.focusedWindowId ?? listLeafWindowIds(workspace.root)[0]);
-        if (!stageRect || stageRect.width <= 0 || stageRect.height <= 0) {
-            return { autoAxis: /** @type {BspAxis} */ ("row"), targetWindowId: defaultTargetId };
-        }
-        const layout = computeStageLayout(workspace.root, stageRect, {
-            minSizeByWindowId: getMinSizeMap(),
-        });
-        const focusedRect = layout.leafRects.get(defaultTargetId);
-        if (focusedRect && canComfortablySplit(focusedRect)) {
-            return {
-                autoAxis: /** @type {BspAxis} */ (
-                    chooseDwindleAxis(focusedRect, splitWidthMultiplier)
-                ),
-                targetWindowId: defaultTargetId,
-            };
-        }
-        let largestId = defaultTargetId;
-        let largestArea = -1;
-        for (const [windowId, rect] of layout.leafRects.entries()) {
-            const area = rect.width * rect.height;
-            if (canComfortablySplit(rect) && area > largestArea) {
-                largestArea = area;
-                largestId = windowId;
+    const removeMatchingWindows = (predicate) => {
+        /** @type {Array<string>} */
+        const removedWindowIds = [];
+        for (const record of [...windows.values()]) {
+            if (!predicate(record)) {
+                continue;
             }
+            const workspace = workspaces.get(record.workspaceId);
+            windows.delete(record.windowId);
+            if (workspace) {
+                removeWindowFromWorkspace(workspace, record.windowId);
+            }
+            removedWindowIds.push(record.windowId);
         }
-        const chosenRect = layout.leafRects.get(largestId) ?? focusedRect;
-        return {
-            autoAxis: /** @type {BspAxis} */ (chooseDwindleAxis(chosenRect, splitWidthMultiplier)),
-            targetWindowId: largestId,
-        };
+        return removedWindowIds;
     };
 
-    const findExistingSingleton = (typeId) => {
-        for (const record of store.getWorkspaceWindows(activeWorkspaceId)) {
-            if (record.typeId === typeId) {
-                return record;
+    const scrubHistoryStacks = (matchesRemovedWindow, removedLiveWindowIds) => {
+        /** @type {Set<string>} */
+        const allRemovedIds = new Set(removedLiveWindowIds);
+        for (const stack of [undoStack, redoStack]) {
+            for (const snapshot of stack) {
+                if (!Array.isArray(snapshot?.windows)) {
+                    continue;
+                }
+                for (const item of snapshot.windows) {
+                    if (
+                        item &&
+                        typeof item === "object" &&
+                        matchesRemovedWindow(item) &&
+                        typeof item.windowId === "string" &&
+                        item.windowId.length > 0
+                    ) {
+                        allRemovedIds.add(item.windowId);
+                    }
+                }
             }
         }
-        for (const record of windows.values()) {
-            if (record.typeId === typeId) {
-                return record;
+        let scrubbedAny = false;
+        for (const stack of [undoStack, redoStack]) {
+            for (const snapshot of stack) {
+                if (scrubSnapshotWindows(snapshot, matchesRemovedWindow, allRemovedIds)) {
+                    scrubbedAny = true;
+                }
             }
         }
-        return null;
+        return scrubbedAny;
     };
+
+    const findPreferredWindowType = (predicate) => {
+        const candidates = [...windowTypes.values()].filter(predicate);
+        candidates.sort(compareWindowTypesForPrecedence);
+        return candidates[0] ?? null;
+    };
+
+    const findHostTypeByCapability = (capability) =>
+        findPreferredWindowType(
+            (typeSpec) => Array.isArray(typeSpec.capabilities) && typeSpec.capabilities.includes(capability)
+        );
+
+    const resolveActiveSpatialNeighbor = (direction, stageRect) => {
+        const workspace = workspaces.get(activeWorkspaceId);
+        if (!workspace?.root || !workspace.focusedWindowId) {
+            return null;
+        }
+        const layout = computeStageLayout(workspace.root, stageRect, { minSizeByWindowId: getMinSizeMap() });
+        const neighborId = findSpatialNeighbor(layout.leafRects, workspace.focusedWindowId, direction);
+        return neighborId ? { focusedWindowId: workspace.focusedWindowId, neighborId, workspace } : null;
+    };
+
+    const findExistingSingleton = (typeId) =>
+        store.getWorkspaceWindows(activeWorkspaceId).find((record) => record.typeId === typeId) ??
+        [...windows.values()].find((record) => record.typeId === typeId) ??
+        null;
 
     const store = {
+        applyLayoutPreset(presetIdOrName, workspaceId = activeWorkspaceId) {
+            const presetIndex = findLayoutPresetIndex(layoutPresets, presetIdOrName);
+            const targetWorkspaceId = normalizeWorkspaceId(workspaceId);
+            const targetWorkspace = targetWorkspaceId !== null ? workspaces.get(targetWorkspaceId) : null;
+            if (presetIndex < 0 || targetWorkspaceId === null || !targetWorkspace) {
+                return false;
+            }
+            const plan = prepareLayoutPresetApplication({
+                nextWindowSequence,
+                preset: layoutPresets[presetIndex],
+                targetWorkspaceId,
+                windowTypes,
+                windows,
+            });
+            if (!plan) {
+                return false;
+            }
+            pushUndoSnapshot();
+            for (const record of [...windows.values()]) {
+                if (record.workspaceId === targetWorkspaceId && !plan.reusedSingletonIds.has(record.windowId)) {
+                    windows.delete(record.windowId);
+                }
+            }
+            for (const update of plan.reusedUpdates) {
+                const record = windows.get(update.windowId);
+                if (!record) {
+                    continue;
+                }
+                if (record.workspaceId !== targetWorkspaceId) {
+                    const sourceWorkspace = workspaces.get(record.workspaceId);
+                    if (sourceWorkspace) {
+                        removeWindowFromWorkspace(sourceWorkspace, record.windowId);
+                    }
+                    record.workspaceId = targetWorkspaceId;
+                }
+                record.drawerState = update.drawerState;
+            }
+            for (const record of plan.newWindowRecords) {
+                windows.set(record.windowId, record);
+            }
+            nextWindowSequence = plan.nextWindowSequence;
+            targetWorkspace.root = plan.nextTree;
+            targetWorkspace.layoutMode = plan.layoutMode;
+            targetWorkspace.mruWindowIds = [...plan.leafIds];
+            targetWorkspace.focusedWindowId = plan.leafIds[0] ?? null;
+            visibleWorkspaceCount = Math.max(visibleWorkspaceCount, targetWorkspaceId);
+            emit("layout", targetWorkspaceId);
+            return true;
+        },
         balanceWorkspace(workspaceId = activeWorkspaceId) {
             const workspace = workspaces.get(workspaceId);
             if (!workspace || !workspace.root) {
@@ -445,9 +361,8 @@ export function createWorkspaceStore(options = {}) {
             emit("layout", workspaceId);
             return true;
         },
-
+        canRedo: () => redoStack.length > 0,
         canUndo: () => undoStack.length > 0,
-
         closeWindow(windowId, closeOptions = {}) {
             const record = windows.get(windowId);
             if (!record) {
@@ -459,6 +374,8 @@ export function createWorkspaceStore(options = {}) {
                         ? new Map([[windowId, closeOptions.capturedState]])
                         : null;
                 pushUndoSnapshot(restoredStates);
+            } else {
+                redoStack.length = 0;
             }
             const workspace = workspaces.get(record.workspaceId);
             windows.delete(windowId);
@@ -468,7 +385,15 @@ export function createWorkspaceStore(options = {}) {
             emit("window-closed", record.workspaceId);
             return true;
         },
-
+        deleteLayoutPreset(presetIdOrName) {
+            const index = findLayoutPresetIndex(layoutPresets, presetIdOrName);
+            if (index < 0) {
+                return false;
+            }
+            layoutPresets.splice(index, 1);
+            emit("workspace", activeWorkspaceId);
+            return true;
+        },
         expandWorkspaces() {
             if (visibleWorkspaceCount >= MAX_WORKSPACES) {
                 return visibleWorkspaceCount;
@@ -477,61 +402,21 @@ export function createWorkspaceStore(options = {}) {
             emit("workspace", activeWorkspaceId);
             return visibleWorkspaceCount;
         },
-
-        findEntityHostWindowType() {
-            const candidates = [...windowTypes.values()].filter(
-                (typeSpec) =>
-                    Array.isArray(typeSpec.capabilities) &&
-                    typeSpec.capabilities.includes("nom_entity_host")
-            );
-            if (candidates.length === 0) {
-                return null;
-            }
-            candidates.sort(compareWindowTypesForPrecedence);
-            return candidates[0];
-        },
-
-        findVaultFileHostWindowType() {
-            const candidates = [...windowTypes.values()].filter(
-                (typeSpec) =>
-                    Array.isArray(typeSpec.capabilities) &&
-                    typeSpec.capabilities.includes("vault_file_host")
-            );
-            if (candidates.length === 0) {
-                return null;
-            }
-            candidates.sort(compareWindowTypesForPrecedence);
-            return candidates[0];
-        },
-
+        findEntityHostWindowType: () => findHostTypeByCapability("nom_entity_host"),
+        findVaultFileHostWindowType: () => findHostTypeByCapability("vault_file_host"),
         focusSpatialNeighbor(direction, stageRect) {
-            const workspace = workspaces.get(activeWorkspaceId);
-            if (!workspace || !workspace.root || !workspace.focusedWindowId) {
+            const resolved = resolveActiveSpatialNeighbor(direction, stageRect);
+            if (!resolved) {
                 return null;
             }
-            const layout = computeStageLayout(workspace.root, stageRect, {
-                minSizeByWindowId: getMinSizeMap(),
-            });
-            const neighborId = findSpatialNeighbor(
-                layout.leafRects,
-                workspace.focusedWindowId,
-                direction
-            );
-            if (!neighborId) {
-                return null;
-            }
-            touchMru(workspace, neighborId);
+            touchMru(resolved.workspace, resolved.neighborId);
             emit("focus", activeWorkspaceId);
-            return neighborId;
+            return resolved.neighborId;
         },
-
         focusWindow(windowId, focusOptions = {}) {
             const record = windows.get(windowId);
-            if (!record) {
-                return false;
-            }
-            const workspace = workspaces.get(record.workspaceId);
-            if (!workspace) {
+            const workspace = record ? workspaces.get(record.workspaceId) : null;
+            if (!record || !workspace) {
                 return false;
             }
             let workspaceChanged = false;
@@ -540,40 +425,30 @@ export function createWorkspaceStore(options = {}) {
                 visibleWorkspaceCount = Math.max(visibleWorkspaceCount, activeWorkspaceId);
                 workspaceChanged = true;
             }
-            if (
-                !workspaceChanged &&
-                workspace.focusedWindowId === windowId &&
-                workspace.mruWindowIds[0] === windowId
-            ) {
+            if (!workspaceChanged && workspace.focusedWindowId === windowId && workspace.mruWindowIds[0] === windowId) {
                 return true;
             }
             touchMru(workspace, windowId);
             emit(workspaceChanged ? "workspace" : "focus", record.workspaceId);
             return true;
         },
-
-        getActiveWorkspace: () => workspaces.get(activeWorkspaceId),
+        getActiveWorkspace: getActiveWorkspaceRecord,
         getActiveWorkspaceId: () => activeWorkspaceId,
         getAllWindows: () => [...windows.values()],
-        getDefaultWindowType() {
-            const candidates = [...windowTypes.values()].filter((typeSpec) => typeSpec.default);
-            if (candidates.length === 0) {
-                return null;
-            }
-            candidates.sort(compareWindowTypesForPrecedence);
-            return candidates[0];
-        },
+        getDefaultWindowType: () => findPreferredWindowType((typeSpec) => typeSpec.default),
         getHeaderVisibility: () => headerVisibility,
+        getLayoutPresets: () => serializeLayoutPresets(layoutPresets),
         getMinSizeMap,
         getVisibleWorkspaceCount: () => visibleWorkspaceCount,
         getWindow: (windowId) => windows.get(windowId) ?? null,
+        /**
+         * @param {string} typeId
+         * @param {number | null} [workspaceId]
+         */
         getWindowCountByType(typeId, workspaceId = null) {
             let count = 0;
             for (const record of windows.values()) {
-                if (
-                    record.typeId === typeId &&
-                    (workspaceId === null || record.workspaceId === workspaceId)
-                ) {
+                if (record.typeId === typeId && (workspaceId === null || record.workspaceId === workspaceId)) {
                     count += 1;
                 }
             }
@@ -582,38 +457,33 @@ export function createWorkspaceStore(options = {}) {
         getWindowType: (typeId) => windowTypes.get(typeId) ?? null,
         getWindowTypes: () => [...windowTypes.values()].sort(compareWindowTypesByOrder),
         getWorkspace: (workspaceId) => workspaces.get(workspaceId) ?? null,
-        getWorkspaceWindows(workspaceId = activeWorkspaceId) {
+        getWorkspaceWindowIds(workspaceId = activeWorkspaceId) {
             const workspace = workspaces.get(workspaceId);
-            if (!workspace) {
-                return [];
-            }
-            return listLeafWindowIds(workspace.root)
-                .map((id) => windows.get(id))
-                .filter(Boolean);
+            return workspace ? listLeafWindowIds(workspace.root) : [];
         },
-
-        hydrateState(rawSnapshot, hydrateOptions = {}) {
-            undoStack.length = 0;
-            return applySerializedState(rawSnapshot, "hydrate", hydrateOptions);
-        },
-
-        launchFromRibbon(typeId, launchOptions = {}) {
-            const typeSpec = windowTypes.get(typeId);
-            if (!typeSpec) {
-                return null;
-            }
-            if (typeSpec.singleton) {
-                const existing = findExistingSingleton(typeId);
-                if (existing) {
-                    this.focusWindow(existing.windowId, { switchWorkspace: true });
-                    return existing;
+        getWorkspaceWindows(workspaceId = activeWorkspaceId) {
+            /** @type {Array<TileWindowRecord>} */
+            const records = [];
+            for (const id of this.getWorkspaceWindowIds(workspaceId)) {
+                const record = windows.get(id);
+                if (record) {
+                    records.push(record);
                 }
             }
+            return records;
+        },
+        hydrateState(rawSnapshot, hydrateOptions = {}) {
+            return applySerializedState(rawSnapshot, "hydrate", {
+                ...hydrateOptions,
+                clearHistory: true,
+            });
+        },
+        launchFromRibbon(typeId, launchOptions = {}) {
             return this.spawnWindow(typeId, launchOptions);
         },
-
         moveOrSwapWindow(sourceWindowId, dropTarget, moveOptions = {}) {
-            if (!dropTarget || !windows.has(sourceWindowId)) {
+            const sourceRecord = windows.get(sourceWindowId);
+            if (!dropTarget || !sourceRecord) {
                 return false;
             }
             if (dropTarget.kind === "workspace") {
@@ -622,61 +492,47 @@ export function createWorkspaceStore(options = {}) {
                     stageRect: moveOptions.stageRect,
                 });
             }
-            const record = windows.get(sourceWindowId);
-            const workspace = workspaces.get(record.workspaceId);
-            if (!workspace || !workspace.root) {
+            const workspace = workspaces.get(sourceRecord.workspaceId);
+            if (!workspace?.root) {
                 return false;
             }
             if (dropTarget.kind === "root") {
                 if (countLeaves(workspace.root) <= 1) {
                     return false;
                 }
-                pushUndoSnapshot();
-                const detached = removeLeaf(workspace.root, sourceWindowId);
-                const wrapped = wrapRootWithLeaf(detached, sourceWindowId, dropTarget.placement);
+                const wrapped = wrapRootWithLeaf(
+                    removeLeaf(workspace.root, sourceWindowId),
+                    sourceWindowId,
+                    dropTarget.placement
+                );
                 if (getTreeDepth(wrapped) > MAX_SPLIT_DEPTH) {
-                    undoStack.pop();
                     return false;
                 }
-                workspace.root = wrapped;
-                touchMru(workspace, sourceWindowId);
-                emit("layout", workspace.id);
-                return true;
+                pushUndoSnapshot();
+                return commitTreeLayout(workspace, wrapped, sourceWindowId);
             }
-            if (dropTarget.kind === "leaf") {
-                if (dropTarget.targetWindowId === sourceWindowId) {
-                    return false;
-                }
+            if (dropTarget.kind === "leaf" && dropTarget.targetWindowId !== sourceWindowId) {
                 if (dropTarget.placement === "center") {
-                    pushUndoSnapshot();
-                    workspace.root = swapLeaves(
+                    const swappedTree = swapLeaves(
                         workspace.root,
                         sourceWindowId,
                         dropTarget.targetWindowId
                     );
-                    touchMru(workspace, sourceWindowId);
-                    emit("layout", workspace.id);
-                    return true;
+                    if (swappedTree === workspace.root) {
+                        return false;
+                    }
+                    pushUndoSnapshot();
+                    return commitTreeLayout(workspace, swappedTree, sourceWindowId);
                 }
-                pushUndoSnapshot();
-                const moved = moveLeaf(
-                    workspace.root,
-                    sourceWindowId,
-                    dropTarget.targetWindowId,
-                    dropTarget.placement
-                );
+                const moved = moveLeaf(workspace.root, sourceWindowId, dropTarget.targetWindowId, dropTarget.placement);
                 if (!moved.changed || getTreeDepth(moved.tree) > MAX_SPLIT_DEPTH) {
-                    undoStack.pop();
                     return false;
                 }
-                workspace.root = moved.tree;
-                touchMru(workspace, sourceWindowId);
-                emit("layout", workspace.id);
-                return true;
+                pushUndoSnapshot();
+                return commitTreeLayout(workspace, moved.tree, sourceWindowId);
             }
             return false;
         },
-
         moveWindowToWorkspace(windowId, targetWorkspaceId, moveOptions = {}) {
             const normalizedTarget = normalizeWorkspaceId(targetWorkspaceId);
             const record = windows.get(windowId);
@@ -685,21 +541,18 @@ export function createWorkspaceStore(options = {}) {
             }
             const sourceWorkspace = workspaces.get(record.workspaceId);
             const targetWorkspace = workspaces.get(normalizedTarget);
-            if (countLeaves(targetWorkspace.root) >= MAX_WINDOWS_PER_WORKSPACE) {
+            if (!sourceWorkspace || !targetWorkspace || countLeaves(targetWorkspace.root) >= MAX_WINDOWS_PER_WORKSPACE) {
                 return false;
             }
             const targetChoice = resolveSpawnTarget(
                 targetWorkspace,
                 targetWorkspace.focusedWindowId,
                 moveOptions.stageRect,
-                moveOptions.splitWidthMultiplier ?? 1.0
+                moveOptions.splitWidthMultiplier ?? 1.0,
+                getMinSizeMap()
             );
             const candidateTargetTree = insertLeaf(
-                targetWorkspace.root,
-                targetChoice.targetWindowId,
-                windowId,
-                "auto",
-                targetChoice.autoAxis
+                targetWorkspace.root, targetChoice.targetWindowId, windowId, "auto", targetChoice.autoAxis
             );
             if (getTreeDepth(candidateTargetTree) > MAX_SPLIT_DEPTH) {
                 return false;
@@ -716,12 +569,11 @@ export function createWorkspaceStore(options = {}) {
             emit("workspace", activeWorkspaceId);
             return true;
         },
-
+        redoLastLayoutAction: () => applyHistoryTransition(redoStack, undoStack, "redo"),
         registerWindowType(registration) {
             registerTypeInternal(windowTypes, registration);
             emit("types", activeWorkspaceId);
         },
-
         renameWorkspace(workspaceId, label) {
             const workspace = workspaces.get(workspaceId);
             if (!workspace) {
@@ -731,9 +583,10 @@ export function createWorkspaceStore(options = {}) {
             emit("workspace", workspaceId);
             return true;
         },
-
         resetToEmpty() {
             undoStack.length = 0;
+            redoStack.length = 0;
+            layoutPresets = [];
             windows.clear();
             for (let id = 1; id <= MAX_WORKSPACES; id += 1) {
                 workspaces.set(id, createEmptyWorkspace(id));
@@ -743,9 +596,69 @@ export function createWorkspaceStore(options = {}) {
             nextWindowSequence = 1;
             emit("reset", activeWorkspaceId);
         },
-
-        serializeState: captureSerializedState,
-
+        resizeFocusedWindow(direction, delta = 0.06) {
+            const axis =
+                direction === "left" || direction === "right" ? "row"
+                    : direction === "up" || direction === "down" ? "column" : null;
+            if (!axis || !Number.isFinite(delta) || delta === 0) {
+                return false;
+            }
+            const workspace = workspaces.get(activeWorkspaceId);
+            if (!workspace?.root || !workspace.focusedWindowId) {
+                return false;
+            }
+            const ancestor = findAncestorSplitForAxis(workspace.root, workspace.focusedWindowId, axis);
+            const splitNode = ancestor ? findSplitNode(workspace.root, ancestor.splitId) : null;
+            if (!ancestor || !splitNode) {
+                return false;
+            }
+            const signedDelta = direction === "left" || direction === "up" ? -Math.abs(delta) : Math.abs(delta);
+            const nextRatio = Math.round((splitNode.ratio + signedDelta) * 10_000) / 10_000;
+            const nextTree = setSplitRatio(workspace.root, ancestor.splitId, nextRatio);
+            if (nextTree === workspace.root) {
+                return false;
+            }
+            pushUndoSnapshot();
+            workspace.root = nextTree;
+            emit("layout", workspace.id);
+            return true;
+        },
+        saveLayoutPreset(name, workspaceId = activeWorkspaceId) {
+            const targetWorkspaceId = normalizeWorkspaceId(workspaceId);
+            const cleanName = sanitizeLabel(name, MAX_LAYOUT_PRESET_NAME_LENGTH, "");
+            if (targetWorkspaceId === null || !cleanName) {
+                return null;
+            }
+            const lowerName = cleanName.toLowerCase();
+            const existingIndex = layoutPresets.findIndex((entry) => entry.name.toLowerCase() === lowerName);
+            if (existingIndex < 0 && layoutPresets.length >= MAX_LAYOUT_PRESETS) {
+                return null;
+            }
+            const existingIds = new Set(layoutPresets.map((entry) => entry.id));
+            let presetId = existingIndex >= 0 ? layoutPresets[existingIndex].id : `preset-${nextPresetSequence}`;
+            while (existingIndex < 0 && existingIds.has(presetId)) {
+                nextPresetSequence += 1;
+                presetId = `preset-${nextPresetSequence}`;
+            }
+            const built = buildLayoutPresetFromWorkspace(
+                workspaces.get(targetWorkspaceId),
+                windows,
+                cleanName,
+                presetId
+            );
+            if (!built) {
+                return null;
+            }
+            if (existingIndex >= 0) {
+                layoutPresets[existingIndex] = built;
+            } else {
+                nextPresetSequence += 1;
+                layoutPresets.push(built);
+            }
+            emit("workspace", targetWorkspaceId);
+            return serializeLayoutPresets([built])[0];
+        },
+        serializeState: serializeCurrentState,
         setHeaderVisibility(mode) {
             const normalized = mode === "auto" ? "auto" : "pinned";
             if (headerVisibility === normalized) {
@@ -754,7 +667,6 @@ export function createWorkspaceStore(options = {}) {
             headerVisibility = normalized;
             emit("chrome", activeWorkspaceId);
         },
-
         setLayoutMode(workspaceId, mode) {
             const workspace = workspaces.get(workspaceId);
             if (!workspace) {
@@ -768,7 +680,6 @@ export function createWorkspaceStore(options = {}) {
             emit("mode", workspaceId);
             return true;
         },
-
         setSplitRatio(workspaceId, splitId, nextRatio) {
             const workspace = workspaces.get(workspaceId);
             if (!workspace || !workspace.root) {
@@ -778,11 +689,25 @@ export function createWorkspaceStore(options = {}) {
             if (nextTree === workspace.root) {
                 return false;
             }
+            redoStack.length = 0;
             workspace.root = nextTree;
             emit("layout", workspaceId);
             return true;
         },
-
+        shrinkWorkspaces() {
+            let highestRequired = Math.max(DEFAULT_VISIBLE_WORKSPACES, activeWorkspaceId);
+            for (const workspace of workspaces.values()) {
+                if (workspace.root !== null || workspace.label !== null) {
+                    highestRequired = Math.max(highestRequired, workspace.id);
+                }
+            }
+            if (highestRequired >= visibleWorkspaceCount) {
+                return false;
+            }
+            visibleWorkspaceCount = highestRequired;
+            emit("workspace", activeWorkspaceId);
+            return true;
+        },
         spawnWindow(typeId, spawnOptions = {}) {
             const typeSpec = windowTypes.get(typeId);
             if (!typeSpec) {
@@ -796,13 +721,9 @@ export function createWorkspaceStore(options = {}) {
                     return existing;
                 }
             }
-            const targetWorkspaceId =
-                normalizeWorkspaceId(spawnOptions.workspaceId) ?? activeWorkspaceId;
+            const targetWorkspaceId = normalizeWorkspaceId(spawnOptions.workspaceId) ?? activeWorkspaceId;
             const workspace = workspaces.get(targetWorkspaceId);
-            if (
-                windows.size >= MAX_TOTAL_WINDOWS ||
-                countLeaves(workspace.root) >= MAX_WINDOWS_PER_WORKSPACE
-            ) {
+            if (!workspace || windows.size >= MAX_TOTAL_WINDOWS || countLeaves(workspace.root) >= MAX_WINDOWS_PER_WORKSPACE) {
                 return null;
             }
             let candidateSequence = nextWindowSequence;
@@ -810,19 +731,15 @@ export function createWorkspaceStore(options = {}) {
                 candidateSequence += 1;
             }
             const windowId = `win-${candidateSequence}`;
-
             const existingSameTypeCount = this.getWindowCountByType(typeId);
             const defaultTitle =
-                existingSameTypeCount > 0
-                    ? `${typeSpec.title} ${existingSameTypeCount + 1}`
-                    : typeSpec.title;
+                existingSameTypeCount > 0 ? `${typeSpec.title} ${existingSameTypeCount + 1}` : typeSpec.title;
             const record = {
                 badge: null,
                 dirty: false,
                 drawerState: createDefaultDrawerState(spawnOptions.drawerState),
                 icon: typeSpec.icon,
-                launchParams:
-                    spawnOptions.launchParams !== undefined ? spawnOptions.launchParams : null,
+                launchParams: spawnOptions.launchParams !== undefined ? spawnOptions.launchParams : null,
                 pluginId: typeSpec.pluginId,
                 restoredState: null,
                 subtitle: sanitizeLabel(spawnOptions.subtitle ?? "", MAX_TITLE_LENGTH, ""),
@@ -832,24 +749,25 @@ export function createWorkspaceStore(options = {}) {
                 workspaceId: targetWorkspaceId,
             };
 
-            const placement = spawnOptions.placement ?? "auto";
             const targetChoice = resolveSpawnTarget(
                 workspace,
                 spawnOptions.targetWindowId ?? workspace.focusedWindowId,
                 spawnOptions.stageRect,
-                spawnOptions.splitWidthMultiplier ?? 1.0
+                spawnOptions.splitWidthMultiplier ?? 1.0,
+                getMinSizeMap()
             );
             const candidateTree = insertLeaf(
                 workspace.root,
                 targetChoice.targetWindowId,
                 windowId,
-                placement,
+                spawnOptions.placement ?? "auto",
                 spawnOptions.axis ?? targetChoice.autoAxis
             );
             if (getTreeDepth(candidateTree) > MAX_SPLIT_DEPTH) {
                 return null;
             }
 
+            redoStack.length = 0;
             nextWindowSequence = candidateSequence + 1;
             windows.set(windowId, record);
             workspace.root = candidateTree;
@@ -858,34 +776,57 @@ export function createWorkspaceStore(options = {}) {
             emit("window-opened", targetWorkspaceId);
             return record;
         },
-
         subscribe(listener) {
             listeners.add(listener);
             return () => listeners.delete(listener);
         },
-
         swapSpatialNeighbor(direction, stageRect) {
-            const workspace = workspaces.get(activeWorkspaceId);
-            if (!workspace || !workspace.root || !workspace.focusedWindowId) {
-                return false;
-            }
-            const layout = computeStageLayout(workspace.root, stageRect, {
-                minSizeByWindowId: getMinSizeMap(),
-            });
-            const neighborId = findSpatialNeighbor(
-                layout.leafRects,
-                workspace.focusedWindowId,
-                direction
-            );
-            if (!neighborId) {
+            const resolved = resolveActiveSpatialNeighbor(direction, stageRect);
+            if (!resolved) {
                 return false;
             }
             pushUndoSnapshot();
-            workspace.root = swapLeaves(workspace.root, workspace.focusedWindowId, neighborId);
+            resolved.workspace.root = swapLeaves(
+                resolved.workspace.root,
+                resolved.focusedWindowId,
+                resolved.neighborId
+            );
             emit("layout", activeWorkspaceId);
             return true;
         },
-
+        swapWorkspaces(workspaceIdA, workspaceIdB) {
+            const idA = normalizeWorkspaceId(workspaceIdA);
+            const idB = normalizeWorkspaceId(workspaceIdB);
+            if (idA === null || idB === null || idA === idB) {
+                return false;
+            }
+            const workspaceA = workspaces.get(idA);
+            const workspaceB = workspaces.get(idB);
+            if (!workspaceA || !workspaceB) {
+                return false;
+            }
+            pushUndoSnapshot();
+            for (const key of WORKSPACE_SWAP_KEYS) {
+                const temp = workspaceA[key];
+                workspaceA[key] = workspaceB[key];
+                workspaceB[key] = temp;
+            }
+            for (const record of windows.values()) {
+                if (record.workspaceId === idA) {
+                    record.workspaceId = idB;
+                } else if (record.workspaceId === idB) {
+                    record.workspaceId = idA;
+                }
+            }
+            if (workspaceA.root !== null || workspaceA.label !== null) {
+                visibleWorkspaceCount = Math.max(visibleWorkspaceCount, idA);
+            }
+            if (workspaceB.root !== null || workspaceB.label !== null) {
+                visibleWorkspaceCount = Math.max(visibleWorkspaceCount, idB);
+            }
+            emit("layout", activeWorkspaceId);
+            return true;
+        },
         switchWorkspace(workspaceId) {
             const normalized = normalizeWorkspaceId(workspaceId);
             if (normalized === null) {
@@ -899,7 +840,6 @@ export function createWorkspaceStore(options = {}) {
             emit("workspace", normalized);
             return true;
         },
-
         toggleMaximizeMode(workspaceId = activeWorkspaceId) {
             const workspace = workspaces.get(workspaceId);
             if (!workspace) {
@@ -909,14 +849,10 @@ export function createWorkspaceStore(options = {}) {
             emit("mode", workspaceId);
             return true;
         },
-
         toggleSplitAxis(windowId) {
             const record = windows.get(windowId);
-            if (!record) {
-                return false;
-            }
-            const workspace = workspaces.get(record.workspaceId);
-            if (!workspace || !workspace.root) {
+            const workspace = record ? workspaces.get(record.workspaceId) : null;
+            if (!record || !workspace?.root) {
                 return false;
             }
             const nextTree = toggleSplitAxis(workspace.root, windowId);
@@ -928,56 +864,32 @@ export function createWorkspaceStore(options = {}) {
             emit("layout", record.workspaceId);
             return true;
         },
-
-        undoLastLayoutAction() {
-            const previous = undoStack.pop();
-            if (!previous) {
-                return false;
-            }
-            return applySerializedState(previous, "undo", {
-                preserveHeaderVisibility: true,
-                preserveLiveWindowMeta: true,
-            });
-        },
-
+        undoLastLayoutAction: () => applyHistoryTransition(undoStack, redoStack, "undo"),
         unloadPluginWindows(pluginId) {
-            let removedCount = 0;
-            for (const record of [...windows.values()]) {
-                if (record.pluginId === pluginId) {
-                    const workspace = workspaces.get(record.workspaceId);
-                    windows.delete(record.windowId);
-                    if (workspace) {
-                        removeWindowFromWorkspace(workspace, record.windowId);
-                    }
-                    removedCount += 1;
-                }
+            const removedWindowIds = removeMatchingWindows((record) => record.pluginId === pluginId);
+            const scrubbedHistory = scrubHistoryStacks(
+                (item) => item.pluginId === pluginId,
+                removedWindowIds
+            );
+            if (removedWindowIds.length > 0 || scrubbedHistory) {
+                redoStack.length = 0;
             }
-            if (removedCount > 0) {
+            if (removedWindowIds.length > 0) {
                 emit("plugin-unloaded", activeWorkspaceId);
             }
-            return removedCount;
+            return removedWindowIds.length;
         },
-
         unregisterWindowType(typeId) {
             if (!windowTypes.has(typeId)) {
                 return false;
             }
             windowTypes.delete(typeId);
-            let removedAnyWindow = false;
-            for (const record of [...windows.values()]) {
-                if (record.typeId === typeId) {
-                    const workspace = workspaces.get(record.workspaceId);
-                    windows.delete(record.windowId);
-                    if (workspace) {
-                        removeWindowFromWorkspace(workspace, record.windowId);
-                    }
-                    removedAnyWindow = true;
-                }
-            }
-            emit(removedAnyWindow ? "plugin-unloaded" : "types", activeWorkspaceId);
+            const removedWindowIds = removeMatchingWindows((record) => record.typeId === typeId);
+            scrubHistoryStacks((item) => item.typeId === typeId, removedWindowIds);
+            redoStack.length = 0;
+            emit(removedWindowIds.length > 0 ? "plugin-unloaded" : "types", activeWorkspaceId);
             return true;
         },
-
         updateWindowDrawerState(windowId, patch) {
             const record = windows.get(windowId);
             if (!record || !patch || typeof patch !== "object") {
@@ -991,29 +903,26 @@ export function createWorkspaceStore(options = {}) {
             emit("window-meta", record.workspaceId);
             return true;
         },
-
         updateWindowMeta(windowId, patch) {
             const record = windows.get(windowId);
             if (!record || !patch || typeof patch !== "object") {
                 return false;
             }
-            const nextTitle =
-                typeof patch.title === "string"
-                    ? sanitizeLabel(patch.title, MAX_TITLE_LENGTH, record.title)
-                    : record.title;
-            const nextSubtitle =
-                typeof patch.subtitle === "string"
-                    ? sanitizeLabel(patch.subtitle, MAX_TITLE_LENGTH, "")
-                    : (record.subtitle ?? "");
+            const nextTitle = typeof patch.title === "string"
+                ? sanitizeLabel(patch.title, MAX_TITLE_LENGTH, record.title)
+                : record.title;
+            const nextSubtitle = typeof patch.subtitle === "string"
+                ? sanitizeLabel(patch.subtitle, MAX_TITLE_LENGTH, "")
+                : (record.subtitle ?? "");
             const nextDirty = typeof patch.dirty === "boolean" ? patch.dirty : record.dirty;
             const nextIcon =
-                typeof patch.icon === "string" && patch.icon.length > 0 ? patch.icon : record.icon;
+                typeof patch.icon === "string"
+                    ? sanitizeLabel(patch.icon, MAX_ICON_NAME_LENGTH, record.icon)
+                    : record.icon;
             const nextBadge = "badge" in patch ? (patch.badge ?? null) : record.badge;
             if (
-                nextTitle === record.title &&
-                nextSubtitle === (record.subtitle ?? "") &&
-                nextDirty === record.dirty &&
-                nextIcon === record.icon &&
+                nextTitle === record.title && nextSubtitle === (record.subtitle ?? "") &&
+                nextDirty === record.dirty && nextIcon === record.icon &&
                 areBadgesEqual(record.badge, nextBadge)
             ) {
                 return false;
@@ -1029,154 +938,4 @@ export function createWorkspaceStore(options = {}) {
     };
 
     return store;
-}
-
-function areBadgesEqual(leftBadge, rightBadge) {
-    if (leftBadge === rightBadge) {
-        return true;
-    }
-    if (!leftBadge || !rightBadge) {
-        return false;
-    }
-    return leftBadge.text === rightBadge.text && leftBadge.tone === rightBadge.tone;
-}
-
-function areDrawerStatesEqual(leftState, rightState) {
-    return (
-        leftState.activeBottomViewId === rightState.activeBottomViewId &&
-        leftState.activeLeftViewId === rightState.activeLeftViewId &&
-        leftState.activeRightViewId === rightState.activeRightViewId &&
-        leftState.bottomHeightPx === rightState.bottomHeightPx &&
-        leftState.bottomOpen === rightState.bottomOpen &&
-        leftState.leftOpen === rightState.leftOpen &&
-        leftState.leftWidthPx === rightState.leftWidthPx &&
-        leftState.rightOpen === rightState.rightOpen &&
-        leftState.rightWidthPx === rightState.rightWidthPx
-    );
-}
-
-function canComfortablySplit(rect) {
-    return rect.width >= 566 || rect.height >= 366;
-}
-
-function compareWindowTypesByOrder(left, right) {
-    if (left.order !== right.order) {
-        return left.order - right.order;
-    }
-    return String(left.typeId).localeCompare(String(right.typeId));
-}
-
-function compareWindowTypesForPrecedence(left, right) {
-    const leftCore = left.origin === "core" ? 0 : 1;
-    const rightCore = right.origin === "core" ? 0 : 1;
-    if (leftCore !== rightCore) {
-        return leftCore - rightCore;
-    }
-    const leftDefault = left.default ? 0 : 1;
-    const rightDefault = right.default ? 0 : 1;
-    if (leftDefault !== rightDefault) {
-        return leftDefault - rightDefault;
-    }
-    return compareWindowTypesByOrder(left, right);
-}
-
-/**
- * Creates an empty numbered workspace record.
- * @param {number} id Workspace slot `1..=9`.
- * @returns {TileWorkspaceRecord}
- */
-function createEmptyWorkspace(id) {
-    return {
-        focusedWindowId: null,
-        id,
-        label: null,
-        layoutMode: "tiled",
-        mruWindowIds: [],
-        root: null,
-    };
-}
-
-function findShallowestLeafWindowId(root) {
-    if (!root) {
-        return null;
-    }
-    /** @type {string | null} */
-    let bestWindowId = null;
-    let bestDepth = Number.POSITIVE_INFINITY;
-    const visit = (node, depth) => {
-        if (!node) {
-            return;
-        }
-        if (node.type === "leaf") {
-            if (depth < bestDepth) {
-                bestDepth = depth;
-                bestWindowId = node.windowId;
-            }
-            return;
-        }
-        visit(node.first, depth + 1);
-        visit(node.second, depth + 1);
-    };
-    visit(root, 1);
-    return bestWindowId;
-}
-
-function normalizeWorkspaceId(rawId) {
-    if (!Number.isSafeInteger(rawId) || rawId < 1 || rawId > MAX_WORKSPACES) {
-        return null;
-    }
-    return rawId;
-}
-
-function registerTypeInternal(map, registration) {
-    const typeId =
-        typeof registration?.typeId === "string"
-            ? registration.typeId
-            : typeof registration?.id === "string"
-              ? registration.id
-              : "";
-    if (!typeId) {
-        return;
-    }
-    const windowMode =
-        registration.windowMode === "single" || registration.singleton === true
-            ? "single"
-            : "multi";
-    const placement =
-        registration.placement === "bottom" || registration.placement === "none"
-            ? registration.placement
-            : "top";
-    map.set(typeId, {
-        canRestore: typeof registration.canRestore === "function" ? registration.canRestore : null,
-        capabilities: Array.isArray(registration.capabilities)
-            ? registration.capabilities.filter((entry) => typeof entry === "string")
-            : [],
-        default: Boolean(registration.default),
-        description: sanitizeLabel(registration.description, 160, ""),
-        icon: typeof registration.icon === "string" && registration.icon ? registration.icon : "plug",
-        minHeightPx: clampFiniteNumber(registration.minHeightPx ?? registration.minHeight, 140, 1200, 180),
-        minWidthPx: clampFiniteNumber(registration.minWidthPx ?? registration.minWidth, 180, 1600, 280),
-        mobileLabel:
-            typeof registration.mobileLabel === "string" && registration.mobileLabel.trim().length > 0
-                ? sanitizeLabel(registration.mobileLabel, 24, "")
-                : null,
-        mount: typeof registration.mount === "function" ? registration.mount : null,
-        onOpenEntity:
-            typeof registration.onOpenEntity === "function" ? registration.onOpenEntity : null,
-        order: Number.isFinite(registration.order) ? registration.order : 100,
-        origin: registration.origin === "core" ? "core" : "external",
-        placement,
-        pluginId:
-            typeof registration.pluginId === "string" && registration.pluginId
-                ? registration.pluginId
-                : typeId,
-        ribbonVisible:
-            typeof registration.ribbonVisible === "function"
-                ? registration.ribbonVisible
-                : registration.ribbonVisible !== false,
-        singleton: windowMode === "single",
-        title: sanitizeLabel(registration.title, MAX_TITLE_LENGTH, typeId),
-        typeId,
-        windowMode,
-    });
 }

@@ -15,6 +15,7 @@
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use axum::body::Body;
@@ -30,12 +31,15 @@ mod tests {
     };
     use tower::ServiceExt;
 
+    static TEST_ROOT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     fn unique_temp_root(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_ROOT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "stratomicon-server-sync-conflicts-{label}-{}-{nanos}",
+            "stratomicon-server-sync-conflicts-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ))
     }

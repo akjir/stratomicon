@@ -57,10 +57,10 @@ export function createRibbonBar(options) {
     bind(mobileSwitcherBtn, "click", onOpenFastSwitcher);
 
     const getOrCreateButtonEntry = (key, kind, spec) => {
-        let entry = buttonEntries.get(key);
-        if (entry) {
-            entry.spec = spec;
-            return entry;
+        const existingEntry = buttonEntries.get(key);
+        if (existingEntry) {
+            existingEntry.spec = spec;
+            return existingEntry;
         }
         const button = documentObject.createElement("button");
         button.type = "button";
@@ -87,7 +87,7 @@ export function createRibbonBar(options) {
             }
         };
 
-        entry = {
+        const entry = {
             ariaLabel: "",
             badgeActive: null,
             badgeSpan,

@@ -72,6 +72,12 @@ export function createShellPluginManager(context) {
     /** @type {Map<string, symbol>} */
     const loadingTokensByPluginId = new Map();
 
+    /**
+     * @param {PluginDescriptor} plugin
+     * @param {Set<(() => void) & { isRevocation?: boolean }>} [registrationDisposers]
+     * @param {AbortSignal | null} [signal]
+     * @returns {Readonly<ShellPluginApi>}
+     */
     const createShellApiForPlugin = (plugin, registrationDisposers = new Set(), signal = null) =>
         buildShellApiForPlugin(context, plugin, registrationDisposers, signal);
 
@@ -86,6 +92,8 @@ export function createShellPluginManager(context) {
         const handle = state.loadedPlugins.get(pluginId);
         const disposedLazy = disposeLazyPluginRuntime(pluginId);
         const disposedDeclarative = declarativeViews.unloadPluginById(pluginId);
+        context.commandRegistry?.unregisterPluginCommands?.(pluginId);
+        syncPluginRuntimeError(context, pluginId, null);
         purgePluginStylesheets(documentObject, pluginId);
         if (!handle) {
             closeOwnedTransientSurfaces(overlayController, contextMenu, pluginId);
@@ -116,9 +124,16 @@ export function createShellPluginManager(context) {
     const unloadExternalUiPlugins = () => {
         runtimeState.externalPluginSessionGeneration =
             (runtimeState.externalPluginSessionGeneration ?? 0) + 1;
+        if (queuedReconcile !== null) {
+            queuedReconcile = {
+                ...queuedReconcile,
+                plugins: queuedReconcile.plugins.filter((entry) => entry?.origin === "core"),
+            };
+        }
         for (const [pluginId, descriptor] of [...state.pluginDescriptors.entries()]) {
             if (descriptor?.origin !== "core") {
                 state.pluginDescriptors.delete(pluginId);
+                syncPluginRuntimeError(context, pluginId, null);
             }
         }
         let removedAny = declarativeViews.unloadExternal();
@@ -154,6 +169,10 @@ export function createShellPluginManager(context) {
         state.loadingPlugins.clear();
         loadingTokensByPluginId.clear();
         state.pluginDescriptors.clear();
+        if (state.pluginRuntimeErrors instanceof Map && state.pluginRuntimeErrors.size > 0) {
+            state.pluginRuntimeErrors.clear();
+            context.settingsController?.setPluginRuntimeErrors?.(state.pluginRuntimeErrors);
+        }
         refreshSurfacesAfterUnload();
     };
 
@@ -165,8 +184,9 @@ export function createShellPluginManager(context) {
         if (shouldSyncDescriptors) {
             syncPluginDescriptors(state, plugins);
         }
-        declarativeViews.reconcile(plugins);
-        const candidates = sortPluginsForLoad(plugins);
+        const activeDescriptors = [...state.pluginDescriptors.values()];
+        declarativeViews.reconcile(activeDescriptors);
+        const candidates = sortPluginsForLoad(activeDescriptors);
         for (const plugin of candidates) {
             if (runtimeState.disposed) {
                 return;
@@ -177,7 +197,7 @@ export function createShellPluginManager(context) {
             }
             await loadSingleUiPlugin(
                 context,
-                plugin,
+                latestDescriptor,
                 createShellApiForPlugin,
                 loadingTokensByPluginId,
                 0,
@@ -200,13 +220,14 @@ export function createShellPluginManager(context) {
         if (runtimeState.disposed) {
             return;
         }
+        const activeDescriptors = [...state.pluginDescriptors.values()];
         const {
             activeAnyIds,
             activePackageShaById,
             activeUiIds,
             hostPermKeysById,
             packageShaById,
-        } = collectActivePluginMetadata(documentObject, pluginList);
+        } = collectActivePluginMetadata(documentObject, activeDescriptors);
 
         for (const [pluginId, handle] of [...state.loadedPlugins.entries()]) {
             const nextPermKey = hostPermKeysById.get(pluginId) ?? null;
@@ -227,6 +248,13 @@ export function createShellPluginManager(context) {
         );
         for (const pluginId of disposedLazyIds) {
             purgePluginStylesheets(documentObject, pluginId);
+        }
+        if (state.pluginRuntimeErrors instanceof Map && state.pluginRuntimeErrors.size > 0) {
+            for (const pluginId of [...state.pluginRuntimeErrors.keys()]) {
+                if (!activeAnyIds.has(pluginId)) {
+                    syncPluginRuntimeError(context, pluginId, null);
+                }
+            }
         }
         removeOrphanPluginStylesheets(documentObject, activeAnyIds);
         await loadUiPluginsInternal(pluginList, reconcileOptions, false);
@@ -492,9 +520,10 @@ async function loadSingleUiPlugin(
     ) {
         return;
     }
+    const uiEntry = plugin.ui?.entry;
     const rawEntryUrl =
-        typeof state.transport?.resolvePluginAssetUrl === "function"
-            ? state.transport.resolvePluginAssetUrl(plugin.id, plugin.ui.entry)
+        typeof uiEntry === "string" && typeof state.transport?.resolvePluginAssetUrl === "function"
+            ? state.transport.resolvePluginAssetUrl(plugin.id, uiEntry)
             : null;
     const entryUrl = appendPackageVersionQuery(rawEntryUrl, plugin.packageSha256);
     if (!entryUrl) {
@@ -545,13 +574,8 @@ async function loadSingleUiPlugin(
             if (!isStillEligible()) {
                 staleTeardown = true;
                 teardownStalePluginActivation(
-                    overlayController,
-                    contextMenu,
-                    plugin.id,
-                    abortController,
-                    activated.dispose,
-                    registrationDisposers,
-                    null
+                    overlayController, contextMenu, plugin.id, abortController, activated.dispose,
+                    registrationDisposers, null
                 );
             } else {
                 state.loadedPlugins.set(plugin.id, {
@@ -563,6 +587,7 @@ async function loadSingleUiPlugin(
                     registrationDisposers,
                     styleLink: null,
                 });
+                syncPluginRuntimeError(context, plugin.id, null);
             }
         } else {
             styleLink = attachPluginStylesheet(documentObject, state.transport, plugin);
@@ -572,13 +597,8 @@ async function loadSingleUiPlugin(
             if (!isStillEligible()) {
                 staleTeardown = true;
                 teardownStalePluginActivation(
-                    overlayController,
-                    contextMenu,
-                    plugin.id,
-                    abortController,
-                    null,
-                    registrationDisposers,
-                    styleLink
+                    overlayController, contextMenu, plugin.id, abortController, null,
+                    registrationDisposers, styleLink
                 );
             } else if (!loadedModule || typeof loadedModule.activate !== "function") {
                 try {
@@ -588,6 +608,11 @@ async function loadSingleUiPlugin(
                 }
                 closeOwnedTransientSurfaces(overlayController, contextMenu, plugin.id);
                 removeStylesheetLink(styleLink);
+                syncPluginRuntimeError(
+                    context,
+                    plugin.id,
+                    "UI plugin module does not export an activate(context) function."
+                );
             } else {
                 const scopedTransport = createScopedPluginTransport(state.transport, plugin);
                 let stateRevoked = false;
@@ -629,13 +654,8 @@ async function loadSingleUiPlugin(
                 if (!isStillEligible()) {
                     staleTeardown = true;
                     teardownStalePluginActivation(
-                        overlayController,
-                        contextMenu,
-                        plugin.id,
-                        abortController,
-                        activated?.dispose ?? null,
-                        registrationDisposers,
-                        styleLink
+                        overlayController, contextMenu, plugin.id, abortController,
+                        activated?.dispose ?? null, registrationDisposers, styleLink
                     );
                 } else {
                     const activatedRecord = /** @type {Record<string, any> | null | undefined} */ (
@@ -654,32 +674,24 @@ async function loadSingleUiPlugin(
                                 ? activatedRecord.trimMemory
                                 : null,
                     });
+                    syncPluginRuntimeError(context, plugin.id, null);
                 }
             }
         }
     } catch (error) {
         teardownStalePluginActivation(
-            overlayController,
-            contextMenu,
-            plugin.id,
-            abortController,
-            null,
-            registrationDisposers,
-            styleLink
+            overlayController, contextMenu, plugin.id, abortController, null,
+            registrationDisposers, styleLink
         );
+        const formattedError = formatShellError(error);
+        syncPluginRuntimeError(context, plugin.id, formattedError);
         if (typeof state.transport?.logEvent === "function") {
             void state.transport
-                .logEvent(
-                    "error",
-                    "plugin",
-                    "plugin.ui.load_failed",
-                    { pluginId: plugin.id },
-                    formatShellError(error)
-                )
+                .logEvent("error", "plugin", "plugin.ui.load_failed", { pluginId: plugin.id }, formattedError)
                 .catch(() => {});
         }
         if (!runtimeState.disposed) {
-            notify(`Failed to load UI plugin ${plugin.id}: ${formatShellError(error)}`, "error");
+            notify(`Failed to load UI plugin ${plugin.id}: ${formattedError}`, "error");
         }
     } finally {
         if (loadingTokensByPluginId.get(plugin.id) === loadToken) {
@@ -776,6 +788,26 @@ function syncPluginDescriptors(state, plugins) {
             state.pluginDescriptors.set(descriptor.id, descriptor);
         }
     }
+}
+
+function syncPluginRuntimeError(context, pluginId, errorMessage) {
+    const errors = context.state?.pluginRuntimeErrors;
+    if (!(errors instanceof Map) || typeof pluginId !== "string" || pluginId.length === 0) {
+        return;
+    }
+    const cleaned = typeof errorMessage === "string" ? errorMessage.trim() : "";
+    if (cleaned.length === 0) {
+        if (!errors.has(pluginId)) {
+            return;
+        }
+        errors.delete(pluginId);
+    } else {
+        if (errors.get(pluginId) === cleaned) {
+            return;
+        }
+        errors.set(pluginId, cleaned);
+    }
+    context.settingsController?.setPluginRuntimeErrors?.(errors);
 }
 
 /**

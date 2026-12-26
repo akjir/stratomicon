@@ -10,6 +10,7 @@
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use axum::body::Body;
@@ -21,12 +22,15 @@ mod tests {
     use stratomicon_server::{build_router, ServerState, MCP_PROTOCOL_VERSION};
     use tower::ServiceExt;
 
+    static TEST_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     fn unique_temp_vault(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_VAULT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "stratomicon-server-page-tel-{label}-{}-{nanos}",
+            "stratomicon-server-page-tel-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ))
     }

@@ -264,6 +264,28 @@ interface UiListRowOptions {
     trailing?: UiChildInput;
 }
 
+/** Semantic tone options accepted by `context.ui.components.createProgressBar`. */
+type UiProgressTone = "accent" | "danger" | "success" | "warn";
+
+/** Progress bar options accepted by `context.ui.components.createProgressBar`. */
+interface UiProgressBarOptions {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    label?: string;
+    max?: number;
+    tone?: UiProgressTone;
+    value?: number | null;
+}
+
+/** Progress bar handle returned by `context.ui.components.createProgressBar`. */
+interface UiProgressBarHandle {
+    root: HTMLElement;
+    setLabel: (label: string | null | undefined) => void;
+    setTone: (tone: UiProgressTone) => void;
+    setValue: (value: number | null | undefined, max?: number) => void;
+}
+
 /** Titled section options accepted by `context.ui.components.createSection`. */
 interface UiSectionOptions {
     actions?: UiChildInput;
@@ -308,6 +330,35 @@ interface UiSurfaceOptions {
     children?: UiChildInput;
     className?: string | ReadonlyArray<string | false | null | undefined>;
     plane?: "chrome" | "contained" | "surface" | "workspace";
+}
+
+/** Single tab descriptor accepted by `context.ui.components.createTabs`. */
+interface UiTabItem {
+    badge?: string;
+    disabled?: boolean;
+    icon?: Node | null;
+    id: string;
+    label: string;
+}
+
+/** Tab strip options accepted by `context.ui.components.createTabs`. */
+interface UiTabsOptions {
+    activeId?: string;
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    onChange?: (id: string) => void;
+    signal?: AbortSignal;
+    tabs: ReadonlyArray<UiTabItem>;
+    variant?: "segmented" | "tabs";
+}
+
+/** Tab strip handle returned by `context.ui.components.createTabs`. */
+interface UiTabsHandle {
+    dispose: () => void;
+    getActiveId: () => string | null;
+    root: HTMLElement;
+    setActiveId: (id: string) => void;
 }
 
 /** Multiline textarea options accepted by `context.ui.components.createTextarea`. */
@@ -357,6 +408,35 @@ interface UiToolbarOptions {
     className?: string | ReadonlyArray<string | false | null | undefined>;
     left?: UiChildInput;
     right?: UiChildInput;
+}
+
+/** Visible inclusive row index range returned by `UiVirtualListHandle.getVisibleRange`. */
+interface UiVirtualListRange {
+    endIndex: number;
+    startIndex: number;
+}
+
+/** Windowed virtual-scroll list options accepted by `context.ui.components.createVirtualList`. */
+interface UiVirtualListOptions<T = unknown> {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    emptyState?: Node | string | null;
+    itemHeight: number;
+    items?: ReadonlyArray<T>;
+    overscan?: number;
+    renderItem: (item: T, index: number) => HTMLElement;
+    signal?: AbortSignal;
+}
+
+/** Windowed virtual-scroll list handle returned by `context.ui.components.createVirtualList`. */
+interface UiVirtualListHandle<T = unknown> {
+    dispose: () => void;
+    getVisibleRange: () => UiVirtualListRange;
+    refresh: () => void;
+    root: HTMLElement;
+    scrollToIndex: (index: number, align?: "auto" | "center" | "end" | "start") => void;
+    setItems: (nextItems: ReadonlyArray<T>) => void;
 }
 
 /** Normalized axis-aligned rectangle used for marquee hit testing. */
@@ -532,12 +612,18 @@ interface StratomiconUiComponentsApi {
     createIconButton: (documentObject: Document, options: UiIconButtonOptions) => HTMLButtonElement;
     createInput: (documentObject: Document, options?: UiInputOptions) => HTMLInputElement;
     createListRow: (documentObject: Document, options: UiListRowOptions) => HTMLElement;
+    createProgressBar: (documentObject: Document, options?: UiProgressBarOptions) => UiProgressBarHandle;
     createSection: (documentObject: Document, options: UiSectionOptions) => UiSectionHandle;
     createSelect: (documentObject: Document, options: UiSelectOptions) => HTMLSelectElement;
     createSurface: (documentObject: Document, options?: UiSurfaceOptions) => HTMLElement;
+    createTabs: (documentObject: Document, options: UiTabsOptions) => UiTabsHandle;
     createTextarea: (documentObject: Document, options?: UiTextareaOptions) => HTMLTextAreaElement;
     createToggle: (documentObject: Document, options: UiToggleOptions) => UiToggleHandle;
     createToolbar: (documentObject: Document, options?: UiToolbarOptions) => HTMLElement;
+    createVirtualList: <T = unknown>(
+        documentObject: Document,
+        options: UiVirtualListOptions<T>
+    ) => UiVirtualListHandle<T>;
 }
 
 /** Safe DOM, SVG, class composition, keyboard badge, and layout helpers exposed at `context.ui.dom`. */

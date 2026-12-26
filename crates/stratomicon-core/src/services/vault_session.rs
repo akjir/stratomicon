@@ -845,6 +845,7 @@ impl VaultSession {
             let _ = self.close_vault(deps);
         }
 
+        deps.logging.flush_and_close_active_file();
         if let Err(move_error) = registry::move_directory_with_fallback(&source_dir, &target_dir) {
             if is_active {
                 let _ = self.reopen_moved_active_vault(&entry.path, Some(entry.id.clone()), deps);
@@ -854,6 +855,8 @@ impl VaultSession {
 
         deps.config
             .remap_config_path_prefix(&source_dir, &target_dir);
+        deps.logging
+            .remap_log_directory_prefix(&source_dir, &target_dir);
         let open_path_after = if is_active {
             Some(target_str.to_owned())
         } else {

@@ -591,7 +591,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
         let sequence = LEDGER_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("stratomicon-ledger-{tag}-{nanos}-{sequence}"));
+        let dir = std::env::temp_dir().join(format!(
+            "stratomicon-ledger-{tag}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).expect("create temp vault dir");
         dir
     }

@@ -11,8 +11,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use stratomicon_library::{
-    encode_hex_lower, CanonicalDigestHasher, Sha256, PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS,
-    PLUGIN_PACKAGE_HASH_DOMAIN,
+    encode_hex_lower, CanonicalDigestHasher, Sha256, PLUGIN_PACKAGE_HASH_DOMAIN,
 };
 
 use crate::error::PluginError;
@@ -318,7 +317,7 @@ fn process_runtime_directory_entry(
     if entry_name.starts_with('.') {
         return Ok(());
     }
-    if prefix.is_empty() && PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&entry_name) {
+    if prefix.is_empty() && paths::is_excluded_top_dir(entry_name) {
         return Ok(());
     }
     let relative = if prefix.is_empty() {
@@ -506,9 +505,21 @@ fn verify_directory_path_segment(path: &Path, is_final_segment: bool) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use crate::package::archive::PLUGIN_PACKAGE_MIME_TYPE;
 
     use super::*;
+
+    static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "stratomicon-plugin-dir-{label}-{}-{sequence}",
+            std::process::id()
+        ))
+    }
 
     #[test]
     fn package_format_strings_are_stable() {
@@ -523,10 +534,7 @@ mod tests {
 
     #[test]
     fn directory_package_source_supports_metadata_etag_size_and_partial_range_reads() {
-        let root = std::env::temp_dir().join(format!(
-            "stratomicon-plugin-dir-range-{}",
-            std::process::id()
-        ));
+        let root = unique_temp_dir("range");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("ui")).expect("create ui dir");
         fs::write(root.join("ui").join("sample.js"), b"0123456789abcdef").expect("write asset");
@@ -562,6 +570,56 @@ mod tests {
                 .expect("past EOF range"),
             b""
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directory_package_skips_and_rejects_mixed_case_excluded_dev_dirs() {
+        let root = unique_temp_dir("mixed-case-excluded");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("ui")).expect("create ui dir");
+        fs::write(root.join("ui").join("view.js"), b"export default {};\n").expect("write view");
+
+        let baseline_digest = compute_directory_package_sha256(&root).expect("baseline hash");
+
+        let excluded_paths = [
+            "WASM/src/lib.rs",
+            "Tests/fixture.txt",
+            "Node_Modules/a.js",
+            "TARGET/out.bin",
+        ];
+        for relative in excluded_paths {
+            let full_path = root.join(relative);
+            if let Some(parent) = full_path.parent() {
+                fs::create_dir_all(parent).expect("create excluded dev dir");
+            }
+            fs::write(&full_path, b"dev-only-content").expect("write excluded dev file");
+        }
+
+        let after_digest =
+            compute_directory_package_sha256(&root).expect("hash after mixed-case dev dirs");
+        assert_eq!(
+            after_digest, baseline_digest,
+            "mixed-case excluded dev dirs must not affect package digest"
+        );
+
+        let canonical = fs::canonicalize(&root).expect("canonical root");
+        let source = PluginPackageSource::Directory(canonical);
+        assert!(source.has_file("ui/view.js"));
+        for relative in excluded_paths {
+            assert!(
+                !source.has_file(relative),
+                "has_file must reject mixed-case excluded dev path `{relative}`"
+            );
+            assert!(
+                matches!(
+                    source.read_file(relative, 1024),
+                    Err(PluginError::InvalidRelativePath)
+                ),
+                "read_file must reject mixed-case excluded dev path `{relative}`"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

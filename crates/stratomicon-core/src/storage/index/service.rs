@@ -18,7 +18,7 @@ use stratomicon_library::{generate_unique_entity_id, is_valid_entity_id};
 use stratomicon_ruleset::{CompiledRegistry, ValidationReport};
 
 use crate::error::CoreError;
-use crate::fs_util::{read_regular_file_bounded_utf8, FileStatSignature};
+use crate::fs_util::{read_regular_file_bounded_utf8, rename_with_retry, FileStatSignature};
 use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus, IndexRepairAction};
 use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
 use crate::query_engine::{QueryResult, VaultQuery};
@@ -562,7 +562,7 @@ impl IndexService {
             "{SWAP_BACKUP_PREFIX}{}-{sequence}.sqlite3",
             process::id()
         ));
-        let had_live_db = match fs::rename(database_path, &backup_path) {
+        let had_live_db = match rename_with_retry(database_path, &backup_path) {
             Ok(()) => true,
             Err(error) if error.kind() == ErrorKind::NotFound => false,
             Err(error) => {
@@ -574,7 +574,7 @@ impl IndexService {
             }
         };
 
-        if let Err(rename_error) = fs::rename(staging_path, database_path) {
+        if let Err(rename_error) = rename_with_retry(staging_path, database_path) {
             cleanup_sqlite_files(staging_path);
             self.restore_live_index_from_backup(database_path, &backup_path, had_live_db);
             drain_guard.finish(self.index.is_some(), self.health.snapshot());
@@ -774,6 +774,7 @@ impl IndexService {
             }
         };
         if !current_rulesets {
+            let _ = index.finalize_for_rename();
             return Self::open_case_c_full_rebuild(
                 vault_root,
                 database_path,
@@ -1120,7 +1121,7 @@ impl IndexService {
         if !had_live_db {
             return;
         }
-        let _ = fs::rename(backup_path, database_path);
+        let _ = rename_with_retry(backup_path, database_path);
         if let Ok(restored) = VaultIndex::open(database_path) {
             self.index = Some(restored);
         }
@@ -1146,8 +1147,11 @@ mod tests {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let seq = SERVICE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("stratomicon-index-svc-{tag}-{nanos}-{seq}"));
+        let sequence = SERVICE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "stratomicon-index-svc-{tag}-{}-{nanos}-{sequence}",
+            process::id()
+        ));
         fs::create_dir_all(&dir).expect("create temp vault dir");
         dir
     }
@@ -1196,6 +1200,64 @@ mod tests {
         assert!(report.health.last_error.is_none());
         assert_eq!(report.stats.entity_count, 1);
 
+        drop(service);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn dirty_ledger_ruleset_change_closes_index_before_case_c_full_rebuild() {
+        let vault_root = unique_vault_root("dirty-ruleset-change");
+        fs::write(
+            vault_root.join("Alpha.nom"),
+            "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+        )
+        .expect("write nom fixture");
+
+        let empty_registry = CompiledRegistry::empty();
+        let (initial_service, initial_outcome) =
+            IndexService::open_with_recovery(&vault_root, &empty_registry);
+        assert_eq!(initial_outcome.health.status, IndexHealthStatus::Current);
+        drop(initial_service);
+
+        let mut dirty_ledger = RecoveryLedgerState::default();
+        dirty_ledger.dirty_paths.insert("Alpha.nom".to_owned());
+        dirty_ledger
+            .persist(&recovery_ledger_path(&vault_root))
+            .expect("persist dirty ledger");
+
+        let ruleset_source = concat!(
+            "NOM 1.0.0\n\n",
+            "ruleset 4rUlEsEt01 2026-12-23T09:00:00Z {\n",
+            "    ruleset_spec 0.5.0\n",
+            "    version 0.1.0\n",
+            "    namespace core\n\n",
+            "    entity_rule ent-record 2026-12-23T09:00:00Z {\n",
+            "        directive record\n",
+            "        blocks open\n",
+            "    }\n",
+            "}\n",
+        );
+        let parsed = parse_nom_base_str(ruleset_source).expect("parse ruleset");
+        let changed_registry = stratomicon_ruleset::compile(&[stratomicon_ruleset::RulesetInput {
+            file_node: &parsed,
+            origin: stratomicon_ruleset::RulesetOrigin::Core,
+            verified_namespace: "core",
+        }])
+        .expect("compile ruleset");
+
+        let (rebuilt_service, rebuilt_outcome) =
+            IndexService::open_with_recovery(&vault_root, &changed_registry);
+        assert_eq!(rebuilt_outcome.action, IndexRepairAction::FullRebuild);
+        assert_eq!(rebuilt_outcome.health.status, IndexHealthStatus::Current);
+        assert_eq!(
+            rebuilt_service
+                .get_stats()
+                .expect("stats after rebuild")
+                .entity_count,
+            1
+        );
+
+        drop(rebuilt_service);
         let _ = fs::remove_dir_all(&vault_root);
     }
 }

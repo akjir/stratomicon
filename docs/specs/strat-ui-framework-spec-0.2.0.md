@@ -6,16 +6,16 @@
 
 This document specifies Stratomicon's **Tile App Shell** (`frontend/`), its three-region outer chrome, Binary Space Partitioning (BSP) tiling stage with flat zero-reparent DOM projection, per-window container-responsive mini-shell, single-window vs multi-window plugin lifecycle, uniform Core and External plugin isolation boundaries, entity-blind capability routing, disposable `version: 2` session persistence, and desktop/mobile adaptation across **Windows, Linux, and Android** (iOS architecturally considered via Tauri v2, untested; macOS out of scope).
 
-For visual design tokens, contrast, radii, stacking tiers, and `.nom` block archetypes, see [UI Design Language 0.1.0](strat-ui-design-spec-0.1.0.md). For the built-in plugin UI library (`context.ui`), see [UI Kit 0.1.0](strat-ui-kit-spec-0.1.0.md). For normative plugin manifest, permission, and `<iframe sandbox="allow-scripts">` `plugin-bridge/1` RPC contracts, see [STRAT-PLUGIN 0.4.0](strat-plugin-spec-0.4.0.md). For non-expert visual walkthroughs and diagrams, see [`docs/guides/tile-shell-architecture.md`](../guides/tile-shell-architecture.md) and [`docs/guides/plugins.md`](../guides/plugins.md).
+For visual design tokens, contrast, radii, stacking tiers, and `.nom` block archetypes, see [UI Design Language 0.1.0](strat-ui-design-spec-0.1.0.md). For the built-in plugin UI library (`context.ui`), see [UI Kit 0.1.0](strat-ui-kit-spec-0.1.0.md) and working draft [UI Kit 0.2.0-draft](strat-ui-kit-spec-0.2.0-draft.md). For normative plugin manifest, permission, and `<iframe sandbox="allow-scripts">` `plugin-bridge/1` RPC contracts, see [STRAT-PLUGIN 0.4.0](strat-plugin-spec-0.4.0.md) and working draft [STRAT-PLUGIN 0.5.0-draft](strat-plugin-spec-0.5.0-draft.md). For non-expert visual walkthroughs and diagrams, see [`docs/guides/tile-shell-architecture.md`](../guides/tile-shell-architecture.md) and [`docs/guides/plugins.md`](../guides/plugins.md).
 
 ## 1. Core Architectural Invariants
 
-1. **Three-Region Outer Skeleton:** The App Shell owns only three structural regions (**Region A: Ribbon**, **Region B: Top Bar**, **Region C: Tiling Stage**) plus Shell-owned overlays (Vault switcher/manager, Settings modal, Fast Switcher, context menus, confirmation/prompt/custom dialogs, and bottom-right Undo toasts). The legacy seven-region shell (`Status bar`, global `Left panel`, global `Right panel`, global `Bottom panel`, global `Titlebar` tabs, single-active `Viewport`) is discarded.
+1. **Three-Region Outer Skeleton:** The App Shell owns only three structural regions (**Region A: Ribbon**, **Region B: Top Bar**, **Region C: Tiling Stage**) plus Shell-owned overlays (Vault switcher/manager, Settings modal, Fast Switcher and Unified Command Palette, `#startup-error-screen` recovery overlay, context menus, confirmation/prompt/custom dialogs, and bottom-right Undo toasts). The legacy seven-region shell (`Status bar`, global `Left panel`, global `Right panel`, global `Bottom panel`, global `Titlebar` tabs, single-active `Viewport`) is discarded.
 2. **100% Pure Core Plugins and Zero Shell Hardcodes:** `frontend/` contains zero hardcoded Core plugin routing or domain entity/block assumptions (retaining only a one-way legacy session-state alias table migrating saved `app-base` entries into `app-docs` on upgrade). `plugins/core/app-docs/`, `plugins/core/app-images/`, `plugins/core/app-sync/`, and `plugins/core/app-log/` register exclusively through the same public `context.shell`, `windowContext.windowShell`, `context.ui`, and `context.state` abstractions exposed to every plugin. No Core-only DOM ID injection (`paneElementId`, `tabElementId`, `elementId`) exists.
 3. **Bare Skeleton Independence (`STRATOMICON_DISABLE_APP_PLUGINS=1`):** Excluding mandatory `required true` Core shell plugins yields a fully functional bare Tile Shell where Workspaces `1..9`, Vault creation/switching/management, Settings, External plugins, Declarative views, and Top Bar chrome continue operating without errors.
 4. **Zero-Reparent Flat DOM Projection:** Logical BSP split trees live strictly in JavaScript state (`tiling/bsp_tree.js`, `tiling/layout_solver.js`). Every live `WindowShell` mounts as a direct flat child of `.tile-stage-windows` positioned via integer-exact coordinates. Background workspaces and non-focused windows in Maximum Mode remain mounted with `visibility: hidden; pointer-events: none; inert = true; aria-hidden = "true"`. Splitting, dragging, swapping, moving across workspaces, or maximizing NEVER reparents DOM nodes and NEVER reloads sandboxed external `<iframe>` plugins.
 5. **Single Active View per Tile Window (No Internal Tabs):** Each BSP leaf hosts exactly one window instance with one active view plus per-window Back/Forward navigation history (no Shell-level window tab stacking and no internal document tab bar inside `app-docs`). Opening multiple documents side-by-side spawns additional tiled windows. Dropping a dragged window onto a tile's center zone (`0.24..0.76`) swaps the two windows.
-6. **Isolation with Freedom:** External JS UI plugins execute strictly inside `<iframe sandbox="allow-scripts">` (opaque `"null"` origin, SHA-256-pinned CSP, `connect-src 'none'`, zero host DOM/token/Tauri access) over authenticated `plugin-bridge/1` `MessageChannel` RPC, while still receiving host-injected `stratomicon-ui.css`, safe-DOM `context.ui`, and full `windowShell` header and drawer coordination. Verified Core plugins (`origin core`, compile-time SHA-256 whitelisted) execute directly in the App Shell realm (`CoreIntegrated`) for zero-latency editing while obeying the exact same public plugin abstractions. Declarative-only plugins execute zero JavaScript (`DataModelOnly`).
+6. **Isolation with Freedom:** External JS UI plugins execute strictly inside `<iframe sandbox="allow-scripts">` (opaque `"null"` origin, SHA-256-pinned CSP, `connect-src 'none'`, zero host DOM/token/Tauri access) over authenticated `plugin-bridge/1` `MessageChannel` RPC, while still receiving host-injected `stratomicon-ui.css`, safe-DOM `context.ui` (19 builders), synchronized theme/density/reduced-motion datasets, Command Palette registration, full `windowShell` header and drawer coordination, and in-place crash-card `"Retry plugin"` / `handle.retry()` recovery without reparenting the tile. Verified Core plugins (`origin core`, compile-time SHA-256 whitelisted) execute directly in the App Shell realm (`CoreIntegrated`) for zero-latency editing while obeying the exact same public plugin abstractions. Declarative-only plugins execute zero JavaScript (`DataModelOnly`).
 
 ## 2. Three-Region Outer Shell Skeleton
 
@@ -38,19 +38,22 @@ For visual design tokens, contrast, radii, stacking tiers, and `.nom` block arch
 
 Single compact horizontal bar (`38px` desktop, `44px` mobile):
 
-1. **Left Cluster (Workspaces `1..5 -> 9`):**
+1. **Left Cluster (Workspaces `1..5 -> 9` and Presets):**
    - Five workspaces (`1..5`) are always visible on startup; clicking `+` expands workspaces up to `MAX_WORKSPACES = 9` (`2B`).
    - Occupied workspaces show a live indicator and window count; active workspace highlights with `--accent`.
    - Double-clicking a workspace pill renames it inline (`<= 24` chars, persisted in `workspace_state.json`).
+   - Right-clicking a workspace pill opens a workspace context menu (`Rename workspace`, `Balance splits`, `Swap with workspace`, `Save layout preset`, `Apply layout preset` / delete saved preset up to `MAX_LAYOUT_PRESETS = 8`, and `Close all windows`).
    - Every workspace pill exposes `[data-workspace-drop-target="<id>"]` so dragging any window header onto a pill transfers that window into the target workspace cleanly.
-2. **Center Cluster (Active Window & Layout Controls + Frameless OS Drag):**
-   - **Active Window Fast Switcher Pill (`4A`):** Shows `<icon> <window title> (<position>/<total>)` in Maximum/Auto-max modes and quick switcher access on all sizes; clicking opens the Fast Switcher (`Alt+P`).
+2. **Center Cluster (Active Window, Command Palette, Mobile Cycle & Frameless OS Drag):**
+   - **Active Window Fast Switcher & Command Palette Pill (`4A`):** Shows `<icon> <window title> (<position>/<total>)` in Maximum/Auto-max modes and quick switcher access on all sizes; clicking opens the Fast Switcher (`Alt+P`), while `Alt+Shift+P` (or typing `>` inside Fast Switcher) switches directly to the **Unified Command Palette** backed by `shell/command_registry.js` (built-in Shell actions, saved layout presets, and plugin commands registered via `context.shell.registerCommand`).
+   - **Mobile Prev/Next Window Cycle Controls:** On compact/mobile viewports (`< 720px`) with multiple windows in the active workspace, compact prev/next buttons (`.tile-mobile-cycle-btn`) beside the active window pill cycle directly between open tiles without opening the switcher sheet.
    - **Layout Mode Toggle:** Cycles Tiled vs Maximized mode (displaying `Auto-max` indicator when forced below `720px`).
    - **Header Visibility Toggle (`6B`):** Toggles desktop window headers between `pinned` (default) and `auto` (`hover-reveal`) (persisted via `app.window_header_mode` in `config.nom`; hidden on touch devices where `touch-bar` is always active).
    - **Frameless OS Drag Spacer:** On desktop Tauri (`app.window_frame == "custom"`), empty space initiates native OS window dragging (`startWindowDragging`) and double-click toggles OS maximize (`toggleWindowMaximize`).
-3. **Right Cluster (Status Pills, Utility Controls, OS Window Controls):**
+3. **Right Cluster (SSE Connection Pill, Status Pills, Utility Controls, OS Window Controls):**
+   - **SSE Connection Status Pill:** In HTTP transport mode (`transport/http_sse.js`), displays a clickable `Reconnecting...` or `Disconnected` status pill whenever `onConnectionStateChange` reports degraded connectivity; clicking triggers `reconnectNow()`. Hidden when connected or on Tauri IPC.
    - **Plugin Top Bar Status Pills (`region top_bar`, `8A`):** Compact status/sync/conflict indicators (for example `app-sync`'s live WebDAV sync and conflict status pill) sorted by `(order, id)`.
-   - **Shortcuts (`?`)** and **Theme toggle (Dark / Light)**.
+   - **Shortcuts (`?`)** and **Theme toggle (Dark / Light; `"system"` follows OS `prefers-color-scheme` via Settings)**.
    - **Pinned Desktop OS Window Controls (`114px` = `3 x 38px`):** Minimize, Maximize/Restore, and Close controls displayed only on desktop Tauri with `app.window_frame == "custom"` (hidden in native frame mode, browser debug mode, and Android).
 
 ### 2.3 Region C: Tiling Stage & Transient Toasts (`frontend/tiling/stage.js`, `frontend/tiling/toasts.js`)
@@ -65,6 +68,14 @@ Single compact horizontal bar (`38px` desktop, `44px` mobile):
 - **Empty Workspace Launchpad (`.tile-empty-launchpad`):** Displayed when the active workspace contains zero windows, offering one-click launcher cards for all registered Window Types.
 - **Bottom-Right Floating Toast Host (`.tile-toast-host`, `8A`):** Replaces the removed global Status bar for transient operation notices (`info`, `success`, `warn`, `error`) with optional inline `Undo` actions (for example after closing or moving a window or balancing splits).
 - **External OS File Drop (`tauri://drag-*`):** Host Tauri drag listeners hit-test `(clientX, clientY)` against active visible `leafRects` to highlight the target tile and forward dropped paths cleanly to the owning window or vault import handler.
+
+### 2.4 Theme Polarity, Density, Motion, Live i18n, Startup Recovery, and Android Back Stack
+
+- **System Theme, UI Density, and Reduced Motion:** Settings (`frontend/views/settings.js`, `shell/host_observers.js`) supports `global.theme = "dark" | "light" | "system"` (reacting live to OS `prefers-color-scheme`), `app.ui_density = "comfortable" | "compact"` (`data-density`), and `app.reduced_motion = "system" | "reduce" | "no-preference"` (`data-motion="reduce"` disabling transitions and indeterminate animations across Shell CSS, `stratomicon-ui`, and sandboxed external iframes).
+- **Live Internationalization (`frontend/shared/i18n.js`):** Zero-dependency translation catalog supporting `en`, `en-GB`, and `de` (`SUPPORTED_LANGUAGES`) that translates Shell chrome, modals, Settings (`settings_nav.js` ARIA tablist arrows), shortcuts, and notifications live when `global.language` changes without restarting the app.
+- **Startup Recovery Screen (`#startup-error-screen`, `frontend/shell/dom.js`):** If initial transport or core bootstrap fails, the splash dismisses into a persistent accessible recovery overlay providing `"Retry connection"` (with in-flight locking) and `"Open vault manager"` fallback instead of hanging on the splash icon.
+- **Android Hardware Back Dismissal Stack (`window.__stratomiconHandleBack`):** Registered by `shell/host.js` (`createAndroidBackHandler` in `shell/overlays.js`), dismissing the top-most active layer in deterministic order (context menu -> popover -> vault switcher -> tile overflow menu -> Fast Switcher / Command Palette -> shortcuts modal -> Shell dialog -> external-plugins warning -> Settings modal -> Vault subview / Vault manager -> focused tile narrow-width overlay drawers) and returning `true` when consumed or `false` to let Android handle exit.
+- **Modal Focus Trapping and Plugin Diagnostics:** Host modals (Vault, Settings, Fast Switcher, Shortcuts, overlays) enforce `Tab` / `Shift+Tab` focus traps via `shared/dom.js` (`attachModalFocusTrap`) with `inert` background isolation. Settings -> Plugins (`views/plugins.js`, `views/plugins_trust.js`) exposes a `"Reload plugins"` action and surfaces plugin load/runtime error diagnostics directly on plugin cards.
 
 ## 3. Per-Window Container-Responsive Mini-Shell (`frontend/tiling/window_shell.js`)
 
@@ -101,6 +112,7 @@ All plugins (Core and External) interact strictly through frozen capability abst
 | `registerTopBarStatusItem(spec)` | Declared `region top_bar` slot | Mounts a compact status/sync/conflict pill in the Top Bar right cluster (`id`, `title`, `order`, `mount(container)`). |
 | `registerRibbonAction(spec)` | Declared `region ribbon_action` slot | Registers a standalone Ribbon utility button (`placement: "bottom"` Core-only). |
 | `registerSettingsSection(spec)` | Declared `region settings` slot | Registers a custom section panel inside the Settings modal. |
+| `registerCommand(spec)` | Active plugin (zero extra manifest permissions) | Registers a Command Palette action (`id`, `title`, `run`, optional `category`, `description`, `icon`, `keywords`, `shortcut`, Core-only `when`). External IDs auto-prefix with `<plugin_id>:`, cap at `MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32`, invoke over host-only `"shell:command-run"`, and auto-revoke on unload. |
 | `spawnWindow(typeId, options?)` | Own window types for External; any registered type for Core | Spawns a window (or focuses the sole instance when `windowMode === "single"`), with optional `{ workspaceId, split, launchParams, focus, title, icon }`. |
 | `focusWindow(windowId)` / `closeWindow(windowId)` | Own windows for External; any for Core | Focuses (switching workspace if needed) or closes a window (honoring `onBeforeClose` and capturing close-restore state via `onCaptureCloseState`). |
 | `getOpenWindows()` / `getFocusedWindowId()` | Own windows filtered for External | Returns immutable window metadata snapshots. |
@@ -146,9 +158,10 @@ For sandboxed External JS UI plugins (`STRAT-PLUGIN-022`), `plugin-host/sandbox_
    - Renders its virtualized diagnostic console in the central surface, a Left filter drawer (`Filter`), and a Bottom structured event detail drawer (`Event detail`).
 5. **Optional Core Plugins (`mermaid`, `pdf`):**
    - `mermaid` renders fenced/structured diagrams via hidden iframe + vendored `mermaid@12.4.1`; `pdf` renders PDFs with optional WASM metadata inspection.
-6. **Zero-Code Declarative `.nom` Views (`shell/declarative_views.js`):**
+6. **Zero-Code Declarative `.nom` Views (`shell/declarative_views.js`, `frontend/declarative/`):**
    - Every validated `DeclarativeViewSpec` (`table`, `list`, `board`) from active plugins automatically registers as a `window_mode: "multi"` Tile Window Type (`declarative-view:<pluginId>:<viewId>`).
    - Clicking `open_entity` actions calls entity-blind `shell.openEntity(entityId, blockId)` without naming `app-docs`.
+   - Kanban `board` views support pointer drag-and-drop across columns via `STRATOMICON_UI.pointerDrag` (updating the group-by field through OCC mutations), `table`/`list` views support roving-tabindex keyboard row navigation (`ArrowDown`, `ArrowUp`, `Home`, `End`, `Enter`), and per-window filter/sort state persists across restarts through `initialState` / `onStateChange` hooks in `workspace_state.json`.
 
 ## 6. Keyboard Shortcuts (`7A`)
 
@@ -158,24 +171,28 @@ Shell navigation, tiling, and window-shell actions use dedicated `Alt+` bindings
 | :--- | :--- |
 | Switch to workspace `1..9` | `Alt+1`..`9` |
 | Move focused window to workspace `1..9` | `Alt+Shift+1`..`9` |
-| Open Fast Switcher (MRU) | `Alt+P` |
+| Open Fast Switcher (MRU; type `>` for commands) | `Alt+P` |
+| Open Unified Command Palette | `Alt+Shift+P` |
 | Toggle Maximum Mode | `Alt+M` |
-| Split focused window (or flip direction) | `Alt+\` / `Alt+R` |
+| Split focused window (right / below) | `Alt+\` / `Alt+Shift+\` |
+| Duplicate focused window | `Alt+D` |
+| Flip split direction (`row` / `column`) | `Alt+R` |
 | Balance all split ratios (`0.5`) | `Alt+B` |
 | Toggle window headers (`pinned` / `auto`) | `Alt+H` |
 | Focus directional neighbor | `Alt+Arrow` |
 | Swap with directional neighbor | `Alt+Shift+Arrow` |
-| Toggle focused window Left / Right drawer | `Alt+[` / `Alt+]` |
+| Resize focused tile split directly | `Alt+Ctrl+Arrow` |
+| Toggle focused window Left / Right / Bottom drawer | `Alt+[` / `Alt+]` / `Alt+/` |
 | Resize or reset focused split gutter | `Arrow` / `Shift+Arrow` / `Enter` (`0`) |
 | Close focused window | `Alt+Q` |
-| Undo last workspace/window layout action | `Alt+Z` |
+| Undo / Redo last workspace or window layout action | `Alt+Z` / `Alt+Shift+Z` |
 | Show keyboard shortcuts cheat sheet | `?` |
 
 ## 7. Disposable Per-Vault Session Persistence (`workspace_state.json`, `version: 2`)
 
 Persisted inside `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json` when `app.restore_workspace_state == true` (debounced `450 ms`, flushed atomically on vault switch, hide, and exit):
 
-- **Shell Slice (`shell.version = 2`):** Stores `{ activeWorkspaceId, headerVisibility, nextWindowSequence, version: 2, visibleWorkspaceCount, windows: [{ dirty, drawerState, icon, pluginId, title, typeId, windowId, workspaceId }], workspaces: [{ focusedWindowId, id, label, layoutMode, mruWindowIds, nodes: [...], rootNodeId }] }`.
+- **Shell Slice (`shell.version = 2`):** Stores `{ activeWorkspaceId, headerVisibility, nextWindowSequence, presets: [...], version: 2, visibleWorkspaceCount, windows: [{ drawerState, icon, pluginId, subtitle, title, typeId, windowId, workspaceId }], workspaces: [{ focusedWindowId, id, label, layoutMode, mruWindowIds, nodes: [...], rootNodeId }] }`. Named layout `presets` store up to `MAX_LAYOUT_PRESETS = 8` reusable workspace BSP templates.
 - **Constant Depth Guarantee:** Flat `nodes` arrays keep maximum JSON nesting depth `<= 8` regardless of BSP tree depth, strictly within Rust's `MAX_WORKSPACE_STATE_JSON_DEPTH = 16` and `MAX_SHELL_STATE_BYTES = 64 KiB`.
 - **Graceful Degradation:** On restore, any saved window whose plugin or Window Type is currently disabled, missing, or returns `canRestore() === false` is pruned cleanly from its workspace BSP tree (promoting surviving siblings without leaving orphan splits). Legacy `version: 1` Shell slices are ignored cleanly, spawning the preferred `default` window type.
-- **Per-Window Plugin State:** Plugins persist per-window state keyed by `windowId` inside their own `plugins.<plugin_id>` slice via `context.state.registerProvider(...)`, reconciling restored entities against the live vault catalog.
+- **Per-Window Plugin and Declarative View State:** Plugins persist per-window state keyed by `windowId` inside their own `plugins.<plugin_id>` slice via `context.state.registerProvider(...)`, reconciling restored entities against the live vault catalog, and declarative view windows persist per-window filter/sort state cleanly alongside layout state.

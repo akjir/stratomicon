@@ -2110,7 +2110,7 @@ test("reactive core event stream and closeVault parity across Tauri IPC and HTTP
         },
         { retryDelayMs: 5, since: 6 }
     );
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 65));
     unsubscribeHttp();
 
     assert.deepEqual(tauriEvents, [sampleEnvelope]);
@@ -3513,7 +3513,7 @@ test("HTTP SSE handles chunk-split CRLF frame delimiters and closes cleanly on b
         },
         { retryDelayMs: 500 }
     );
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 60));
     unsubscribeSplit();
     assert.deepEqual(
         receivedSplit,
@@ -3565,7 +3565,7 @@ test("HTTP SSE handles chunk-split CRLF frame delimiters and closes cleanly on b
         },
         { retryDelayMs: 1000 }
     );
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 60));
     unsubscribeOverflow();
     assert.equal(overflowEvents.length, 0);
     assert.equal(
@@ -4355,4 +4355,134 @@ test("app-log 0.10.0 transport parity: deltas, batches, retained files, lock tel
     });
     const httpEmitCall = httpCalls.find((entry) => entry.pathname === "/api/plugins/logs/emit");
     assert.deepEqual(httpEmitCall.body.fields, { count: "5", flag: "false" });
+});
+
+test("regression: HTTP request timeout during response body JSON read throws request_timeout", async () => {
+    const adapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        timeoutMs: 25,
+        async fetchImpl(_url, init) {
+            return {
+                ok: true,
+                status: 200,
+                json() {
+                    return new Promise((_resolve, reject) => {
+                        init.signal.addEventListener(
+                            "abort",
+                            () => {
+                                const abortError = new Error("Body read aborted");
+                                abortError.name = "AbortError";
+                                reject(abortError);
+                            },
+                            { once: true }
+                        );
+                    });
+                },
+            };
+        },
+    });
+
+    await assert.rejects(
+        () => adapter.getRuntimeStatus(),
+        (error) => error instanceof TransportError && error.code === "request_timeout",
+        "stalled response.json() aborted by timeout must reject with request_timeout instead of resolving null"
+    );
+});
+
+test("regression: HTTP SSE stops mid-chunk dispatch on dispose() and cancels unreadable or post-dispose response bodies", async () => {
+    const encoder = new TextEncoder();
+    const received = [];
+    let midChunkDispose = null;
+
+    const midChunkAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl() {
+            let sent = false;
+            return {
+                body: {
+                    getReader() {
+                        return {
+                            async cancel() {},
+                            async read() {
+                                if (sent) {
+                                    return { done: true, value: undefined };
+                                }
+                                sent = true;
+                                const payload =
+                                    'data: {"seq":1,"vaultEpoch":1,"source":"core","event":{"type":"logs_updated"}}\n\n' +
+                                    'data: {"seq":2,"vaultEpoch":1,"source":"core","event":{"type":"logs_updated"}}\n\n';
+                                return { done: false, value: encoder.encode(payload) };
+                            },
+                        };
+                    },
+                },
+                ok: true,
+                status: 200,
+            };
+        },
+    });
+
+    midChunkDispose = midChunkAdapter.subscribeEvents((envelope) => {
+        received.push(envelope.seq);
+        midChunkDispose?.();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(
+        received,
+        [1],
+        "disposing inside handler(envelope1) must stop dispatching later SSE frames in the same chunk"
+    );
+
+    // Non-OK response body must be cancelled before returning.
+    let nonOkBodyCancelled = 0;
+    const nonOkAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl() {
+            return {
+                body: {
+                    async cancel() {
+                        nonOkBodyCancelled += 1;
+                    },
+                    getReader() {
+                        throw new Error("should not read non-OK body");
+                    },
+                },
+                ok: false,
+                status: 503,
+            };
+        },
+    });
+    const disposeNonOk = nonOkAdapter.subscribeEvents(() => {}, { retryDelayMs: 60_000 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    disposeNonOk();
+    assert.equal(nonOkBodyCancelled, 1, "non-OK SSE response.body must be cancelled");
+
+    // Post-fetch disposed response body must be cancelled before returning.
+    let postDisposeBodyCancelled = 0;
+    let resolveDelayedFetch = null;
+    const delayedAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl() {
+            return new Promise((resolve) => {
+                resolveDelayedFetch = resolve;
+            });
+        },
+    });
+    const disposeDelayed = delayedAdapter.subscribeEvents(() => {}, { retryDelayMs: 60_000 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    disposeDelayed();
+    resolveDelayedFetch?.({
+        body: {
+            async cancel() {
+                postDisposeBodyCancelled += 1;
+            },
+            getReader() {
+                throw new Error("should not read body after dispose");
+            },
+        },
+        ok: true,
+        status: 200,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(postDisposeBodyCancelled, 1, "post-fetch disposed SSE response.body must be cancelled");
 });

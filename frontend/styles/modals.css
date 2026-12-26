@@ -124,7 +124,8 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
+    justify-content: flex-start;
+    justify-content: safe center;
     padding: 28px 32px;
     overflow-y: auto;
     background: var(--surface);
@@ -158,7 +159,6 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     width: 128px;
     height: 128px;
     display: block;
-    filter: drop-shadow(0 12px 24px rgba(0, 0, 0, 0.34));
 }
 
 .vault-manager-brand-name {
@@ -396,6 +396,7 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
 .settings-content {
     flex: 1;
     min-width: 0;
+    min-height: 0;
     display: flex;
     flex-direction: column;
 }
@@ -603,4 +604,176 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     padding: 12px 18px;
     border-top: 1px solid var(--border-subtle);
     background: var(--surface-alt);
+}
+
+@media (max-width: 900px) {
+    .settings-modal-dialog {
+        flex-direction: column;
+        height: min(620px, 90vh);
+        height: min(620px, 90dvh);
+    }
+
+    .settings-nav {
+        width: 100%;
+        flex-direction: row;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+        overflow-x: auto;
+    }
+
+    .settings-nav-heading {
+        display: none;
+    }
+
+    .settings-nav-plugin-section {
+        margin-top: 0;
+        padding-top: 0;
+        border-top: none;
+        flex-direction: row;
+    }
+
+    .settings-core-nav-list,
+    .settings-plugin-nav-list {
+        flex-direction: row;
+    }
+
+    .settings-nav-item {
+        width: auto;
+        flex-shrink: 0;
+        white-space: nowrap;
+    }
+
+    .vault-modal-dialog {
+        flex-direction: column;
+        height: min(640px, 90vh);
+        height: min(640px, 90dvh);
+    }
+
+    .vault-manager-sidebar {
+        width: 100%;
+        max-height: 170px;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+    }
+
+    .vault-manager-main {
+        justify-content: flex-start;
+        padding: 20px 16px;
+    }
+}
+
+@media (max-width: 639px) {
+    .vault-modal-overlay,
+    .settings-modal-overlay,
+    .confirm-modal-overlay,
+    .startup-error-overlay {
+        padding: 12px 10px;
+    }
+
+    .settings-modal-dialog,
+    .vault-modal-dialog,
+    .confirm-modal-dialog,
+    .startup-error-dialog {
+        max-width: 100%;
+        min-width: 0;
+        overflow-x: hidden;
+    }
+
+    .settings-modal-dialog,
+    .vault-modal-dialog {
+        height: min(640px, 94vh);
+        height: min(640px, 94dvh);
+    }
+
+    .confirm-modal-dialog,
+    .startup-error-dialog {
+        max-height: 94vh;
+        max-height: 94dvh;
+        overflow-y: auto;
+    }
+
+    .startup-error-dialog {
+        padding: 16px 14px;
+    }
+
+    .settings-nav {
+        max-width: 100%;
+        min-width: 0;
+    }
+
+    .settings-header {
+        padding: 10px 12px;
+    }
+
+    .settings-body {
+        padding: 12px;
+        overflow-x: hidden;
+    }
+
+    .settings-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+    }
+
+    .settings-select {
+        width: 100%;
+        min-width: 0;
+    }
+
+    .server-bind-form {
+        width: 100%;
+        flex-wrap: wrap;
+    }
+
+    .server-bind-input {
+        flex: 1 1 140px;
+        width: auto;
+        min-width: 0;
+    }
+
+    .vault-manager-main {
+        padding: 14px 12px;
+        overflow-x: hidden;
+    }
+
+    .vault-manager-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+        padding: 12px 14px;
+    }
+
+    .vault-action-btn {
+        width: 100%;
+    }
+
+    .vault-manager-language-row {
+        padding: 12px 14px;
+    }
+
+    .vault-subview {
+        padding: 14px 12px;
+    }
+
+    .vault-path-row,
+    .vault-subview-actions {
+        flex-wrap: wrap;
+    }
+
+    .confirm-modal-header,
+    .confirm-modal-body,
+    .confirm-modal-actions {
+        padding-left: 14px;
+        padding-right: 14px;
+    }
+
+    .confirm-modal-body {
+        overflow-wrap: anywhere;
+    }
+
+    .confirm-modal-actions,
+    .startup-error-actions {
+        flex-wrap: wrap;
+    }
 }

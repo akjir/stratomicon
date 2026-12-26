@@ -533,7 +533,7 @@ export function isPathInsideFolder(relativePath, folderPath) {
 export function isWindowsReservedDeviceName(segment) {
     const dotIndex = segment.indexOf(".");
     const baseName = dotIndex === -1 ? segment : segment.slice(0, dotIndex);
-    return WINDOWS_RESERVED_DEVICE_NAMES.has(baseName.toUpperCase());
+    return WINDOWS_RESERVED_DEVICE_NAMES.has(baseName.trimEnd().toUpperCase());
 }
 
 /**

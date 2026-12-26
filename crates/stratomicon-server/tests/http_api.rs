@@ -11,6 +11,7 @@ mod tests {
     use std::error::Error;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,12 +32,15 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tower::ServiceExt;
 
+    static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "stratomicon-server-http-{label}-{}-{nanos}",
+            "stratomicon-server-http-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ))
     }
@@ -338,7 +342,7 @@ mod tests {
         )
         .await;
         assert_eq!(set_status, StatusCode::OK);
-        assert_eq!(set_body["vaultPath"], json!(vault_str));
+        assert_eq!(set_body["vaultPath"], json!(vault_str.replace('\\', "/")));
 
         let (open_status, snapshot) = send_json(
             &router,

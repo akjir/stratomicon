@@ -4,10 +4,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
+import vm from "node:vm";
 
 import { mountApp } from "../../frontend/app.js";
 import { mountPluginHostView } from "../../frontend/plugin-host/file_views.js";
 import { createPluginLogApi } from "../../frontend/plugin-host/helpers.js";
+import { initializeSandboxSession } from "../../frontend/plugin-host/iframe_assets.js";
 import {
     SANDBOX_IFRAME_ATTRIBUTE,
     activateSandboxedExternalPlugin,
@@ -21,6 +23,7 @@ import {
     inspectUntrustedPayloadBounds,
     validatePluginBridgeRequest,
 } from "../../frontend/plugin-host/iframe_rpc.js";
+import { canAcceptSandboxFocus } from "../../frontend/plugin-host/iframe_slots.js";
 import { disposeAllLazyPluginRuntimes } from "../../frontend/plugin-host/lazy_runtime.js";
 import { mountNomPluginElement, resolveBlockHandler, resolveEntityHandler } from "../../frontend/plugin-host/nom_views.js";
 import {
@@ -34,6 +37,8 @@ import {
     buildSandboxFrameDocument,
     computeSha256Base64,
 } from "../../frontend/plugin-host/sandbox_bootstrap.js";
+import { createSandboxDomAndTheme } from "../../frontend/plugin-host/sandbox_ui_dom.js";
+import { createSandboxWindowController } from "../../frontend/plugin-host/sandbox_window_shell.js";
 import { createShellSessionStateController } from "../../frontend/shell/session_state.js";
 import { createTilingStage } from "../../frontend/tiling/stage.js";
 import { createWindowShell } from "../../frontend/tiling/window_shell.js";
@@ -1650,6 +1655,7 @@ test("sandbox host enforces focus validation, error truncation/rate-limit, ribbo
 
     // Visible + activeElement === iframe -> accepted; hidden tile -> rejected.
     handle.element.hidden = false;
+    handle.element.removeAttribute("aria-hidden");
     doc.activeElement = handle.element;
     winRoot.classList.add("is-hidden-tile");
     frameDoc1.dispatchEvent({ isTrusted: true, type: "pointerdown" });
@@ -4526,4 +4532,2596 @@ test("sandbox iframe context.log supports batch, withContext, scalar normalizati
     assert.ok(bootstrapDoc.scriptSource.includes("withContext:"));
     assert.ok(bootstrapDoc.scriptSource.includes('"log.batch"'));
     assert.equal(eventCalls.length, 0);
+});
+
+test("sandbox context.ui.components mirrors createTabs, createProgressBar, and createVirtualList cleanly inside isolated iframes", async () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    // Ensure concatenated toString() bootstrap parses cleanly under strict JS in an isolated script.
+    const compiledBootstrap = new vm.Script(buildSandboxFrameDocument().scriptSource);
+    assert.ok(compiledBootstrap, "sandbox bootstrap script must compile with zero syntax errors");
+
+    let captured = null;
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-uikit-additions": {
+                activate(ctx) {
+                    const frameDoc = ctx.documentObject;
+                    const tabEvents = [];
+                    const tabs = ctx.ui.components.createTabs(frameDoc, {
+                        activeId: "a",
+                        ariaLabel: "Sandbox tabs",
+                        onChange: (id) => tabEvents.push(id),
+                        tabs: [
+                            { badge: "2", id: "a", label: "Tab A" },
+                            { disabled: true, id: "b", label: "Tab B" },
+                            { id: "c", label: "Tab C" },
+                        ],
+                        variant: "segmented",
+                    });
+                    const progress = ctx.ui.components.createProgressBar({
+                        label: "Sync",
+                        max: 50,
+                        tone: "warn",
+                        value: 25,
+                    });
+                    const vlistItems = Array.from({ length: 10_000 }, (_, i) => `Row ${i}`);
+                    const vlist = ctx.ui.components.createVirtualList(frameDoc, {
+                        ariaLabel: "Sandbox list",
+                        emptyState: "<b>Empty</b>",
+                        itemHeight: 32,
+                        items: vlistItems,
+                        overscan: 3,
+                        renderItem: (item, index) => {
+                            const row = frameDoc.createElement("div");
+                            row.setAttribute("data-idx", String(index));
+                            row.textContent = item;
+                            return row;
+                        },
+                    });
+                    vlist.root.clientHeight = 320;
+                    frameDoc.body.append(tabs.root, progress.root, vlist.root);
+                    vlist.refresh();
+                    captured = { frameDoc, progress, tabEvents, tabs, ui: ctx.ui, vlist };
+                    return {
+                        dispose() {
+                            tabs.dispose();
+                            vlist.dispose();
+                        },
+                    };
+                },
+            },
+        },
+    });
+
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "uikit-additions",
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: { id: "ext-uikit-additions", name: "UI Kit Additions", origin: "external", permissions: [] },
+        surface: "window",
+    });
+
+    try {
+        await handle.ready;
+        await settleSandboxMessages();
+        assert.ok(captured, "sandbox plugin must initialize and build UI kit widgets");
+        assert.equal(captured.ui.version, "1.0.0");
+        assert.equal(Object.isFrozen(captured.ui.components), true);
+
+        // Tabs parity: segmented class, ARIA, roving ArrowRight skipping disabled tab.
+        assert.equal(captured.tabs.root.getAttribute("role"), "tablist");
+        assert.equal(captured.tabs.root.classList.contains("skit-tabs-segmented"), true);
+        const tabButtons = captured.tabs.root.querySelectorAll('[role="tab"]');
+        tabButtons[0].dispatchEvent({ key: "ArrowRight", preventDefault() {}, type: "keydown" });
+        assert.equal(captured.tabs.getActiveId(), "c");
+        assert.deepEqual(captured.tabEvents, ["c"]);
+        captured.tabs.setActiveId("a");
+        assert.equal(captured.tabs.getActiveId(), "a");
+
+        // ProgressBar parity: determinate, clamping, indeterminate, tones, label.
+        const track = captured.progress.root.querySelector('[role="progressbar"]');
+        const fill = captured.progress.root.querySelector(".skit-progress-fill");
+        assert.equal(track.getAttribute("aria-valuenow"), "25");
+        assert.equal(fill.style.width, "50%");
+        captured.progress.setValue(null);
+        assert.equal(track.getAttribute("aria-valuenow"), null);
+        assert.equal(fill.classList.contains("skit-progress-indeterminate"), true);
+        captured.progress.setTone("success");
+        assert.equal(captured.progress.root.classList.contains("skit-progress-success"), true);
+        captured.progress.setLabel("Done");
+        assert.equal(captured.progress.root.querySelector(".skit-progress-label").textContent, "Done");
+
+        // VirtualList parity: windowed rendering over 10k items, scrollToIndex, emptyState XSS safety.
+        const spacer = captured.vlist.root.querySelector(".skit-virtual-list-spacer");
+        const viewport = captured.vlist.root.querySelector(".skit-virtual-list-items");
+        assert.equal(spacer.style.height, "320000px");
+        assert.equal(viewport.children.length, 13);
+        captured.vlist.scrollToIndex(200);
+        assert.equal(captured.vlist.root.scrollTop, 6400);
+        assert.equal(captured.vlist.getVisibleRange().startIndex, 197);
+        assert.equal(viewport.style.transform, "translateY(6304px)");
+        captured.vlist.setItems([]);
+        const empty = captured.vlist.root.querySelector(".skit-virtual-list-empty");
+        assert.equal(empty.hidden, false);
+        assert.equal(empty.textContent, "<b>Empty</b>");
+        assert.equal(empty.querySelector("b"), null);
+    } finally {
+        await handle.disposeAsync();
+    }
+});
+
+test("sandbox crash-card Retry plugin button and handle.retry() recover in-place while honoring disposal, active-plugin, and epoch guards", async () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    let activateCount = 0;
+    let recoveredMessage = "";
+    let isPluginActiveFlag = true;
+    let isCurrentEpochFlag = true;
+    const replacedIframes = [];
+
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-flaky": {
+                async activate(ctx) {
+                    activateCount += 1;
+                    if (activateCount === 1) {
+                        throw new Error("Transient startup failure");
+                    }
+                    const node = ctx.documentObject.createElement("div");
+                    node.textContent = `Recovered attempt #${activateCount}`;
+                    ctx.documentObject.getElementById("plugin-root").appendChild(node);
+                    ctx.shell.on("custom:ping", (payload) => {
+                        recoveredMessage = String(payload?.text ?? "");
+                    });
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "flaky-src",
+        globalObject: harness.globalObject,
+        isCurrentEpoch: () => isCurrentEpochFlag,
+        isPluginActive: () => isPluginActiveFlag,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        onIframeReplaced: (nextIframe) => replacedIframes.push(nextIframe),
+        plugin: { id: "ext-flaky", name: "Flaky Plugin", origin: "external", permissions: [] },
+        surface: "window",
+    });
+
+    try {
+        await handle.ready;
+        await settleSandboxMessages();
+
+        // Attempt 1 crashed: error card with safe Retry plugin button rendered in-place.
+        const errorCard = container.querySelector('[data-role="plugin-sandbox-error"]');
+        assert.ok(errorCard, "fatal crash must render error card");
+        assert.equal(container.querySelector("iframe"), null);
+        const retryButton = errorCard.querySelector('[data-action="retry-sandbox-plugin"]');
+        assert.ok(retryButton, "error card must render Retry plugin button");
+        assert.equal(retryButton.textContent, "Retry plugin");
+        assert.equal(retryButton.classList.contains("btn"), true);
+        assert.equal(retryButton.classList.contains("btn-primary"), true);
+        assert.equal(retryButton.classList.contains("btn-xs"), true);
+
+        const initialIframe = handle.element;
+
+        // Clicking Retry plugin tears down error card and mounts a fresh iframe in-place.
+        retryButton.click();
+        assert.equal(await handle.ready, true);
+        await settleSandboxMessages();
+
+        assert.equal(container.querySelector('[data-role="plugin-sandbox-error"]'), null);
+        const recoveredIframe = container.querySelector("iframe");
+        assert.ok(recoveredIframe, "retry must mount a fresh sandbox iframe in the same container");
+        assert.notEqual(recoveredIframe, initialIframe, "retry must create a fresh iframe element");
+        assert.equal(handle.element, recoveredIframe, "handle.element must reflect the new iframe");
+        assert.deepEqual(replacedIframes, [recoveredIframe]);
+        assert.equal(handle.isInitialized, true);
+        assert.equal(activateCount, 2);
+        assert.equal(harness.hostListenerCount("message"), 0, "retry must not leak handshake listeners");
+        assert.equal(
+            harness.frames[1].frameDocument.getElementById("plugin-root").textContent,
+            "Recovered attempt #2"
+        );
+
+        // Recovered channel receives host events normally.
+        assert.equal(handle.sendEvent("plugin:custom-event", { eventName: "custom:ping", payload: { text: "ok" } }), true);
+        await settleSandboxMessages();
+        assert.equal(recoveredMessage, "ok");
+
+        // Guard: inactive plugin blocks retry().
+        isPluginActiveFlag = false;
+        assert.equal(await handle.retry(), false);
+        assert.equal(activateCount, 2);
+        isPluginActiveFlag = true;
+
+        // Guard: stale vault epoch blocks retry().
+        isCurrentEpochFlag = false;
+        assert.equal(await handle.retry(), false);
+        assert.equal(activateCount, 2);
+        isCurrentEpochFlag = true;
+
+        // Explicit reload via handle.retry() works cleanly when healthy.
+        assert.equal(await handle.retry(), true);
+        await settleSandboxMessages();
+        assert.equal(activateCount, 3);
+        assert.equal(handle.isInitialized, true);
+
+        // Guard: disposed handle blocks retry().
+        await handle.disposeAsync();
+        assert.equal(handle.isDisposed(), true);
+        assert.equal(await handle.retry(), false);
+        assert.equal(container.querySelector("iframe"), null);
+
+        // Handshake timeout -> retry() recovers in-place once sandbox responds on attempt 2.
+        const timeoutContainer = doc.createElement("div");
+        doc.body.appendChild(timeoutContainer);
+        let timeoutMountCount = 0;
+        const timeoutHandle = mountSandboxedPluginIframe(timeoutContainer, {
+            documentObject: doc,
+            entrySource: "flaky-timeout-src",
+            globalObject: harness.globalObject,
+            handshakeTimeoutMs: 25,
+            onIframeMounted(info) {
+                timeoutMountCount += 1;
+                if (timeoutMountCount >= 2) {
+                    harness.onSandboxIframeMounted(info);
+                }
+            },
+            plugin: { id: "ext-flaky", name: "Flaky Plugin", origin: "external", permissions: [] },
+            surface: "window",
+        });
+        assert.equal(await timeoutHandle.ready, false);
+        assert.ok(
+            timeoutContainer.querySelector('[data-action="retry-sandbox-plugin"]'),
+            "timed-out sandbox must expose Retry plugin button"
+        );
+        assert.equal(await timeoutHandle.retry(), true);
+        await settleSandboxMessages();
+        assert.equal(timeoutHandle.isInitialized, true);
+        assert.ok(timeoutContainer.querySelector("iframe"));
+        await timeoutHandle.disposeAsync();
+    } finally {
+        handle.dispose({ immediate: true });
+    }
+});
+
+test("Pass 1 audit regressions (sandbox UI kit): CSP VM isolation, password/null inputs, array el className, nested isEditableTarget, pointerDrag parity/rAF/throw-safety, and overlay prompt/choose/popover fixes", async () => {
+    // 1. CSP self-containment: compiled bootstrap script runs in a clean vm context with zero module closures.
+    const frameDoc = buildSandboxFrameDocument();
+    const postedReady = [];
+    const vmDoc = createMockDocument();
+    const vmRoot = vmDoc.createElement("div");
+    vmRoot.id = "plugin-root";
+    vmDoc.body.appendChild(vmRoot);
+    const vmWindow = {
+        addEventListener() {},
+        history: { replaceState() {} },
+        location: { hash: "#nonce=0123456789abcdef0123456789abcdef", pathname: "/", search: "" },
+        parent: {
+            postMessage(payload) {
+                postedReady.push(payload);
+            },
+        },
+        removeEventListener() {},
+    };
+    const vmContext = vm.createContext({
+        AbortController,
+        Blob,
+        Date,
+        Map,
+        Math,
+        Number,
+        Object,
+        Promise,
+        RangeError,
+        RegExp,
+        Set,
+        String,
+        Symbol,
+        URL,
+        clearTimeout,
+        document: vmDoc,
+        setTimeout,
+        window: vmWindow,
+    });
+    new vm.Script(frameDoc.scriptSource).runInContext(vmContext);
+    assert.equal(postedReady.length, 1);
+    assert.equal(postedReady[0].type, "sandbox:ready");
+
+    // 2. Mount a real sandboxed plugin with shellApi to verify sandbox UI components, DOM, pointerDrag, and overlays.
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    let capturedContext = null;
+    const delegatedPromptCalls = [];
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-ui-audit": {
+                activate(ctx) {
+                    capturedContext = ctx;
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "mock-ui-audit",
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: { id: "ext-ui-audit", origin: "external", permissions: [] },
+        shellApi: {
+            async showPrompt(spec) {
+                delegatedPromptCalls.push(spec);
+                return "from-host";
+            },
+        },
+        surface: "window",
+        transport: { kind: "tauri" },
+    });
+    try {
+        await handle.ready;
+        await settleSandboxMessages();
+        const iframeDoc = harness.frames[0].frameDocument;
+        const { components, dom, overlays, pointerDrag } = capturedContext.ui;
+
+        // Finding 2 & 3: password input type + null value rendering as "" (not "null").
+        const passwordInput = components.createInput(iframeDoc, { type: "password", value: null });
+        assert.equal(passwordInput.type, "password", "password input must not degrade to text");
+        assert.equal(passwordInput.value, "", "createInput({ value: null }) must render empty string");
+        const nullTextarea = components.createTextarea(iframeDoc, { value: null });
+        assert.equal(nullTextarea.value, "", "createTextarea({ value: null }) must render empty string");
+
+        // Finding 4: el() array className uses composeClasses without comma coercion.
+        const multiClassNode = dom.el("div", { className: ["alpha", "beta", null, "alpha"] });
+        assert.equal(multiClassNode.className, "alpha beta");
+
+        // Finding 5: isEditableTarget handles nested contenteditable="false" inside contenteditable="true"
+        // while keeping form controls editable.
+        const editableOuter = iframeDoc.createElement("div");
+        editableOuter.setAttribute("contenteditable", "true");
+        const nonEditableSpan = iframeDoc.createElement("span");
+        nonEditableSpan.setAttribute("contenteditable", "false");
+        const nestedButton = iframeDoc.createElement("button");
+        const nestedInput = iframeDoc.createElement("input");
+        nestedInput.isContentEditable = false;
+        nonEditableSpan.append(nestedButton, nestedInput);
+        editableOuter.appendChild(nonEditableSpan);
+        assert.equal(dom.isEditableTarget(nestedButton), false, "button inside contenteditable=false must not be editable");
+        assert.equal(dom.isEditableTarget(nestedInput), true, "actual input inside contenteditable=false remains editable");
+
+        const browserSimulatedButton = iframeDoc.createElement("button");
+        browserSimulatedButton.isContentEditable = false;
+        editableOuter.isContentEditable = true;
+        editableOuter.appendChild(browserSimulatedButton);
+        assert.equal(
+            dom.isEditableTarget(browserSimulatedButton),
+            false,
+            "HTMLElement with isContentEditable === false inside editable parent must not be editable"
+        );
+        const editableText = iframeDoc.createTextNode("text");
+        editableOuter.appendChild(editableText);
+        assert.equal(dom.isEditableTarget(editableText), true, "text node inside editable parent remains editable");
+
+        // Findings 6, 7, 8: pointerDrag beginDrag, shouldSuppressClick, passive pointermove, rAF coalescing,
+        // Read->Write ordering, Escape stopPropagation, live Ctrl copy toggle, resolved.label, 2D auto-scroll,
+        // try...finally cleanup on resolveDropTarget throw, and 250ms click-suppression timer cleanup.
+        let fakeNow = 1_000;
+        const rafQueue = [];
+        const timeoutQueue = [];
+        const addListenerCalls = [];
+        const removeListenerCalls = [];
+        const dragDoc = createMockDocument();
+        const origAdd = dragDoc.addEventListener.bind(dragDoc);
+        const origRemove = dragDoc.removeEventListener.bind(dragDoc);
+        dragDoc.addEventListener = (type, fn, opts) => {
+            addListenerCalls.push({ opts, type });
+            return origAdd(type, fn, opts);
+        };
+        dragDoc.removeEventListener = (type, fn, opts) => {
+            removeListenerCalls.push({ opts, type });
+            return origRemove(type, fn, opts);
+        };
+        const dragWin = {
+            addEventListener() {},
+            cancelAnimationFrame(id) {
+                const index = rafQueue.findIndex((entry) => entry.id === id);
+                if (index >= 0) {
+                    rafQueue.splice(index, 1);
+                }
+            },
+            clearTimeout(id) {
+                const index = timeoutQueue.findIndex((entry) => entry.id === id);
+                if (index >= 0) {
+                    timeoutQueue.splice(index, 1);
+                }
+            },
+            removeEventListener() {},
+            requestAnimationFrame(cb) {
+                const id = rafQueue.length + 1;
+                rafQueue.push({ cb, id });
+                return id;
+            },
+            setTimeout(cb, ms) {
+                const id = timeoutQueue.length + 1;
+                timeoutQueue.push({ cb, id, ms });
+                return id;
+            },
+        };
+
+        const dropTargetEl = dragDoc.createElement("div");
+        const scrollContainer = dragDoc.createElement("div");
+        dragDoc.body.append(dropTargetEl, scrollContainer);
+        scrollContainer.scrollTop = 40;
+        scrollContainer.scrollHeight = 400;
+        scrollContainer.clientHeight = 100;
+        scrollContainer.scrollLeft = 40;
+        scrollContainer.scrollWidth = 400;
+        scrollContainer.clientWidth = 100;
+        scrollContainer.getBoundingClientRect = () => ({
+            bottom: 100,
+            height: 100,
+            left: 0,
+            right: 100,
+            top: 0,
+            width: 100,
+        });
+        let resolveCallCount = 0;
+        let ghostTransformAtResolve = null;
+        let throwOnNextResolve = false;
+        const droppedPayloads = [];
+        const dragController = pointerDrag.createPointerDragController({
+            documentObject: dragDoc,
+            enableCopyMode: true,
+            globalObject: dragWin,
+            now: () => fakeNow,
+            onDrop: (payload) => droppedPayloads.push(payload),
+            resolveDropTarget(pointerX, pointerY, info) {
+                resolveCallCount += 1;
+                const ghostNode = dragDoc.body.querySelector(".skit-drag-ghost");
+                ghostTransformAtResolve = ghostNode?.style?.transform ?? "";
+                if (throwOnNextResolve) {
+                    throw new Error("drop resolve boom");
+                }
+                return {
+                    element: dropTargetEl,
+                    label: info.mode === "copy" ? "Clone here" : "Place here",
+                    scrollContainer,
+                    target: { x: pointerX, y: pointerY },
+                };
+            },
+        });
+        assert.equal(typeof dragController.beginDrag, "function");
+        assert.equal(typeof dragController.shouldSuppressClick, "function");
+        assert.equal("startDrag" in dragController, false);
+
+        dragController.beginDrag({ button: 0, clientX: 50, clientY: 50, pointerId: 7 }, { items: ["item-a"], label: "Alpha" });
+        const pointerMoveReg = addListenerCalls.find((entry) => entry.type === "pointermove");
+        assert.equal(pointerMoveReg?.opts?.passive, true, "pointermove must be registered passive");
+        const keyDownReg = addListenerCalls.find((entry) => entry.type === "keydown");
+        assert.equal(keyDownReg?.opts, true, "keydown must be registered in capture phase");
+
+        // Coalesce two pointermoves into a single rAF frame; Read (resolveDropTarget) runs BEFORE ghost transform write.
+        dragDoc.dispatchEvent({ clientX: 5, clientY: 5, ctrlKey: false, pointerId: 7, type: "pointermove" });
+        const ghostAfterActivate = dragDoc.body.querySelector(".skit-drag-ghost");
+        const initialGhostTransform = ghostAfterActivate.style.transform;
+        dragDoc.dispatchEvent({ clientX: 8, clientY: 8, ctrlKey: false, pointerId: 7, type: "pointermove" });
+        assert.equal(resolveCallCount, 0, "pointermove must coalesce into rAF frame");
+        assert.equal(rafQueue.length, 1);
+        rafQueue.shift().cb(16);
+        assert.equal(resolveCallCount, 1);
+        assert.equal(
+            ghostTransformAtResolve,
+            initialGhostTransform,
+            "resolveDropTarget DOM read must run before ghost transform write"
+        );
+        assert.ok(scrollContainer.scrollTop < 40 && scrollContainer.scrollLeft < 40, "2D edge auto-scroll must scroll both axes");
+        assert.equal(dragDoc.body.querySelector(".skit-drag-ghost-mode").textContent, "Place here");
+
+        // Live Control keydown/keyup toggles copy mode and badge override.
+        dragDoc.dispatchEvent({ key: "Control", repeat: false, type: "keydown" });
+        assert.equal(dragDoc.body.querySelector(".skit-drag-ghost-mode").textContent, "Clone here");
+        assert.equal(ghostAfterActivate.classList.contains("skit-drag-ghost-copy"), true);
+        dragDoc.dispatchEvent({ ctrlKey: false, key: "Control", type: "keyup" });
+        assert.equal(dragDoc.body.querySelector(".skit-drag-ghost-mode").textContent, "Place here");
+
+        // Escape stops propagation and cancels drag + arms 250ms click-suppression timer.
+        let escapeStopped = false;
+        dragDoc.dispatchEvent({
+            key: "Escape",
+            preventDefault() {},
+            stopPropagation() {
+                escapeStopped = true;
+            },
+            type: "keydown",
+        });
+        assert.equal(escapeStopped, true, "Escape during drag must call stopPropagation");
+        assert.equal(dragController.isDragging(), false);
+        assert.equal(dragController.shouldSuppressClick(), true);
+        assert.equal(timeoutQueue.length, 1, "armClickSuppression must schedule 250ms cleanup timer");
+        assert.equal(timeoutQueue[0].ms, 250);
+        fakeNow += 300;
+        timeoutQueue.shift().cb();
+        assert.equal(dragController.shouldSuppressClick(), false);
+        assert.ok(
+            removeListenerCalls.some((entry) => entry.type === "click" && entry.opts === true),
+            "250ms timer must clean up capture click listener"
+        );
+
+        // Throwing resolveDropTarget during pointerup still tears down drag session cleanly.
+        dragController.beginDrag({ button: 0, clientX: 50, clientY: 50, pointerId: 9 }, { items: ["item-b"] });
+        dragDoc.dispatchEvent({ clientX: 70, clientY: 70, ctrlKey: false, pointerId: 9, type: "pointermove" });
+        assert.equal(dragController.isDragging(), true);
+        throwOnNextResolve = true;
+        assert.throws(() => {
+            dragDoc.dispatchEvent({ clientX: 72, clientY: 72, ctrlKey: false, pointerId: 9, type: "pointerup" });
+        }, /drop resolve boom/);
+        assert.equal(dragController.isDragging(), false, "try...finally must clear active session on throw");
+        assert.equal(dragDoc.body.querySelector(".skit-drag-ghost"), null, "ghost must be removed on throw");
+        assert.equal(dragDoc.body.classList.contains("skit-is-dragging"), false);
+        dragController.dispose();
+
+        // Findings 9 & 10: overlays.prompt local fallback when validate is a function, choose ArrowLeft/ArrowRight,
+        // and showPopover Escape stopImmediatePropagation.
+        const overlayService = overlays.createOverlayService({ documentObject: iframeDoc });
+        assert.equal(await overlayService.prompt({ title: "No validator" }), "from-host");
+        assert.equal(delegatedPromptCalls.length, 1);
+
+        const validatedPromptPromise = overlayService.prompt({
+            defaultValue: "bad",
+            title: "Validated",
+            validate: (candidate) => (candidate === "good" ? null : "Must be good"),
+        });
+        assert.equal(
+            delegatedPromptCalls.length,
+            1,
+            "prompt with validate function must fall back to local modal instead of RPC"
+        );
+        const localPromptInput = iframeDoc.body.querySelector('[data-skit-prompt-input="true"]');
+        const localConfirmBtn = iframeDoc.body.querySelector('[data-skit-dialog-confirm="true"]');
+        localConfirmBtn.click();
+        assert.equal(iframeDoc.body.querySelector(".skit-dialog-error").textContent, "Must be good");
+        localPromptInput.value = "good";
+        localConfirmBtn.click();
+        assert.equal(await validatedPromptPromise, "good");
+
+        // choose() ArrowLeft/ArrowRight cycling.
+        const choosePromise = overlayService.choose({
+            choices: [
+                { id: "first", label: "First" },
+                { defaultFocus: true, id: "second", label: "Second" },
+                { id: "third", label: "Third" },
+            ],
+            title: "Pick one",
+        });
+        const firstBtn = iframeDoc.body.querySelector('[data-skit-choice="first"]');
+        const secondBtn = iframeDoc.body.querySelector('[data-skit-choice="second"]');
+        const thirdBtn = iframeDoc.body.querySelector('[data-skit-choice="third"]');
+        const actionsEl = iframeDoc.body.querySelector(".skit-dialog-actions");
+        iframeDoc.activeElement = secondBtn;
+        actionsEl.dispatchEvent({ key: "ArrowRight", preventDefault() {}, type: "keydown" });
+        assert.equal(iframeDoc.activeElement, thirdBtn, "ArrowRight must move focus to next choice button");
+        actionsEl.dispatchEvent({ key: "ArrowLeft", preventDefault() {}, type: "keydown" });
+        assert.equal(iframeDoc.activeElement, secondBtn, "ArrowLeft must move focus to previous choice button");
+        actionsEl.dispatchEvent({ key: "ArrowLeft", preventDefault() {}, type: "keydown" });
+        assert.equal(iframeDoc.activeElement, firstBtn);
+        firstBtn.click();
+        assert.deepEqual(await choosePromise, { actionId: "first", applyToAll: false });
+
+        // showPopover() Escape calls stopImmediatePropagation.
+        const anchorBtn = iframeDoc.createElement("button");
+        iframeDoc.body.appendChild(anchorBtn);
+        overlayService.showPopover({
+            anchor: anchorBtn,
+            mount(popContainer) {
+                popContainer.textContent = "Menu";
+            },
+        });
+        let immediateStopped = false;
+        iframeDoc.dispatchEvent({
+            key: "Escape",
+            preventDefault() {},
+            stopImmediatePropagation() {
+                immediateStopped = true;
+            },
+            stopPropagation() {},
+            type: "keydown",
+        });
+        assert.equal(immediateStopped, true, "showPopover Escape must call stopImmediatePropagation");
+        assert.equal(overlayService.isPopoverOpen(), false);
+        overlayService.dispose();
+    } finally {
+        await handle.disposeAsync({ immediate: true });
+    }
+});
+
+test("Pass 1 audit regressions (sandbox runtime & windowShell): clone-safe modal specs, state.clear timer cancel, command disposer guard, DataCloneError mapping, unmount overlays/native CE/slot snapshot, drawer resize/mount/disposer/captureCloseState", async () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    let capturedContext = null;
+    let capturedWindowShell = null;
+    const confirmedSpecs = [];
+    const promptedSpecs = [];
+    const registeredCommands = new Map();
+    const unregisteredIds = [];
+    const savedStates = [];
+    const clearedStates = [];
+    const drawerSyncs = [];
+    const pluginErrors = [];
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-rt-audit": {
+                activate(ctx) {
+                    capturedContext = ctx;
+                    ctx.shell.registerWindowType({
+                        id: "main",
+                        mount(windowContext) {
+                            capturedWindowShell = windowContext.windowShell;
+                        },
+                    });
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "mock-rt-audit",
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        onPluginError: (msg) => pluginErrors.push(msg),
+        plugin: { id: "ext-rt-audit", origin: "external", permissions: [] },
+        scopedState: {
+            clear: async (epoch) => {
+                clearedStates.push(epoch);
+                return true;
+            },
+            load: async () => null,
+            save: async (data) => {
+                savedStates.push(data);
+                return true;
+            },
+        },
+        shellApi: {
+            registerCommand(spec) {
+                registeredCommands.set(spec.id, spec);
+                return () => {
+                    unregisteredIds.push(spec.id);
+                    registeredCommands.delete(spec.id);
+                };
+            },
+            async showConfirm(spec) {
+                confirmedSpecs.push(spec);
+                return true;
+            },
+            async showPrompt(spec) {
+                promptedSpecs.push(spec);
+                return "ok";
+            },
+        },
+        slotId: "main",
+        surface: "window",
+        transport: { kind: "tauri" },
+        windowShellCallbacks: {
+            syncDrawers(payload) {
+                drawerSyncs.push(payload);
+            },
+        },
+    });
+    try {
+        await handle.ready;
+        await settleSandboxMessages();
+        const iframeDoc = harness.frames[0].frameDocument;
+
+        // Finding 11: shell.showConfirm & shell.showPrompt project only clone-safe fields (no DataCloneError on functions).
+        assert.equal(
+            await capturedContext.shell.showConfirm({
+                body: "Proceed?",
+                cancelLabel: "No",
+                confirmDanger: true,
+                confirmLabel: "Yes",
+                nonCloneable: () => "boom",
+                title: "Confirm",
+            }),
+            true
+        );
+        assert.equal(confirmedSpecs[0].title, "Confirm");
+        assert.equal(confirmedSpecs[0].confirmDanger, true);
+        assert.equal(
+            await capturedContext.shell.showPrompt({
+                defaultValue: "abc",
+                selectStem: true,
+                title: "Enter",
+                validate: () => null,
+            }),
+            "ok"
+        );
+        assert.equal(promptedSpecs[0].defaultValue, "abc");
+        assert.equal(promptedSpecs[0].selectStem, true);
+
+        // Finding 14: DataCloneError from postMessage maps to "invalid_params" (not "plugin_unloaded").
+        await assert.rejects(
+            () => capturedContext.bridge.request("shell.notify", { message: () => "uncloneable" }),
+            (error) => error.code === "invalid_params",
+            "DataCloneError on postMessage must reject with invalid_params"
+        );
+
+        // Finding 12: state.clear() cancels pending debounced markDirty save timer.
+        capturedContext.state.registerProvider({
+            autoRestore: false,
+            capture: () => ({ stale: true }),
+            restore() {},
+        });
+        capturedContext.state.markDirty();
+        await capturedContext.state.clear();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        assert.equal(savedStates.length, 0, "state.clear must cancel pending debounced markDirty timer");
+        assert.equal(clearedStates.length, 1);
+
+        // Finding 13: stale registerCommand disposer must NOT unregister a newer overwritten handler.
+        let runLog = [];
+        const disposeFirst = capturedContext.shell.registerCommand({
+            id: "dup-cmd",
+            run: () => runLog.push("first"),
+            title: "First",
+        });
+        await settleSandboxMessages();
+        const disposeSecond = capturedContext.shell.registerCommand({
+            id: "dup-cmd",
+            run: () => runLog.push("second"),
+            title: "Second",
+        });
+        await settleSandboxMessages();
+        const unregCountBeforeStaleDispose = unregisteredIds.length;
+        disposeFirst();
+        await settleSandboxMessages();
+        assert.equal(
+            unregisteredIds.length,
+            unregCountBeforeStaleDispose,
+            "stale command disposer must not send shell.unregisterCommand"
+        );
+        assert.equal(registeredCommands.has("dup-cmd"), true);
+        registeredCommands.get("dup-cmd").run();
+        await settleSandboxMessages();
+        assert.deepEqual(runLog, ["second"]);
+        disposeSecond();
+        await settleSandboxMessages();
+
+        // Finding 17: slot:action snapshots handler list when a handler disposes itself mid-dispatch.
+        const slotCalls = [];
+        let disposeSelf = () => {};
+        disposeSelf = capturedContext.shell.registerRibbonAction({
+            id: "act",
+            onClick() {
+                slotCalls.push("first");
+                disposeSelf();
+            },
+        });
+        capturedContext.shell.registerRibbonAction({
+            id: "act",
+            onClick() {
+                slotCalls.push("second");
+            },
+        });
+        handle.sendEvent("slot:action", { slotId: "act" });
+        await settleSandboxMessages();
+        assert.deepEqual(slotCalls, ["first", "second"], "self-disposing ribbon action must not skip subsequent handlers");
+
+        // Findings 18, 19, 20, 21: windowShell drawer mount error isolation, stale disposer reference safety,
+        // pointerId filtering/passive resize/no-unmount-sync, and onCaptureCloseState parity.
+        const syncCountBeforeThrowingDrawer = drawerSyncs.length;
+        capturedWindowShell.registerDrawerView("left", {
+            id: "broken-view",
+            mount(pane) {
+                pane.textContent = "partial";
+                throw new Error("drawer mount failed");
+            },
+            title: "Broken",
+        });
+        capturedWindowShell.setDrawerOpen("left", true);
+        await settleSandboxMessages();
+        assert.equal(
+            iframeDoc.querySelector('[data-drawer-view-id="broken-view"].tile-sandbox-drawer-pane'),
+            null,
+            "throwing drawer mount must clean up partial pane"
+        );
+        assert.ok(drawerSyncs.length > syncCountBeforeThrowingDrawer, "throwing drawer mount must still sync to host");
+        assert.ok(pluginErrors.some((msg) => msg.includes("drawer mount failed")));
+
+        // Finding 20: stale drawer disposer must not delete a newly re-registered view with the same id.
+        const disposeDrawer1 = capturedWindowShell.registerDrawerView("right", {
+            id: "shared-id",
+            mount(pane) {
+                pane.textContent = "v1";
+            },
+            title: "V1",
+        });
+        disposeDrawer1();
+        const disposeDrawer2 = capturedWindowShell.registerDrawerView("right", {
+            id: "shared-id",
+            mount(pane) {
+                pane.textContent = "v2";
+            },
+            title: "V2",
+        });
+        disposeDrawer1(); // stale second call
+        capturedWindowShell.setDrawerOpen("right", true);
+        await settleSandboxMessages();
+        assert.equal(
+            iframeDoc.querySelector('.tile-sandbox-drawer-right .tile-sandbox-drawer-pane')?.textContent,
+            "v2",
+            "stale drawer disposer must not remove re-registered drawer view"
+        );
+        disposeDrawer2();
+
+        // Finding 18: drawer resize uses { passive: true } pointermove, filters pointerId,
+        // does not accumulate drag cleanups, and skips syncToHost on unmount teardown.
+        const iframeAddListenerCalls = [];
+        const origIframeAdd = iframeDoc.addEventListener.bind(iframeDoc);
+        iframeDoc.addEventListener = (type, fn, opts) => {
+            iframeAddListenerCalls.push({ opts, type });
+            return origIframeAdd(type, fn, opts);
+        };
+        const leftHandle = iframeDoc.querySelector(".tile-sandbox-drawer-resize-left");
+        leftHandle.dispatchEvent({ button: 0, clientX: 200, clientY: 50, pointerId: 11, preventDefault() {}, type: "pointerdown" });
+        const drawerMoveReg = iframeAddListenerCalls.find((entry) => entry.type === "pointermove");
+        assert.equal(drawerMoveReg?.opts?.passive, true, "drawer resize pointermove must be passive");
+        // Mismatched pointerId must be ignored.
+        iframeDoc.dispatchEvent({ clientX: 350, clientY: 50, pointerId: 99, type: "pointermove" });
+        assert.equal(
+            iframeDoc.querySelector(".tile-sandbox-window-body").style.getPropertyValue("--tile-sandbox-left-width"),
+            "224px",
+            "mismatched pointerId must not resize drawer"
+        );
+        iframeDoc.dispatchEvent({ clientX: 260, clientY: 50, pointerId: 11, type: "pointermove" });
+        assert.equal(
+            iframeDoc.querySelector(".tile-sandbox-window-body").style.getPropertyValue("--tile-sandbox-left-width"),
+            "284px"
+        );
+        // Leave drag active across unmount + open a local modal to verify Finding 16 & Finding 18 on unmount.
+        const openModalService = capturedContext.ui.overlays.createOverlayService({ documentObject: iframeDoc });
+        openModalService.showCustomModal({ body: "Open on unmount", title: "Modal" });
+        assert.equal(iframeDoc.body.querySelector(".skit-modal-backdrop") !== null, true);
+
+        // Finding 21: onCaptureCloseState handler invoked on window:captureCloseState event.
+        let closeStateCaptured = 0;
+        capturedWindowShell.onCaptureCloseState(() => {
+            closeStateCaptured += 1;
+            return { scrollTop: 42 };
+        });
+        handle.sendEvent("window:captureCloseState", {});
+        await settleSandboxMessages();
+        assert.equal(closeStateCaptured, 1, "window:captureCloseState must invoke registered onCaptureCloseState handlers");
+
+        // Unmount must dispose active local overlay services cleanly (Finding 16) and skip resize syncToHost (Finding 18).
+        const drawerSyncCountBeforeUnmount = drawerSyncs.length;
+        await handle.disposeAsync();
+        await settleSandboxMessages();
+        const nonNullSyncsAfterUnmount = drawerSyncs
+            .slice(drawerSyncCountBeforeUnmount)
+            .filter((entry) => entry !== null);
+        assert.equal(
+            nonNullSyncsAfterUnmount.length,
+            0,
+            "unmounting during active drawer resize must not emit windowShell.syncDrawers"
+        );
+        assert.equal(
+            iframeDoc.body.querySelector(".skit-modal-backdrop"),
+            null,
+            "performUnmount must dispose active local overlay services and remove backdrops"
+        );
+    } finally {
+        handle.dispose({ immediate: true });
+    }
+
+    // Finding 15: performUnmount does not double-invoke disconnectedCallback on natively connected Custom Elements.
+    const ceContainer = doc.createElement("div");
+    doc.body.appendChild(ceContainer);
+    let nativeDisconnectCount = 0;
+    const ceHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-native-ce": {
+                registerNomComponents(scope) {
+                    scope.HTMLElement = MockElement;
+                    scope.customElements.define(
+                        "ext-native-elem",
+                        class extends MockElement {
+                            setPluginContext() {}
+
+                            disconnectedCallback() {
+                                nativeDisconnectCount += 1;
+                            }
+                        }
+                    );
+                },
+            },
+        },
+    });
+    const ceHandle = mountSandboxedPluginIframe(ceContainer, {
+        documentObject: doc,
+        entrySource: "mock-native-ce",
+        globalObject: ceHarness.globalObject,
+        nomContext: { block: { children: [], directive: "x", id: "b1" } },
+        onIframeMounted(info) {
+            ceHarness.onSandboxIframeMounted(info);
+            const frameDoc = ceHarness.frames.at(-1).frameDocument;
+            const pluginRoot = frameDoc.getElementById("plugin-root");
+            const originalReplaceChildren = pluginRoot.replaceChildren.bind(pluginRoot);
+            pluginRoot.replaceChildren = (...nextNodes) => {
+                const previousChildren = [...pluginRoot.childNodes];
+                originalReplaceChildren(...nextNodes);
+                for (const child of previousChildren) {
+                    if (typeof child.disconnectedCallback === "function") {
+                        child.disconnectedCallback();
+                    }
+                }
+            };
+        },
+        plugin: { id: "ext-native-ce", origin: "external", permissions: [] },
+        surface: "nom_block",
+        tagName: "ext-native-elem",
+        transport: { kind: "tauri" },
+    });
+    try {
+        await ceHandle.ready;
+        await settleSandboxMessages();
+        await ceHandle.disposeAsync();
+        await settleSandboxMessages();
+        assert.equal(
+            nativeDisconnectCount,
+            1,
+            "connected native Custom Element must receive disconnectedCallback exactly once on sandbox unmount"
+        );
+    } finally {
+        ceHandle.dispose({ immediate: true });
+    }
+});
+
+test("Pass 1 audit regressions (iframe host, RPC, and slots): sync handler dispatch, array smuggling/sparse DoS, Escape focus gate, fail-closed interactive auth, drawer ID clamping, plugin-wide command cap, and retry guards", async () => {
+    const plugin = {
+        approvedHostPermissions: ["os:launch"],
+        id: "ext-host-audit",
+        origin: "external",
+        permissions: ["file:read", "os:launch"],
+    };
+    const rawTransport = {
+        kind: "tauri",
+        async openFileExternally() {
+            return null;
+        },
+    };
+    const scopedTransport = createScopedPluginTransport(rawTransport, plugin);
+    const scopedConfig = createScopedPluginConfigApi(scopedTransport, plugin);
+    const scopedLog = createPluginLogApi(scopedTransport, plugin.id);
+
+    // Finding 22: handleRequest invokes handler(params) synchronously so immediate dispose() cleans up
+    // commands/modals instead of letting them execute post-dispose on a microtask.
+    let hostCommandRegistered = 0;
+    let hostCommandDisposed = 0;
+    const syncDispatcher = createPluginBridgeRpcDispatcher({
+        isAlive: () => true,
+        plugin,
+        scopedConfig,
+        scopedLog,
+        scopedTransport,
+        shellApi: {
+            registerCommand() {
+                hostCommandRegistered += 1;
+                return () => {
+                    hostCommandDisposed += 1;
+                };
+            },
+        },
+    });
+    const inFlightReq = syncDispatcher.handleRequest({
+        id: 1,
+        method: "shell.registerCommand",
+        params: { id: "sync-cmd", title: "Sync" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    syncDispatcher.dispose();
+    const syncRes = await inFlightReq;
+    assert.equal(hostCommandRegistered, 1, "handler must run synchronously before dispose");
+    assert.equal(hostCommandDisposed, 1, "dispose must immediately release command registered synchronously");
+    assert.equal(syncRes.ok, false);
+    assert.equal(syncRes.error.code, "plugin_unloaded");
+
+    // Finding 23: walkPayloadNode rejects smuggled non-index properties on arrays and giant sparse arrays in O(1).
+    const smuggledArray = [1, 2];
+    smuggledArray.evilProp = "smuggled";
+    const smuggledCheck = inspectUntrustedPayloadBounds({ items: smuggledArray }, 1024 * 1024);
+    assert.equal(smuggledCheck.ok, false);
+    assert.equal(smuggledCheck.code, "invalid_params");
+
+    const leadingZeroArray = [1];
+    leadingZeroArray["01"] = "smuggled";
+    const leadingZeroCheck = inspectUntrustedPayloadBounds({ items: leadingZeroArray }, 1024 * 1024);
+    assert.equal(leadingZeroCheck.ok, false);
+    assert.equal(leadingZeroCheck.code, "invalid_params");
+
+    const sparseStart = Date.now();
+    const giantSparseArray = new Array(1_000_000);
+    const sparseCheck = inspectUntrustedPayloadBounds({ items: giantSparseArray }, 1024 * 1024);
+    assert.equal(sparseCheck.ok, false);
+    assert.equal(sparseCheck.code, "payload_too_large");
+    assert.ok(Date.now() - sparseStart < 100, "sparse array rejection must be O(1)");
+
+    // Finding 25: RPC dispatcher fails closed when neither isAuthorizedInteractive nor shellApi is supplied.
+    let focusCalls = 0;
+    const failClosedDispatcher = createPluginBridgeRpcDispatcher({
+        globalObject: { navigator: { userActivation: { isActive: true } } },
+        isAlive: () => true,
+        plugin,
+        scopedConfig,
+        scopedLog,
+        scopedTransport,
+        windowShellCallbacks: {
+            focus() {
+                focusCalls += 1;
+            },
+        },
+    });
+    const closedFocusRes = await failClosedDispatcher.handleRequest({
+        id: 1,
+        method: "windowShell.focus",
+        params: {},
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(closedFocusRes.ok, true);
+    assert.equal(closedFocusRes.result, false, "windowShell.focus must fail closed without interactive check/shellApi");
+    assert.equal(focusCalls, 0);
+    const closedLaunchRes = await failClosedDispatcher.handleRequest({
+        id: 2,
+        method: "transport.openFileExternally",
+        params: { relativePath: "a.pdf" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(closedLaunchRes.ok, false);
+    assert.equal(closedLaunchRes.error.code, "permission_denied");
+    failClosedDispatcher.dispose();
+
+    // Finding 28: sharedCommandState caps commands at 32 plugin-wide across multiple dispatchers/iframes.
+    const sharedCommandState = { activeCount: 0 };
+    const sentEvents = [];
+    const createCommandDispatcher = () =>
+        createPluginBridgeRpcDispatcher({
+            isAlive: () => true,
+            plugin,
+            scopedConfig,
+            scopedLog,
+            scopedTransport,
+            sendEvent: (eventName, payload) => {
+                sentEvents.push({ eventName, payload });
+                return true;
+            },
+            sharedCommandState,
+            shellApi: {
+                registerCommand(spec) {
+                    spec.run();
+                    return () => {};
+                },
+            },
+        });
+    const dispatcherA = createCommandDispatcher();
+    const dispatcherB = createCommandDispatcher();
+    for (let index = 0; index < 20; index += 1) {
+        const res = await dispatcherA.handleRequest({
+            id: `a-${index}`,
+            method: "shell.registerCommand",
+            params: { id: `cmd-a-${index}`, title: `A ${index}` },
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "rpc:request",
+        });
+        assert.equal(res.ok, true);
+    }
+    for (let index = 0; index < 12; index += 1) {
+        const res = await dispatcherB.handleRequest({
+            id: `b-${index}`,
+            method: "shell.registerCommand",
+            params: { id: `cmd-b-${index}`, title: `B ${index}` },
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "rpc:request",
+        });
+        assert.equal(res.ok, true);
+    }
+    assert.equal(sharedCommandState.activeCount, 32);
+    // Finding 33: sendEvent received shell:command-run directly.
+    assert.ok(sentEvents.some((entry) => entry.eventName === "shell:command-run"));
+
+    // 33rd command across the second iframe must be rejected with too_many_requests.
+    const overflowCmd = await dispatcherB.handleRequest({
+        id: "b-overflow",
+        method: "shell.registerCommand",
+        params: { id: "cmd-overflow", title: "Overflow" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(overflowCmd.ok, false);
+    assert.equal(overflowCmd.error.code, "too_many_requests");
+
+    // Disposing dispatcherA frees 20 slots so dispatcherB can register again.
+    dispatcherA.dispose();
+    assert.equal(sharedCommandState.activeCount, 12);
+    const recoveredCmd = await dispatcherB.handleRequest({
+        id: "b-recovered",
+        method: "shell.registerCommand",
+        params: { id: "cmd-recovered", title: "Recovered" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(recoveredCmd.ok, true);
+    assert.equal(sharedCommandState.activeCount, 13);
+    dispatcherB.dispose();
+    assert.equal(sharedCommandState.activeCount, 0);
+
+    // Finding 24 & 25 (host): Escape shortcut requires activeElement === sessionIframe and visible tile-window,
+    // and file_handler iframe defaults isAuthorizedInteractive to canAcceptSandboxFocus.
+    const doc = createMockDocument();
+    const tileWin = doc.createElement("section");
+    tileWin.className = "tile-window";
+    const slotContainer = doc.createElement("div");
+    tileWin.appendChild(slotContainer);
+    doc.body.appendChild(tileWin);
+    const shortcutsReceived = [];
+    let isModalOpenFlag = true;
+    const shortcutHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-esc-focus": {
+                activate() {
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+    const escHandle = mountSandboxedPluginIframe(slotContainer, {
+        documentObject: doc,
+        entrySource: "mock-esc-focus",
+        globalObject: shortcutHarness.globalObject,
+        isModalOpen: () => isModalOpenFlag,
+        onIframeMounted: shortcutHarness.onSandboxIframeMounted,
+        onSandboxShortcut: (shortcut) => shortcutsReceived.push(shortcut),
+        plugin: { id: "ext-esc-focus", origin: "external", permissions: [] },
+        surface: "window",
+        transport: { kind: "tauri" },
+    });
+    try {
+        await escHandle.ready;
+        await settleSandboxMessages();
+        const iframeDoc = shortcutHarness.frames[0].frameDocument;
+
+        // Unfocused iframe sending Escape must be rejected.
+        doc.activeElement = doc.body;
+        iframeDoc.dispatchEvent({ key: "Escape", type: "keydown" });
+        await settleSandboxMessages();
+        assert.equal(shortcutsReceived.length, 0, "unfocused iframe must not forward Escape");
+
+        // Focused iframe inside hidden tile-window sending Escape must be rejected.
+        doc.activeElement = escHandle.element;
+        tileWin.classList.add("is-hidden-tile");
+        iframeDoc.dispatchEvent({ key: "Escape", type: "keydown" });
+        await settleSandboxMessages();
+        assert.equal(shortcutsReceived.length, 0, "hidden tile-window iframe must not forward Escape");
+
+        // Focused iframe inside visible tile-window CAN forward Escape even when a host modal is open.
+        tileWin.classList.remove("is-hidden-tile");
+        iframeDoc.dispatchEvent({ key: "Escape", type: "keydown" });
+        await settleSandboxMessages();
+        assert.equal(shortcutsReceived.length, 1);
+        assert.equal(shortcutsReceived[0].key, "Escape");
+    } finally {
+        escHandle.dispose({ immediate: true });
+    }
+
+    // Finding 25 (host default): file_handler iframe without shellApi or isAuthorizedInteractive
+    // defaults to canAcceptSandboxFocus (denied while unfocused, allowed while focused with userActivation).
+    const fileHandlerContainer = doc.createElement("div");
+    doc.body.appendChild(fileHandlerContainer);
+    let fileOpenExternalCalls = 0;
+    let fileHandlerCtx = null;
+    const fileHandlerHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-file-auth": {
+                activate() {},
+            },
+        },
+    });
+    fileHandlerHarness.globalObject.navigator = { userActivation: { isActive: true } };
+    const fileHandlerHandle = mountSandboxedPluginIframe(fileHandlerContainer, {
+        documentObject: doc,
+        entrySource: "mock-file-auth",
+        fileCallbacks: {
+            onOpenExternally() {
+                fileOpenExternalCalls += 1;
+            },
+        },
+        globalObject: fileHandlerHarness.globalObject,
+        onIframeMounted(info) {
+            fileHandlerHarness.onSandboxIframeMounted(info);
+            const frameDoc = fileHandlerHarness.frames.at(-1).frameDocument;
+            frameDoc.customElements.define(
+                "ext-file-auth-el",
+                class extends MockElement {
+                    setPluginContext(ctx) {
+                        fileHandlerCtx = ctx;
+                    }
+                }
+            );
+        },
+        plugin,
+        surface: "file_handler",
+        tagName: "ext-file-auth-el",
+        transport: rawTransport,
+    });
+    try {
+        await fileHandlerHandle.ready;
+        await settleSandboxMessages();
+        assert.ok(fileHandlerCtx);
+        doc.activeElement = doc.body;
+        await assert.rejects(
+            () => fileHandlerCtx.openExternally(),
+            (error) => error.code === "permission_denied",
+            "unfocused file_handler iframe must fail closed on openExternally"
+        );
+        assert.equal(fileOpenExternalCalls, 0);
+        doc.activeElement = fileHandlerHandle.element;
+        await fileHandlerCtx.openExternally();
+        assert.equal(fileOpenExternalCalls, 1, "focused file_handler iframe with activation must succeed");
+    } finally {
+        fileHandlerHandle.dispose({ immediate: true });
+    }
+
+    // Finding 26: iframe_slots clamps activeLeftViewId/activeRightViewId/activeBottomViewId to 80 chars,
+    // strips control chars, and maps empty strings to null.
+    const persistedPatches = [];
+    let registeredWindowMount = null;
+    const slotHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-drawer-clamp": {
+                activate(ctx) {
+                    ctx.shell.registerWindowType({
+                        id: "main",
+                        mount(windowContext) {
+                            windowContext.windowShell.registerDrawerView("left", {
+                                id: `${"L".repeat(120)}\u0007`,
+                                mount() {},
+                                title: "Long",
+                            });
+                            windowContext.windowShell.registerDrawerView("right", {
+                                id: "\u0000\u001f   ",
+                                mount() {},
+                                title: "ControlOnly",
+                            });
+                            windowContext.windowShell.setDrawerOpen("left", true);
+                            windowContext.windowShell.setDrawerOpen("right", true);
+                        },
+                    });
+                },
+            },
+        },
+    });
+    const slotDisposers = new Set();
+    const slotAbort = new AbortController();
+    const activation = activateSandboxedExternalPlugin(
+        {
+            documentObject: doc,
+            fetchPluginAssetText: async () => "mock-drawer-clamp",
+            getWindowShell: () => ({ setExternalDrawerMirror() {} }),
+            globalObject: slotHarness.globalObject,
+            on: () => () => {},
+            onSandboxIframeMounted: slotHarness.onSandboxIframeMounted,
+            state: {
+                activeVaultEpoch: 1,
+                disposed: false,
+                pluginDescriptors: new Map([
+                    [
+                        "ext-drawer-clamp",
+                        { id: "ext-drawer-clamp", origin: "external", permissions: [], ui: { entry: "ui/main.js" } },
+                    ],
+                ]),
+                restoreWorkspaceState: true,
+                transport: {
+                    kind: "tauri",
+                    resolvePluginAssetUrl: (id, p) => `mock-plugin://${id}/${p}`,
+                },
+                vaultSnapshot: { vaultPath: "/vault" },
+            },
+            workspaceStore: {
+                getWindow: () => null,
+                updateWindowDrawerState: (_winId, patch) => persistedPatches.push(patch),
+            },
+        },
+        {
+            id: "ext-drawer-clamp",
+            origin: "external",
+            permissions: [],
+            ui: { entry: "ui/main.js" },
+            uiSlots: [{ id: "main", region: "window", title: "Clamp" }],
+        },
+        () => ({
+            registerWindowType(spec) {
+                registeredWindowMount = spec.mount;
+                return () => {};
+            },
+        }),
+        slotDisposers,
+        slotAbort,
+        () => true
+    );
+    const drawerMountContainer = doc.createElement("div");
+    doc.body.appendChild(drawerMountContainer);
+    const cleanupDrawerWin = registeredWindowMount({
+        container: drawerMountContainer,
+        windowId: "w-clamp",
+        windowShell: {
+            close() {},
+            focus() {},
+            getMetrics: () => ({ drawerMode: "docked", height: 600, sizeClass: "wide", width: 800 }),
+            onBeforeClose: () => () => {},
+            onExternalFileDrop: () => () => {},
+            setDirty() {},
+            setHeaderActions() {},
+            setHeaderBadge() {},
+            setIcon() {},
+            setSubtitle() {},
+            setTitle() {},
+        },
+        workspaceId: 1,
+    });
+    await settleSandboxMessages(30);
+    const latestPatch = persistedPatches.at(-1);
+    assert.ok(latestPatch, "drawer sync must persist sanitized drawer patch");
+    assert.equal(latestPatch.activeLeftViewId.length, 80, "activeLeftViewId must be clamped to 80 chars");
+    assert.equal(latestPatch.activeLeftViewId.includes("\u0007"), false, "control chars must be stripped");
+    assert.equal(latestPatch.activeRightViewId, null, "control/whitespace-only drawer view id must map to null");
+    await cleanupDrawerWin();
+    activation.dispose();
+
+    // Finding 31: retry() clears synced drawers, aborts cleanly if onIframeReplaced disposes handle,
+    // and never starts fetches when disposed before start.
+    const retryDrawerSyncs = [];
+    let fetchCallsAfterDispose = 0;
+    const retryContainer = doc.createElement("div");
+    doc.body.appendChild(retryContainer);
+    const retryHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-retry-guard": {
+                activate() {
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+    let retryHandleRef = null;
+    retryHandleRef = mountSandboxedPluginIframe(retryContainer, {
+        documentObject: doc,
+        entryPath: "ui/main.js",
+        fetchAssetText: async () => {
+            fetchCallsAfterDispose += 1;
+            return "mock-retry-guard";
+        },
+        globalObject: retryHarness.globalObject,
+        onIframeMounted: retryHarness.onSandboxIframeMounted,
+        onIframeReplaced() {
+            retryHandleRef.dispose({ immediate: true });
+        },
+        plugin: { id: "ext-retry-guard", origin: "external", permissions: [] },
+        surface: "window",
+        transport: {
+            kind: "tauri",
+            resolvePluginAssetUrl: (id, p) => `mock-plugin://${id}/${p}`,
+        },
+        windowShellCallbacks: {
+            syncDrawers(payload) {
+                retryDrawerSyncs.push(payload);
+            },
+        },
+    });
+    await retryHandleRef.ready;
+    await settleSandboxMessages();
+    const fetchesBeforeRetry = fetchCallsAfterDispose;
+    const retryOutcome = await retryHandleRef.retry();
+    assert.equal(retryOutcome, false, "retry must return false when onIframeReplaced disposes handle");
+    assert.equal(
+        fetchCallsAfterDispose,
+        fetchesBeforeRetry,
+        "retry aborted during onIframeReplaced must not launch new asset fetches"
+    );
+    assert.ok(retryDrawerSyncs.includes(null), "retry/stopActiveChannel must clear synced drawers");
+});
+
+test("Pass 2 audit regressions (plugin-host): ancestor focus check, drawer size clamping, re-entrant retry, nom pluginContext setter, isEditableTarget parity, pre-aborted asset fetch, rAF drawer resize, and dead export cleanup", async () => {
+    const doc = createMockDocument();
+
+    // Finding 2: canAcceptSandboxFocus rejects any hidden/inert/aria-hidden/is-hidden-tile ancestor
+    // while retaining the hostWindow .closest(".tile-window") fallback for detached mock parents.
+    const ancestorWrapper = doc.createElement("div");
+    const middleWrapper = doc.createElement("div");
+    const testIframe = doc.createElement("iframe");
+    middleWrapper.appendChild(testIframe);
+    ancestorWrapper.appendChild(middleWrapper);
+    doc.body.appendChild(ancestorWrapper);
+    doc.activeElement = testIframe;
+    assert.equal(canAcceptSandboxFocus(doc, testIframe), true, "visible connected iframe must accept focus");
+
+    ancestorWrapper.hidden = true;
+    assert.equal(canAcceptSandboxFocus(doc, testIframe), false, "hidden non-tile ancestor must reject sandbox focus");
+    ancestorWrapper.hidden = false;
+
+    middleWrapper.inert = true;
+    assert.equal(canAcceptSandboxFocus(doc, testIframe), false, "inert ancestor must reject sandbox focus");
+    middleWrapper.inert = false;
+
+    ancestorWrapper.setAttribute("aria-hidden", "true");
+    assert.equal(canAcceptSandboxFocus(doc, testIframe), false, "aria-hidden ancestor must reject sandbox focus");
+    ancestorWrapper.removeAttribute("aria-hidden");
+
+    middleWrapper.classList.add("is-hidden-tile");
+    assert.equal(canAcceptSandboxFocus(doc, testIframe), false, "is-hidden-tile ancestor must reject sandbox focus");
+    middleWrapper.classList.remove("is-hidden-tile");
+
+    const mockHiddenTileWindow = doc.createElement("section");
+    mockHiddenTileWindow.className = "tile-window is-hidden-tile";
+    const detachedMockIframe = {
+        closest: (selector) => (selector === ".tile-window" ? mockHiddenTileWindow : null),
+        hidden: false,
+        parentNode: {},
+    };
+    const stubDoc = { activeElement: detachedMockIframe, body: {} };
+    assert.equal(
+        canAcceptSandboxFocus(stubDoc, detachedMockIframe),
+        false,
+        "hostWindow fallback must still reject hidden tile-window when parentNode chain is detached"
+    );
+
+    // Finding 3: extractPersistedDrawerStatePatch clamps leftWidthPx/rightWidthPx to [160, 360]
+    // and bottomHeightPx to [100, 340], omitting non-finite values.
+    const persistedSizePatches = [];
+    let sizePluginContext = null;
+    let sizeWindowMount = null;
+    const sizeHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-drawer-size-clamp": {
+                activate(ctx) {
+                    sizePluginContext = ctx;
+                    ctx.shell.registerWindowType({
+                        id: "main",
+                        mount() {},
+                    });
+                },
+            },
+        },
+    });
+    const sizeDisposers = new Set();
+    const sizeAbort = new AbortController();
+    const sizeActivation = activateSandboxedExternalPlugin(
+        {
+            documentObject: doc,
+            fetchPluginAssetText: async () => "mock-drawer-size-clamp",
+            getWindowShell: () => ({ setExternalDrawerMirror() {} }),
+            globalObject: sizeHarness.globalObject,
+            on: () => () => {},
+            onSandboxIframeMounted: sizeHarness.onSandboxIframeMounted,
+            state: {
+                activeVaultEpoch: 1,
+                disposed: false,
+                pluginDescriptors: new Map([
+                    [
+                        "ext-drawer-size-clamp",
+                        {
+                            id: "ext-drawer-size-clamp",
+                            origin: "external",
+                            permissions: [],
+                            ui: { entry: "ui/main.js" },
+                        },
+                    ],
+                ]),
+                restoreWorkspaceState: true,
+                transport: {
+                    kind: "tauri",
+                    resolvePluginAssetUrl: (id, path) => `mock-plugin://${id}/${path}`,
+                },
+                vaultSnapshot: { vaultPath: "/vault" },
+            },
+            workspaceStore: {
+                getWindow: () => null,
+                updateWindowDrawerState: (_winId, patch) => persistedSizePatches.push(patch),
+            },
+        },
+        {
+            id: "ext-drawer-size-clamp",
+            origin: "external",
+            permissions: [],
+            ui: { entry: "ui/main.js" },
+            uiSlots: [{ id: "main", region: "window", title: "Size Clamp" }],
+        },
+        () => ({
+            registerWindowType(spec) {
+                sizeWindowMount = spec.mount;
+                return () => {};
+            },
+        }),
+        sizeDisposers,
+        sizeAbort,
+        () => true
+    );
+    const sizeContainer = doc.createElement("div");
+    doc.body.appendChild(sizeContainer);
+    const cleanupSizeWin = sizeWindowMount({
+        container: sizeContainer,
+        windowId: "w-size-clamp",
+        windowShell: {
+            close() {},
+            focus() {},
+            getMetrics: () => ({ drawerMode: "docked", height: 600, sizeClass: "wide", width: 800 }),
+            onBeforeClose: () => () => {},
+            onExternalFileDrop: () => () => {},
+            setDirty() {},
+            setHeaderActions() {},
+            setHeaderBadge() {},
+            setIcon() {},
+            setSubtitle() {},
+            setTitle() {},
+        },
+        workspaceId: 1,
+    });
+    try {
+        await settleSandboxMessages(30);
+        assert.ok(sizePluginContext);
+        await sizePluginContext.bridge.request("windowShell.syncDrawers", {
+            availability: { bottom: true, left: true, right: true },
+            state: { bottomHeightPx: 99999, leftWidthPx: -500, rightWidthPx: 12000 },
+        });
+        assert.deepEqual(
+            {
+                bottomHeightPx: persistedSizePatches.at(-1).bottomHeightPx,
+                leftWidthPx: persistedSizePatches.at(-1).leftWidthPx,
+                rightWidthPx: persistedSizePatches.at(-1).rightWidthPx,
+            },
+            { bottomHeightPx: 340, leftWidthPx: 160, rightWidthPx: 360 },
+            "persisted drawer dimensions must clamp upper and lower extremes to tiling bounds"
+        );
+        await sizePluginContext.bridge.request("windowShell.syncDrawers", {
+            availability: { bottom: true, left: true, right: true },
+            state: { bottomHeightPx: 12.4, leftWidthPx: 420, rightWidthPx: 159.2 },
+        });
+        assert.deepEqual(
+            {
+                bottomHeightPx: persistedSizePatches.at(-1).bottomHeightPx,
+                leftWidthPx: persistedSizePatches.at(-1).leftWidthPx,
+                rightWidthPx: persistedSizePatches.at(-1).rightWidthPx,
+            },
+            { bottomHeightPx: 100, leftWidthPx: 360, rightWidthPx: 160 },
+            "persisted drawer dimensions must enforce exact min/max bounds [160,360] and [100,340]"
+        );
+    } finally {
+        await cleanupSizeWin();
+        sizeActivation.dispose();
+    }
+
+    // Finding 4: re-entrant handle.retry() inside onIframeReplaced must not allow the superseded
+    // outer session to clobber the newer live session's AbortController, RpcDispatcher, or ready promise,
+    // and stale session cleanup must not revoke the live session's frame blob URL or clear its timer.
+    const reentrantContainer = doc.createElement("div");
+    doc.body.appendChild(reentrantContainer);
+    let reentrantFetchCalls = 0;
+    let reentrantReplacedCount = 0;
+    let loggedEvents = 0;
+    let nestedRetryPromise = null;
+    const activeContexts = [];
+    const reentrantHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-reentrant-retry": {
+                activate(ctx) {
+                    activeContexts.push(ctx);
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+    const createdBlobUrls = [];
+    const revokedBlobUrls = [];
+    const originalCreateObjectUrl = URL.createObjectURL;
+    const originalRevokeObjectUrl = URL.revokeObjectURL;
+    let blobSequence = 0;
+    URL.createObjectURL = () => {
+        blobSequence += 1;
+        const url = `blob:mock-reentrant-${blobSequence}`;
+        createdBlobUrls.push(url);
+        return url;
+    };
+    URL.revokeObjectURL = (url) => {
+        revokedBlobUrls.push(url);
+    };
+    let reentrantHandle = null;
+    try {
+        reentrantHandle = mountSandboxedPluginIframe(reentrantContainer, {
+            documentObject: doc,
+            entryPath: "ui/main.js",
+            fetchAssetText: async () => {
+                reentrantFetchCalls += 1;
+                return "mock-reentrant-retry";
+            },
+            globalObject: reentrantHarness.globalObject,
+            onIframeMounted: reentrantHarness.onSandboxIframeMounted,
+            onIframeReplaced() {
+                reentrantReplacedCount += 1;
+                if (reentrantReplacedCount === 1) {
+                    nestedRetryPromise = reentrantHandle.retry();
+                }
+            },
+            plugin: { id: "ext-reentrant-retry", origin: "external", permissions: [] },
+            scopedLog: {
+                async event() {
+                    loggedEvents += 1;
+                    return null;
+                },
+            },
+            surface: "window",
+            transport: {
+                kind: "tauri",
+                resolvePluginAssetUrl: (id, path) => `mock-plugin://${id}/${path}`,
+            },
+        });
+        assert.equal(await reentrantHandle.ready, true);
+        await settleSandboxMessages();
+        assert.equal(reentrantFetchCalls, 1);
+
+        const outerRetryResult = await reentrantHandle.retry();
+        assert.equal(
+            outerRetryResult,
+            false,
+            "outer retry superseded by re-entrant retry inside onIframeReplaced must return false"
+        );
+        assert.ok(nestedRetryPromise !== null, "onIframeReplaced must have triggered nested retry");
+        assert.equal(await nestedRetryPromise, true, "inner re-entrant retry must succeed cleanly");
+        assert.equal(
+            await reentrantHandle.ready,
+            true,
+            "handle.ready must remain bound to the newer live session"
+        );
+        await settleSandboxMessages();
+        assert.equal(
+            reentrantFetchCalls,
+            2,
+            "superseded outer retry must not launch an extra fetch after re-entrant retry"
+        );
+        assert.equal(
+            createdBlobUrls.length,
+            2,
+            "superseded outer retry must not allocate a third frame blob URL"
+        );
+        assert.deepEqual(
+            revokedBlobUrls,
+            createdBlobUrls,
+            "each active frame blob URL must be revoked cleanly once on handshake completion"
+        );
+        await activeContexts.at(-1).log.info("reentrant.live", { ok: true });
+        assert.equal(
+            loggedEvents,
+            1,
+            "RPC dispatcher of newer live session must remain intact after re-entrant retry"
+        );
+    } finally {
+        reentrantHandle?.dispose({ immediate: true });
+        URL.createObjectURL = originalCreateObjectUrl;
+        URL.revokeObjectURL = originalRevokeObjectUrl;
+    }
+
+    // Verify stale session finish(false) cannot clear the live session's handshake timer or revoke
+    // its frame blob URL when retry() fires mid-handshake during onIframeMounted.
+    const midHandshakeContainer = doc.createElement("div");
+    doc.body.appendChild(midHandshakeContainer);
+    let midHandshakeMounts = 0;
+    let midHandshakeRetryPromise = null;
+    const midCreatedBlobs = [];
+    const midRevokedBlobs = [];
+    const midHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-mid-retry": {
+                activate() {
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+    URL.createObjectURL = () => {
+        blobSequence += 1;
+        const url = `blob:mock-mid-${blobSequence}`;
+        midCreatedBlobs.push(url);
+        return url;
+    };
+    URL.revokeObjectURL = (url) => {
+        midRevokedBlobs.push(url);
+    };
+    let midHandle = null;
+    try {
+        midHandle = mountSandboxedPluginIframe(midHandshakeContainer, {
+            documentObject: doc,
+            entrySource: "mock-mid-retry",
+            globalObject: midHarness.globalObject,
+            handshakeTimeoutMs: 60,
+            onIframeMounted(info) {
+                midHandshakeMounts += 1;
+                if (midHandshakeMounts === 1) {
+                    midHandshakeRetryPromise = midHandle.retry();
+                    return;
+                }
+                midHarness.onSandboxIframeMounted(info);
+            },
+            plugin: { id: "ext-mid-retry", origin: "external", permissions: [] },
+            surface: "window",
+            transport: { kind: "tauri" },
+        });
+        await settleSandboxMessages(20);
+        assert.ok(midHandshakeRetryPromise !== null);
+        assert.equal(
+            await midHandshakeRetryPromise,
+            true,
+            "retried session triggered during onIframeMounted must complete handshake cleanly"
+        );
+        assert.equal(await midHandle.ready, true);
+        assert.equal(midCreatedBlobs.length, 2);
+        assert.deepEqual(
+            midRevokedBlobs,
+            midCreatedBlobs,
+            "stale session must not revoke the live session's blob URL prematurely"
+        );
+    } finally {
+        midHandle?.dispose({ immediate: true });
+        URL.createObjectURL = originalCreateObjectUrl;
+        URL.revokeObjectURL = originalRevokeObjectUrl;
+    }
+
+    // Finding 5: hostEventHandlers["nom:update"] falls back to `element.pluginContext = ...`
+    // for external .nom Web Components implementing only a `set pluginContext` setter.
+    const nomSetterContainer = doc.createElement("div");
+    doc.body.appendChild(nomSetterContainer);
+    const setterSnapshots = [];
+    const nomSetterHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-nom-setter": {
+                registerNomComponents(scope) {
+                    scope.customElements.define(
+                        "ext-nom-setter-el",
+                        class extends MockElement {
+                            set pluginContext(ctx) {
+                                setterSnapshots.push(ctx);
+                            }
+                        }
+                    );
+                },
+            },
+        },
+    });
+    const nomSetterHandle = mountSandboxedPluginIframe(nomSetterContainer, {
+        documentObject: doc,
+        entrySource: "mock-nom-setter",
+        globalObject: nomSetterHarness.globalObject,
+        nomContext: {
+            detail: { entityId: "ent-1", title: "Initial Title" },
+            isEditing: false,
+            readOnly: false,
+        },
+        onIframeMounted: nomSetterHarness.onSandboxIframeMounted,
+        plugin: { id: "ext-nom-setter", origin: "external", permissions: [] },
+        surface: "nom_entity",
+        tagName: "ext-nom-setter-el",
+        transport: { kind: "tauri" },
+    });
+    try {
+        assert.equal(await nomSetterHandle.ready, true);
+        await settleSandboxMessages();
+        assert.equal(setterSnapshots.length, 1, "initial mount must invoke pluginContext setter");
+        assert.equal(setterSnapshots[0].nom.detail.title, "Initial Title");
+
+        nomSetterHandle.sendNomUpdate({
+            detail: { entityId: "ent-1", title: "Updated Title" },
+            isEditing: true,
+            readOnly: false,
+        });
+        await settleSandboxMessages();
+        assert.equal(
+            setterSnapshots.length,
+            2,
+            "nom:update must invoke element.pluginContext setter fallback when updateNomContext and setPluginContext are absent"
+        );
+        assert.equal(Object.isFrozen(setterSnapshots[1]), true);
+        assert.equal(setterSnapshots[1].nom.detail.title, "Updated Title");
+        assert.equal(setterSnapshots[1].nom.isEditing, true);
+        assert.equal(setterSnapshots[1].pluginId, "ext-nom-setter");
+    } finally {
+        nomSetterHandle.dispose({ immediate: true });
+    }
+
+    // Finding 6: sandbox_ui_dom isEditableTarget parity with dom_helpers.js:
+    // Text/SVG inside <textarea>/<select>, exact un-trimmed contenteditable="", and target.closest fallback.
+    const domThemeApi = createSandboxDomAndTheme({
+        documentObject: doc,
+        getThemeState: () => ({ cssVars: {}, theme: "dark", tokens: {} }),
+    });
+    const { isEditableTarget } = domThemeApi.dom;
+
+    const textareaEl = doc.createElement("textarea");
+    const textareaTextNode = doc.createTextNode("draft");
+    textareaEl.appendChild(textareaTextNode);
+    assert.equal(
+        isEditableTarget(textareaTextNode),
+        true,
+        "text node inside <textarea> must be classified as editable"
+    );
+
+    const selectEl = doc.createElement("select");
+    const svgChild = { parentNode: selectEl, tagName: "svg" };
+    assert.equal(
+        isEditableTarget(svgChild),
+        true,
+        "SVG node inside <select> must be classified as editable"
+    );
+
+    const whitespaceEditable = doc.createElement("div");
+    whitespaceEditable.setAttribute("contenteditable", "   ");
+    assert.equal(
+        isEditableTarget(whitespaceEditable),
+        false,
+        "contenteditable=\"   \" (whitespace-only) must not be classified as editable"
+    );
+
+    const emptyEditable = doc.createElement("div");
+    emptyEditable.setAttribute("contenteditable", "");
+    assert.equal(
+        isEditableTarget(emptyEditable),
+        true,
+        "exact empty contenteditable=\"\" must be classified as editable"
+    );
+
+    const mockRootWithoutClosest = { parentNode: null };
+    const closestTarget = {
+        closest: (selector) => (selector === "[contenteditable]" ? emptyEditable : null),
+        parentNode: mockRootWithoutClosest,
+        tagName: "SPAN",
+    };
+    assert.equal(
+        isEditableTarget(closestTarget),
+        true,
+        "isEditableTarget must use target.closest fallback instead of calling closest on Document/ShadowRoot"
+    );
+
+    const textWithClosestParent = {
+        parentElement: {
+            closest: (selector) => (selector === "[contenteditable]" ? emptyEditable : null),
+            parentNode: mockRootWithoutClosest,
+            tagName: "SPAN",
+        },
+    };
+    assert.equal(
+        isEditableTarget(textWithClosestParent),
+        true,
+        "isEditableTarget must fall back to target.parentElement.closest for text nodes"
+    );
+
+    // Finding 7: fetchCachedPluginAssetText rejects immediately on pre-aborted AbortSignal
+    // without calling fetchAsset or poisoning inflight cache.
+    const preAbortedController = new AbortController();
+    preAbortedController.abort();
+    let assetFetchCount = 0;
+    const spyFetchAsset = async () => {
+        assetFetchCount += 1;
+        return "export function activate() {}";
+    };
+    const cachedPlugin = {
+        id: "ext-preabort-asset",
+        origin: "external",
+        packageSha256: "deadbeef12345678",
+        permissions: [],
+        ui: { entry: "ui/main.js" },
+    };
+    const preAbortErrors = [];
+    const preAbortContainer = doc.createElement("div");
+    const preAbortIframe = doc.createElement("iframe");
+    const preAbortOk = await initializeSandboxSession({
+        attachHostObservers() {},
+        bindPortHandlers() {},
+        clearHandshakeTimer() {},
+        container: preAbortContainer,
+        documentObject: doc,
+        fetchAbortController: preAbortedController,
+        finalizeTeardown() {},
+        frameDocument: buildSandboxFrameDocument(),
+        getLatestNomContext: () => null,
+        globalObject: { MessageChannel, location: { href: "http://127.0.0.1:3847/" } },
+        handshakeTimeoutMs: 500,
+        hostCleanups: [],
+        iframe: preAbortIframe,
+        isDisposedOrUnmounting: () => false,
+        options: {
+            fetchAssetText: spyFetchAsset,
+            transport: {
+                resolvePluginAssetUrl: (id, path) => `http://127.0.0.1:3847/plugins/${id}/${path}`,
+            },
+        },
+        plugin: cachedPlugin,
+        renderLocalPluginError: (message) => preAbortErrors.push(message),
+        revokeFrameBlob() {},
+        scopedSystemFs: null,
+        setFrameBlobUrl() {},
+        setHandshakeTimer() {},
+        setLastSentTheme() {},
+        slotId: "main",
+        surface: "window",
+        windowId: "w-preabort",
+        workspaceId: 1,
+    });
+    assert.equal(preAbortOk, false);
+    assert.equal(
+        assetFetchCount,
+        0,
+        "pre-aborted signal must reject before invoking fetchAsset or populating inflight cache"
+    );
+    assert.equal(preAbortErrors.length, 1);
+
+    // Follow-up live mount with the exact same fetcher + packageSha256 must invoke spyFetchAsset cleanly.
+    const liveAbortHarness = createSandboxTestHarness({
+        modulesByPluginId: { [cachedPlugin.id]: { activate() {} } },
+    });
+    const liveAbortContainer = doc.createElement("div");
+    doc.body.appendChild(liveAbortContainer);
+    const liveAbortHandle = mountSandboxedPluginIframe(liveAbortContainer, {
+        documentObject: doc,
+        fetchAssetText: spyFetchAsset,
+        globalObject: liveAbortHarness.globalObject,
+        onIframeMounted: liveAbortHarness.onSandboxIframeMounted,
+        plugin: cachedPlugin,
+        surface: "window",
+        transport: {
+            kind: "tauri",
+            resolvePluginAssetUrl: (id, path) => `http://127.0.0.1:3847/plugins/${id}/${path}`,
+        },
+    });
+    try {
+        assert.equal(await liveAbortHandle.ready, true);
+        assert.equal(assetFetchCount, 1, "subsequent live fetch must succeed cleanly after pre-aborted call");
+    } finally {
+        liveAbortHandle.dispose({ immediate: true });
+    }
+
+    // Finding 8: sandbox_window_shell bindDrawerResize skips unchanged clamped pixels, coalesces via rAF,
+    // writes ONLY the dragged side CSS var, and cancels/flushes pending rAF inside finishDrag.
+    const rafContainer = doc.createElement("div");
+    doc.body.appendChild(rafContainer);
+    const rafDrawerSyncs = [];
+    let rafWindowShell = null;
+    const rafHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-raf-drawer": {
+                activate(ctx) {
+                    ctx.shell.registerWindowType({
+                        id: "main",
+                        mount(windowContext) {
+                            rafWindowShell = windowContext.windowShell;
+                            rafWindowShell.registerDrawerView("left", {
+                                id: "nav",
+                                mount() {},
+                                title: "Nav",
+                            });
+                            rafWindowShell.setDrawerOpen("left", true);
+                        },
+                    });
+                },
+            },
+        },
+    });
+    const rafHandle = mountSandboxedPluginIframe(rafContainer, {
+        documentObject: doc,
+        entrySource: "mock-raf-drawer",
+        globalObject: rafHarness.globalObject,
+        onIframeMounted: rafHarness.onSandboxIframeMounted,
+        plugin: { id: "ext-raf-drawer", origin: "external", permissions: [] },
+        surface: "window",
+        transport: { kind: "tauri" },
+        windowShellCallbacks: {
+            syncDrawers(payload) {
+                rafDrawerSyncs.push(payload);
+            },
+        },
+    });
+    try {
+        assert.equal(await rafHandle.ready, true);
+        await settleSandboxMessages();
+        const frameEntry = rafHarness.frames[0];
+        const frameDoc = frameEntry.frameDocument;
+        const frameWin = frameEntry.frameWindow;
+        let nextRafId = 1;
+        const scheduledFrames = new Map();
+        const cancelledFrameIds = [];
+        frameWin.requestAnimationFrame = (callback) => {
+            const id = nextRafId;
+            nextRafId += 1;
+            scheduledFrames.set(id, callback);
+            return id;
+        };
+        frameWin.cancelAnimationFrame = (id) => {
+            cancelledFrameIds.push(id);
+            scheduledFrames.delete(id);
+        };
+
+        const windowBody = frameDoc.querySelector(".tile-sandbox-window-body");
+        const styleWrites = [];
+        const originalSetProperty = windowBody.style.setProperty.bind(windowBody.style);
+        windowBody.style.setProperty = (name, value) => {
+            styleWrites.push({ name, value });
+            return originalSetProperty(name, value);
+        };
+        const leftHandle = frameDoc.querySelector(".tile-sandbox-drawer-resize-left");
+        leftHandle.dispatchEvent({
+            button: 0,
+            clientX: 200,
+            clientY: 50,
+            pointerId: 5,
+            preventDefault() {},
+            type: "pointerdown",
+        });
+
+        // Sub-pixel move that rounds to unchanged integer width (224) -> no rAF, no style write.
+        frameDoc.dispatchEvent({ clientX: 200.2, clientY: 50, pointerId: 5, type: "pointermove" });
+        assert.equal(scheduledFrames.size, 0, "unchanged clamped integer pixel width must skip rAF");
+        assert.equal(styleWrites.length, 0);
+
+        // Multiple moves in the same frame coalesce to a single rAF and write ONLY --tile-sandbox-left-width.
+        frameDoc.dispatchEvent({ clientX: 210, clientY: 50, pointerId: 5, type: "pointermove" });
+        frameDoc.dispatchEvent({ clientX: 225, clientY: 50, pointerId: 5, type: "pointermove" });
+        frameDoc.dispatchEvent({ clientX: 240, clientY: 50, pointerId: 5, type: "pointermove" });
+        assert.equal(scheduledFrames.size, 1, "multiple pointermoves must coalesce to one pending rAF");
+        assert.equal(styleWrites.length, 0, "DOM style writes must wait for scheduled rAF");
+
+        const [firstId, firstCallback] = [...scheduledFrames.entries()][0];
+        scheduledFrames.delete(firstId);
+        firstCallback();
+        assert.deepEqual(
+            styleWrites,
+            [{ name: "--tile-sandbox-left-width", value: "264px" }],
+            "live drag must write ONLY the dragged side CSS custom property once per frame"
+        );
+
+        // Pending rAF on pointerup must be cancelled, flushed immediately, and synced to host.
+        styleWrites.length = 0;
+        frameDoc.dispatchEvent({ clientX: 256, clientY: 50, pointerId: 5, type: "pointermove" });
+        assert.equal(scheduledFrames.size, 1);
+        const pendingBeforeUpId = [...scheduledFrames.keys()][0];
+        frameDoc.dispatchEvent({ clientX: 256, clientY: 50, pointerId: 5, type: "pointerup" });
+        await settleSandboxMessages();
+        assert.ok(
+            cancelledFrameIds.includes(pendingBeforeUpId),
+            "finishDrag(true) must cancel pending rAF"
+        );
+        assert.deepEqual(
+            styleWrites,
+            [{ name: "--tile-sandbox-left-width", value: "280px" }],
+            "finishDrag(true) must flush final dragged CSS custom property"
+        );
+        assert.equal(
+            rafDrawerSyncs.at(-1)?.state?.leftWidthPx,
+            280,
+            "finishDrag(true) must sync final resized drawer dimension to host"
+        );
+
+        // Pending rAF on unmount (finishDrag(false)) must be cancelled without writing styles.
+        styleWrites.length = 0;
+        leftHandle.dispatchEvent({
+            button: 0,
+            clientX: 256,
+            clientY: 50,
+            pointerId: 6,
+            preventDefault() {},
+            type: "pointerdown",
+        });
+        frameDoc.dispatchEvent({ clientX: 276, clientY: 50, pointerId: 6, type: "pointermove" });
+        assert.equal(scheduledFrames.size, 1);
+        const [unmountRafId, unmountRafCallback] = [...scheduledFrames.entries()][0];
+        await rafHandle.disposeAsync();
+        assert.ok(
+            cancelledFrameIds.includes(unmountRafId),
+            "unmount teardown must cancel pending drawer resize rAF"
+        );
+        unmountRafCallback();
+        assert.equal(styleWrites.length, 0, "cancelled drag rAF callback must not mutate DOM after teardown");
+    } finally {
+        rafHandle.dispose({ immediate: true });
+    }
+
+    // Finding 9: dead exports and unused return property removed while preserving CSP VM isolation.
+    const [bootstrapMod, cryptoMod, hostMod, rpcMod, sandboxMod] = await Promise.all([
+        import("../../frontend/plugin-host/sandbox_bootstrap.js"),
+        import("../../frontend/plugin-host/sandbox_crypto.js"),
+        import("../../frontend/plugin-host/iframe_host.js"),
+        import("../../frontend/plugin-host/iframe_rpc.js"),
+        import("../../frontend/plugin-host/sandbox.js"),
+    ]);
+    assert.equal("buildSandboxFrameCsp" in bootstrapMod, false, "sandbox_bootstrap must not re-export buildSandboxFrameCsp");
+    assert.equal(typeof cryptoMod.buildSandboxFrameCsp, "function", "sandbox_crypto must keep buildSandboxFrameCsp");
+    assert.equal("uiTokens" in domThemeApi, false, "createSandboxDomAndTheme must not return unused uiTokens property");
+    assert.equal(typeof domThemeApi.theme.UI_TOKENS.accent, "string", "theme.UI_TOKENS must remain exposed");
+    assert.equal("isPluginAuthorizedForConfigScope" in sandboxMod, false, "sandbox.js must not export isPluginAuthorizedForConfigScope");
+    assert.equal("DEFAULT_BEFORE_CLOSE_TIMEOUT_MS" in hostMod, false, "iframe_host.js must not export DEFAULT_BEFORE_CLOSE_TIMEOUT_MS");
+    assert.equal("DEFAULT_HANDSHAKE_TIMEOUT_MS" in hostMod, false, "iframe_host.js must not export DEFAULT_HANDSHAKE_TIMEOUT_MS");
+    assert.equal("MAX_RPC_METHOD_LENGTH" in rpcMod, false, "iframe_rpc.js must not export MAX_RPC_METHOD_LENGTH");
+});
+
+test("Pass 3 regressions: sandbox window drawers enforce 160..360 width bounds and iframe_rpc omits duplicate PLUGIN_BRIDGE_PROTOCOL re-export", async () => {
+    // 1. sandbox_window_shell enforces 160..360 drawer width bounds for both initial state and live resize.
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const drawerSyncs = [];
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-p3-bounds": {
+                activate(ctx) {
+                    ctx.shell.registerWindowType({
+                        id: "main",
+                        mount(windowContext) {
+                            windowContext.windowShell.registerDrawerView("left", {
+                                id: "nav",
+                                mount() {},
+                                title: "Nav",
+                            });
+                            windowContext.windowShell.registerDrawerView("right", {
+                                id: "meta",
+                                mount() {},
+                                title: "Meta",
+                            });
+                            windowContext.windowShell.setDrawerOpen("left", true);
+                            windowContext.windowShell.setDrawerOpen("right", true);
+                        },
+                    });
+                },
+            },
+        },
+    });
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "mock-p3-bounds",
+        globalObject: harness.globalObject,
+        initialDrawerState: {
+            leftOpen: true,
+            leftWidthPx: 165,
+            rightOpen: true,
+            rightWidthPx: 410,
+        },
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: { id: "ext-p3-bounds", origin: "external", permissions: [] },
+        surface: "window",
+        transport: { kind: "tauri" },
+        windowShellCallbacks: {
+            syncDrawers(payload) {
+                drawerSyncs.push(payload);
+            },
+        },
+    });
+    try {
+        assert.equal(await handle.ready, true);
+        await settleSandboxMessages();
+        const latestInitial = drawerSyncs.at(-1)?.state;
+        assert.equal(
+            latestInitial?.leftWidthPx,
+            165,
+            "initial leftWidthPx 165 must be preserved inside [160, 360]"
+        );
+        assert.equal(
+            latestInitial?.rightWidthPx,
+            360,
+            "initial rightWidthPx 410 must clamp to DRAWER_MAX_WIDTH 360"
+        );
+
+        const frameDoc = harness.frames[0].frameDocument;
+        const leftHandle = frameDoc.querySelector(".tile-sandbox-drawer-resize-left");
+
+        // Dragging below 160 clamps to 160; dragging above 360 clamps to 360.
+        leftHandle.dispatchEvent({
+            button: 0,
+            clientX: 200,
+            clientY: 50,
+            pointerId: 11,
+            preventDefault() {},
+            type: "pointerdown",
+        });
+        frameDoc.dispatchEvent({ clientX: 100, clientY: 50, pointerId: 11, type: "pointermove" });
+        frameDoc.dispatchEvent({ clientX: 100, clientY: 50, pointerId: 11, type: "pointerup" });
+        await settleSandboxMessages();
+        assert.equal(
+            drawerSyncs.at(-1)?.state?.leftWidthPx,
+            160,
+            "dragging left drawer narrower than 160px must clamp to 160px"
+        );
+
+        leftHandle.dispatchEvent({
+            button: 0,
+            clientX: 100,
+            clientY: 50,
+            pointerId: 12,
+            preventDefault() {},
+            type: "pointerdown",
+        });
+        frameDoc.dispatchEvent({ clientX: 500, clientY: 50, pointerId: 12, type: "pointermove" });
+        frameDoc.dispatchEvent({ clientX: 500, clientY: 50, pointerId: 12, type: "pointerup" });
+        await settleSandboxMessages();
+        assert.equal(
+            drawerSyncs.at(-1)?.state?.leftWidthPx,
+            360,
+            "dragging left drawer wider than 360px must clamp to 360px"
+        );
+    } finally {
+        handle.dispose({ immediate: true });
+    }
+
+    // 2. iframe_rpc.js omits duplicate PLUGIN_BRIDGE_PROTOCOL re-export while sandbox_crypto.js keeps it.
+    const [cryptoMod, rpcMod] = await Promise.all([
+        import("../../frontend/plugin-host/sandbox_crypto.js"),
+        import("../../frontend/plugin-host/iframe_rpc.js"),
+    ]);
+    assert.equal(
+        "PLUGIN_BRIDGE_PROTOCOL" in rpcMod,
+        false,
+        "iframe_rpc.js must not re-export duplicate PLUGIN_BRIDGE_PROTOCOL"
+    );
+    assert.equal(
+        cryptoMod.PLUGIN_BRIDGE_PROTOCOL,
+        "plugin-bridge/1",
+        "sandbox_crypto.js must remain the canonical PLUGIN_BRIDGE_PROTOCOL export"
+    );
+});
+
+test("Pass 4 regressions: sandbox drawer unmount guards prevent post-abort sibling mounts, clear tabs/views, and isolate async drawer cleanup rejections", async () => {
+    const doc = createMockDocument();
+
+    // 1. Finding 3: Unregistering a drawer view during sandbox unmount (after lifecycleSignal abort)
+    //    must dispose the unregistered view without mounting sibling drawer views, and teardown must
+    //    clear drawerViews/tabs and guard subsequent API/resize/command calls.
+    let viewAMounts = 0;
+    let viewACleanups = 0;
+    let viewBMounts = 0;
+    let viewBActivates = 0;
+    let viewCMounts = 0;
+    let capturedWindowShell = null;
+    const drawerSyncs = [];
+    const unmountContainer = doc.createElement("div");
+    doc.body.appendChild(unmountContainer);
+    const unmountHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-p4-unmount": {
+                activate(ctx) {
+                    ctx.shell.registerWindowType({
+                        id: "main",
+                        mount(windowContext) {
+                            capturedWindowShell = windowContext.windowShell;
+                            const unregisterA = capturedWindowShell.registerDrawerView("left", {
+                                default: true,
+                                id: "view-a",
+                                mount(pane) {
+                                    viewAMounts += 1;
+                                    pane.textContent = "View A";
+                                    return () => {
+                                        viewACleanups += 1;
+                                    };
+                                },
+                                order: 10,
+                                title: "View A",
+                            });
+                            capturedWindowShell.registerDrawerView("left", {
+                                id: "view-b",
+                                mount(pane) {
+                                    viewBMounts += 1;
+                                    pane.textContent = "View B";
+                                },
+                                onActivate() {
+                                    viewBActivates += 1;
+                                },
+                                order: 20,
+                                title: "View B",
+                            });
+                            return () => {
+                                unregisterA();
+                            };
+                        },
+                    });
+                },
+            },
+        },
+    });
+    const unmountHandle = mountSandboxedPluginIframe(unmountContainer, {
+        documentObject: doc,
+        entrySource: "mock-p4-unmount",
+        globalObject: unmountHarness.globalObject,
+        initialDrawerState: { leftOpen: true },
+        onIframeMounted: unmountHarness.onSandboxIframeMounted,
+        plugin: { id: "ext-p4-unmount", origin: "external", permissions: [] },
+        surface: "window",
+        transport: { kind: "tauri" },
+        windowShellCallbacks: {
+            syncDrawers(payload) {
+                drawerSyncs.push(payload);
+            },
+        },
+    });
+    try {
+        assert.equal(await unmountHandle.ready, true);
+        await settleSandboxMessages();
+        assert.equal(viewAMounts, 1);
+        assert.equal(viewBMounts, 0);
+        assert.equal(viewBActivates, 0);
+
+        const frameDoc = unmountHarness.frames[0].frameDocument;
+        const leftTabs = frameDoc.querySelector(".tile-sandbox-drawer-left .tile-sandbox-drawer-tabs");
+        const tabButtons = leftTabs.querySelectorAll(".tile-sandbox-drawer-tab");
+        assert.equal(tabButtons.length, 2);
+        assert.equal(leftTabs.listenerCount(), 1, "sandbox drawer tabs must use one delegated listener");
+        assert.equal(tabButtons[0].listenerCount(), 0);
+        assert.equal(tabButtons[1].listenerCount(), 0);
+
+        const syncCountBeforeUnmount = drawerSyncs.filter(Boolean).length;
+        await unmountHandle.disposeAsync();
+        await settleSandboxMessages();
+
+        assert.equal(viewACleanups, 1, "unregister during unmount must still dispose the mounted entry");
+        assert.equal(
+            viewBMounts,
+            0,
+            "unregister during unmount must not mount sibling drawer views after lifecycleSignal abort"
+        );
+        assert.equal(
+            viewBActivates,
+            0,
+            "unregister during unmount must not activate sibling drawer views after abort"
+        );
+        assert.equal(
+            drawerSyncs.filter(Boolean).length,
+            syncCountBeforeUnmount,
+            "unregister during unmount must not send syncDrawers RPC after abort"
+        );
+        assert.equal(leftTabs.children.length, 0, "teardown must clear drawer tabs DOM");
+        assert.equal(leftTabs.listenerCount(), 0, "teardown must detach delegated drawer tab click listener");
+
+        // Post-teardown API calls and clicks on retained tab references must remain inert.
+        capturedWindowShell.registerDrawerView("left", {
+            id: "view-c",
+            mount() {
+                viewCMounts += 1;
+            },
+            title: "View C",
+        });
+        capturedWindowShell.setDrawerOpen("left", true);
+        capturedWindowShell.activateDrawerView("left", "view-b");
+        tabButtons[1].click();
+        leftTabs.dispatchEvent({ target: tabButtons[1], type: "click" });
+        await settleSandboxMessages();
+        assert.equal(viewBMounts, 0);
+        assert.equal(viewCMounts, 0);
+        assert.equal(drawerSyncs.filter(Boolean).length, syncCountBeforeUnmount);
+    } finally {
+        unmountHandle.dispose({ immediate: true });
+    }
+
+    // Direct controller check: mountedCleanups sets disposed flag so onResize and handleDrawerCommand
+    // are no-ops even if lifecycleSignal is not aborted yet, and unregister after abort skips syncToHost.
+    const directRoot = doc.createElement("div");
+    const directAbort = new AbortController();
+    const directCleanups = [];
+    const directRpcCalls = [];
+    let directFirstCleanups = 0;
+    let directSiblingMounts = 0;
+    const directController = createSandboxWindowController({
+        documentObject: doc,
+        getDimensions: () => ({ height: 500, width: 800 }),
+        initialDrawerState: { leftOpen: true },
+        lifecycleSignal: directAbort.signal,
+        mountedCleanups: directCleanups,
+        reportPluginError() {},
+        rootElement: directRoot,
+        sendRpcRequest: async (method, params) => {
+            directRpcCalls.push({ method, params });
+            return { ok: true };
+        },
+    });
+    const unregisterDirectA = directController.windowShellApi.registerDrawerView("left", {
+        default: true,
+        id: "direct-a",
+        mount() {
+            return () => {
+                directFirstCleanups += 1;
+            };
+        },
+        title: "Direct A",
+    });
+    directController.windowShellApi.registerDrawerView("left", {
+        id: "direct-b",
+        mount() {
+            directSiblingMounts += 1;
+        },
+        title: "Direct B",
+    });
+    let rightTabTwoMounts = 0;
+    directController.windowShellApi.registerDrawerView("right", {
+        default: true,
+        id: "right-1",
+        mount() {},
+        order: 10,
+        title: "Right 1",
+    });
+    directController.windowShellApi.registerDrawerView("right", {
+        id: "right-2",
+        mount() {
+            rightTabTwoMounts += 1;
+        },
+        order: 20,
+        title: "Right 2",
+    });
+    directController.windowShellApi.setDrawerOpen("right", true);
+    const rightTabs = directRoot.querySelector(".tile-sandbox-drawer-right .tile-sandbox-drawer-tabs");
+    const rightSecondTabLabel = rightTabs.querySelectorAll(".tile-sandbox-drawer-tab")[1]?.children.at(-1);
+    assert.ok(rightSecondTabLabel, "sandbox drawer tab must render label child");
+    rightSecondTabLabel.click();
+    assert.equal(
+        rightTabTwoMounts,
+        1,
+        "clicking label child inside sandbox drawer tab must switch active view via delegation"
+    );
+
+    // Abort lifecycleSignal before mountedCleanups and call unregisterDirectA(): must clean up direct-a
+    // without mounting direct-b or sending windowShell.syncDrawers RPC.
+    const rpcCountBeforeAbort = directRpcCalls.length;
+    directAbort.abort();
+    unregisterDirectA();
+    assert.equal(directFirstCleanups, 1, "unregister after abort must still dispose mounted direct-a");
+    assert.equal(directSiblingMounts, 0, "unregister after abort must not mount direct-b");
+    assert.equal(
+        directRpcCalls.length,
+        rpcCountBeforeAbort,
+        "unregister after abort must not call syncToHost RPC"
+    );
+
+    // Also verify mountedCleanups sets disposed flag independently of lifecycleSignal.
+    const directRootTwo = doc.createElement("div");
+    const directAbortTwo = new AbortController();
+    const directCleanupsTwo = [];
+    const directRpcCallsTwo = [];
+    let directTwoSiblingMounts = 0;
+    const directControllerTwo = createSandboxWindowController({
+        documentObject: doc,
+        getDimensions: () => ({ height: 500, width: 800 }),
+        initialDrawerState: { leftOpen: true },
+        lifecycleSignal: directAbortTwo.signal,
+        mountedCleanups: directCleanupsTwo,
+        reportPluginError() {},
+        rootElement: directRootTwo,
+        sendRpcRequest: async (method, params) => {
+            directRpcCallsTwo.push({ method, params });
+            return { ok: true };
+        },
+    });
+    directControllerTwo.windowShellApi.registerDrawerView("left", {
+        default: true,
+        id: "direct2-a",
+        mount() {},
+        title: "Direct2 A",
+    });
+    directControllerTwo.windowShellApi.registerDrawerView("left", {
+        id: "direct2-b",
+        mount() {
+            directTwoSiblingMounts += 1;
+        },
+        title: "Direct2 B",
+    });
+    const directTwoTabs = directRootTwo.querySelector(".tile-sandbox-drawer-left .tile-sandbox-drawer-tabs");
+    for (const cleanup of [...directCleanupsTwo]) {
+        cleanup();
+    }
+    assert.equal(directTwoTabs.children.length, 0);
+    assert.equal(directTwoTabs.listenerCount(), 0);
+    const rpcCountAfterDirectTeardown = directRpcCallsTwo.length;
+    directControllerTwo.onResize();
+    directControllerTwo.handleDrawerCommand({ side: "left", type: "activate-view", viewId: "direct2-b" });
+    directControllerTwo.handleDrawerCommand({ open: true, side: "left", type: "set-open" });
+    directControllerTwo.handleDrawerCommand({ side: "left", type: "toggle" });
+    assert.equal(directTwoSiblingMounts, 0, "post-teardown commands must not mount drawers");
+    assert.equal(
+        directRpcCallsTwo.length,
+        rpcCountAfterDirectTeardown,
+        "post-teardown onResize and handleDrawerCommand must not emit syncDrawers RPC"
+    );
+
+    // 2. Finding 4: Async drawer cleanup rejections (both function and { dispose } forms) must be
+    //    caught inside disposeDrawerView without causing unhandledRejection.
+    const unhandledRejections = [];
+    const onUnhandledRejection = (reason) => {
+        unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+    let unregisterAsyncFnView = null;
+    let asyncFnCleanupInvoked = 0;
+    let asyncDisposeCleanupInvoked = 0;
+    const asyncCleanupContainer = doc.createElement("div");
+    doc.body.appendChild(asyncCleanupContainer);
+    const asyncCleanupHarness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-p4-async-cleanup": {
+                activate(ctx) {
+                    ctx.shell.registerWindowType({
+                        id: "main",
+                        mount(windowContext) {
+                            unregisterAsyncFnView = windowContext.windowShell.registerDrawerView(
+                                "left",
+                                {
+                                    id: "async-fn",
+                                    mount() {
+                                        return async () => {
+                                            asyncFnCleanupInvoked += 1;
+                                            throw new Error("async fn drawer cleanup failed");
+                                        };
+                                    },
+                                    title: "Async Fn",
+                                }
+                            );
+                            windowContext.windowShell.registerDrawerView("right", {
+                                id: "async-dispose",
+                                mount() {
+                                    return {
+                                        async dispose() {
+                                            asyncDisposeCleanupInvoked += 1;
+                                            throw new Error("async dispose drawer cleanup failed");
+                                        },
+                                    };
+                                },
+                                title: "Async Dispose",
+                            });
+                        },
+                    });
+                },
+            },
+        },
+    });
+    const asyncCleanupHandle = mountSandboxedPluginIframe(asyncCleanupContainer, {
+        documentObject: doc,
+        entrySource: "mock-p4-async-cleanup",
+        globalObject: asyncCleanupHarness.globalObject,
+        initialDrawerState: { leftOpen: true, rightOpen: true },
+        onIframeMounted: asyncCleanupHarness.onSandboxIframeMounted,
+        plugin: { id: "ext-p4-async-cleanup", origin: "external", permissions: [] },
+        surface: "window",
+        transport: { kind: "tauri" },
+    });
+    try {
+        assert.equal(await asyncCleanupHandle.ready, true);
+        await settleSandboxMessages();
+
+        // Trigger async function cleanup via live unregister, and async dispose() cleanup via unmount.
+        unregisterAsyncFnView();
+        await asyncCleanupHandle.disposeAsync();
+        await flushMicrotasks();
+        await settleSandboxMessages();
+
+        assert.equal(asyncFnCleanupInvoked, 1);
+        assert.equal(asyncDisposeCleanupInvoked, 1);
+        assert.equal(
+            unhandledRejections.length,
+            0,
+            "async drawer view cleanup rejections must never escape as unhandledRejection"
+        );
+    } finally {
+        asyncCleanupHandle.dispose({ immediate: true });
+        process.off("unhandledRejection", onUnhandledRejection);
+    }
 });

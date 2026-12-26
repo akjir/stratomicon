@@ -438,13 +438,18 @@ mod tests {
         let _ = mcp_bridge.clear_logs().expect("write op");
 
         let held_guard = bridge.lock_core().expect("hold mutex to induce contention");
+        let (ready_sender, ready_receiver) = mpsc::channel();
         let contender = mcp_bridge.clone();
         let worker = thread::spawn(move || {
+            let _ = ready_sender.send(());
             let _ = contender
                 .get_runtime_status()
                 .expect("contended status read");
         });
-        thread::sleep(Duration::from_millis(12));
+        ready_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("contender thread must signal readiness before lock wait");
+        thread::sleep(Duration::from_millis(25));
         drop(held_guard);
         worker.join().expect("join contender");
 

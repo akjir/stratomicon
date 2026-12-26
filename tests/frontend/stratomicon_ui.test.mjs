@@ -23,12 +23,15 @@ import {
     createIconButton,
     createInput,
     createListRow,
+    createProgressBar,
     createSection,
     createSelect,
     createSurface,
+    createTabs,
     createTextarea,
     createToggle,
     createToolbar,
+    createVirtualList,
 } from "../../frontend/stratomicon-ui/components.js";
 import {
     SVG_NAMESPACE,
@@ -110,6 +113,9 @@ test("STRATOMICON_UI exports a deeply frozen 7-namespace API and stratomicon-ui.
     assert.equal("splitWorkspace" in STRATOMICON_UI, false, "deprecated splitWorkspace must be removed");
     assert.equal(STRATOMICON_UI.components.createButton, createButton);
     assert.equal(STRATOMICON_UI.components.createFramedCard, createFramedCard);
+    assert.equal(STRATOMICON_UI.components.createProgressBar, createProgressBar);
+    assert.equal(STRATOMICON_UI.components.createTabs, createTabs);
+    assert.equal(STRATOMICON_UI.components.createVirtualList, createVirtualList);
     assert.equal(STRATOMICON_UI.dom.SVG_NAMESPACE, SVG_NAMESPACE);
     assert.equal(STRATOMICON_UI.dom.createElement, createElement);
     assert.equal(STRATOMICON_UI.overlays.createOverlayService, createOverlayService);
@@ -169,6 +175,14 @@ test("STRATOMICON_UI exports a deeply frozen 7-namespace API and stratomicon-ui.
         ".skit-section",
         ".skit-list-row",
         ".skit-empty-state",
+        ".skit-tabs",
+        ".skit-tabs-segmented",
+        ".skit-tab",
+        ".skit-progress",
+        ".skit-progress-track",
+        ".skit-progress-fill",
+        ".skit-progress-indeterminate",
+        ".skit-virtual-list",
         ".skit-popover",
         ".skit-modal-backdrop",
         ".skit-dialog",
@@ -181,6 +195,7 @@ test("STRATOMICON_UI exports a deeply frozen 7-namespace API and stratomicon-ui.
         ".skit-dragging-source",
         "body.skit-is-dragging",
         "@media (prefers-reduced-motion: reduce)",
+        'html[data-motion="reduce"]',
     ]) {
         assert.ok(uiCss.includes(selector), `stratomicon-ui.css must define ${selector}`);
     }
@@ -1990,4 +2005,451 @@ test("pointer_drag coalesces pointermove bursts via requestAnimationFrame and sc
     assert.deepEqual(drops[0].target, { x: 195, y: 195 });
 
     controller.dispose();
+});
+
+test("createTabs enforces tablist/tab ARIA, segmented variant, roving keyboard navigation skipping disabled tabs, XSS safety, and teardown", () => {
+    const doc = createMockDocument();
+    const abortController = new AbortController();
+    const changes = [];
+
+    const tabsHandle = createTabs(doc, {
+        activeId: "disabled-mid",
+        ariaLabel: "Workspace sections",
+        attrs: {
+            "ARIA-LABEL": "Spoofed",
+            ROLE: "navigation",
+            "data-panel": "main",
+            onclick: "alert(1)",
+        },
+        className: "custom-tabs",
+        onChange: (id) => changes.push(id),
+        signal: abortController.signal,
+        tabs: [
+            { badge: "3", icon: createSvgIcon(doc, [["circle", { cx: "12", cy: "12", r: "4" }]]), id: "alpha", label: "<b>Alpha</b>" },
+            { disabled: true, id: "disabled-mid", label: "Locked" },
+            { id: "beta", label: "Beta" },
+            { badge: "12", id: "gamma", label: "Gamma" },
+        ],
+        variant: "segmented",
+    });
+    doc.body.appendChild(tabsHandle.root);
+
+    assert.equal(tabsHandle.root.getAttribute("role"), "tablist");
+    assert.equal(tabsHandle.root.getAttribute("aria-label"), "Workspace sections");
+    assert.equal(tabsHandle.root.getAttribute("ROLE"), null);
+    assert.equal(tabsHandle.root.getAttribute("ARIA-LABEL"), null);
+    assert.equal(tabsHandle.root.getAttribute("onclick"), null);
+    assert.equal(tabsHandle.root.getAttribute("data-panel"), "main");
+    assert.equal(tabsHandle.root.classList.contains("skit-tabs"), true);
+    assert.equal(tabsHandle.root.classList.contains("skit-tabs-segmented"), true);
+    assert.equal(tabsHandle.root.classList.contains("custom-tabs"), true);
+
+    // Disabled activeId falls back to first enabled tab ("alpha").
+    assert.equal(tabsHandle.getActiveId(), "alpha");
+    const buttons = tabsHandle.root.querySelectorAll('[role="tab"]');
+    assert.equal(buttons.length, 4);
+    assert.equal(buttons[0].getAttribute("aria-selected"), "true");
+    assert.equal(buttons[0].getAttribute("tabindex"), "0");
+    assert.equal(buttons[0].querySelector(".skit-tab-label").textContent, "<b>Alpha</b>");
+    assert.equal(buttons[0].querySelector("b"), null, "tab label must remain inert text");
+    assert.equal(buttons[0].querySelector(".skit-tab-badge").textContent, "3");
+    assert.equal(buttons[1].disabled, true);
+    assert.equal(buttons[1].getAttribute("aria-disabled"), "true");
+    assert.equal(buttons[1].getAttribute("tabindex"), "-1");
+    assert.equal(buttons[2].getAttribute("aria-selected"), "false");
+    assert.equal(buttons[2].getAttribute("tabindex"), "-1");
+
+    // Clicking disabled tab is ignored; clicking enabled tab updates state and emits onChange once.
+    buttons[1].click();
+    assert.equal(tabsHandle.getActiveId(), "alpha");
+    assert.deepEqual(changes, []);
+
+    buttons[2].click();
+    assert.equal(tabsHandle.getActiveId(), "beta");
+    assert.deepEqual(changes, ["beta"]);
+    buttons[2].click();
+    assert.deepEqual(changes, ["beta"], "clicking active tab must not emit duplicate onChange");
+
+    // Roving keyboard navigation skips disabled tab and wraps cleanly.
+    buttons[0].focus();
+    tabsHandle.setActiveId("alpha");
+    assert.deepEqual(changes, ["beta"], "programmatic setActiveId must not fire onChange");
+    buttons[0].dispatchEvent({ key: "ArrowRight", preventDefault() {}, type: "keydown" });
+    assert.equal(tabsHandle.getActiveId(), "beta", "ArrowRight must skip disabled tab");
+    assert.equal(doc.activeElement, buttons[2]);
+
+    buttons[2].dispatchEvent({ key: "End", preventDefault() {}, type: "keydown" });
+    assert.equal(tabsHandle.getActiveId(), "gamma");
+    assert.equal(doc.activeElement, buttons[3]);
+
+    buttons[3].dispatchEvent({ key: "ArrowRight", preventDefault() {}, type: "keydown" });
+    assert.equal(tabsHandle.getActiveId(), "alpha", "ArrowRight must wrap from last to first enabled tab");
+    assert.equal(doc.activeElement, buttons[0]);
+
+    buttons[0].dispatchEvent({ key: "ArrowLeft", preventDefault() {}, type: "keydown" });
+    assert.equal(tabsHandle.getActiveId(), "gamma", "ArrowLeft must wrap from first to last enabled tab");
+    assert.equal(doc.activeElement, buttons[3]);
+
+    buttons[3].dispatchEvent({ key: "Home", preventDefault() {}, type: "keydown" });
+    assert.equal(tabsHandle.getActiveId(), "alpha");
+    assert.equal(doc.activeElement, buttons[0]);
+    assert.deepEqual(changes, ["beta", "beta", "gamma", "alpha", "gamma", "alpha"]);
+
+    // Programmatic setActiveId ignores unknown and disabled ids.
+    tabsHandle.setActiveId("disabled-mid");
+    tabsHandle.setActiveId("non-existent");
+    assert.equal(tabsHandle.getActiveId(), "alpha");
+
+    // AbortSignal detaches delegated listeners cleanly.
+    abortController.abort();
+    buttons[2].click();
+    buttons[0].dispatchEvent({ key: "ArrowRight", preventDefault() {}, type: "keydown" });
+    assert.equal(tabsHandle.getActiveId(), "alpha");
+    assert.equal(changes.length, 6);
+    tabsHandle.dispose();
+
+    // All-disabled tabs safely yield null activeId without throwing.
+    const allDisabled = createTabs(doc, {
+        tabs: [{ disabled: true, id: "only", label: "Only" }],
+    });
+    assert.equal(allDisabled.getActiveId(), null);
+    allDisabled.dispose();
+});
+
+test("createProgressBar supports determinate clamping, indeterminate mode, semantic tones, and label updates", () => {
+    const doc = createMockDocument();
+
+    // Determinate progress with custom max and semantic tone.
+    const bar = createProgressBar(doc, {
+        ariaLabel: "Indexing progress",
+        attrs: { "data-job": "index", onclick: "alert(1)" },
+        className: "custom-progress",
+        label: "<b>Indexing</b>",
+        max: 200,
+        tone: "success",
+        value: 50,
+    });
+    const track = bar.root.querySelector('[role="progressbar"]');
+    const fill = bar.root.querySelector(".skit-progress-fill");
+    const labelEl = bar.root.querySelector(".skit-progress-label");
+    assert.ok(track && fill && labelEl);
+    assert.equal(bar.root.classList.contains("skit-progress"), true);
+    assert.equal(bar.root.classList.contains("skit-progress-success"), true);
+    assert.equal(bar.root.classList.contains("custom-progress"), true);
+    assert.equal(bar.root.getAttribute("data-job"), "index");
+    assert.equal(bar.root.getAttribute("onclick"), null);
+    assert.equal(track.getAttribute("aria-label"), "Indexing progress");
+    assert.equal(track.getAttribute("aria-valuemin"), "0");
+    assert.equal(track.getAttribute("aria-valuemax"), "200");
+    assert.equal(track.getAttribute("aria-valuenow"), "50");
+    assert.equal(fill.style.width, "25%");
+    assert.equal(fill.classList.contains("skit-progress-indeterminate"), false);
+    assert.equal(labelEl.textContent, "<b>Indexing</b>");
+    assert.equal(labelEl.querySelector("b"), null, "progress label must remain inert text");
+
+    // Clamping negative and overflowing values + updating max.
+    bar.setValue(-25);
+    assert.equal(track.getAttribute("aria-valuenow"), "0");
+    assert.equal(fill.style.width, "0%");
+
+    bar.setValue(999);
+    assert.equal(track.getAttribute("aria-valuenow"), "200");
+    assert.equal(fill.style.width, "100%");
+
+    bar.setValue(3, 4);
+    assert.equal(track.getAttribute("aria-valuemax"), "4");
+    assert.equal(track.getAttribute("aria-valuenow"), "3");
+    assert.equal(fill.style.width, "75%");
+
+    // Switching to indeterminate omits aria-valuenow and sets indeterminate class.
+    bar.setValue(null);
+    assert.equal(track.getAttribute("aria-valuenow"), null);
+    assert.equal(fill.style.width, "");
+    assert.equal(fill.classList.contains("skit-progress-indeterminate"), true);
+
+    // Semantic tone transitions do not accumulate stale classes and reject prototype keys.
+    bar.setTone("warn");
+    assert.equal(bar.root.classList.contains("skit-progress-success"), false);
+    assert.equal(bar.root.classList.contains("skit-progress-warn"), true);
+    bar.setTone("danger");
+    assert.equal(bar.root.classList.contains("skit-progress-warn"), false);
+    assert.equal(bar.root.classList.contains("skit-progress-danger"), true);
+    bar.setTone(/** @type {any} */ ("__proto__"));
+    assert.equal(bar.root.classList.contains("skit-progress-danger"), false);
+
+    // Label toggle hides header when empty and shows when populated.
+    bar.setLabel("");
+    assert.equal(bar.root.querySelector(".skit-progress-header").hidden, true);
+    bar.setLabel("Uploading files");
+    assert.equal(bar.root.querySelector(".skit-progress-header").hidden, false);
+    assert.equal(labelEl.textContent, "Uploading files");
+
+    // Default omitted value starts indeterminate with max fallback 100 on invalid max.
+    const indeterminate = createProgressBar(doc, { max: -10 });
+    const indTrack = indeterminate.root.querySelector('[role="progressbar"]');
+    const indFill = indeterminate.root.querySelector(".skit-progress-fill");
+    assert.equal(indTrack.getAttribute("aria-valuemax"), "100");
+    assert.equal(indTrack.getAttribute("aria-valuenow"), null);
+    assert.equal(indFill.classList.contains("skit-progress-indeterminate"), true);
+});
+
+test("createVirtualList renders only windowed items across 10,000 rows, supports scroll/scrollToIndex/setItems/refresh/emptyState/ResizeObserver, and disposes cleanly", () => {
+    const doc = createMockDocument();
+    const abortController = new AbortController();
+    let resizeCallback = null;
+    let resizeDisconnected = false;
+    doc.defaultView = {
+        ResizeObserver: class MockResizeObserver {
+            constructor(cb) {
+                resizeCallback = cb;
+            }
+            observe() {}
+            disconnect() {
+                resizeDisconnected = true;
+                resizeCallback = null;
+            }
+        },
+    };
+
+    const items = Array.from({ length: 10_000 }, (_, index) => ({
+        id: `row-${index}`,
+        title: `Item #${index}`,
+    }));
+    const passiveOptionsObserved = [];
+    const origCreateElement = doc.createElement.bind(doc);
+    doc.createElement = (tagName) => {
+        const node = origCreateElement(tagName);
+        if (String(tagName).toLowerCase() === "div") {
+            const origAdd = node.addEventListener.bind(node);
+            node.addEventListener = (type, handler, opts) => {
+                if (type === "scroll") {
+                    passiveOptionsObserved.push(opts);
+                }
+                return origAdd(type, handler, opts);
+            };
+        }
+        return node;
+    };
+
+    let renderCalls = 0;
+    const list = createVirtualList(doc, {
+        ariaLabel: "Large dataset",
+        attrs: { ROLE: "presentation", "data-list": "ten-k", onclick: "alert(1)" },
+        className: "custom-vlist",
+        emptyState: "<img src=x onerror=alert(1)>No rows",
+        itemHeight: 32,
+        items,
+        overscan: 4,
+        renderItem(item, index) {
+            renderCalls += 1;
+            const row = doc.createElement("div");
+            row.className = "vlist-item";
+            row.setAttribute("data-index", String(index));
+            row.textContent = item.title;
+            return row;
+        },
+        signal: abortController.signal,
+    });
+    doc.createElement = origCreateElement;
+
+    list.root.clientHeight = 320;
+    doc.body.appendChild(list.root);
+    list.refresh();
+
+    assert.equal(list.root.getAttribute("role"), "list");
+    assert.equal(list.root.getAttribute("aria-label"), "Large dataset");
+    assert.equal(list.root.getAttribute("ROLE"), null);
+    assert.equal(list.root.getAttribute("onclick"), null);
+    assert.equal(list.root.getAttribute("data-list"), "ten-k");
+    assert.equal(list.root.classList.contains("skit-virtual-list"), true);
+    assert.equal(list.root.classList.contains("custom-vlist"), true);
+    assert.equal(
+        passiveOptionsObserved.some((opts) => opts && opts.passive === true),
+        true,
+        "virtual list must register passive scroll listener"
+    );
+
+    const spacer = list.root.querySelector(".skit-virtual-list-spacer");
+    const viewport = list.root.querySelector(".skit-virtual-list-items");
+    assert.equal(spacer.style.height, "320000px");
+    assert.deepEqual(list.getVisibleRange(), { endIndex: 13, startIndex: 0 });
+    assert.equal(viewport.children.length, 14, "must render only windowed subset, never 10,000 DOM nodes");
+    assert.equal(viewport.style.transform, "translateY(0px)");
+    assert.equal(viewport.children[0].textContent, "Item #0");
+
+    // Scrolling updates window and transform without touching off-screen rows.
+    list.root.scrollTop = 3200;
+    list.root.dispatchEvent({ type: "scroll" });
+    assert.deepEqual(list.getVisibleRange(), { endIndex: 113, startIndex: 96 });
+    assert.equal(viewport.style.transform, "translateY(3072px)");
+    assert.equal(viewport.children.length, 18);
+    assert.equal(viewport.children[0].getAttribute("data-index"), "96");
+    assert.equal(viewport.children[viewport.children.length - 1].getAttribute("data-index"), "113");
+
+    // scrollToIndex positions scrollTop and clamps out-of-range indices safely.
+    list.scrollToIndex(500);
+    assert.equal(list.root.scrollTop, 16000);
+    assert.equal(list.getVisibleRange().startIndex, 496);
+    assert.equal(list.getVisibleRange().endIndex, 513);
+
+    list.scrollToIndex(99_999);
+    assert.equal(list.root.scrollTop, 10_000 * 32 - 320);
+    assert.equal(list.getVisibleRange().endIndex, 9999);
+
+    list.scrollToIndex(-10);
+    assert.equal(list.root.scrollTop, 0);
+    assert.equal(list.getVisibleRange().startIndex, 0);
+
+    const callsBeforeRefresh = renderCalls;
+    list.refresh();
+    assert.ok(renderCalls > callsBeforeRefresh, "refresh() must re-render visible window");
+
+    // ResizeObserver expands visible window cleanly when container grows.
+    list.root.clientHeight = 640;
+    resizeCallback?.([]);
+    assert.deepEqual(list.getVisibleRange(), { endIndex: 23, startIndex: 0 });
+
+    // Empty items displays inert emptyState without HTML parsing.
+    list.setItems([]);
+    const emptyNode = list.root.querySelector(".skit-virtual-list-empty");
+    assert.ok(emptyNode && emptyNode.hidden === false);
+    assert.equal(emptyNode.textContent, "<img src=x onerror=alert(1)>No rows");
+    assert.equal(emptyNode.querySelector("img"), null, "string emptyState must remain inert text");
+    assert.equal(viewport.children.length, 0);
+    assert.deepEqual(list.getVisibleRange(), { endIndex: -1, startIndex: 0 });
+
+    // Re-populating items hides emptyState and renders new items.
+    list.setItems([{ id: "only", title: "Restored" }]);
+    assert.equal(emptyNode.hidden, true);
+    assert.equal(viewport.children.length, 1);
+    assert.equal(viewport.children[0].textContent, "Restored");
+
+    // Invalid itemHeight / overscan fall back safely to defaults (32 / 4).
+    const fallbackList = createVirtualList(doc, {
+        itemHeight: Number.NaN,
+        items: Array.from({ length: 100 }, (_, i) => i),
+        overscan: -5,
+        renderItem: (n) => {
+            const el = doc.createElement("div");
+            el.textContent = String(n);
+            return el;
+        },
+    });
+    assert.equal(fallbackList.root.querySelector(".skit-virtual-list-spacer").style.height, "3200px");
+    fallbackList.dispose();
+
+    // Disposal disconnects ResizeObserver and detaches scroll listener.
+    list.dispose();
+    assert.equal(resizeDisconnected, true);
+    assert.equal(list.root.listenerCount(), 0);
+    list.setItems([{ id: "after", title: "Ignored" }]);
+    assert.equal(viewport.children.length, 0);
+    abortController.abort();
+});
+
+test("regression: isEditableTarget respects nested contenteditable=false islands while preserving form inputs", () => {
+    const doc = createMockDocument();
+
+    const outerEditable = doc.createElement("div");
+    outerEditable.setAttribute("contenteditable", "true");
+    outerEditable.isContentEditable = true;
+
+    const nonEditableIsland = doc.createElement("span");
+    nonEditableIsland.setAttribute("contenteditable", "false");
+    nonEditableIsland.isContentEditable = false;
+
+    const islandButton = doc.createElement("button");
+    islandButton.isContentEditable = false;
+    const islandButtonText = doc.createTextNode("X");
+    islandButton.appendChild(islandButtonText);
+
+    const islandInput = doc.createElement("input");
+    islandInput.isContentEditable = false;
+    const islandTextarea = doc.createElement("textarea");
+    islandTextarea.isContentEditable = false;
+    const islandSelect = doc.createElement("select");
+    islandSelect.isContentEditable = false;
+
+    const nestedEditableAgain = doc.createElement("span");
+    nestedEditableAgain.setAttribute("contenteditable", "true");
+    nestedEditableAgain.isContentEditable = true;
+    const deepText = doc.createTextNode("editable again");
+    nestedEditableAgain.appendChild(deepText);
+
+    nonEditableIsland.append(
+        islandButton,
+        islandInput,
+        islandTextarea,
+        islandSelect,
+        nestedEditableAgain
+    );
+    outerEditable.appendChild(nonEditableIsland);
+
+    assert.equal(isEditableTarget(nonEditableIsland), false);
+    assert.equal(isEditableTarget(islandButton), false);
+    assert.equal(isEditableTarget(islandButtonText), false);
+    assert.equal(isEditableTarget(islandInput), true);
+    assert.equal(isEditableTarget(islandTextarea), true);
+    assert.equal(isEditableTarget(islandSelect), true);
+    assert.equal(isEditableTarget(deepText), true);
+
+    // Mock DOM case where isContentEditable is undefined and only attributes exist.
+    const attrOuter = doc.createElement("div");
+    attrOuter.setAttribute("contenteditable", "true");
+    const attrIsland = doc.createElement("span");
+    attrIsland.setAttribute("contenteditable", "false");
+    const attrButton = doc.createElement("button");
+    attrIsland.appendChild(attrButton);
+    attrOuter.appendChild(attrIsland);
+    assert.equal(isEditableTarget(attrIsland), false);
+    assert.equal(isEditableTarget(attrButton), false);
+
+    // SVG node inside contenteditable=false island must not skip past the non-editable boundary.
+    const islandSvgPath = doc.createElementNS(SVG_NAMESPACE, "path");
+    attrIsland.appendChild(islandSvgPath);
+    assert.equal(isEditableTarget(islandSvgPath), false);
+});
+
+test("regression: createVirtualList skips scroll/layout reads and DOM writes on repeated empty-list scroll", () => {
+    const doc = createMockDocument();
+    const list = createVirtualList(doc, {
+        emptyState: "Nothing here",
+        itemHeight: 32,
+        items: [],
+        renderItem: () => doc.createElement("div"),
+    });
+
+    let scrollTopReads = 0;
+    let clientHeightReads = 0;
+    let replaceChildrenCalls = 0;
+    const viewport = list.root.querySelector(".skit-virtual-list-items");
+    const originalReplaceChildren = viewport.replaceChildren.bind(viewport);
+    viewport.replaceChildren = (...nodes) => {
+        replaceChildrenCalls += 1;
+        return originalReplaceChildren(...nodes);
+    };
+    Object.defineProperty(list.root, "scrollTop", {
+        configurable: true,
+        get() {
+            scrollTopReads += 1;
+            return 0;
+        },
+        set() {},
+    });
+    Object.defineProperty(list.root, "clientHeight", {
+        configurable: true,
+        get() {
+            clientHeightReads += 1;
+            return 320;
+        },
+        set() {},
+    });
+
+    list.root.dispatchEvent({ type: "scroll" });
+    list.root.dispatchEvent({ type: "scroll" });
+
+    assert.equal(scrollTopReads, 0, "empty virtual list scroll must not read scrollTop");
+    assert.equal(clientHeightReads, 0, "empty virtual list scroll must not read clientHeight");
+    assert.equal(replaceChildrenCalls, 0, "empty virtual list scroll must skip redundant DOM clears");
+    list.dispose();
 });

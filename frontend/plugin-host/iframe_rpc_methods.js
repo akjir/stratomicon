@@ -1,0 +1,856 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Permission-enforced `plugin-bridge/1` RPC method table builders and parameter sanitizers for
+ * sandboxed external UI plugin `<iframe>` instances.
+ */
+
+import { TransportError } from "../transport/errors.js";
+import { isReservedShellEventTopic } from "./sandbox.js";
+import { PLUGIN_BRIDGE_PROTOCOL } from "./sandbox_crypto.js";
+
+const COMMAND_CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f]+/g;
+const COMMAND_FIELD_LIMITS = Object.freeze({ category: 40, description: 160, id: 64, keyword: 32, keywords: 8, shortcut: 32, title: 80 });
+const COMMAND_ID_PATTERN = /^[a-z0-9:_-]+$/;
+const EMPTY_PLUGIN_EVENT_PERMISSIONS = Object.freeze({ approvedHost: new Set(), permissions: new Set(), rawApprovedHost: null, rawPermissions: null });
+const EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS = new Set(["logging:changed", "shell:command-run"]);
+const FILTER_TRANSPORT_METHODS = Object.freeze(["listEntities", "listEntitiesPage", "listVaultFilesPage"]);
+const GROUP_ID_TRANSPORT_METHODS = Object.freeze(["finishChangeGroup", "getChangeGroup"]);
+const MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32;
+const MAX_CONCURRENT_PLUGIN_MODALS = 1;
+const MAX_HEADER_ACTIONS = 6;
+const MAX_ICON_NAME_CHARS = 32;
+const MAX_LABEL_CHARS = 80;
+const MAX_MODAL_BODY_CHARS = 2_000;
+const MAX_PROMPT_FIELD_CHARS = 512;
+const MAX_STATE_VERSION = 0xffff_ffff;
+const MAX_TITLE_CHARS = 160;
+const NO_ARG_TRANSPORT_METHODS = Object.freeze(["getActiveSchema", "listFolders", "listVaultFiles"]);
+const PLUGIN_EVENT_PERMISSION_CACHE = new WeakMap();
+const REQUEST_OBJECT_TRANSPORT_METHODS = Object.freeze([
+    "appendBlock", "beginChangeGroup", "deleteBlock", "insertBlockAfter", "listDocumentHistory",
+    "moveBlock", "removeEntityField", "restoreDocumentVersion", "setEntityField", "updateBlock",
+]);
+/** @type {ReadonlyArray<readonly [string, string, boolean]>} */
+const SINGLE_KEY_TRANSPORT_METHODS = Object.freeze([
+    ["createEntity", "request", false],
+    ["createFolder", "relativePath", false],
+    ["getEntity", "entityId", false],
+    ["getHistorySnapshot", "entryId", false],
+    ["queryVault", "query", true],
+]);
+const SYSTEM_FS_NO_ARG_METHODS = Object.freeze(["emptyTrash", "getCapabilities", "listPlaces", "listTrash"]);
+/** @type {ReadonlyArray<readonly [string, string]>} */
+const SYSTEM_FS_SINGLE_KEY_METHODS = Object.freeze([
+    ["cancelJob", "jobId"], ["listOpenWithApps", "path"], ["openTerminal", "directoryPath"],
+    ["restoreTrashEntries", "ids"], ["statPath", "path"], ["trashEntries", "paths"],
+    ["unwatchDirectory", "watchId"], ["watchDirectory", "path"],
+]);
+/** @type {ReadonlyArray<readonly [string, (api: Record<string, any>, params: Record<string, any>) => unknown]>} */
+const SYSTEM_FS_MULTI_ARG_METHODS = Object.freeze([
+    ["compressEntries", (api, params) => api.compressEntries(params.paths, params.targetArchivePath, params.options ?? null)],
+    ["copyEntries", (api, params) => api.copyEntries(params.sourcePaths, params.targetDir, params.options ?? null)],
+    ["createDirectory", (api, params) => api.createDirectory(params.parentPath, params.name)],
+    ["createFile", (api, params) => api.createFile(params.parentPath, params.name)],
+    ["deletePermanently", (api, params) => api.deletePermanently(params.paths, params.options ?? null)],
+    ["listDirectory", (api, params) => api.listDirectory(params.path, params.options ?? null)],
+    ["listRecents", (api, params) => api.listRecents(params.options ?? null)],
+    ["moveEntries", (api, params) => api.moveEntries(params.sourcePaths, params.targetDir, params.options ?? null)],
+    ["openWithApp", (api, params) => api.openWithApp(params.path, params.appId ?? null)],
+    ["renameEntry", (api, params) => api.renameEntry(params.path, params.newName)],
+    ["searchDirectory", (api, params) => api.searchDirectory(params.rootPath, params.options ?? null)],
+    ["setExecutable", (api, params) => api.setExecutable(params.path, Boolean(params.executable))],
+]);
+
+/**
+ * Builds the complete `plugin-bridge/1` RPC handler table scoped to one verified plugin's
+ * transport, config, files, log, state, systemFs, shell, windowShell, and surface callbacks.
+ * @param {Record<string, any>} options Bound host capabilities and policy checks.
+ * @param {Set<() => void>} activeModalReleasers Modal release hooks invoked on dispose/unmount.
+ * @returns {Map<string, (params: Record<string, any>) => unknown>}
+ */
+export function buildRpcMethodTable(options, activeModalReleasers) {
+    const {
+        fileCallbacks = null,
+        globalObject = globalThis,
+        isAuthorizedInteractive: explicitInteractiveCheck = null,
+        isModalOpen: explicitModalCheck = null,
+        nomCallbacks = null,
+        onCustomShellEvent = null,
+        plugin,
+        scopedConfig,
+        scopedFiles = null,
+        scopedLog,
+        scopedState = null,
+        scopedSystemFs = null,
+        scopedTransport,
+        sendEvent = null,
+        sharedCommandState = null,
+        sharedModalState = null,
+        shellApi = null,
+        windowShellCallbacks = null,
+    } = options;
+    const pluginId = String(plugin?.id ?? "");
+    const isCore = plugin?.origin === "core";
+    const commandState =
+        sharedCommandState && typeof sharedCommandState === "object"
+            ? sharedCommandState
+            : { activeCount: 0 };
+    const modalState =
+        sharedModalState && typeof sharedModalState === "object"
+            ? sharedModalState
+            : { activeCount: 0 };
+
+    const isModalOpen = () =>
+        Boolean(
+            (typeof explicitModalCheck === "function" && explicitModalCheck()) ||
+                (typeof shellApi?.isModalOpen === "function" && shellApi.isModalOpen())
+        );
+
+    const isInteractiveAuthorized = () => {
+        if (typeof explicitInteractiveCheck === "function") {
+            return Boolean(explicitInteractiveCheck());
+        }
+        const shellRecord = /** @type {Record<string, any> | null} */ (shellApi);
+        if (typeof shellRecord?.isAuthorizedInteractive === "function") {
+            return Boolean(shellRecord.isAuthorizedInteractive());
+        }
+        if (shellApi !== null && typeof shellApi.getFocusedWindowId === "function") {
+            return !isModalOpen() && shellApi.getFocusedWindowId() !== null;
+        }
+        return false;
+    };
+
+    const requireExternalLaunchActivation = (methodLabel) => {
+        if (!isInteractiveAuthorized()) {
+            throw bridgeError("permission_denied", `Plugin ${pluginId} requires active focus to invoke ${methodLabel}.`);
+        }
+        const userActivation = globalObject?.navigator?.userActivation;
+        if (userActivation && !userActivation.isActive) {
+            throw bridgeError(
+                "permission_denied",
+                `Plugin ${pluginId} requires active user interaction to invoke ${methodLabel}.`
+            );
+        }
+    };
+
+    const invokeOptionalTransport = (methodName, args) => {
+        const candidate = /** @type {Record<string, any>} */ (scopedTransport)?.[methodName];
+        if (typeof candidate !== "function") {
+            throw bridgeError("transport_unavailable", `Operation ${methodName} is unavailable in this environment.`);
+        }
+        return candidate(...args);
+    };
+
+    /** @type {Map<string, (params: Record<string, any>) => unknown>} */
+    const table = new Map();
+    const setTransport = (methodName, buildArgs) =>
+        table.set(`transport.${methodName}`, (params) =>
+            invokeOptionalTransport(methodName, buildArgs(params))
+        );
+
+    table.set("config.get", (params) => scopedConfig.get(params.scope, params.key ?? null));
+    table.set("config.removeOption", (params) => scopedConfig.removeOption(params.key, params.scope ?? null));
+    table.set("config.setOption", (params) => scopedConfig.setOption(params.key, params.value, params.scope ?? null));
+    table.set("log.batch", (params) => {
+        if (!Array.isArray(params.entries)) {
+            throw bridgeError("invalid_params", "log.batch requires an array of log entries.");
+        }
+        const sanitizedEntries = [];
+        for (let index = 0; index < Math.min(params.entries.length, 32); index += 1) {
+            const entry = params.entries[index];
+            if (isPlainObject(entry)) {
+                sanitizedEntries.push({
+                    event: String(entry.event ?? "plugin.event"),
+                    fields: isPlainObject(entry.fields) ? entry.fields : {},
+                    level: String(entry.level ?? "info"),
+                    message: typeof entry.message === "string" ? entry.message : null,
+                });
+            }
+        }
+        return typeof scopedLog.batch === "function"
+            ? scopedLog.batch(sanitizedEntries)
+            : Promise.resolve({ droppedCount: sanitizedEntries.length, recordedCount: 0 });
+    });
+    table.set("log.event", (params) =>
+        scopedLog.event(
+            String(params.level ?? "info"),
+            String(params.event ?? "plugin.event"),
+            isPlainObject(params.fields) ? params.fields : {},
+            typeof params.message === "string" ? params.message : null
+        )
+    );
+    table.set("state.clear", (params) => {
+        const expectedVaultEpoch = parseExpectedVaultEpoch(params.expectedVaultEpoch);
+        return typeof scopedState?.clear === "function"
+            ? Promise.resolve(scopedState.clear(expectedVaultEpoch)).then((saved) => ({ saved: Boolean(saved) }))
+            : scopedTransport.pluginClearWorkspaceState(pluginId, expectedVaultEpoch);
+    });
+    table.set("state.load", () =>
+        typeof scopedState?.load === "function" ? scopedState.load() : scopedTransport.pluginGetWorkspaceState(pluginId)
+    );
+    table.set("state.save", (params) => {
+        const version = parseStateVersion(params.version);
+        const expectedVaultEpoch = parseExpectedVaultEpoch(params.expectedVaultEpoch);
+        return typeof scopedState?.save === "function"
+            ? Promise.resolve(scopedState.save(params.data, { expectedVaultEpoch, immediate: true, version })).then(
+                  (saved) => ({ saved: Boolean(saved) })
+              )
+            : scopedTransport.pluginSaveWorkspaceState(pluginId, version, params.data, expectedVaultEpoch);
+    });
+
+    table.set("transport.call", (params) => {
+        const command = String(params.command ?? "");
+        if (command === "open_file_externally" && !isCore) {
+            requireExternalLaunchActivation("open_file_externally");
+        }
+        return scopedTransport.call(command, isPlainObject(params.args) ? params.args : {});
+    });
+    table.set("transport.createBinaryVaultFile", (params) =>
+        scopedTransport.pluginCreateBinaryVaultFile(pluginId, params.relativePath, params.bytesBase64 ?? "")
+    );
+    table.set("transport.getSyncRulesFor", (params) =>
+        scopedTransport.pluginGetSyncRulesFor(pluginId, params.relativePath)
+    );
+    table.set("transport.invokePluginCommand", (params) =>
+        scopedTransport.invokePluginCommand(pluginId, String(params.command ?? ""), params.payload ?? {})
+    );
+    table.set("transport.openFileExternally", (params) => {
+        if (!isCore) {
+            requireExternalLaunchActivation("transport.openFileExternally");
+        }
+        return invokeOptionalTransport("openFileExternally", [params.relativePath]);
+    });
+    table.set("transport.readVaultFileBase64", (params) =>
+        scopedTransport.pluginReadVaultFileBase64(pluginId, params.relativePath)
+    );
+    table.set("transport.saveRawTextFile", (params) =>
+        scopedTransport.pluginSaveRawTextFile(pluginId, params.relativePath, params.content, params.expectedRevision)
+    );
+
+    setTransport("cancelChangeGroup", (params) => [params.changeGroupId ?? params.groupId, params.reason ?? null]);
+    setTransport("deleteEntity", (params) => [params.entityId, params.expectedRevision ?? null, params.changeGroupId ?? null]);
+    setTransport("moveEntity", (params) => [params.entityId, params.newRelativePath, params.expectedRevision ?? null, params.changeGroupId ?? null]);
+    setTransport("openVaultFile", (params) => [params.relativePath, params.mimeType ?? null]);
+    setTransport("saveEntity", (params) => [params.file, params.expectedRevision, params.changeGroupId ?? null]);
+    setTransport("saveRawNom", (params) => [params.entityId, params.rawSource, params.expectedRevision, params.changeGroupId ?? null]);
+    setTransport("saveRawNomFile", (params) => [params.relativePath, params.rawSource, params.expectedRevision]);
+    setTransport("validateRawNom", (params) => [params.rawSource, params.relativePath ?? null]);
+
+    for (const methodName of REQUEST_OBJECT_TRANSPORT_METHODS) {
+        setTransport(methodName, (params) => [params.request ?? params]);
+    }
+    for (const methodName of FILTER_TRANSPORT_METHODS) {
+        setTransport(methodName, (params) => [params.filter ?? {}]);
+    }
+    for (const methodName of NO_ARG_TRANSPORT_METHODS) {
+        setTransport(methodName, () => []);
+    }
+    for (const methodName of GROUP_ID_TRANSPORT_METHODS) {
+        setTransport(methodName, (params) => [params.changeGroupId ?? params.groupId]);
+    }
+    for (const [methodName, paramKey, defaultEmptyObject] of SINGLE_KEY_TRANSPORT_METHODS) {
+        setTransport(methodName, (params) => [
+            defaultEmptyObject ? (params[paramKey] ?? {}) : params[paramKey],
+        ]);
+    }
+
+    attachFilesRpcMethods(table, scopedFiles);
+    attachSystemFsRpcMethods(table, scopedSystemFs, pluginId);
+    const dispatchCommandRun = (commandId) => {
+        if (typeof sendEvent === "function") {
+            sendEvent("shell:command-run", { commandId });
+            return;
+        }
+        onCustomShellEvent?.("shell:command-run", { commandId });
+    };
+    attachShellRpcMethods(
+        table,
+        shellApi,
+        plugin,
+        pluginId,
+        isCore,
+        commandState,
+        modalState,
+        activeModalReleasers,
+        onCustomShellEvent,
+        dispatchCommandRun
+    );
+    attachWindowShellRpcMethods(table, windowShellCallbacks, isInteractiveAuthorized, isModalOpen);
+    attachSurfaceRpcMethods(table, nomCallbacks, fileCallbacks, plugin, requireExternalLaunchActivation);
+    return table;
+}
+
+/**
+ * Truncates `value` to at most `maxLength` UTF-16 code units.
+ * @param {string} value Source string.
+ * @param {number} maxLength Maximum length ceiling.
+ * @returns {string}
+ */
+export function clampString(value, maxLength) {
+    return value.length > maxLength ? value.slice(0, maxLength) : value;
+}
+
+/**
+ * Returns true when `value` is a plain JSON-compatible object (`Object.prototype` or `null` proto).
+ * @param {unknown} value Candidate value.
+ * @returns {boolean}
+ */
+export function isPlainObject(value) {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        return false;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+}
+
+/**
+ * Resolves and WeakMap-caches the declared permission and approved host permission sets for a plugin.
+ * @param {{ approvedHostPermissions?: Array<string>, permissions?: Array<string> } | null | undefined} plugin Plugin descriptor.
+ * @returns {{ approvedHost: Set<string>, permissions: Set<string>, rawApprovedHost: Array<string> | null, rawPermissions: Array<string> | null }}
+ */
+export function resolvePluginEventPermissions(plugin) {
+    if (!plugin || typeof plugin !== "object") {
+        return EMPTY_PLUGIN_EVENT_PERMISSIONS;
+    }
+    const rawPermissions = Array.isArray(plugin.permissions) ? plugin.permissions : null;
+    const rawApprovedHost = Array.isArray(plugin.approvedHostPermissions)
+        ? plugin.approvedHostPermissions
+        : null;
+    const cached = PLUGIN_EVENT_PERMISSION_CACHE.get(plugin);
+    if (
+        cached !== undefined &&
+        cached.rawPermissions === rawPermissions &&
+        cached.rawApprovedHost === rawApprovedHost
+    ) {
+        return cached;
+    }
+    const entry = {
+        approvedHost: new Set(rawApprovedHost ?? []),
+        permissions: new Set(rawPermissions ?? []),
+        rawApprovedHost,
+        rawPermissions,
+    };
+    PLUGIN_EVENT_PERMISSION_CACHE.set(plugin, entry);
+    return entry;
+}
+
+function attachFilesRpcMethods(table, scopedFiles) {
+    if (scopedFiles === null) {
+        return;
+    }
+    table.set("files.copyVaultFile", (params) => scopedFiles.copyVaultFile(params.sourceRelativePath, params.targetRelativePath));
+    table.set("files.createBinaryVaultFile", (params) => scopedFiles.createBinaryVaultFile(params.relativePath, params.bytesBase64 ?? ""));
+    table.set("files.createRawTextFile", (params) => scopedFiles.createRawTextFile(params.relativePath, params.content ?? ""));
+    table.set("files.deleteFolder", (params) => scopedFiles.deleteFolder(params.relativePath, { recursive: Boolean(params.recursive) }));
+    table.set("files.deleteVaultFile", (params) => scopedFiles.deleteVaultFile(params.relativePath, params.expectedRevision ?? null));
+    table.set("files.moveFolder", (params) => scopedFiles.moveFolder(params.oldRelativePath, params.newRelativePath));
+    table.set("files.moveVaultFile", (params) => scopedFiles.moveVaultFile(params.oldRelativePath, params.newRelativePath, params.expectedRevision ?? null));
+    table.set("files.renameFolder", (params) => scopedFiles.renameFolder(params.oldRelativePath, params.newName));
+}
+
+function attachShellRpcMethods(
+    table,
+    shellApi,
+    plugin,
+    pluginId,
+    isCore,
+    commandState,
+    modalState,
+    activeModalReleasers,
+    onCustomShellEvent,
+    dispatchCommandRun
+) {
+    if (shellApi === null) {
+        return;
+    }
+    const pluginPermissions = resolvePluginEventPermissions(plugin);
+    /** @type {Map<string, () => void>} */
+    const registeredCommands = new Map();
+    const shellRecord = /** @type {Record<string, any>} */ (shellApi);
+    const runInteractiveModal = async (invokeModal) => {
+        if (modalState.activeCount >= MAX_CONCURRENT_PLUGIN_MODALS) {
+            throw bridgeError("too_many_requests", "Plugin already has an active interactive modal dialog.");
+        }
+        modalState.activeCount += 1;
+        let released = false;
+        const release = () => {
+            if (!released) {
+                released = true;
+                activeModalReleasers.delete(release);
+                modalState.activeCount = Math.max(0, modalState.activeCount - 1);
+            }
+        };
+        activeModalReleasers.add(release);
+        try {
+            return await invokeModal();
+        } finally {
+            release();
+        }
+    };
+
+    table.set("shell.closeSettings", () => (shellApi.closeSettings(), true));
+    table.set("shell.closeWindow", (params) => shellApi.closeWindow(String(params.windowId ?? "")));
+    table.set("shell.copyText", (params) => shellApi.copyText(String(params.text ?? "")));
+    table.set("shell.focusWindow", (params) => shellApi.focusWindow(String(params.windowId ?? "")));
+    table.set("shell.emit", (params) => {
+        const eventName = params.eventName;
+        if (
+            isReservedShellEventTopic(eventName) ||
+            EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS.has(String(eventName).trim())
+        ) {
+            throw bridgeError("permission_denied", `Plugins may not emit reserved shell event topic ${String(eventName)}.`);
+        }
+        shellApi.emit(String(eventName), params.payload);
+        onCustomShellEvent?.(String(eventName), params.payload);
+        return true;
+    });
+    for (const methodName of [
+        "getFocusedWindowId",
+        "getOpenWindows",
+        "getPlatformCapabilities",
+        "getTheme",
+        "getVaultEpoch",
+    ]) {
+        table.set(`shell.${methodName}`, () => shellApi[methodName]());
+    }
+    table.set("shell.getVaultSnapshot", () => {
+        if (!isCore && !pluginPermissions.permissions.has("file:read")) {
+            throw bridgeError("permission_denied", `Plugin ${pluginId} lacks required permission file:read.`);
+        }
+        const snapshot =
+            typeof shellApi.getVaultSnapshot === "function" ? shellApi.getVaultSnapshot() : null;
+        if (!snapshot || typeof snapshot !== "object") {
+            return null;
+        }
+        return {
+            fileCount: Number.isFinite(snapshot.fileCount) ? snapshot.fileCount : 0,
+            vaultName: typeof snapshot.vaultName === "string" ? snapshot.vaultName : "",
+            vaultPath: typeof snapshot.vaultPath === "string" ? snapshot.vaultPath : "",
+        };
+    });
+    table.set("shell.notify", (params) => {
+        const tone =
+            params.tone === "error" || params.tone === "warn" || params.tone === "success"
+                ? params.tone
+                : "info";
+        shellApi.notify(clampString(String(params.message ?? ""), MAX_MODAL_BODY_CHARS), tone);
+        return true;
+    });
+    table.set("shell.openEntity", (params) =>
+        shellApi.openEntity(
+            String(params.entityId ?? ""),
+            typeof params.blockId === "string" ? params.blockId : null,
+            isPlainObject(params.options) ? params.options : {}
+        )
+    );
+    table.set("shell.openSettings", (params) => {
+        shellApi.openSettings(
+            isCore ? params.tabId : normalizeExternalSettingsTabId(pluginId, params.tabId)
+        );
+        return true;
+    });
+    table.set("shell.openVaultFile", (params) =>
+        typeof shellApi.openVaultFile === "function"
+            ? shellApi.openVaultFile(
+                  String(params.relativePath ?? ""),
+                  isPlainObject(params.options) ? params.options : {}
+              )
+            : false
+    );
+    table.set("shell.registerCommand", (params) => {
+        if (typeof shellRecord.registerCommand !== "function") {
+            throw bridgeError("transport_unavailable", "Command registration is unavailable in this environment.");
+        }
+        const sanitized = sanitizeCommandSpec(params);
+        const existingRelease = registeredCommands.get(sanitized.id) ?? null;
+        if (
+            existingRelease === null &&
+            !isCore &&
+            commandState.activeCount >= MAX_COMMANDS_PER_EXTERNAL_PLUGIN
+        ) {
+            throw bridgeError(
+                "too_many_requests",
+                `Plugin ${pluginId} exceeded maximum registered commands (${MAX_COMMANDS_PER_EXTERNAL_PLUGIN}).`
+            );
+        }
+        existingRelease?.();
+        const disposeHostCommand = shellRecord.registerCommand({
+            ...sanitized,
+            run: () => dispatchCommandRun(sanitized.id),
+        });
+        commandState.activeCount += 1;
+        let released = false;
+        const releaseCommand = () => {
+            if (released) {
+                return;
+            }
+            released = true;
+            commandState.activeCount = Math.max(0, commandState.activeCount - 1);
+            if (registeredCommands.get(sanitized.id) === releaseCommand) {
+                registeredCommands.delete(sanitized.id);
+            }
+            activeModalReleasers.delete(releaseCommand);
+            if (typeof disposeHostCommand === "function") {
+                try {
+                    disposeHostCommand();
+                } catch {
+                    // Isolate host command cleanup errors on teardown.
+                }
+            }
+        };
+        registeredCommands.set(sanitized.id, releaseCommand);
+        activeModalReleasers.add(releaseCommand);
+        return true;
+    });
+    table.set("shell.showConfirm", (params) =>
+        runInteractiveModal(() =>
+            shellApi.showConfirm({
+                body: typeof params.body === "string" ? clampString(params.body, MAX_MODAL_BODY_CHARS) : "",
+                cancelLabel: clampOptionalString(params.cancelLabel, MAX_LABEL_CHARS),
+                confirmDanger: Boolean(params.confirmDanger),
+                confirmLabel: clampOptionalString(params.confirmLabel, MAX_LABEL_CHARS),
+                title: clampString(String(params.title ?? "Confirm"), MAX_TITLE_CHARS),
+            })
+        )
+    );
+    table.set("shell.showPrompt", (params) =>
+        runInteractiveModal(() =>
+            shellApi.showPrompt({
+                confirmLabel: clampOptionalString(params.confirmLabel, MAX_LABEL_CHARS),
+                defaultValue: clampOptionalString(params.defaultValue, MAX_PROMPT_FIELD_CHARS),
+                label: clampOptionalString(params.label, MAX_TITLE_CHARS),
+                placeholder: clampOptionalString(params.placeholder, MAX_PROMPT_FIELD_CHARS),
+                selectStem: Boolean(params.selectStem),
+                title: clampString(String(params.title ?? "Input"), MAX_TITLE_CHARS),
+            })
+        )
+    );
+    table.set("shell.spawnWindow", (params) =>
+        shellApi.spawnWindow(String(params.typeId ?? ""), isPlainObject(params.options) ? params.options : {})
+    );
+    table.set("shell.unregisterCommand", (params) => {
+        const commandId = sanitizeCommandId(params.id);
+        if (commandId === null) {
+            throw bridgeError("invalid_params", "Command id must be a non-empty string matching [a-z0-9:_-]+.");
+        }
+        const release = registeredCommands.get(commandId);
+        if (release === undefined) {
+            return false;
+        }
+        release();
+        return true;
+    });
+}
+
+function attachSurfaceRpcMethods(
+    table,
+    nomCallbacks,
+    fileCallbacks,
+    plugin,
+    requireExternalLaunchActivation
+) {
+    if (nomCallbacks !== null) {
+        const setNom = (method, handler) =>
+            table.set(method, (params) => {
+                handler(params);
+                return true;
+            });
+        const requirePlainParam = (value, message) => {
+            if (!isPlainObject(value)) {
+                throw bridgeError("invalid_params", message);
+            }
+            return value;
+        };
+        for (const [method, callbackName] of [
+            ["nom.cancelInline", "onCancelInline"],
+            ["nom.commitInline", "onCommitInline"],
+            ["nom.dirtyChange", "onDirtyChange"],
+        ]) {
+            setNom(method, () => nomCallbacks[callbackName]?.());
+        }
+        for (const [method, paramKey, callbackName, label] of [
+            ["nom.inputBlock", "block", "onInputBlock", "block"],
+            ["nom.inputFile", "file", "onInputFile", "file"],
+            ["nom.mutateBlock", "block", "onMutateBlock", "block"],
+            ["nom.mutateFile", "file", "onMutateFile", "file"],
+        ]) {
+            setNom(method, (params) =>
+                nomCallbacks[callbackName]?.(
+                    requirePlainParam(
+                        params[paramKey],
+                        `${method} requires a plain object ${label} payload.`
+                    )
+                )
+            );
+        }
+        setNom("nom.navigateEntity", (params) =>
+            nomCallbacks.onNavigateEntity?.(String(params.entityId ?? ""), params.blockPath ?? null)
+        );
+        setNom("nom.registerCardChrome", (params) =>
+            nomCallbacks.onRegisterCardChrome?.(params.chrome === "framed" ? "framed" : "default")
+        );
+        setNom("nom.registerCommitMode", (params) =>
+            nomCallbacks.onRegisterCommitMode?.(params.mode === "enter" ? "enter" : "ctrl-enter")
+        );
+        setNom("nom.reportHeight", (params) => {
+            const heightPx = Number(params.heightPx);
+            if (Number.isFinite(heightPx) && typeof nomCallbacks.onReportHeight === "function") {
+                nomCallbacks.onReportHeight(heightPx);
+            }
+        });
+        setNom("nom.startEdit", (params) => nomCallbacks.onStartEdit?.(params.focusHint ?? null));
+    }
+
+    if (fileCallbacks !== null && typeof fileCallbacks.onOpenExternally === "function") {
+        const permissions = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
+        const approvedHost = new Set(
+            Array.isArray(plugin?.approvedHostPermissions) ? plugin.approvedHostPermissions : []
+        );
+        const isCore = plugin?.origin === "core";
+        table.set("file.openExternally", () => {
+            if (!permissions.has("file:read")) {
+                throw bridgeError("permission_denied", `Plugin ${String(plugin?.id ?? "")} lacks required permission file:read.`);
+            }
+            if (!isCore) {
+                if (!permissions.has("os:launch") || !approvedHost.has("os:launch")) {
+                    throw bridgeError(
+                        "permission_denied",
+                        `Plugin ${String(plugin?.id ?? "")} lacks declared and approved host permission os:launch.`
+                    );
+                }
+                requireExternalLaunchActivation("file.openExternally");
+            }
+            fileCallbacks.onOpenExternally();
+            return true;
+        });
+    }
+}
+
+function attachSystemFsRpcMethods(table, scopedSystemFs, pluginId) {
+    const apiRecord = /** @type {Record<string, any> | null} */ (scopedSystemFs);
+    const registerMethod = (localName, invoke) => {
+        const rpcMethod = `systemFs.${localName}`;
+        table.set(rpcMethod, (params) => {
+            if (!apiRecord || typeof apiRecord[localName] !== "function") {
+                throw bridgeError("permission_denied", `Plugin ${pluginId} is not authorized for ${rpcMethod}.`);
+            }
+            return invoke(apiRecord, params);
+        });
+    };
+    for (const localName of SYSTEM_FS_NO_ARG_METHODS) {
+        registerMethod(localName, (api) => api[localName]());
+    }
+    for (const [localName, paramKey] of SYSTEM_FS_SINGLE_KEY_METHODS) {
+        registerMethod(localName, (api, params) => api[localName](params[paramKey]));
+    }
+    for (const [localName, invoke] of SYSTEM_FS_MULTI_ARG_METHODS) {
+        registerMethod(localName, invoke);
+    }
+}
+
+function attachWindowShellRpcMethods(
+    table,
+    windowShellCallbacks,
+    isInteractiveAuthorized,
+    isModalOpen
+) {
+    if (!windowShellCallbacks) {
+        return;
+    }
+    const setAction = (method, handler) =>
+        table.set(method, (params) => (handler(params), true));
+    setAction("windowShell.close", () => windowShellCallbacks.close?.());
+    table.set("windowShell.focus", () => {
+        if (isModalOpen() || !isInteractiveAuthorized()) {
+            return false;
+        }
+        windowShellCallbacks.focus?.();
+        return true;
+    });
+    table.set("windowShell.getMetrics", () => windowShellCallbacks.getMetrics?.() ?? null);
+    setAction("windowShell.setBeforeCloseGuardActive", (params) => windowShellCallbacks.setBeforeCloseGuardActive?.(Boolean(params.active)));
+    setAction("windowShell.setDirty", (params) => windowShellCallbacks.setDirty?.(Boolean(params.dirty)));
+    setAction("windowShell.setHeaderActions", (params) => windowShellCallbacks.setHeaderActions?.(sanitizeHeaderActionDescriptors(params.actions)));
+    setAction("windowShell.setHeaderBadge", (params) =>
+        windowShellCallbacks.setHeaderBadge?.(
+            typeof params.text === "string" ? clampString(params.text, MAX_LABEL_CHARS) : null,
+            typeof params.tone === "string" ? params.tone : "info"
+        )
+    );
+    setAction("windowShell.setIcon", (params) => {
+        const iconName = sanitizeIconName(params.icon);
+        if (iconName !== null) {
+            windowShellCallbacks.setIcon?.(iconName);
+        }
+    });
+    setAction("windowShell.setSubtitle", (params) =>
+        windowShellCallbacks.setSubtitle?.(typeof params.subtitle === "string" ? clampString(params.subtitle, MAX_TITLE_CHARS) : null)
+    );
+    setAction("windowShell.setTitle", (params) => windowShellCallbacks.setTitle?.(clampString(String(params.title ?? ""), MAX_TITLE_CHARS)));
+    setAction("windowShell.syncDrawers", (params) => windowShellCallbacks.syncDrawers?.(params));
+}
+
+function bridgeError(code, message) {
+    return new TransportError(code, message, PLUGIN_BRIDGE_PROTOCOL);
+}
+
+function clampOptionalString(rawValue, maxLength) {
+    return typeof rawValue === "string" ? clampString(rawValue, maxLength) : undefined;
+}
+
+function normalizeExternalSettingsTabId(pluginId, rawTabId) {
+    if (typeof rawTabId !== "string") {
+        return rawTabId;
+    }
+    const trimmed = rawTabId.trim();
+    if (trimmed.length === 0 || pluginId.length === 0) {
+        return trimmed;
+    }
+    const prefix = `${pluginId}:`;
+    return trimmed.startsWith(prefix) ? trimmed : `${prefix}${trimmed}`;
+}
+
+function parseExpectedVaultEpoch(rawEpoch) {
+    if (rawEpoch === undefined || rawEpoch === null) {
+        return null;
+    }
+    if (typeof rawEpoch === "number" && Number.isSafeInteger(rawEpoch) && rawEpoch >= 0) {
+        return rawEpoch;
+    }
+    throw bridgeError("invalid_params", "expectedVaultEpoch must be null or a non-negative safe integer.");
+}
+
+function parseStateVersion(rawVersion) {
+    if (rawVersion === undefined) {
+        return 1;
+    }
+    if (
+        typeof rawVersion === "number" &&
+        Number.isSafeInteger(rawVersion) &&
+        rawVersion >= 1 &&
+        rawVersion <= MAX_STATE_VERSION
+    ) {
+        return rawVersion;
+    }
+    throw bridgeError("invalid_params", "State version must be a safe integer in range [1, 4294967295].");
+}
+
+function sanitizeCommandId(rawId) {
+    if (typeof rawId !== "string") {
+        return null;
+    }
+    const trimmed = rawId.trim();
+    return trimmed.length > 0 && COMMAND_ID_PATTERN.test(trimmed)
+        ? clampString(trimmed, COMMAND_FIELD_LIMITS.id)
+        : null;
+}
+
+/**
+ * Validates and clamps an external plugin command registration payload.
+ * @param {Record<string, any>} params Incoming RPC params.
+ * @returns {{ category?: string, description?: string, icon?: string, id: string, keywords?: Array<string>, shortcut?: string, title: string }}
+ */
+function sanitizeCommandSpec(params) {
+    const id = sanitizeCommandId(params.id);
+    if (id === null) {
+        throw bridgeError("invalid_params", "Command id must be a non-empty string matching [a-z0-9:_-]+.");
+    }
+    const title = sanitizeCommandText(params.title, COMMAND_FIELD_LIMITS.title);
+    if (title === null) {
+        throw bridgeError("invalid_params", "Command title must be a non-empty string.");
+    }
+    /** @type {{ category?: string, description?: string, icon?: string, id: string, keywords?: Array<string>, shortcut?: string, title: string }} */
+    const sanitized = { id, title };
+    /** @type {ReadonlyArray<readonly ["category" | "description" | "shortcut", number]>} */
+    const optionalTextFields = [
+        ["category", COMMAND_FIELD_LIMITS.category],
+        ["description", COMMAND_FIELD_LIMITS.description],
+        ["shortcut", COMMAND_FIELD_LIMITS.shortcut],
+    ];
+    for (const [field, limit] of optionalTextFields) {
+        const cleaned = sanitizeCommandText(params[field], limit);
+        if (cleaned !== null) {
+            sanitized[field] = cleaned;
+        }
+    }
+    const icon = sanitizeIconName(params.icon);
+    if (icon !== null) {
+        sanitized.icon = icon;
+    }
+    if (Array.isArray(params.keywords)) {
+        /** @type {Array<string>} */
+        const keywords = [];
+        for (const rawKeyword of params.keywords) {
+            if (keywords.length >= COMMAND_FIELD_LIMITS.keywords) {
+                break;
+            }
+            const keyword = sanitizeCommandText(rawKeyword, COMMAND_FIELD_LIMITS.keyword);
+            if (keyword !== null) {
+                keywords.push(keyword);
+            }
+        }
+        if (keywords.length > 0) {
+            sanitized.keywords = keywords;
+        }
+    }
+    return sanitized;
+}
+
+function sanitizeCommandText(rawValue, maxLength) {
+    if (typeof rawValue !== "string") {
+        return null;
+    }
+    const cleaned = rawValue.replace(COMMAND_CONTROL_CHARS_PATTERN, " ").trim();
+    return cleaned.length > 0 ? clampString(cleaned, maxLength) : null;
+}
+
+function sanitizeHeaderActionDescriptors(rawActions) {
+    if (!Array.isArray(rawActions)) {
+        return [];
+    }
+    /** @type {WindowHeaderActionDescriptor[]} */
+    const sanitized = [];
+    const seenIds = new Set();
+    for (const item of rawActions) {
+        if (sanitized.length >= MAX_HEADER_ACTIONS) {
+            break;
+        }
+        if (!isPlainObject(item) || typeof item.id !== "string") {
+            continue;
+        }
+        const id = clampString(item.id.trim(), MAX_LABEL_CHARS);
+        if (id.length === 0 || seenIds.has(id)) {
+            continue;
+        }
+        seenIds.add(id);
+        /** @type {WindowHeaderActionDescriptor} */
+        const descriptor = { id };
+        const iconName = sanitizeIconName(item.icon);
+        if (iconName !== null) {
+            descriptor.icon = iconName;
+        }
+        if (typeof item.label === "string" && item.label.trim().length > 0) {
+            descriptor.label = clampString(item.label.trim(), MAX_LABEL_CHARS);
+        }
+        if (typeof item.title === "string" && item.title.trim().length > 0) {
+            descriptor.title = clampString(item.title.trim(), MAX_TITLE_CHARS);
+        }
+        if (typeof item.pressed === "boolean") {
+            descriptor.pressed = item.pressed;
+        }
+        if (descriptor.icon || descriptor.label) {
+            sanitized.push(descriptor);
+        }
+    }
+    return sanitized;
+}
+
+function sanitizeIconName(rawIcon) {
+    if (typeof rawIcon !== "string") {
+        return null;
+    }
+    const trimmed = clampString(rawIcon.trim().toLowerCase(), MAX_ICON_NAME_CHARS);
+    return /^[a-z0-9-]+$/.test(trimmed) ? trimmed : null;
+}

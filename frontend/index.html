@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-density="comfortable" data-motion="system">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -15,8 +15,36 @@
     <link rel="stylesheet" href="stratomicon-ui/stratomicon-ui.css">
 </head>
 <body>
-    <div id="startup-splash" role="status" aria-label="Loading Stratomicon">
+    <div id="startup-splash" role="status" aria-label="Loading Stratomicon" data-i18n-aria-label="startup.loadingAria">
         <img src="favicon.svg" width="112" height="112" alt="Stratomicon" fetchpriority="high" />
+    </div>
+
+    <div
+        class="startup-error-overlay"
+        id="startup-error-screen"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="startup-error-title"
+        hidden
+    >
+        <div class="startup-error-dialog">
+            <h2 class="startup-error-title" id="startup-error-title" data-i18n="startup.recoveryTitle">Unable to connect to Stratomicon core</h2>
+            <p class="muted-note startup-error-desc" data-i18n="startup.recoveryDesc">The local runtime did not respond during startup. Retry connecting or check server availability.</p>
+            <p class="startup-error-message" id="startup-error-message"></p>
+            <div class="startup-error-actions">
+                <button
+                    class="btn btn-accent-solid"
+                    id="startup-error-retry-btn"
+                    type="button"
+                    data-i18n="startup.retryAction"
+                >Retry connection</button>
+                <button
+                    class="btn btn-subtle"
+                    id="startup-error-copy-btn"
+                    type="button"
+                >Copy error details</button>
+            </div>
+        </div>
     </div>
 
     <div class="tile-shell-frame">
@@ -28,13 +56,14 @@
             data-ribbon-placement="left"
         >
             <!-- Region B: Top Bar -->
-            <header class="tile-topbar" id="tile-topbar" aria-label="Top bar">
+            <header class="tile-topbar" id="tile-topbar" aria-label="Top bar" data-i18n-aria-label="topbar.aria">
                 <div class="tile-topbar-group tile-topbar-left">
                     <div
                         class="tile-workspace-strip"
                         id="tile-workspace-strip"
                         role="tablist"
                         aria-label="Workspaces"
+                        data-i18n-aria-label="topbar.workspacesAria"
                     ></div>
                     <button
                         type="button"
@@ -42,6 +71,8 @@
                         id="tile-ws-add-btn"
                         title="Add workspace slot (up to 9)"
                         aria-label="Add workspace slot"
+                        data-i18n-title="topbar.addWorkspaceTitle"
+                        data-i18n-aria-label="topbar.addWorkspaceAria"
                     ></button>
                 </div>
 
@@ -51,12 +82,14 @@
                         class="tile-active-window-pill"
                         id="tile-active-window-pill"
                         title="Open fast window switcher (Alt+P)"
+                        data-i18n-title="topbar.fastSwitcherTitle"
                     ></button>
                     <button
                         type="button"
                         class="tile-topbar-pill-btn"
                         id="tile-mode-toggle-btn"
                         title="Toggle tiled / maximum mode (Alt+M)"
+                        data-i18n-title="topbar.modeToggleTitle"
                         aria-pressed="false"
                     ></button>
                     <button
@@ -64,6 +97,7 @@
                         class="tile-topbar-pill-btn tile-topbar-desktop-only"
                         id="tile-header-mode-btn"
                         title="Toggle pinned vs hover-reveal window headers (Alt+H)"
+                        data-i18n-title="topbar.headerModeTitle"
                         aria-pressed="true"
                     ></button>
                 </div>
@@ -76,6 +110,8 @@
                         id="tile-shortcuts-btn"
                         title="Keyboard shortcuts (?)"
                         aria-label="Keyboard shortcuts"
+                        data-i18n-title="topbar.shortcutsTitle"
+                        data-i18n-aria-label="topbar.shortcutsAria"
                     ></button>
                     <button
                         type="button"
@@ -83,11 +119,14 @@
                         id="tile-theme-btn"
                         title="Toggle dark / light theme"
                         aria-label="Toggle color theme"
+                        data-i18n-title="topbar.themeTitle"
+                        data-i18n-aria-label="topbar.themeAria"
                     ></button>
                     <div
                         class="tile-os-window-controls tile-topbar-desktop-only"
                         id="window-controls"
                         aria-label="Window controls"
+                        data-i18n-aria-label="topbar.windowControlsAria"
                         hidden
                     >
                         <button
@@ -96,6 +135,8 @@
                             type="button"
                             aria-label="Minimize window"
                             title="Minimize"
+                            data-i18n-aria-label="topbar.minimizeWindow"
+                            data-i18n-title="topbar.minimize"
                         >
                             <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
                                 <line x1="5" y1="12" x2="19" y2="12" />
@@ -107,6 +148,8 @@
                             type="button"
                             aria-label="Maximize window"
                             title="Maximize"
+                            data-i18n-aria-label="topbar.maximizeWindow"
+                            data-i18n-title="topbar.maximize"
                         >
                             <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
                                 <rect x="6" y="6" width="12" height="12" rx="1" />
@@ -118,6 +161,8 @@
                             type="button"
                             aria-label="Close window"
                             title="Close"
+                            data-i18n-aria-label="topbar.closeWindow"
+                            data-i18n-title="topbar.close"
                         >
                             <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
                                 <line x1="6" y1="6" x2="18" y2="18" />
@@ -130,7 +175,7 @@
 
             <div class="tile-main-frame">
                 <!-- Region A: Left Ribbon / Mobile Bottom Navigation Bar -->
-                <nav class="tile-ribbon" id="tile-ribbon" aria-label="Application ribbon">
+                <nav class="tile-ribbon" id="tile-ribbon" aria-label="Application ribbon" data-i18n-aria-label="ribbon.aria">
                     <div class="tile-ribbon-actions" id="tile-ribbon-actions"></div>
                     <div class="tile-ribbon-bottom" id="tile-ribbon-bottom">
                         <div class="tile-ribbon-bottom-plugins" id="tile-ribbon-bottom-plugins" hidden></div>
@@ -140,6 +185,8 @@
                             id="tile-ribbon-balance-btn"
                             title="Balance split ratios (Alt+B)"
                             aria-label="Balance split ratios"
+                            data-i18n-title="ribbon.balanceTitle"
+                            data-i18n-aria-label="ribbon.balanceAria"
                         ></button>
                         <button
                             type="button"
@@ -147,6 +194,8 @@
                             id="tile-ribbon-switcher-btn"
                             title="Fast window switcher"
                             aria-label="Fast window switcher"
+                            data-i18n-title="ribbon.switcherTitle"
+                            data-i18n-aria-label="ribbon.switcherTitle"
                         ></button>
                         <button
                             type="button"
@@ -173,6 +222,8 @@
                             aria-haspopup="dialog"
                             aria-label="Settings"
                             title="Settings"
+                            data-i18n-aria-label="ribbon.settings"
+                            data-i18n-title="ribbon.settings"
                         >
                             <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
                                 <circle cx="12" cy="12" r="3" />
@@ -183,7 +234,7 @@
                 </nav>
 
                 <!-- Region C: Tiling Stage -->
-                <main class="tile-stage" id="tile-stage" aria-label="Workspace tiling stage"></main>
+                <main class="tile-stage" id="tile-stage" aria-label="Workspace tiling stage" data-i18n-aria-label="stage.aria"></main>
             </div>
         </div>
     </div>
@@ -192,12 +243,12 @@
     <div class="tile-toast-host" id="tile-toast-host" role="status" aria-live="polite"></div>
 
     <!-- Ribbon Quick Vault Switcher Popover -->
-    <div class="vault-switcher-popover" id="vault-switcher-popover" role="menu" aria-label="Switch vault" hidden></div>
+    <div class="vault-switcher-popover" id="vault-switcher-popover" role="menu" aria-label="Switch vault" data-i18n-aria-label="vault.switchVault" hidden></div>
 
     <!-- Shell-Owned Manage Vaults Modal -->
-    <div class="vault-modal-overlay" id="vault-modal" role="dialog" aria-modal="true" aria-label="Manage vaults" hidden>
+    <div class="vault-modal-overlay" id="vault-modal" role="dialog" aria-modal="true" aria-label="Manage vaults" data-i18n-aria-label="vault.manageAria" hidden>
         <div class="vault-modal-dialog">
-            <aside class="vault-manager-sidebar" aria-label="Known vaults">
+            <aside class="vault-manager-sidebar" aria-label="Known vaults" data-i18n-aria-label="vault.knownVaultsAria">
                 <div class="vault-manager-list" id="vault-manager-list"></div>
             </aside>
 
@@ -212,33 +263,37 @@
                     <div class="vault-manager-card">
                         <div class="vault-manager-row">
                             <div class="vault-manager-row-info">
-                                <div class="vault-manager-row-title">Create new vault</div>
-                                <p class="muted-note vault-manager-row-desc">Create a new Stratomicon vault under a folder.</p>
+                                <div class="vault-manager-row-title" data-i18n="vault.createTitle">Create new vault</div>
+                                <p class="muted-note vault-manager-row-desc" data-i18n="vault.createDesc">Create a new Stratomicon vault under a folder.</p>
                             </div>
                             <button
                                 class="btn btn-accent-solid vault-action-btn"
                                 id="vault-create-open-button"
                                 type="button"
+                                data-i18n="vault.createAction"
                             >Create</button>
                         </div>
 
                         <div class="vault-manager-row">
                             <div class="vault-manager-row-info">
-                                <div class="vault-manager-row-title">Open folder as vault</div>
-                                <p class="muted-note vault-manager-row-desc">Choose an existing vault folder.</p>
+                                <div class="vault-manager-row-title" data-i18n="vault.openFolderTitle">Open folder as vault</div>
+                                <p class="muted-note vault-manager-row-desc" data-i18n="vault.openFolderDesc">Choose an existing vault folder.</p>
                             </div>
                             <button
                                 class="btn vault-action-btn"
                                 id="vault-open-folder-button"
                                 type="button"
+                                data-i18n="vault.openAction"
                             >Open</button>
                         </div>
 
                         <div class="vault-manager-language-row">
                             <span
                                 class="vault-language-help"
-                                title="Language selection is a placeholder in this version."
-                                aria-label="Language selection is a placeholder in this version."
+                                title="Choose the interface language for Stratomicon."
+                                aria-label="Choose the interface language for Stratomicon."
+                                data-i18n-title="vault.languageHelp"
+                                data-i18n-aria-label="vault.languageHelp"
                             >
                                 <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
                                     <circle cx="12" cy="12" r="9" />
@@ -250,6 +305,7 @@
                                 id="vault-language-select"
                                 class="select-input vault-language-select"
                                 aria-label="Language"
+                                data-i18n-aria-label="vault.languageAria"
                             >
                                 <option value="en">English</option>
                                 <option value="en-GB">English (GB)</option>
@@ -265,10 +321,10 @@
     </div>
 
     <!-- Shell-Owned Settings Modal -->
-    <div class="settings-modal-overlay" id="settings-modal" role="dialog" aria-modal="true" aria-label="Settings" hidden>
+    <div class="settings-modal-overlay" id="settings-modal" role="dialog" aria-modal="true" aria-label="Settings" data-i18n-aria-label="settings.title" hidden>
         <div class="settings-modal-dialog">
-            <aside class="settings-nav" role="tablist" aria-label="Settings categories">
-                <div class="settings-nav-heading">Settings</div>
+            <aside class="settings-nav" role="tablist" aria-label="Settings categories" data-i18n-aria-label="settings.categoriesAria">
+                <div class="settings-nav-heading" data-i18n="settings.title">Settings</div>
                 <div class="settings-core-nav-list" id="settings-core-nav-list">
                     <button
                         class="settings-nav-item"
@@ -277,6 +333,7 @@
                         role="tab"
                         data-settings-tab="appearance"
                         aria-selected="true"
+                        data-i18n="settings.tab.appearance"
                     >Appearance</button>
                     <button
                         class="settings-nav-item"
@@ -285,6 +342,7 @@
                         role="tab"
                         data-settings-tab="file_handling"
                         aria-selected="false"
+                        data-i18n="settings.tab.fileHandling"
                     >File handling</button>
                     <button
                         class="settings-nav-item"
@@ -293,6 +351,7 @@
                         role="tab"
                         data-settings-tab="server"
                         aria-selected="false"
+                        data-i18n="settings.tab.server"
                     >Local server</button>
                     <button
                         class="settings-nav-item"
@@ -301,11 +360,12 @@
                         role="tab"
                         data-settings-tab="plugins"
                         aria-selected="false"
+                        data-i18n="settings.tab.plugins"
                     >Plugins</button>
                 </div>
 
                 <div class="settings-nav-plugin-section" id="settings-plugin-nav-section" hidden>
-                    <div class="settings-nav-heading settings-nav-subheading">Plugin options</div>
+                    <div class="settings-nav-heading settings-nav-subheading" data-i18n="settings.pluginOptions">Plugin options</div>
                     <div class="settings-plugin-nav-list" id="settings-plugin-nav-list"></div>
                 </div>
             </aside>
@@ -313,48 +373,72 @@
             <section class="settings-content">
                 <header class="settings-header">
                     <h2 class="settings-title" id="settings-active-title">Appearance</h2>
-                    <button class="btn btn-subtle btn-xs" id="settings-close-button" type="button">Close</button>
+                    <button class="btn btn-subtle btn-xs" id="settings-close-button" type="button" data-i18n="settings.close">Close</button>
                 </header>
 
                 <div class="settings-body">
                     <div class="settings-pane" id="settings-pane-appearance">
                         <div class="settings-row">
                             <div class="settings-row-info">
-                                <label class="settings-label" for="settings-theme-select">Color theme</label>
-                                <p class="muted-note">Switch between dark and light shell themes.</p>
+                                <label class="settings-label" for="settings-theme-select" data-i18n="settings.appearance.colorTheme">Color theme</label>
+                                <p class="muted-note" data-i18n="settings.appearance.colorThemeDesc">Switch between dark, light, and system shell themes.</p>
                             </div>
-                            <select id="settings-theme-select" class="select-input settings-select" aria-label="Color theme">
-                                <option value="dark">Dark</option>
-                                <option value="light">Light</option>
+                            <select id="settings-theme-select" class="select-input settings-select" aria-label="Color theme" data-i18n-aria-label="settings.appearance.colorTheme">
+                                <option value="dark" data-i18n="settings.appearance.themeDark">Dark</option>
+                                <option value="light" data-i18n="settings.appearance.themeLight">Light</option>
+                                <option value="system" data-i18n="settings.appearance.themeSystem">System</option>
+                            </select>
+                        </div>
+
+                        <div class="settings-row" id="settings-ui-density-row">
+                            <div class="settings-row-info">
+                                <label class="settings-label" for="settings-ui-density-select" data-i18n="settings.appearance.uiDensity">Interface density</label>
+                                <p class="muted-note" data-i18n="settings.appearance.uiDensityDesc">Adjust spacing across shell chrome, lists, and controls.</p>
+                            </div>
+                            <select id="settings-ui-density-select" class="select-input settings-select" aria-label="Interface density" data-i18n-aria-label="settings.appearance.uiDensity">
+                                <option value="comfortable" data-i18n="settings.appearance.densityComfortable">Comfortable</option>
+                                <option value="compact" data-i18n="settings.appearance.densityCompact">Compact</option>
+                            </select>
+                        </div>
+
+                        <div class="settings-row" id="settings-reduced-motion-row">
+                            <div class="settings-row-info">
+                                <label class="settings-label" for="settings-reduced-motion-select" data-i18n="settings.appearance.reducedMotion">Reduced motion</label>
+                                <p class="muted-note" data-i18n="settings.appearance.reducedMotionDesc">Minimize interface transitions and animations.</p>
+                            </div>
+                            <select id="settings-reduced-motion-select" class="select-input settings-select" aria-label="Reduced motion" data-i18n-aria-label="settings.appearance.reducedMotion">
+                                <option value="system" data-i18n="settings.appearance.motionSystem">System</option>
+                                <option value="reduce" data-i18n="settings.appearance.motionReduce">Reduce</option>
+                                <option value="no-preference" data-i18n="settings.appearance.motionNoPreference">Full motion</option>
                             </select>
                         </div>
 
                         <div class="settings-row" id="settings-window-header-mode-row">
                             <div class="settings-row-info">
-                                <label class="settings-label" for="settings-window-header-mode-select">Window headers</label>
-                                <p class="muted-note">Pinned keeps desktop tile headers always visible; Auto hides them until hovered near the top edge (touch devices keep a persistent bar).</p>
+                                <label class="settings-label" for="settings-window-header-mode-select" data-i18n="settings.appearance.windowHeaders">Window headers</label>
+                                <p class="muted-note" data-i18n="settings.appearance.windowHeadersDesc">Pinned keeps desktop tile headers always visible; Auto hides them until hovered near the top edge (touch devices keep a persistent bar).</p>
                             </div>
-                            <select id="settings-window-header-mode-select" class="select-input settings-select" aria-label="Window headers">
-                                <option value="pinned">Pinned</option>
-                                <option value="auto">Auto (hover-reveal)</option>
+                            <select id="settings-window-header-mode-select" class="select-input settings-select" aria-label="Window headers" data-i18n-aria-label="settings.appearance.windowHeaders">
+                                <option value="pinned" data-i18n="settings.appearance.windowHeadersPinned">Pinned</option>
+                                <option value="auto" data-i18n="settings.appearance.windowHeadersAuto">Auto (hover-reveal)</option>
                             </select>
                         </div>
 
                         <div class="settings-row" id="settings-window-frame-row">
                             <div class="settings-row-info">
-                                <label class="settings-label" for="settings-window-frame-select">Desktop window frame</label>
-                                <p class="muted-note">Use custom frameless top bar with integrated controls or native OS frame (saved in config.nom).</p>
+                                <label class="settings-label" for="settings-window-frame-select" data-i18n="settings.appearance.windowFrame">Desktop window frame</label>
+                                <p class="muted-note" data-i18n="settings.appearance.windowFrameDesc">Use custom frameless top bar with integrated controls or native OS frame (saved in config.nom).</p>
                             </div>
-                            <select id="settings-window-frame-select" class="select-input settings-select" aria-label="Desktop window frame">
-                                <option value="custom">Custom titlebar</option>
-                                <option value="native">Native OS frame</option>
+                            <select id="settings-window-frame-select" class="select-input settings-select" aria-label="Desktop window frame" data-i18n-aria-label="settings.appearance.windowFrame">
+                                <option value="custom" data-i18n="settings.appearance.windowFrameCustom">Custom titlebar</option>
+                                <option value="native" data-i18n="settings.appearance.windowFrameNative">Native OS frame</option>
                             </select>
                         </div>
 
                         <div class="settings-row" id="settings-restore-workspace-state-row">
                             <div class="settings-row-info">
-                                <label class="settings-label" for="settings-restore-workspace-state-checkbox">Restore workspace state</label>
-                                <p class="muted-note">Reopen workspaces, tiled windows, per-window drawers, and plugin state for the active vault on launch. Disabling clears saved state for this vault.</p>
+                                <label class="settings-label" for="settings-restore-workspace-state-checkbox" data-i18n="settings.appearance.restoreWorkspaceState">Restore workspace state</label>
+                                <p class="muted-note" data-i18n="settings.appearance.restoreWorkspaceStateDesc">Reopen workspaces, tiled windows, per-window drawers, and plugin state for the active vault on launch. Disabling clears saved state for this vault.</p>
                             </div>
                             <label class="settings-checkbox-toggle" for="settings-restore-workspace-state-checkbox">
                                 <input
@@ -362,19 +446,20 @@
                                     type="checkbox"
                                     checked
                                 >
-                                <span>Enabled</span>
+                                <span data-i18n="settings.appearance.enabled">Enabled</span>
                             </label>
                         </div>
 
                         <div class="settings-row" id="settings-reset-workspace-state-row">
                             <div class="settings-row-info">
-                                <span class="settings-label">Reset saved workspace state</span>
-                                <p class="muted-note">Delete saved workspaces, tiled layouts, and plugin UI state for the active vault without changing vault files.</p>
+                                <span class="settings-label" data-i18n="settings.appearance.resetWorkspaceState">Reset saved workspace state</span>
+                                <p class="muted-note" data-i18n="settings.appearance.resetWorkspaceStateDesc">Delete saved workspaces, tiled layouts, and plugin UI state for the active vault without changing vault files.</p>
                             </div>
                             <button
                                 class="btn btn-subtle btn-xs"
                                 id="settings-reset-workspace-state-button"
                                 type="button"
+                                data-i18n="settings.appearance.resetWorkspaceStateAction"
                             >Reset saved state</button>
                         </div>
                     </div>
@@ -384,17 +469,17 @@
                     </div>
 
                     <div class="settings-pane" id="settings-pane-server" hidden>
-                        <p class="muted-note" id="server-unavailable-note">Local API and MCP server controls are only available on Windows and Linux desktop.</p>
+                        <p class="muted-note" id="server-unavailable-note" data-i18n="settings.server.unavailableNote">Local API and MCP server controls are only available on Windows and Linux desktop.</p>
                         <div class="server-controls-section" id="server-controls-section" hidden>
                             <div class="server-controls-header">
-                                <span class="move-label">Local API and MCP server</span>
+                                <span class="move-label" data-i18n="settings.server.title">Local API and MCP server</span>
                                 <span class="pill" id="server-status-badge">Stopped</span>
                                 <button class="btn btn-primary btn-xs" id="server-toggle-button" type="button">Start server</button>
                             </div>
                             <div class="server-controls-row">
                                 <label class="server-checkbox-label" for="server-autostart-checkbox">
                                     <input id="server-autostart-checkbox" type="checkbox">
-                                    <span>Start automatically on launch</span>
+                                    <span data-i18n="settings.server.autoStart">Start automatically on launch</span>
                                 </label>
                                 <form class="server-bind-form" id="server-bind-form">
                                     <input
@@ -403,14 +488,15 @@
                                         type="text"
                                         placeholder="127.0.0.1:3847"
                                         aria-label="Server bind address"
+                                        data-i18n-aria-label="settings.server.bindAddressAria"
                                     >
-                                    <button class="btn btn-subtle btn-xs" type="submit">Save bind</button>
+                                    <button class="btn btn-subtle btn-xs" type="submit" data-i18n="settings.server.saveBind">Save bind</button>
                                 </form>
                             </div>
                             <div class="server-controls-row" id="server-remote-vault-switch-row" hidden>
                                 <label class="server-checkbox-label" for="server-remote-vault-switch-checkbox">
                                     <input id="server-remote-vault-switch-checkbox" type="checkbox">
-                                    <span>Allow remote vault switching via HTTP and MCP</span>
+                                    <span data-i18n="settings.server.allowRemoteVaultSwitch">Allow remote vault switching via HTTP and MCP</span>
                                 </label>
                             </div>
                             <span class="muted-note server-mcp-url" id="server-mcp-url-label" hidden></span>
@@ -438,7 +524,7 @@
     >
         <div class="confirm-modal-dialog">
             <header class="confirm-modal-header">
-                <h3 class="confirm-modal-title" id="external-plugins-warning-title">Allow external plugins?</h3>
+                <h3 class="confirm-modal-title" id="external-plugins-warning-title" data-i18n="settings.plugins.warningTitle">Allow external plugins?</h3>
             </header>
             <div class="confirm-modal-body">
                 <p class="confirm-modal-lead">
@@ -461,12 +547,14 @@
                     id="external-plugins-warning-cancel"
                     type="button"
                     data-action="cancel-allow-external"
+                    data-i18n="settings.plugins.warningCancel"
                 >Cancel</button>
                 <button
                     class="btn btn-danger"
                     id="external-plugins-warning-confirm"
                     type="button"
                     data-action="confirm-allow-external"
+                    data-i18n="settings.plugins.warningConfirm"
                 >Allow external plugins</button>
             </footer>
         </div>

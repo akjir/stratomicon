@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,11 +20,17 @@ use stratomicon_core::{
     MAX_EVENT_SUBSCRIBERS, MAX_RETAINED_EVENTS,
 };
 
+static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    std::env::temp_dir().join(format!("stratomicon-core-events-{label}-{nanos}"))
+    let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "stratomicon-core-events-{label}-{}-{nanos}-{sequence}",
+        std::process::id()
+    ))
 }
 
 fn write_external_ui_plugin(vault_dir: &Path, plugin_id: &str) -> std::io::Result<()> {

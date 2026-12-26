@@ -11,6 +11,11 @@
 import { createStratomiconBrandLogo } from "../shared/brand_logo.js";
 import { writeClipboardTextWithFallback } from "../shared/clipboard.js";
 import {
+    attachModalFocusTrap,
+    collectFocusableElements,
+    restoreFocusSafely,
+} from "../shared/dom.js";
+import {
     buildVaultContextMenuItems,
     formatVaultShortName,
     isVaultEntryActive,
@@ -19,7 +24,6 @@ import {
     resolveMenuCoordinates,
 } from "./vault_lists.js";
 import {
-    extractParentPath,
     formatVaultError,
     mountCreateVaultSubView,
     mountMoveVaultSubView,
@@ -30,11 +34,9 @@ import {
 
 const DEFAULT_LANGUAGE_CODE = "en";
 
-export { createStratomiconBrandLogo, extractParentPath, formatVaultShortName };
-
 /**
  * Creates the Vault Switcher and Manage Vaults controller bound to App Shell skeleton elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, contextMenu: ContextMenuController, documentObject: Document, elements: Record<string, any>, globalObject: StratomiconGlobalObject, onBeforeVaultChange?: () => Promise<void> | void, onCopyText?: (text: string) => Promise<boolean>, onLanguageChange: (languageCode: string) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onOpenVault: (rawPath: string | null, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, onRunVaultTransition?: <T>(pendingTargetPath: string | null, executeMutation: (transition: { isStale: () => boolean, setTargetPath: (nextPath: string | null | undefined) => void }) => Promise<T>, transitionOptions?: { willSwitchVault?: boolean }) => Promise<T | null>, onVaultActivated: (snapshot: VaultSnapshot, statusMessage?: string) => Promise<VaultSnapshot | void>, platformCapabilities?: PlatformCapabilities | null }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, contextMenu: ContextMenuController, documentObject: Document, elements: Record<string, any>, globalObject: StratomiconGlobalObject, isOverlayModalOpen?: (() => boolean) | null, onBeforeVaultChange?: () => Promise<void> | void, onCopyText?: (text: string) => Promise<boolean>, onLanguageChange: (languageCode: string) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onOpenVault: (rawPath: string | null, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, onRunVaultTransition?: <T>(pendingTargetPath: string | null, executeMutation: (transition: { isStale: () => boolean, setTargetPath: (nextPath: string | null | undefined) => void }) => Promise<T>, transitionOptions?: { willSwitchVault?: boolean }) => Promise<T | null>, onVaultActivated: (snapshot: VaultSnapshot, statusMessage?: string | null) => Promise<VaultSnapshot | null | void>, platformCapabilities?: PlatformCapabilities | null }} options Controller dependencies.
  * @returns {ShellVaultController}
  */
 export function createVaultViewController(options) {
@@ -44,6 +46,7 @@ export function createVaultViewController(options) {
         documentObject,
         elements,
         globalObject,
+        isOverlayModalOpen = null,
         onBeforeVaultChange,
         onCopyText,
         onLanguageChange,
@@ -54,8 +57,22 @@ export function createVaultViewController(options) {
         onVaultActivated,
     } = options;
 
+    /** @type {Array<() => void>} */
+    const localDisposers = [];
+    const bindListener = (target, eventName, handler, capture = false) => {
+        if (target === null || target === undefined) {
+            return;
+        }
+        addListener(target, eventName, handler, capture);
+        if (typeof target.removeEventListener === "function") {
+            localDisposers.push(() => target.removeEventListener(eventName, handler, capture));
+        }
+    };
+
     const state = {
+        /** @type {string | null} */
         activeVaultId: null,
+        /** @type {string | null} */
         activeVaultPath: null,
         capabilitiesGeneration: 0,
         coreVersion: "0.1.0",
@@ -63,12 +80,28 @@ export function createVaultViewController(options) {
         folderPickerAvailable: false,
         language: DEFAULT_LANGUAGE_CODE,
         modalView: "overview",
+        /** @type {PlatformCapabilities | null} */
         platformCapabilities: options.platformCapabilities ?? null,
         popoverOpen: false,
+        /** @type {VaultEntry | null} */
         selectedVaultForAction: null,
+        /** @type {StratomiconTransport | null} */
         transport: null,
+        /** @type {Array<VaultEntry>} */
         vaults: [],
     };
+
+    const vaultDialog =
+        elements.vaultModal?.querySelector?.(".vault-modal-dialog") ?? elements.vaultModal ?? null;
+    const isExternalOverlayOpen = () =>
+        typeof isOverlayModalOpen === "function" && isOverlayModalOpen();
+    const vaultTrap = attachModalFocusTrap(documentObject, vaultDialog, {
+        isActive: () =>
+            !state.disposed &&
+            Boolean(elements.vaultModal && !elements.vaultModal.hidden) &&
+            !contextMenu.isOpen() &&
+            !isExternalOverlayOpen(),
+    });
 
     const findActiveVault = () =>
         state.vaults.find((entry) =>
@@ -80,16 +113,24 @@ export function createVaultViewController(options) {
         state.transport?.kind === "tauri" &&
         typeof state.transport?.pickFolder === "function";
 
-    const closeQuickSwitcher = () => {
+    const closeQuickSwitcher = (restoreTriggerFocus = false) => {
+        const focusWasInPopover = Boolean(
+            restoreTriggerFocus &&
+                elements.vaultSwitcherPopover &&
+                elements.vaultSwitcherPopover.contains?.(documentObject.activeElement)
+        );
         state.popoverOpen = false;
         if (elements.vaultSwitcherPopover) {
             elements.vaultSwitcherPopover.hidden = true;
             elements.vaultSwitcherPopover.replaceChildren();
         }
         elements.ribbonVaultButton?.setAttribute("aria-expanded", "false");
+        if (focusWasInPopover) {
+            restoreFocusSafely(elements.ribbonVaultButton);
+        }
     };
 
-    const showOverviewView = () => {
+    const showOverviewView = (restoreOverviewFocus = true) => {
         state.modalView = "overview";
         state.selectedVaultForAction = null;
         if (elements.vaultManagerOverview) {
@@ -99,6 +140,9 @@ export function createVaultViewController(options) {
             elements.vaultManagerSubview.hidden = true;
             elements.vaultManagerSubview.replaceChildren();
         }
+        if (restoreOverviewFocus && elements.vaultModal && !elements.vaultModal.hidden) {
+            restoreFocusSafely(resolveVaultOverviewInitialFocus(elements, vaultDialog));
+        }
     };
 
     const closeVaultManager = (closeOptions = {}) => {
@@ -106,11 +150,12 @@ export function createVaultViewController(options) {
             return;
         }
         contextMenu.close();
-        showOverviewView();
+        showOverviewView(false);
         if (elements.vaultModal) {
             elements.vaultModal.hidden = true;
         }
         onModalStateChange?.();
+        vaultTrap.deactivate(closeOptions.restoreFocus !== false);
     };
 
     const renderSidebar = () =>
@@ -123,7 +168,7 @@ export function createVaultViewController(options) {
     const renderSwitcher = () =>
         renderQuickSwitcherList(documentObject, elements.vaultSwitcherPopover, state, {
             onManage: () => {
-                closeQuickSwitcher();
+                closeQuickSwitcher(true);
                 openVaultManager();
             },
             onSelect: (entry) =>
@@ -190,13 +235,19 @@ export function createVaultViewController(options) {
                             { documentObject, globalObject, onCopyText, onNotify, state },
                             entry
                         ),
-                    onMove: (entry) => mountMoveVaultSubView(subViewContext, entry),
+                    onMove: (entry) => {
+                        mountMoveVaultSubView(subViewContext, entry);
+                        ensureVaultSubviewFocus(documentObject, elements);
+                    },
                     onRemove: (entry) =>
                         void removeVaultAction(
                             { applyRegistrySnapshot, onNotify, showOverviewView, state },
                             entry
                         ),
-                    onRename: (entry) => mountRenameVaultSubView(subViewContext, entry),
+                    onRename: (entry) => {
+                        mountRenameVaultSubView(subViewContext, entry);
+                        ensureVaultSubviewFocus(documentObject, elements);
+                    },
                     onReveal: (entry) => void revealVaultAction({ onNotify, state }, entry),
                 },
                 { revealInExplorerSupported: isRevealInExplorerSupported(state) }
@@ -219,8 +270,8 @@ export function createVaultViewController(options) {
         if (state.disposed) {
             return;
         }
-        closeQuickSwitcher();
-        showOverviewView();
+        closeQuickSwitcher(true);
+        showOverviewView(false);
         syncVersionLabel(elements, state);
         syncLanguageControl(elements, state);
         syncVaultModalMode(elements, state);
@@ -228,20 +279,28 @@ export function createVaultViewController(options) {
         if (elements.vaultModal) {
             elements.vaultModal.hidden = false;
         }
+        vaultTrap.activate(resolveVaultOverviewInitialFocus(elements, vaultDialog));
         onModalStateChange?.();
         void refreshVaults();
     };
 
     bindVaultViewListeners({
-        addListener,
+        bindListener,
         closeQuickSwitcher,
         closeVaultManager,
         contextMenu,
         documentObject,
         elements,
+        isOverlayModalOpen,
         onLanguageChange,
-        openCreateVaultView: () => mountCreateVaultSubView(subViewContext),
-        openFolderVaultView: () => mountOpenFolderVaultSubView(subViewContext),
+        openCreateVaultView: () => {
+            mountCreateVaultSubView(subViewContext);
+            ensureVaultSubviewFocus(documentObject, elements);
+        },
+        openFolderVaultView: () => {
+            mountOpenFolderVaultSubView(subViewContext);
+            ensureVaultSubviewFocus(documentObject, elements);
+        },
         openQuickSwitcher,
         showOverviewView,
         state,
@@ -258,42 +317,66 @@ export function createVaultViewController(options) {
         closeQuickSwitcher,
         closeVaultManager,
         dispose() {
+            if (state.disposed) {
+                return;
+            }
             state.disposed = true;
             state.capabilitiesGeneration += 1;
             state.platformCapabilities = null;
             state.transport = null;
-            closeQuickSwitcher();
-            closeVaultManager({ force: true });
+            closeQuickSwitcher(false);
+            closeVaultManager({ force: true, restoreFocus: false });
+            vaultTrap.deactivate(false);
+            for (const disposeListener of localDisposers) {
+                disposeListener();
+            }
+            localDisposers.length = 0;
         },
         openQuickSwitcher,
         openVaultManager,
         refreshVaults,
         setCoreVersion(version) {
-            if (typeof version === "string" && version.trim().length > 0) {
+            if (!state.disposed && typeof version === "string" && version.trim().length > 0) {
                 state.coreVersion = version.trim();
                 syncVersionLabel(elements, state);
             }
         },
         setFolderPickerAvailable(available) {
-            state.folderPickerAvailable = Boolean(available);
+            if (!state.disposed) {
+                state.folderPickerAvailable = Boolean(available);
+            }
         },
         setLanguage(languageCode) {
-            if (typeof languageCode === "string" && languageCode.trim().length > 0) {
+            if (
+                !state.disposed &&
+                typeof languageCode === "string" &&
+                languageCode.trim().length > 0
+            ) {
                 state.language = languageCode.trim();
                 syncLanguageControl(elements, state);
             }
         },
         setPlatformCapabilities(capabilities) {
+            if (state.disposed) {
+                return;
+            }
             state.capabilitiesGeneration += 1;
             state.platformCapabilities = capabilities ?? null;
         },
         setTransport(transport) {
+            if (state.disposed) {
+                state.transport = null;
+                return;
+            }
             state.transport = transport;
             state.capabilitiesGeneration += 1;
             state.platformCapabilities = null;
             refreshVaultPlatformCapabilities(state, transport, state.capabilitiesGeneration);
         },
         setVaultPath(vaultPath) {
+            if (state.disposed) {
+                return;
+            }
             state.activeVaultPath = vaultPath ?? null;
             if (state.activeVaultPath === null) {
                 state.activeVaultId = null;
@@ -310,12 +393,13 @@ export function createVaultViewController(options) {
  */
 function bindVaultViewListeners(context) {
     const {
-        addListener,
+        bindListener,
         closeQuickSwitcher,
         closeVaultManager,
         contextMenu,
         documentObject,
         elements,
+        isOverlayModalOpen,
         onLanguageChange,
         openCreateVaultView,
         openFolderVaultView,
@@ -324,7 +408,10 @@ function bindVaultViewListeners(context) {
         state,
     } = context;
 
-    addListener(elements.ribbonVaultButton, "click", (event) => {
+    bindListener(elements.ribbonVaultButton, "click", (event) => {
+        if (state.disposed) {
+            return;
+        }
         event.stopPropagation();
         if (state.popoverOpen) {
             closeQuickSwitcher();
@@ -332,20 +419,31 @@ function bindVaultViewListeners(context) {
             openQuickSwitcher();
         }
     });
-    addListener(elements.vaultCreateOpenButton, "click", openCreateVaultView);
-    addListener(elements.vaultOpenFolderButton, "click", openFolderVaultView);
-    addListener(elements.vaultLanguageSelect, "change", () => {
+    bindListener(elements.vaultCreateOpenButton, "click", () => {
+        if (!state.disposed) {
+            openCreateVaultView();
+        }
+    });
+    bindListener(elements.vaultOpenFolderButton, "click", () => {
+        if (!state.disposed) {
+            openFolderVaultView();
+        }
+    });
+    bindListener(elements.vaultLanguageSelect, "change", () => {
+        if (state.disposed) {
+            return;
+        }
         const selected = elements.vaultLanguageSelect?.value || DEFAULT_LANGUAGE_CODE;
         state.language = selected;
         onLanguageChange(selected);
     });
-    addListener(elements.vaultModal, "click", (event) => {
-        if (event.target === elements.vaultModal) {
+    bindListener(elements.vaultModal, "click", (event) => {
+        if (!state.disposed && event.target === elements.vaultModal) {
             closeVaultManager();
         }
     });
-    addListener(documentObject, "mousedown", (event) => {
-        if (!state.popoverOpen) {
+    bindListener(documentObject, "mousedown", (event) => {
+        if (state.disposed || !state.popoverOpen) {
             return;
         }
         const insidePopover = elements.vaultSwitcherPopover?.contains?.(event.target);
@@ -354,14 +452,20 @@ function bindVaultViewListeners(context) {
             closeQuickSwitcher();
         }
     });
-    addListener(documentObject, "keydown", (event) => {
-        if (event.defaultPrevented || event.key !== "Escape" || contextMenu.isOpen()) {
+    bindListener(documentObject, "keydown", (event) => {
+        if (
+            state.disposed ||
+            event.defaultPrevented ||
+            event.key !== "Escape" ||
+            contextMenu.isOpen() ||
+            (typeof isOverlayModalOpen === "function" && isOverlayModalOpen())
+        ) {
             return;
         }
         if (state.popoverOpen) {
             event.preventDefault();
             event.stopImmediatePropagation?.();
-            closeQuickSwitcher();
+            closeQuickSwitcher(true);
             return;
         }
         if (elements.vaultModal && !elements.vaultModal.hidden) {
@@ -474,6 +578,25 @@ async function copyVaultIdAction(deps, vaultEntry) {
 }
 
 /**
+ * Ensures keyboard focus lands on an interactive control inside the active vault sub-view.
+ * @param {Document} documentObject DOM document root.
+ * @param {Record<string, any>} elements Queried shell DOM elements.
+ */
+function ensureVaultSubviewFocus(documentObject, elements) {
+    const subview = elements.vaultManagerSubview;
+    if (!subview || subview.hidden) {
+        return;
+    }
+    if (subview.contains?.(documentObject.activeElement)) {
+        return;
+    }
+    const focusable = collectFocusableElements(subview);
+    if (focusable.length > 0) {
+        restoreFocusSafely(focusable[0]);
+    }
+}
+
+/**
  * Returns true when the current platform supports revealing a vault folder in the system explorer.
  * @param {Record<string, any>} state Vault controller state.
  * @returns {boolean}
@@ -565,6 +688,23 @@ async function removeVaultAction(deps, vaultEntry) {
             onNotify(formatVaultError(error), "error");
         }
     }
+}
+
+/**
+ * Resolves the primary focus target inside the Manage vaults overview pane.
+ * @param {Record<string, any>} elements Queried shell DOM elements.
+ * @param {HTMLElement | null} vaultDialog Vault modal dialog container.
+ * @returns {HTMLElement | null}
+ */
+function resolveVaultOverviewInitialFocus(elements, vaultDialog) {
+    if (elements.vaultCreateOpenButton) {
+        return elements.vaultCreateOpenButton;
+    }
+    if (elements.vaultOpenFolderButton) {
+        return elements.vaultOpenFolderButton;
+    }
+    const focusable = collectFocusableElements(vaultDialog);
+    return focusable[0] ?? null;
 }
 
 /**

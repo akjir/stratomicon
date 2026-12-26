@@ -75,33 +75,72 @@ body {
     line-height: 1.5;
 }
 
+html[data-density="compact"] {
+    --header-height: 34px;
+    --ribbon-width: 40px;
+    font-size: 13px;
+}
+
+html[data-density="compact"] body {
+    font-size: 13px;
+}
+
 [hidden] {
     display: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
-    html .tile-os-ctrl-btn,
-    html .tile-ws-pill,
-    html .tile-ws-add-btn,
-    html .tile-active-window-pill,
-    html .tile-topbar-pill-btn,
-    html .tile-ribbon-btn,
-    html .tile-window,
-    html .tile-window-header,
-    html .tile-win-btn,
-    html .tile-split-gutter::after,
-    html .tile-drawer-resize-handle::after,
-    html .tile-drop-preview,
-    html .tile-empty-card,
-    html .icon-btn,
-    html .icon-tab-btn,
-    html .btn,
-    html .context-menu-item,
-    html .vault-switcher-item,
-    html .vault-list-row,
-    html .toggle-switch,
-    html .toggle-switch-thumb,
-    html .plugin-row-card {
+    html:not([data-motion="no-preference"]) .tile-os-ctrl-btn,
+    html:not([data-motion="no-preference"]) .tile-ws-pill,
+    html:not([data-motion="no-preference"]) .tile-ws-add-btn,
+    html:not([data-motion="no-preference"]) .tile-active-window-pill,
+    html:not([data-motion="no-preference"]) .tile-topbar-pill-btn,
+    html:not([data-motion="no-preference"]) .tile-mobile-cycle-btn,
+    html:not([data-motion="no-preference"]) .tile-connection-pill,
+    html:not([data-motion="no-preference"]) .tile-ribbon-btn,
+    html:not([data-motion="no-preference"]) .tile-window,
+    html:not([data-motion="no-preference"]) .tile-window-header,
+    html:not([data-motion="no-preference"]) .tile-window[data-header-mode="hover-reveal"] .tile-window-header,
+    html:not([data-motion="no-preference"]) .tile-win-btn,
+    html:not([data-motion="no-preference"]) .tile-split-gutter::after,
+    html:not([data-motion="no-preference"]) .tile-drawer-resize-handle::after,
+    html:not([data-motion="no-preference"]) .tile-drop-preview,
+    html:not([data-motion="no-preference"]) .tile-empty-card,
+    html:not([data-motion="no-preference"]) .icon-btn,
+    html:not([data-motion="no-preference"]) .btn,
+    html:not([data-motion="no-preference"]) .context-menu-item,
+    html:not([data-motion="no-preference"]) .vault-switcher-item,
+    html:not([data-motion="no-preference"]) .vault-list-row,
+    html:not([data-motion="no-preference"]) .toggle-switch,
+    html:not([data-motion="no-preference"]) .toggle-switch-thumb,
+    html:not([data-motion="no-preference"]) .plugin-row-card {
         transition: none;
     }
+}
+
+html[data-motion="reduce"] .tile-os-ctrl-btn,
+html[data-motion="reduce"] .tile-ws-pill,
+html[data-motion="reduce"] .tile-ws-add-btn,
+html[data-motion="reduce"] .tile-active-window-pill,
+html[data-motion="reduce"] .tile-topbar-pill-btn,
+html[data-motion="reduce"] .tile-mobile-cycle-btn,
+html[data-motion="reduce"] .tile-connection-pill,
+html[data-motion="reduce"] .tile-ribbon-btn,
+html[data-motion="reduce"] .tile-window,
+html[data-motion="reduce"] .tile-window-header,
+html[data-motion="reduce"] .tile-window[data-header-mode="hover-reveal"] .tile-window-header,
+html[data-motion="reduce"] .tile-win-btn,
+html[data-motion="reduce"] .tile-split-gutter::after,
+html[data-motion="reduce"] .tile-drawer-resize-handle::after,
+html[data-motion="reduce"] .tile-drop-preview,
+html[data-motion="reduce"] .tile-empty-card,
+html[data-motion="reduce"] .icon-btn,
+html[data-motion="reduce"] .btn,
+html[data-motion="reduce"] .context-menu-item,
+html[data-motion="reduce"] .vault-switcher-item,
+html[data-motion="reduce"] .vault-list-row,
+html[data-motion="reduce"] .toggle-switch,
+html[data-motion="reduce"] .toggle-switch-thumb,
+html[data-motion="reduce"] .plugin-row-card {
+    transition: none;
 }

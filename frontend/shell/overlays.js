@@ -14,9 +14,95 @@ const POPOVER_GAP_PX = 6;
 const POPOVER_MARGIN_PX = 8;
 
 /**
+ * Builds the Android back-button handler dismissing active transient surfaces in strict priority
+ * order, returning `true` when consumed and `false` to delegate back to the OS.
+ * @param {Record<string, any>} deps Active shell controllers and queried elements.
+ * @returns {() => boolean}
+ */
+export function createAndroidBackHandler(deps) {
+    const {
+        contextMenu,
+        elements,
+        fastSwitcher,
+        overlayController,
+        settingsController,
+        shortcutsModal,
+        state,
+        syncAppShellInert,
+        tilingStage,
+        vaultController,
+        workspaceStore,
+    } = deps;
+    return () => {
+        if (state.disposed) {
+            return false;
+        }
+        if (elements.startupErrorScreen && !elements.startupErrorScreen.hidden) {
+            return false;
+        }
+        if (contextMenu.isOpen()) {
+            contextMenu.close();
+            return true;
+        }
+        if (overlayController.isPopoverOpen()) {
+            overlayController.closePopover();
+            return true;
+        }
+        if (elements.vaultSwitcherPopover && !elements.vaultSwitcherPopover.hidden) {
+            vaultController.closeQuickSwitcher(true);
+            return true;
+        }
+        if (tilingStage?.isActionMenuOpen?.()) {
+            tilingStage.closeActionMenu();
+            return true;
+        }
+        if (overlayController.isModalOpen()) {
+            return overlayController.closeTopModal();
+        }
+        if (fastSwitcher?.isOpen()) {
+            fastSwitcher.close();
+            return true;
+        }
+        if (shortcutsModal?.isOpen()) {
+            shortcutsModal.close();
+            return true;
+        }
+        if (elements.externalPluginsWarningModal && !elements.externalPluginsWarningModal.hidden) {
+            if (typeof elements.externalPluginsWarningCancel?.click === "function") {
+                elements.externalPluginsWarningCancel.click();
+            } else {
+                elements.externalPluginsWarningModal.hidden = true;
+                syncAppShellInert();
+            }
+            return true;
+        }
+        if (elements.settingsModal && !elements.settingsModal.hidden) {
+            settingsController.closeSettings();
+            return true;
+        }
+        if (elements.vaultModal && !elements.vaultModal.hidden) {
+            if (elements.vaultManagerSubview && !elements.vaultManagerSubview.hidden) {
+                const backButton = elements.vaultManagerSubview.querySelector?.(".vault-subview-back");
+                if (typeof backButton?.click === "function") {
+                    backButton.click();
+                    return true;
+                }
+            }
+            if (state.vaultSnapshot !== null) {
+                vaultController.closeVaultManager();
+                return Boolean(elements.vaultModal.hidden);
+            }
+            return false;
+        }
+        const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        return Boolean(focusedId && tilingStage?.getWindowShell(focusedId)?.closeOverlayDrawers?.());
+    };
+}
+
+/**
  * Creates a leak-free App Shell overlay controller managing modal dialogs and single-instance popovers.
  * @param {{ documentObject: Document, globalObject?: StratomiconGlobalObject, onModalStateChange?: () => void }} options Overlay options.
- * @returns {ShellOverlayController & { closePopover: () => void }}
+ * @returns {ShellOverlayController & { closePopover: () => void, closeTopModal: () => boolean }}
  */
 export function createShellOverlayController(options) {
     const documentObject = options.documentObject;
@@ -24,7 +110,7 @@ export function createShellOverlayController(options) {
     const onModalStateChange =
         typeof options.onModalStateChange === "function" ? options.onModalStateChange : null;
 
-    /** @type {Array<{ close: () => void, ownerPluginId: string | null }>} */
+    /** @type {Array<{ close: () => void, dialogElement: HTMLElement, ownerPluginId: string | null }>} */
     const activeModals = [];
     /** @type {{ close: () => void, ownerPluginId: string | null } | null} */
     let activePopover = null;
@@ -87,6 +173,7 @@ export function createShellOverlayController(options) {
             } finally {
                 backdrop.removeEventListener("mousedown", handleBackdropMouseDown);
                 documentObject.removeEventListener("keydown", handleKeyDown, true);
+                const wasTopModal = activeModals[activeModals.length - 1] === record;
                 const modalIndex = activeModals.indexOf(record);
                 if (modalIndex !== -1) {
                     activeModals.splice(modalIndex, 1);
@@ -97,7 +184,20 @@ export function createShellOverlayController(options) {
                 onModalStateChange?.();
                 const restoreTarget = previousFocusElement;
                 previousFocusElement = null;
-                restoreFocusSafely(restoreTarget);
+                if (wasTopModal) {
+                    if (activeModals.length === 0) {
+                        restoreFocusSafely(restoreTarget);
+                    } else {
+                        const nextTopDialog = activeModals[activeModals.length - 1].dialogElement;
+                        if (
+                            !restoreTarget ||
+                            !nextTopDialog.contains?.(restoreTarget) ||
+                            !restoreFocusSafely(restoreTarget)
+                        ) {
+                            focusModalDialog(nextTopDialog);
+                        }
+                    }
+                }
             }
         };
 
@@ -145,7 +245,7 @@ export function createShellOverlayController(options) {
             }
         };
 
-        const record = { close, ownerPluginId };
+        const record = { close, dialogElement, ownerPluginId };
         activeModals.push(record);
         onModalStateChange?.();
         backdrop.addEventListener("mousedown", handleBackdropMouseDown);
@@ -153,6 +253,11 @@ export function createShellOverlayController(options) {
         return close;
     };
 
+    /**
+     * @param {ShellDialogSpec} spec
+     * @param {string | null} [ownerPluginId]
+     * @returns {Promise<boolean>}
+     */
     const showConfirm = (spec, ownerPluginId = null) =>
         new Promise((resolve) => {
             let settled = false;
@@ -179,6 +284,11 @@ export function createShellOverlayController(options) {
             }
         });
 
+    /**
+     * @param {ShellPromptSpec} spec
+     * @param {string | null} [ownerPluginId]
+     * @returns {Promise<string | null>}
+     */
     const showPrompt = (spec, ownerPluginId = null) =>
         new Promise((resolve) => {
             let settled = false;
@@ -195,6 +305,7 @@ export function createShellOverlayController(options) {
 
             const submit = () => {
                 const candidate = refs.input.value.trim();
+                /** @type {string | null} */
                 let errorText = null;
                 if (typeof spec?.validate === "function") {
                     try {
@@ -236,6 +347,11 @@ export function createShellOverlayController(options) {
             selectPromptStemOrAll(refs.input, Boolean(spec?.selectStem));
         });
 
+    /**
+     * @param {ShellDialogSpec} spec
+     * @param {string | null} [ownerPluginId]
+     * @returns {{ close: () => void }}
+     */
     const showDialog = (spec, ownerPluginId = null) => {
         const { bodyCleanup: initialCleanup, dialog } = buildCustomDialogElement(
             documentObject,
@@ -273,6 +389,11 @@ export function createShellOverlayController(options) {
         };
     };
 
+    /**
+     * @param {ShellPopoverSpec} spec
+     * @param {string | null} [ownerPluginId]
+     * @returns {{ close: () => void }}
+     */
     const showPopover = (spec, ownerPluginId = null) => {
         closeActivePopover();
         if (!spec || !spec.anchor || typeof spec.mount !== "function") {
@@ -285,6 +406,7 @@ export function createShellOverlayController(options) {
         popover.setAttribute("aria-label", String(spec.ariaLabel ?? "Popover"));
 
         let closed = false;
+        /** @type {(() => void) | null} */
         let mountCleanup = null;
 
         const handleOutsideMouseDown = (event) => {
@@ -337,6 +459,7 @@ export function createShellOverlayController(options) {
             }
         };
 
+        /** @type {(() => void) | void | null} */
         let returned = null;
         try {
             returned = spec.mount(popover, close);
@@ -378,9 +501,23 @@ export function createShellOverlayController(options) {
         return { close };
     };
 
+    const closeTopModal = () => {
+        const topModal = activeModals[activeModals.length - 1] ?? null;
+        if (!topModal) {
+            return false;
+        }
+        try {
+            topModal.close();
+        } catch {
+            // Isolate top-modal teardown failures during back navigation.
+        }
+        return true;
+    };
+
     return {
         closeForOwner,
         closePopover: closeActivePopover,
+        closeTopModal,
         dispose() {
             closeActivePopover();
             for (const modal of [...activeModals]) {
@@ -471,6 +608,7 @@ function buildCustomDialogElement(documentObject, spec) {
     bodyHost.className = "shell-dialog-body";
     dialog.append(header, bodyHost);
 
+    /** @type {(() => void) | null} */
     let bodyCleanup = null;
     if (typeof spec?.body === "function") {
         try {
@@ -539,6 +677,18 @@ function buildPromptDialogElement(documentObject, spec) {
 }
 
 /**
+ * Focuses the first tab-focusable element inside `dialogElement`, falling back to `dialogElement`.
+ * @param {HTMLElement} dialogElement Active modal dialog container.
+ */
+function focusModalDialog(dialogElement) {
+    const focusable = collectFocusableElements(dialogElement);
+    const target = focusable[0] ?? dialogElement;
+    if (!restoreFocusSafely(target)) {
+        dialogElement.focus?.();
+    }
+}
+
+/**
  * Positions an anchored shell popover relative to `anchor` clamped within viewport edges.
  * @param {HTMLElement} popover Floating popover element.
  * @param {HTMLElement} anchor Trigger element.
@@ -563,8 +713,12 @@ function positionShellPopover(popover, anchor, placement, align, globalObject) {
         popoverRect && Number.isFinite(popoverRect.height) && popoverRect.height > 0
             ? popoverRect.height
             : POPOVER_ESTIMATED_HEIGHT_PX;
-    const viewportWidth = Number.isFinite(globalObject.innerWidth) ? globalObject.innerWidth : 1200;
-    const viewportHeight = Number.isFinite(globalObject.innerHeight) ? globalObject.innerHeight : 800;
+    const rawInnerWidth = globalObject.innerWidth;
+    const rawInnerHeight = globalObject.innerHeight;
+    const viewportWidth =
+        typeof rawInnerWidth === "number" && Number.isFinite(rawInnerWidth) ? rawInnerWidth : 1200;
+    const viewportHeight =
+        typeof rawInnerHeight === "number" && Number.isFinite(rawInnerHeight) ? rawInnerHeight : 800;
 
     const rawLeft = align === "end" ? anchorRect.right - width : anchorRect.left;
     const rawTop =

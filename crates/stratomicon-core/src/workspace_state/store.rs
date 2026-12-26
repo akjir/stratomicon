@@ -393,20 +393,25 @@ fn apply_plugin_batch_updates(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use serde_json::json;
 
-    use super::*;
     use crate::workspace_state::MAX_EXTERNAL_PLUGIN_STATE_BYTES;
+
+    use super::*;
+
+    static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos();
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "stratomicon-{label}-{}-{nanos}",
+            "stratomicon-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ))
     }

@@ -53,9 +53,10 @@ export function createShellSessionStateController(options) {
         state,
         workspaceStore,
     } = options;
+    const rawDebounceMs = options.debounceMs;
     const debounceMs =
-        Number.isFinite(options.debounceMs) && options.debounceMs >= 0
-            ? options.debounceMs
+        typeof rawDebounceMs === "number" && Number.isFinite(rawDebounceMs) && rawDebounceMs >= 0
+            ? rawDebounceMs
             : DEFAULT_SESSION_STATE_DEBOUNCE_MS;
 
     /** @type {import("./session_restore.js").SessionRuntimeState} */
@@ -553,10 +554,10 @@ function buildPluginStateApi(runtime, restoreDeps, context) {
                 unregistered = true;
                 if (runtime.providers.get(pluginId) === record) {
                     runtime.providers.delete(pluginId);
+                    runtime.dirtyPlugins.delete(pluginId);
+                    runtime.pendingManualPayloads.delete(pluginId);
+                    runtime.inFlightManualPayloads.delete(pluginId);
                 }
-                runtime.dirtyPlugins.delete(pluginId);
-                runtime.pendingManualPayloads.delete(pluginId);
-                runtime.inFlightManualPayloads.delete(pluginId);
                 registrationDisposers.delete(unregister);
             };
             registrationDisposers.add(unregister);

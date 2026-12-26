@@ -64,7 +64,7 @@ export function createRibbonActionRegistrar(context, plugin) {
             id: actionId,
             isActive: typeof spec.isActive === "function" ? spec.isActive : null,
             onClick: spec.onClick,
-            order: Number.isFinite(spec.order) ? spec.order : 100,
+            order: typeof spec.order === "number" && Number.isFinite(spec.order) ? spec.order : 100,
             placement,
             pluginId,
             title,
@@ -127,7 +127,7 @@ export function createTopBarStatusItemRegistrar(context, pluginId) {
         const entry = {
             container,
             id: itemId,
-            order: Number.isFinite(spec.order) ? spec.order : 100,
+            order: typeof spec.order === "number" && Number.isFinite(spec.order) ? spec.order : 100,
             pluginId,
         };
         state.topBarItems.push(entry);

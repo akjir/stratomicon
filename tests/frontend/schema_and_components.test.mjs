@@ -1765,7 +1765,7 @@ test("app-base.css enforces STRAT-UI-005 tokens, STRAT-UI-007 LTR raw editor iso
         "app-base.css must contain zero literal colors outside permitted modal scrims"
     );
 
-    const rawEditorMatch = cssText.match(/(?:^|\n\n)\.raw-nom-editor\s*\{([^}]*)\}/);
+    const rawEditorMatch = cssText.match(/(?:^|\r?\n\r?\n)\.raw-nom-editor\s*\{([^}]*)\}/);
     assert.ok(rawEditorMatch !== null);
     assert.ok(rawEditorMatch[1].includes("direction: ltr;"));
     assert.ok(rawEditorMatch[1].includes("unicode-bidi: isolate;"));

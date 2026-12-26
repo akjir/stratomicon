@@ -172,7 +172,7 @@ export function createExternalFileDropHandler(context) {
 
 /**
  * Creates desktop window chrome and platform capability synchronization helpers.
- * @param {{ documentObject: Document, getSettingsController: () => ShellSettingsController, getVaultController: () => ShellVaultController, notify: (message: string, tone?: string) => void, onWindowStateSynced?: () => void, state: ShellHostState & { disposed?: boolean } }} context Window chrome context.
+ * @param {{ documentObject: Document, getSettingsController: () => ShellSettingsController | null, getVaultController: () => ShellVaultController | null, notify: (message: string, tone?: string) => void, onWindowStateSynced?: () => void, state: ShellHostState & { disposed?: boolean } }} context Window chrome context.
  * @returns {{ handleWindowFrameChange: (frameMode: string) => Promise<void>, refreshPlatformCapabilities: () => Promise<PlatformCapabilities | null>, refreshWindowState: () => Promise<WindowState>, syncWindowChrome: () => void }}
  */
 export function createWindowChromeController(context) {
@@ -190,17 +190,20 @@ export function createWindowChromeController(context) {
             state.platformCapabilities !== null
                 ? Boolean(state.platformCapabilities.folderPickerSupported)
                 : Boolean(state.windowState.available);
-        getVaultController().setFolderPickerAvailable(folderPickerSupported);
+        getVaultController()?.setFolderPickerAvailable(folderPickerSupported);
     };
 
     const syncWindowChrome = () => {
         syncWindowChromeAttributes(documentObject, state.windowState);
-        getSettingsController().setWindowState(state.windowState);
+        getSettingsController()?.setWindowState(state.windowState);
         syncFolderPickerCapability();
         onWindowStateSynced?.();
     };
 
     const refreshPlatformCapabilities = async () => {
+        if (state.disposed) {
+            return null;
+        }
         if (typeof state.transport?.getPlatformCapabilities !== "function") {
             state.platformCapabilities = null;
             syncFolderPickerCapability();
@@ -213,6 +216,9 @@ export function createWindowChromeController(context) {
             }
             state.platformCapabilities = capabilities;
         } catch {
+            if (state.disposed) {
+                return null;
+            }
             state.platformCapabilities = null;
         }
         if (!state.disposed) {
@@ -222,6 +228,9 @@ export function createWindowChromeController(context) {
     };
 
     const refreshWindowState = async () => {
+        if (state.disposed) {
+            return state.windowState;
+        }
         if (typeof state.transport?.getWindowState !== "function") {
             state.windowState = createDefaultWindowState();
             syncWindowChrome();
@@ -234,6 +243,9 @@ export function createWindowChromeController(context) {
             }
             state.windowState = windowState;
         } catch {
+            if (state.disposed) {
+                return state.windowState;
+            }
             state.windowState = createDefaultWindowState();
         }
         if (!state.disposed) {
@@ -243,6 +255,9 @@ export function createWindowChromeController(context) {
     };
 
     const handleWindowFrameChange = async (frameMode) => {
+        if (state.disposed) {
+            return;
+        }
         const normalized = frameMode === "native" ? "native" : "custom";
         if (typeof state.transport?.setConfigOption !== "function") {
             return;
@@ -253,7 +268,13 @@ export function createWindowChromeController(context) {
                 "window_frame",
                 normalized
             );
+            if (state.disposed) {
+                return;
+            }
             await refreshWindowState();
+            if (state.disposed) {
+                return;
+            }
             notify(
                 normalized === "native"
                     ? "Switched to native OS window frame in config.nom."
@@ -261,7 +282,9 @@ export function createWindowChromeController(context) {
                 "success"
             );
         } catch (error) {
-            notify(formatShellError(error), "error");
+            if (!state.disposed) {
+                notify(formatShellError(error), "error");
+            }
         }
     };
 

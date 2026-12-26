@@ -10,6 +10,53 @@
     background: var(--bg);
 }
 
+.startup-error-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 1240;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg);
+    padding: 24px 16px;
+}
+
+.startup-error-dialog {
+    width: 100%;
+    max-width: 460px;
+    padding: 22px 24px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    box-shadow: var(--shadow-popover);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.startup-error-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.startup-error-message {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+}
+
+.startup-error-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+    padding-top: 4px;
+}
+
 .tile-shell-frame {
     width: 100%;
     height: 100vh;
@@ -240,6 +287,106 @@ body.tile-is-resizing-column {
     flex-shrink: 0;
 }
 
+.tile-mobile-cycle-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-alt);
+    color: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.tile-mobile-cycle-btn:hover:not(:disabled) {
+    background: var(--surface-hover);
+    border-color: var(--accent);
+    color: var(--text);
+}
+
+.tile-mobile-cycle-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+.tile-mobile-cycle-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+@keyframes tile-connection-pulse {
+    0%,
+    100% {
+        opacity: 1;
+    }
+
+    50% {
+        opacity: 0.65;
+    }
+}
+
+.tile-connection-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-alt);
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.tile-connection-pill:hover:not(:disabled) {
+    filter: brightness(1.06);
+}
+
+.tile-connection-pill:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+.tile-connection-pill[data-state="reconnecting"] {
+    border-color: var(--warn);
+    background: var(--warn-soft);
+    color: var(--warn);
+    animation: tile-connection-pulse 1.8s ease-in-out infinite;
+}
+
+.tile-connection-pill[data-state="disconnected"] {
+    border-color: var(--danger);
+    background: var(--danger-soft);
+    color: var(--danger);
+}
+
+.tile-connection-pill-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    html:not([data-motion="no-preference"]) .tile-connection-pill[data-state="reconnecting"] {
+        animation: none;
+    }
+}
+
+html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
+    animation: none;
+}
+
 .tile-topbar-pill-btn {
     display: inline-flex;
     align-items: center;
@@ -445,15 +592,27 @@ body.tile-is-resizing-column {
 }
 
 .tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-actions {
-    flex: 1;
+    flex: 1 1 auto;
+    min-width: 0;
     flex-direction: row;
-    justify-content: space-around;
+    justify-content: flex-start;
+    justify-content: safe center;
     gap: 2px;
+    padding: 4px 3px;
+    margin: -4px 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+}
+
+.tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-actions::-webkit-scrollbar {
+    display: none;
 }
 
 .tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-bottom,
 .tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-bottom-plugins {
     flex-direction: row;
+    flex-shrink: 0;
     padding-top: 0;
     padding-left: 6px;
     border-top: none;
@@ -471,6 +630,7 @@ body.tile-is-resizing-column {
     height: 44px;
     padding: 2px 6px;
     flex-direction: column;
+    flex-shrink: 0;
     gap: 2px;
 }
 
@@ -508,6 +668,16 @@ body.tile-is-resizing-column {
 .tile-app-shell[data-breakpoint="mobile"] .tile-active-window-pill {
     max-width: 145px;
     padding: 0 8px;
+}
+
+.tile-app-shell[data-breakpoint="mobile"] .tile-mobile-cycle-btn {
+    width: 30px;
+    height: 30px;
+}
+
+.tile-app-shell[data-breakpoint="mobile"] .tile-connection-pill {
+    max-width: 120px;
+    padding: 0 7px;
 }
 
 /* Region C: Tiling Stage */

@@ -6,18 +6,25 @@
 #[cfg(test)]
 use std::fs;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use super::*;
 
+static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock after epoch")
         .as_nanos();
-    std::env::temp_dir().join(format!("stratomicon-platform-os-{label}-{nanos}"))
+    let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "stratomicon-platform-os-{label}-{}-{nanos}-{sequence}",
+        std::process::id()
+    ))
 }
 
 #[test]
@@ -281,17 +288,31 @@ fn sanitize_file_filters_bounds_counts_normalizes_extensions_and_skips_invalid_e
 
 #[test]
 fn normalize_dialog_file_path_handles_local_paths_file_urls_android_saf_and_rejections() {
-    let local = FilePath::from(PathBuf::from("/home/stefan/vault/Welcome.nom"));
-    assert_eq!(
-        normalize_dialog_file_path(local).as_deref(),
-        Some("/home/stefan/vault/Welcome.nom")
+    #[cfg(windows)]
+    let (sample_local_path, sample_file_url, injected_raw, bidi_raw) = (
+        r"C:\Users\alice\vault\Welcome.nom",
+        "file:///C:/Users/alice/vault/Welcome.nom",
+        "C:\\tmp\\evil\0path.nom",
+        "C:\\tmp\\evil\u{202E}nom.exe",
+    );
+    #[cfg(not(windows))]
+    let (sample_local_path, sample_file_url, injected_raw, bidi_raw) = (
+        "/tmp/stratomicon-vault/Welcome.nom",
+        "file:///tmp/stratomicon-vault/Welcome.nom",
+        "/tmp/evil\0path.nom",
+        "/tmp/evil\u{202E}nom.exe",
     );
 
-    let file_url =
-        FilePath::from_str("file:///home/stefan/vault/Welcome.nom").expect("file url parse");
+    let local = FilePath::from(PathBuf::from(sample_local_path));
+    assert_eq!(
+        normalize_dialog_file_path(local).as_deref(),
+        Some(sample_local_path)
+    );
+
+    let file_url = FilePath::from_str(sample_file_url).expect("file url parse");
     assert_eq!(
         normalize_dialog_file_path(file_url).as_deref(),
-        Some("/home/stefan/vault/Welcome.nom")
+        Some(sample_local_path)
     );
 
     let saf_uri = FilePath::from_str(
@@ -308,10 +329,10 @@ fn normalize_dialog_file_path_handles_local_paths_file_urls_android_saf_and_reje
     let empty_path = FilePath::from(PathBuf::from("   "));
     assert_eq!(normalize_dialog_file_path(empty_path), None);
 
-    let injected_path = FilePath::from(PathBuf::from("/tmp/evil\0path.nom"));
+    let injected_path = FilePath::from(PathBuf::from(injected_raw));
     assert_eq!(normalize_dialog_file_path(injected_path), None);
 
-    let bidi_path = FilePath::from(PathBuf::from("/tmp/evil\u{202E}nom.exe"));
+    let bidi_path = FilePath::from(PathBuf::from(bidi_raw));
     assert_eq!(normalize_dialog_file_path(bidi_path), None);
 
     for rejected_url in [
@@ -332,29 +353,41 @@ fn normalize_dialog_file_path_handles_local_paths_file_urls_android_saf_and_reje
 
 #[test]
 fn validate_local_open_path_accepts_clean_paths_and_rejects_injected_or_oversized_paths() {
-    assert_eq!(
-        validate_local_open_path(Path::new("/home/stefan/vault/paper.pdf")).expect("clean path"),
-        "/home/stefan/vault/paper.pdf"
+    #[cfg(windows)]
+    let (clean_path, nul_path, bidi_path, dash_file, dash_dir, traversal_path, oversized) = (
+        r"C:\Users\alice\vault\paper.pdf",
+        "C:\\tmp\\bad\0file.pdf",
+        "C:\\tmp\\bad\u{202E}file.pdf",
+        r"C:\tmp\-flag.pdf",
+        r"C:\tmp\-dir\paper.pdf",
+        r"C:\tmp\..\Windows\win.ini",
+        format!(r"C:\{}", "a".repeat(MAX_PICKED_PATH_BYTES - 2)),
     );
-    assert!(matches!(
-        validate_local_open_path(Path::new("")),
-        Err(IpcError::ExternalOpenFailed)
-    ));
-    assert!(matches!(
-        validate_local_open_path(Path::new("/tmp/bad\0file.pdf")),
-        Err(IpcError::ExternalOpenFailed)
-    ));
-    assert!(matches!(
-        validate_local_open_path(Path::new("/tmp/bad\u{202E}file.pdf")),
-        Err(IpcError::ExternalOpenFailed)
-    ));
-    let oversized = format!("/{}", "a".repeat(MAX_PICKED_PATH_BYTES));
-    for rejected in [
-        "relative/paper.pdf",
-        "-flag.pdf",
+    #[cfg(not(windows))]
+    let (clean_path, nul_path, bidi_path, dash_file, dash_dir, traversal_path, oversized) = (
+        "/home/stefan/vault/paper.pdf",
+        "/tmp/bad\0file.pdf",
+        "/tmp/bad\u{202E}file.pdf",
         "/tmp/-flag.pdf",
         "/tmp/-dir/paper.pdf",
         "/tmp/../etc/passwd",
+        format!("/{}", "a".repeat(MAX_PICKED_PATH_BYTES)),
+    );
+
+    assert_eq!(oversized.len(), MAX_PICKED_PATH_BYTES + 1);
+    assert_eq!(
+        validate_local_open_path(Path::new(clean_path)).expect("clean path"),
+        clean_path
+    );
+    for rejected in [
+        "",
+        "relative/paper.pdf",
+        "-flag.pdf",
+        nul_path,
+        bidi_path,
+        dash_file,
+        dash_dir,
+        traversal_path,
         oversized.as_str(),
     ] {
         assert!(
@@ -365,6 +398,52 @@ fn validate_local_open_path_accepts_clean_paths_and_rejects_injected_or_oversize
             "expected ExternalOpenFailed for `{rejected}`"
         );
     }
+}
+
+#[test]
+fn simplify_windows_verbatim_path_strips_short_drive_and_unc_prefixes_only() {
+    let drive_simplified = simplify_windows_verbatim_path_str(r"\\?\C:\Users\Alice\paper.pdf");
+    assert_eq!(drive_simplified.as_ref(), r"C:\Users\Alice\paper.pdf");
+    assert!(matches!(drive_simplified, Cow::Borrowed(_)));
+
+    assert_eq!(
+        simplify_windows_verbatim_path_str(r"\\?\c:\Users\Alice\paper.pdf").as_ref(),
+        r"c:\Users\Alice\paper.pdf"
+    );
+
+    let unc_simplified = simplify_windows_verbatim_path_str(r"\\?\UNC\server\share\paper.pdf");
+    assert_eq!(unc_simplified.as_ref(), r"\\server\share\paper.pdf");
+    assert!(matches!(unc_simplified, Cow::Owned(_)));
+
+    assert_eq!(
+        simplify_windows_verbatim_path_str(r"\\?\unc\server\share\paper.pdf").as_ref(),
+        r"\\server\share\paper.pdf"
+    );
+    assert_eq!(
+        simplify_windows_verbatim_path_str(r"\\?\UNC\").as_ref(),
+        r"\\?\UNC\"
+    );
+
+    let max_short_drive = format!(r"\\?\C:\{}", "a".repeat(WINDOWS_MAX_PATH_BYTES - 4));
+    assert_eq!(
+        simplify_windows_verbatim_path_str(&max_short_drive).as_ref(),
+        format!(r"C:\{}", "a".repeat(WINDOWS_MAX_PATH_BYTES - 4))
+    );
+
+    let long_drive = format!(r"\\?\C:\{}", "a".repeat(WINDOWS_MAX_PATH_BYTES - 3));
+    assert_eq!(
+        simplify_windows_verbatim_path_str(&long_drive).as_ref(),
+        long_drive.as_str()
+    );
+
+    assert_eq!(
+        simplify_windows_verbatim_path_str(r"\\?\Volume{01234567}\paper.pdf").as_ref(),
+        r"\\?\Volume{01234567}\paper.pdf"
+    );
+    assert_eq!(
+        simplify_windows_verbatim_path_str("/tmp/paper.pdf").as_ref(),
+        "/tmp/paper.pdf"
+    );
 }
 
 #[test]

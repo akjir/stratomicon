@@ -83,6 +83,11 @@ impl LogService {
         self.store.filter_gate()
     }
 
+    /// Flushes and closes the cached active log file handle without disabling logging.
+    pub(crate) fn flush_and_close_active_file(&mut self) {
+        self.store.flush_and_close_active_file();
+    }
+
     /// Records a structured host or core subsystem diagnostic event.
     pub(crate) fn log_event(
         &mut self,
@@ -361,6 +366,12 @@ impl LogService {
     /// Registers a sensitive secret value to redact from all future diagnostic log lines.
     pub(crate) fn register_secret(&mut self, secret: &str) {
         self.store.register_secret(secret);
+    }
+
+    /// Remaps the configured local log directory path when a parent vault directory moved or renamed.
+    pub(crate) fn remap_log_directory_prefix(&mut self, old_prefix: &Path, new_prefix: &Path) {
+        self.store
+            .remap_log_directory_prefix(old_prefix, new_prefix);
     }
 
     /// Updates the active vault context label attached to daily log filenames using path and vault ID.

@@ -57,8 +57,15 @@ pub(crate) fn has_non_empty_extension(path: &str, extension: &str) -> bool {
 #[must_use]
 pub(crate) fn is_excluded_runtime_relative_path(relative_path: &str) -> bool {
     let top_segment = relative_path.split('/').next().unwrap_or("");
-    PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&top_segment)
-        || has_non_empty_extension(relative_path, ".nomp")
+    is_excluded_top_dir(top_segment) || has_non_empty_extension(relative_path, ".nomp")
+}
+
+/// Returns true when `segment` matches an excluded top-level development directory (ASCII case-insensitive).
+#[must_use]
+pub(crate) fn is_excluded_top_dir(segment: &str) -> bool {
+    PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS
+        .iter()
+        .any(|dir| segment.eq_ignore_ascii_case(dir))
 }
 
 /// Returns true when the body after `.` is a valid non-`.nom` file extension token.
@@ -76,7 +83,7 @@ pub(crate) fn is_valid_extension_body(stripped: &str) -> bool {
 pub(crate) fn validate_manifest_runtime_path_str(raw_path: &str) -> Result<&str, PluginError> {
     let validated = validate_plugin_relative_path(raw_path)?;
     let top_segment = validated.split('/').next().unwrap_or("");
-    if PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&top_segment) {
+    if is_excluded_top_dir(top_segment) {
         return Err(PluginError::InvalidRelativePath);
     }
     Ok(validated)
@@ -182,10 +189,15 @@ mod tests {
         );
         for excluded in [
             "node_modules/pkg/index.js",
+            "Node_Modules/a.js",
             "target/out.bin",
+            "TARGET/out.bin",
             "tests/case.nom",
+            "Tests/fixture.txt",
             "wasm/src/lib.rs",
+            "WASM/src/lib.rs",
             "wasm",
+            "WASM",
             "nested/inner.nomp",
             "archive.NOMP",
         ] {
@@ -195,6 +207,21 @@ mod tests {
                     Err(PluginError::InvalidRelativePath)
                 ),
                 "expected InvalidRelativePath for `{excluded}`"
+            );
+        }
+
+        for manifest_excluded in [
+            "WASM/src/lib.rs",
+            "Tests/fixture.txt",
+            "Node_Modules/a.js",
+            "TARGET/out.bin",
+        ] {
+            assert!(
+                matches!(
+                    validate_manifest_runtime_path_str(manifest_excluded),
+                    Err(PluginError::InvalidRelativePath)
+                ),
+                "manifest path must reject mixed-case excluded dev dir `{manifest_excluded}`"
             );
         }
     }

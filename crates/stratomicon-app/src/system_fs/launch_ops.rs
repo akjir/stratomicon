@@ -5,6 +5,8 @@
 
 #[cfg(target_os = "linux")]
 use std::env;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 #[cfg(unix)]
@@ -76,6 +78,10 @@ const DESKTOP_MIME_TABLE: &[(&str, &str)] = &[
     (".yml", "text/plain"),
     (".zip", "application/zip"),
 ];
+
+/// Win32 process creation flag allocating a dedicated interactive console window (`CREATE_NEW_CONSOLE`).
+#[cfg(target_os = "windows")]
+const WINDOWS_CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 /// Lists OS applications registered to open `raw_path` based on its MIME type.
 ///
@@ -247,11 +253,23 @@ fn spawn_platform_terminal(directory: &Path) -> Result<(), IpcError> {
         return Ok(());
     }
     for candidate in ["pwsh.exe", "powershell.exe", "cmd.exe"] {
-        if spawn_detached(candidate, &[], Some(directory)).is_ok() {
+        if spawn_windows_console(candidate, directory).is_ok() {
             return Ok(());
         }
     }
     Err(IpcError::OsLaunchFailed)
+}
+
+/// Spawns a Windows console shell in a new interactive console window with inherited console stdio.
+#[cfg(target_os = "windows")]
+fn spawn_windows_console(program: &str, working_directory: &Path) -> Result<(), IpcError> {
+    let mut command = Command::new(program);
+    command.creation_flags(WINDOWS_CREATE_NEW_CONSOLE);
+    if working_directory.is_dir() {
+        command.current_dir(working_directory);
+    }
+    let _ = command.spawn().map_err(|_| IpcError::OsLaunchFailed)?;
+    Ok(())
 }
 
 /// Fallback terminal launch stub for other desktop targets.

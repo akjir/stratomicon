@@ -21,9 +21,9 @@ use stratomicon_plugin::ActiveCoreVaultSeed;
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    hash_regular_file_revision, read_regular_file_bounded_utf8, verify_expected_file_revision,
-    write_bytes_atomically_new, write_utf8_atomically, write_utf8_atomically_checked,
-    FileStatSignature,
+    hash_regular_file_revision, read_regular_file_bounded_utf8, rename_with_retry,
+    verify_expected_file_revision, write_bytes_atomically_new, write_utf8_atomically,
+    write_utf8_atomically_checked, FileStatSignature,
 };
 use crate::nom::CreateEntityRequest;
 use crate::revision::Revision;
@@ -637,7 +637,7 @@ impl FileStore {
         if let Some(expected_revision) = expected {
             verify_expected_file_revision(source_absolute, source_relative, expected_revision)?;
         }
-        fs::rename(source_absolute, target_absolute)?;
+        rename_with_retry(source_absolute, target_absolute)?;
         Ok(FileStatSignature::from_path(target_absolute))
     }
 

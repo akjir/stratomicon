@@ -14,7 +14,28 @@
 import { restoreFocusSafely } from "../shared/dom.js";
 import { createShellIcon } from "../shared/icons.js";
 import { computeStageLayout } from "./layout_solver.js";
+import { MAX_TOTAL_WINDOWS, isTypeLaunchable } from "./types.js";
 import { createWindowShell } from "./window_shell.js";
+
+const ACTION_MENU_DRAWERS = Object.freeze([
+    { icon: "panel-left", label: "left drawer", openKey: "leftOpen", side: "left" },
+    { icon: "panel-right", label: "right drawer", openKey: "rightOpen", side: "right" },
+    { icon: "panel-bottom", label: "bottom drawer", openKey: "bottomOpen", side: "bottom" },
+]);
+
+const DROP_PREVIEW_LABELS = Object.freeze({
+    bottom: "Split bottom",
+    center: "Swap windows",
+    left: "Split left",
+    right: "Split right",
+    "root-bottom": "Dock across bottom",
+    "root-left": "Dock full left",
+    "root-right": "Dock full right",
+    "root-top": "Dock across top",
+    top: "Split top",
+});
+
+const MAX_CLOSE_GUARD_ITERATIONS = MAX_TOTAL_WINDOWS * 4;
 
 /**
  * Creates the Region C Tiling Stage renderer and mounted-window lifecycle registry.
@@ -43,13 +64,7 @@ export function createTilingStage(options) {
     /** @type {WeakMap<HTMLIFrameElement, string>} */
     const iframeToWindowId = new WeakMap();
     /** @type {TileStageLayout} */
-    let latestLayout = {
-        exceedsStageBounds: false,
-        gutters: [],
-        leafRects: new Map(),
-        requiredSize: { height: 0, width: 0 },
-        splitRects: new Map(),
-    };
+    let latestLayout = createEmptyStageLayout();
     let latestEffectiveMode = "tiled";
     /** @type {HTMLElement | null} */
     let activeActionMenu = null;
@@ -67,6 +82,7 @@ export function createTilingStage(options) {
     let lastDropPreviewHeight = -1;
     let lastDropPreviewKind = "";
     let lastDropPreviewLabel = "";
+    let disposed = false;
 
     const windowsLayer = documentObject.createElement("div");
     windowsLayer.className = "tile-stage-windows";
@@ -217,28 +233,20 @@ export function createTilingStage(options) {
             menu.appendChild(sep);
         };
 
-        if (availability.left) {
-            addItem(
-                drawerState.leftOpen ? "Hide left drawer" : "Show left drawer",
-                "panel-left",
-                () => shell.toggleDrawer("left")
-            );
+        let hasAnyDrawer = false;
+        for (const drawerEntry of ACTION_MENU_DRAWERS) {
+            if (availability[drawerEntry.side]) {
+                hasAnyDrawer = true;
+                addItem(
+                    drawerState[drawerEntry.openKey]
+                        ? `Hide ${drawerEntry.label}`
+                        : `Show ${drawerEntry.label}`,
+                    drawerEntry.icon,
+                    () => shell.toggleDrawer(/** @type {WindowDrawerSide} */ (drawerEntry.side))
+                );
+            }
         }
-        if (availability.right) {
-            addItem(
-                drawerState.rightOpen ? "Hide right drawer" : "Show right drawer",
-                "panel-right",
-                () => shell.toggleDrawer("right")
-            );
-        }
-        if (availability.bottom) {
-            addItem(
-                drawerState.bottomOpen ? "Hide bottom drawer" : "Show bottom drawer",
-                "panel-bottom",
-                () => shell.toggleDrawer("bottom")
-            );
-        }
-        if (availability.left || availability.right || availability.bottom) {
+        if (hasAnyDrawer) {
             addSeparator();
         }
 
@@ -249,6 +257,7 @@ export function createTilingStage(options) {
             addItem("Split below (new)", "split-column", () =>
                 onWindowAction("split-bottom", windowId)
             );
+            addItem("Duplicate window", "copy", () => onWindowAction("duplicate", windowId));
         }
         addItem("Flip split direction", "swap", () => onWindowAction("toggle-axis", windowId));
         addItem(
@@ -286,8 +295,14 @@ export function createTilingStage(options) {
         documentObject.body?.appendChild(menu);
         const anchorRect = anchorElement.getBoundingClientRect();
         const menuRect = menu.getBoundingClientRect();
-        const viewportW = Number.isFinite(globalObject.innerWidth) ? globalObject.innerWidth : 1280;
-        const viewportH = Number.isFinite(globalObject.innerHeight) ? globalObject.innerHeight : 800;
+        const viewportW =
+            typeof globalObject.innerWidth === "number" && Number.isFinite(globalObject.innerWidth)
+                ? globalObject.innerWidth
+                : 1280;
+        const viewportH =
+            typeof globalObject.innerHeight === "number" && Number.isFinite(globalObject.innerHeight)
+                ? globalObject.innerHeight
+                : 800;
         const left = Math.max(
             8,
             Math.min(anchorRect.right - menuRect.width, viewportW - menuRect.width - 8)
@@ -435,16 +450,14 @@ export function createTilingStage(options) {
                 handle.addEventListener("keydown", (event) => {
                     const liveGutter = currentEntry.gutter;
                     const step = event.shiftKey ? 0.1 : 0.04;
-                    if (liveGutter.axis === "row" && event.key === "ArrowLeft") {
+                    const isRow = liveGutter.axis === "row";
+                    if ((isRow && event.key === "ArrowLeft") || (!isRow && event.key === "ArrowUp")) {
                         event.preventDefault();
                         onKeyboardResizeSplit(liveGutter.splitId, -step);
-                    } else if (liveGutter.axis === "row" && event.key === "ArrowRight") {
-                        event.preventDefault();
-                        onKeyboardResizeSplit(liveGutter.splitId, step);
-                    } else if (liveGutter.axis === "column" && event.key === "ArrowUp") {
-                        event.preventDefault();
-                        onKeyboardResizeSplit(liveGutter.splitId, -step);
-                    } else if (liveGutter.axis === "column" && event.key === "ArrowDown") {
+                    } else if (
+                        (isRow && event.key === "ArrowRight") ||
+                        (!isRow && event.key === "ArrowDown")
+                    ) {
                         event.preventDefault();
                         onKeyboardResizeSplit(liveGutter.splitId, step);
                     } else if (event.key === "Enter" || event.key === "0") {
@@ -503,6 +516,9 @@ export function createTilingStage(options) {
     };
 
     const reconcile = (stageRect, policy, liveSplitOverride = null) => {
+        if (disposed) {
+            return latestLayout;
+        }
         latestEffectiveMode = policy.effectiveMode;
         if (liveSplitOverride !== null && policy.effectiveMode === "tiled") {
             const tiledLayout = computeStageLayout(liveSplitOverride, stageRect, {
@@ -547,13 +563,7 @@ export function createTilingStage(options) {
         const activeTree = liveSplitOverride ?? activeWorkspace?.root ?? null;
 
         if (!activeTree) {
-            latestLayout = {
-                exceedsStageBounds: false,
-                gutters: [],
-                leafRects: new Map(),
-                requiredSize: { height: 0, width: 0 },
-                splitRects: new Map(),
-            };
+            latestLayout = createEmptyStageLayout();
             clearGutters();
             if (activeActionMenu !== null) {
                 closeActionMenu(false);
@@ -623,12 +633,10 @@ export function createTilingStage(options) {
 
         for (const [windowId, shell] of mountedShells.entries()) {
             const record = aliveById.get(windowId) ?? null;
-            if (!record || record.workspaceId !== activeWorkspaceId) {
-                shell.setHidden(true);
-                shell.setFocused(false);
-                continue;
-            }
-            const rect = tiledLayout.leafRects.get(windowId);
+            const rect =
+                record && record.workspaceId === activeWorkspaceId
+                    ? tiledLayout.leafRects.get(windowId)
+                    : null;
             if (!rect) {
                 shell.setHidden(true);
                 shell.setFocused(false);
@@ -672,7 +680,7 @@ export function createTilingStage(options) {
         const nextWidth = Math.round(previewRect.width);
         const nextHeight = Math.round(previewRect.height);
         const nextKind = dropTarget.placement === "center" ? "swap" : "split";
-        const nextLabel = formatPreviewLabel(dropTarget);
+        const nextLabel = DROP_PREVIEW_LABELS[dropTarget.placement] ?? "Move";
         if (nextLeft !== lastDropPreviewLeft) {
             lastDropPreviewLeft = nextLeft;
             dropPreview.style.left = `${nextLeft}px`;
@@ -703,6 +711,12 @@ export function createTilingStage(options) {
         }
     };
 
+    /**
+     * @param {number} clientX
+     * @param {number} clientY
+     * @param {(() => DOMRect | null) | null} [getCachedStageClientRect]
+     * @returns {string | null}
+     */
     const resolveWindowAtPoint = (clientX, clientY, getCachedStageClientRect = null) => {
         const activeWorkspace = store.getActiveWorkspace();
         if (!activeWorkspace || !activeWorkspace.root) {
@@ -736,18 +750,49 @@ export function createTilingStage(options) {
 
     return {
         async canCloseAllWindows() {
-            for (const shell of [...mountedShells.values()]) {
-                if (typeof shell.canClose === "function") {
-                    const allowed = await shell.canClose();
+            if (disposed) {
+                return false;
+            }
+            const approvedShells = new Set();
+            let iterations = 0;
+            while (!disposed) {
+                /** @type {(MountedWindowShell & { focusTile?: () => void }) | null} */
+                let nextShell = null;
+                for (const shell of mountedShells.values()) {
+                    if (!approvedShells.has(shell)) {
+                        nextShell = shell;
+                        break;
+                    }
+                }
+                if (nextShell === null) {
+                    return !disposed;
+                }
+                if (iterations >= MAX_CLOSE_GUARD_ITERATIONS) {
+                    return false;
+                }
+                iterations += 1;
+                if (typeof nextShell.canClose === "function") {
+                    const allowed = await nextShell.canClose();
+                    if (disposed) {
+                        return false;
+                    }
+                    if (mountedShells.get(nextShell.windowId) !== nextShell) {
+                        continue;
+                    }
                     if (!allowed) {
                         return false;
                     }
                 }
+                approvedShells.add(nextShell);
             }
-            return true;
+            return false;
         },
         closeActionMenu: () => closeActionMenu(false),
         dispose() {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
             closeActionMenu(false);
             clearGutters();
             documentObject.removeEventListener("pointerdown", handleGlobalDismissMenu, true);
@@ -757,6 +802,12 @@ export function createTilingStage(options) {
                 shell.dispose();
             }
             mountedShells.clear();
+            lastEmptyLaunchpadSignature = "";
+            emptyLaunchpad.replaceChildren();
+            windowsLayer.remove();
+            guttersLayer.remove();
+            dropPreview.remove();
+            emptyLaunchpad.remove();
         },
         focusFromSandbox(windowId) {
             if (mountedShells.has(windowId)) {
@@ -778,35 +829,19 @@ export function createTilingStage(options) {
     };
 }
 
+function createEmptyStageLayout() {
+    return {
+        exceedsStageBounds: false,
+        gutters: [],
+        leafRects: new Map(),
+        requiredSize: { height: 0, width: 0 },
+        splitRects: new Map(),
+    };
+}
+
 function createSpan(documentObject, className, text) {
     const span = documentObject.createElement("span");
     span.className = className;
     span.textContent = text;
     return span;
-}
-
-function formatPreviewLabel(target) {
-    const labels = {
-        bottom: "Split bottom",
-        center: "Swap windows",
-        left: "Split left",
-        right: "Split right",
-        "root-bottom": "Dock across bottom",
-        "root-left": "Dock full left",
-        "root-right": "Dock full right",
-        "root-top": "Dock across top",
-        top: "Split top",
-    };
-    return labels[target.placement] ?? "Move";
-}
-
-function isTypeLaunchable(typeSpec) {
-    if (typeof typeSpec.ribbonVisible === "function") {
-        try {
-            return Boolean(typeSpec.ribbonVisible());
-        } catch {
-            return false;
-        }
-    }
-    return typeSpec.ribbonVisible !== false;
 }

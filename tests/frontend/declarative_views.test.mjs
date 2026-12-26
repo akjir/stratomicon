@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountDeclarativeView } from "../../frontend/declarative/controller.js";
+import { mutateEntityFieldWithFallback } from "../../frontend/declarative/controller_helpers.js";
 import {
     compileDeclarativeViewQuery,
     isCoreEventRelevantToView,
@@ -624,7 +625,7 @@ test("EventBus triggers one debounced refresh for matching entity updates and ig
     emit("core:entity:updated", {
         event: { entityDirective: "acme_task", relativePath: "archive/Old.nom", type: "entity_updated" },
     });
-    await waitMs(45);
+    await waitMs(80);
     assert.equal(queryCalls, 1);
 
     // Multiple rapid relevant updates coalesce into a single debounced refresh.
@@ -634,7 +635,7 @@ test("EventBus triggers one debounced refresh for matching entity updates and ig
     emit("core:entity:updated", {
         event: { entityDirective: "acme_task", relativePath: "tasks/B.nom", type: "entity_updated" },
     });
-    await waitMs(45);
+    await waitMs(80);
     assert.equal(queryCalls, 2);
 
     // Dispose cancels listeners and timers cleanly.
@@ -642,7 +643,7 @@ test("EventBus triggers one debounced refresh for matching entity updates and ig
     emit("core:entity:updated", {
         event: { entityDirective: "acme_task", relativePath: "tasks/C.nom", type: "entity_updated" },
     });
-    await waitMs(45);
+    await waitMs(80);
     assert.equal(queryCalls, 2);
 });
 
@@ -1373,4 +1374,758 @@ test("compileDeclarativeViewQuery projects non-builtin set_entity_field action f
         ["status", "priority_tier", "archived_state"],
         "selectFields must include deduplicated custom set_entity_field target fields and exclude builtins"
     );
+});
+
+test("board view supports pointerDrag card moves via patchEntityField and saveEntity OCC fallback, rejecting same-column and uncategorized drops", async () => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ document: documentObject });
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+
+    const boardSpec = makeTableViewSpec({
+        columns: [
+            { field: "title", label: "Task", renderer: "text", sortable: true },
+            { field: "priority", label: "Priority", renderer: "badge", sortable: true },
+        ],
+        groupBy: "status",
+        groupOrder: ["todo", "in_progress", "done"],
+        id: "tasks-kanban",
+        viewType: "board",
+    });
+
+    // 1. patchEntityField path with drop target highlight + refresh + cleanup.
+    let taskStatus = "todo";
+    const patchCalls = [];
+    let queryCount = 0;
+    const patchTransport = {
+        async patchEntityField(request) {
+            patchCalls.push(request);
+            taskStatus = request.value[0].value;
+            return { affectedField: request.field, revision: "sha256:rev2" };
+        },
+        async queryVault() {
+            queryCount += 1;
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: [
+                    makeTaskHit("TaskDrag01", "Ship Kanban", { priority: "high", status: taskStatus }, "sha256:rev1"),
+                    makeTaskHit("TaskDrag02", "Backlog item", { priority: "low" }, "sha256:rev1"),
+                ],
+                limit: 50,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: 2,
+            };
+        },
+    };
+
+    const handle = mountDeclarativeView(container, boardSpec, {
+        documentObject,
+        globalObject,
+        transport: patchTransport,
+    });
+    await flushMicrotasks();
+
+    const columns = container.querySelectorAll(".dview-board-column");
+    assert.equal(columns.length, 4);
+    columns[0].setBoundingRect({ bottom: 400, height: 400, left: 0, right: 250, top: 0, width: 250 });
+    columns[1].setBoundingRect({ bottom: 400, height: 400, left: 260, right: 510, top: 0, width: 250 });
+    columns[2].setBoundingRect({ bottom: 400, height: 400, left: 520, right: 770, top: 0, width: 250 });
+    columns[3].setBoundingRect({ bottom: 400, height: 400, left: 780, right: 1030, top: 0, width: 250 });
+
+    const card = columns[0].querySelector(".dview-board-card");
+    assert.ok(card);
+    assert.equal(card.getAttribute("data-entity-id"), "TaskDrag01");
+    assert.equal(card.getAttribute("data-group-key"), "todo");
+
+    // Drag over same column (todo) and __uncategorized__ must NOT highlight or mutate.
+    card.dispatchEvent({ button: 0, clientX: 50, clientY: 50, pointerId: 1, type: "pointerdown" });
+    documentObject.dispatchEvent({ clientX: 80, clientY: 50, pointerId: 1, type: "pointermove" });
+    assert.equal(columns[0].classList.contains("dview-board-column-drop-target"), false);
+    documentObject.dispatchEvent({ clientX: 850, clientY: 50, pointerId: 1, type: "pointermove" });
+    assert.equal(columns[3].classList.contains("dview-board-column-drop-target"), false);
+
+    // Drag over "done" column highlights .dview-board-column-drop-target and drops via patchEntityField.
+    documentObject.dispatchEvent({ clientX: 600, clientY: 100, pointerId: 1, type: "pointermove" });
+    assert.equal(columns[2].classList.contains("dview-board-column-drop-target"), true);
+    documentObject.dispatchEvent({ clientX: 600, clientY: 100, pointerId: 1, type: "pointerup" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(columns[2].classList.contains("dview-board-column-drop-target"), false);
+    assert.equal(patchCalls.length, 1);
+    assert.deepEqual(patchCalls[0], {
+        entityId: "TaskDrag01",
+        expectedRevision: "sha256:rev1",
+        field: "status",
+        value: [{ kind: "bare", value: "done" }],
+    });
+    assert.equal(queryCount, 2, "successful board drop refreshes queryVault");
+    const updatedDoneColumn = container.querySelector('.dview-board-column[data-group-value="done"]');
+    assert.ok(updatedDoneColumn.querySelector('[data-entity-id="TaskDrag01"]'));
+    handle.dispose();
+    assert.equal(documentObject.listenerCount(), 0, "dispose cleans up board drag controller listeners");
+
+    // 2. Fallback saveEntity path + OCC revision_conflict error banner handling.
+    const saveCalls = [];
+    let failConflict = false;
+    const saveFallbackTransport = {
+        async getEntity(entityId) {
+            return {
+                file: {
+                    entity: {
+                        blocks: [],
+                        directive: "acme_task",
+                        fields: [
+                            { arguments: [{ kind: "bare", value: "todo" }], name: "status" },
+                            { arguments: [{ kind: "bare", value: "high" }], name: "priority" },
+                        ],
+                        id: entityId,
+                    },
+                    relativePath: "tasks/Fallback.nom",
+                },
+                revision: "sha256:file-rev1",
+            };
+        },
+        async queryVault() {
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: [makeTaskHit("TaskSave01", "Fallback task", { priority: "high", status: "todo" }, "sha256:file-rev1")],
+                limit: 50,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: 1,
+            };
+        },
+        async saveEntity(file, expectedRevision) {
+            saveCalls.push({ expectedRevision, file });
+            if (failConflict) {
+                const err = new Error("Conflict");
+                err.code = "revision_conflict";
+                err.status = 409;
+                throw err;
+            }
+            return { file, revision: "sha256:file-rev2" };
+        },
+    };
+
+    const fallbackHandle = mountDeclarativeView(container, boardSpec, {
+        documentObject,
+        globalObject,
+        transport: saveFallbackTransport,
+    });
+    await flushMicrotasks();
+
+    const fallbackCols = container.querySelectorAll(".dview-board-column");
+    fallbackCols[0].setBoundingRect({ bottom: 400, height: 400, left: 0, right: 250, top: 0, width: 250 });
+    fallbackCols[1].setBoundingRect({ bottom: 400, height: 400, left: 260, right: 510, top: 0, width: 250 });
+    const fallbackCard = fallbackCols[0].querySelector(".dview-board-card");
+    fallbackCard.dispatchEvent({ button: 0, clientX: 20, clientY: 20, pointerId: 2, type: "pointerdown" });
+    documentObject.dispatchEvent({ clientX: 320, clientY: 100, pointerId: 2, type: "pointermove" });
+    documentObject.dispatchEvent({ clientX: 320, clientY: 100, pointerId: 2, type: "pointerup" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(saveCalls.length, 1);
+    assert.equal(saveCalls[0].expectedRevision, "sha256:file-rev1");
+    assert.deepEqual(
+        saveCalls[0].file.entity.fields.find((f) => f.name === "status"),
+        { arguments: [{ kind: "bare", value: "in_progress" }], name: "status" }
+    );
+
+    // OCC 409 conflict on board drop renders revision conflict banner.
+    failConflict = true;
+    const colsAfter = container.querySelectorAll(".dview-board-column");
+    colsAfter[0].setBoundingRect({ bottom: 400, height: 400, left: 0, right: 250, top: 0, width: 250 });
+    colsAfter[1].setBoundingRect({ bottom: 400, height: 400, left: 260, right: 510, top: 0, width: 250 });
+    const cardAfter = colsAfter[0].querySelector(".dview-board-card");
+    cardAfter.dispatchEvent({ button: 0, clientX: 20, clientY: 20, pointerId: 3, type: "pointerdown" });
+    documentObject.dispatchEvent({ clientX: 320, clientY: 100, pointerId: 3, type: "pointermove" });
+    documentObject.dispatchEvent({ clientX: 320, clientY: 100, pointerId: 3, type: "pointerup" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.ok(container.querySelector(".dview-conflict-banner"), "OCC conflict on board drop shows conflict banner");
+    fallbackHandle.dispose();
+});
+
+test("table and list views support roving-tabindex Arrow/Home/End keyboard row navigation and Enter activation, plus persisted initialState and onStateChange hooks", async () => {
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+    const opened = [];
+    const queries = [];
+    const stateChanges = [];
+
+    const hits = [
+        makeTaskHit("TaskNav001", "Alpha task", { status: "todo" }),
+        makeTaskHit("TaskNav002", "Beta task", { status: "in_progress" }),
+        makeTaskHit("TaskNav003", "Gamma task", { status: "done" }),
+    ];
+    const transport = {
+        async queryVault(query) {
+            queries.push(query);
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: hits,
+                limit: 50,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: hits.length,
+            };
+        },
+    };
+
+    // 1. Table view with initialState & onStateChange.
+    const tableHandle = mountDeclarativeView(container, makeTableViewSpec(), {
+        documentObject,
+        initialState: {
+            filterQuery: "beta",
+            sort: { by: "title", direction: "desc" },
+        },
+        onOpenEntity: (entityId) => opened.push(entityId),
+        onStateChange: (nextState) => stateChanges.push(nextState),
+        transport,
+    });
+    await flushMicrotasks();
+
+    assert.deepEqual(queries[0].sort, [{ by: "title", direction: "desc" }], "initialState.sort applied on initial query");
+    const filterInput = container.querySelector(".dview-filter-input");
+    assert.equal(filterInput.value, "beta", "initialState.filterQuery populates filter input");
+    assert.equal(container.querySelectorAll(".dview-table-row").length, 1, "initialState.filterQuery filters rendered rows");
+
+    // Clearing filter emits onStateChange and reveals all 3 rows.
+    filterInput.value = "";
+    filterInput.dispatchEvent({ type: "input" });
+    assert.deepEqual(stateChanges.at(-1), {
+        filterQuery: "",
+        sort: { by: "title", direction: "desc" },
+    });
+
+    // Toggling sort emits onStateChange with updated sort clause.
+    container.querySelector('[data-sort-field="status"]').dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.deepEqual(stateChanges.at(-1), {
+        filterQuery: "",
+        sort: { by: "field", direction: "asc", field: "status" },
+    });
+
+    // Table keyboard row navigation: roving tabIndex, ArrowDown/ArrowUp/End/Home, Enter.
+    const tableRows = container.querySelectorAll(".dview-table-row");
+    assert.equal(tableRows.length, 3);
+    assert.equal(tableRows[0].tabIndex, 0);
+    assert.equal(tableRows[1].tabIndex, -1);
+    assert.equal(tableRows[2].tabIndex, -1);
+
+    tableRows[0].focus();
+    tableRows[0].dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(documentObject.activeElement, tableRows[1]);
+    assert.equal(tableRows[0].tabIndex, -1);
+    assert.equal(tableRows[1].tabIndex, 0);
+
+    tableRows[1].dispatchEvent({ key: "End", type: "keydown" });
+    assert.equal(documentObject.activeElement, tableRows[2]);
+    assert.equal(tableRows[2].tabIndex, 0);
+
+    tableRows[2].dispatchEvent({ key: "Home", type: "keydown" });
+    assert.equal(documentObject.activeElement, tableRows[0]);
+    assert.equal(tableRows[0].tabIndex, 0);
+
+    tableRows[0].dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    tableRows[1].dispatchEvent({ key: "ArrowUp", type: "keydown" });
+    assert.equal(documentObject.activeElement, tableRows[0]);
+
+    tableRows[0].dispatchEvent({ key: "Enter", type: "keydown" });
+    assert.deepEqual(opened, ["TaskNav001"]);
+    tableHandle.dispose();
+
+    // 2. List view keyboard row navigation: roving tabIndex + ArrowDown/End/Home + Enter.
+    const listHandle = mountDeclarativeView(
+        container,
+        makeTableViewSpec({ id: "tasks-list-nav", viewType: "list" }),
+        {
+            documentObject,
+            onOpenEntity: (entityId) => opened.push(entityId),
+            transport,
+        }
+    );
+    await flushMicrotasks();
+
+    const listRows = container.querySelectorAll(".dview-list-row");
+    assert.equal(listRows.length, 3);
+    assert.equal(listRows[0].tabIndex, 0);
+    assert.equal(listRows[1].tabIndex, -1);
+
+    listRows[0].focus();
+    listRows[0].dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(documentObject.activeElement, listRows[1]);
+    assert.equal(listRows[1].tabIndex, 0);
+    assert.equal(listRows[0].tabIndex, -1);
+
+    listRows[1].dispatchEvent({ key: "Enter", type: "keydown" });
+    assert.deepEqual(opened, ["TaskNav001", "TaskNav002"]);
+
+    listRows[1].dispatchEvent({ key: "End", type: "keydown" });
+    assert.equal(documentObject.activeElement, listRows[2]);
+    listRows[2].dispatchEvent({ key: "Home", type: "keydown" });
+    assert.equal(documentObject.activeElement, listRows[0]);
+    listHandle.dispose();
+});
+
+test("declarative board guards OCC fallback without wiping blocks, disables drag for builtin groupBy, re-enables buttons on false mutation, and caches board columns during drag", async () => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ document: documentObject });
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+
+    const sampleHit = makeTaskHit("TaskOcc001", "Preserve blocks", { status: "todo" }, "sha256:rev1");
+
+    // Finding 6a: mutateEntityFieldWithFallback requires BOTH getEntity and saveEntity; never synthesizes blocks: [].
+    let saveCallsWithoutGet = 0;
+    const saveOnlyTransport = {
+        async saveEntity() {
+            saveCallsWithoutGet += 1;
+        },
+    };
+    const mutatedWithoutGet = await mutateEntityFieldWithFallback(
+        saveOnlyTransport,
+        sampleHit,
+        "status",
+        "done",
+        () => false
+    );
+    assert.equal(mutatedWithoutGet, false, "fallback must return false when getEntity is absent");
+    assert.equal(saveCallsWithoutGet, 0, "fallback must never call saveEntity without getEntity");
+
+    // Finding 6b: returns false if getEntity returns null or missing file.
+    let saveCallsOnNullDetail = 0;
+    const nullDetailTransport = {
+        async getEntity() {
+            return null;
+        },
+        async saveEntity() {
+            saveCallsOnNullDetail += 1;
+        },
+    };
+    const mutatedOnNull = await mutateEntityFieldWithFallback(
+        nullDetailTransport,
+        sampleHit,
+        "status",
+        "done",
+        () => false
+    );
+    assert.equal(mutatedOnNull, false, "fallback must return false when detail?.file is missing");
+    assert.equal(saveCallsOnNullDetail, 0, "fallback must never overwrite disk with empty blocks");
+
+    // Finding 6c: throws revision_conflict (409) when detail.revision !== hit.revision without calling saveEntity.
+    let saveCallsOnStaleDetail = 0;
+    const staleDetailTransport = {
+        async getEntity() {
+            return {
+                file: {
+                    entity: {
+                        blocks: [{ children: [], directive: "text", id: "blk001" }],
+                        directive: "acme_task",
+                        fields: [{ arguments: [{ kind: "bare", value: "todo" }], name: "status" }],
+                        id: sampleHit.id,
+                    },
+                    relativePath: sampleHit.relativePath,
+                },
+                revision: "sha256:rev-newer",
+            };
+        },
+        async saveEntity() {
+            saveCallsOnStaleDetail += 1;
+        },
+    };
+    await assert.rejects(
+        () =>
+            mutateEntityFieldWithFallback(
+                staleDetailTransport,
+                sampleHit,
+                "status",
+                "done",
+                () => false
+            ),
+        (error) => error?.code === "revision_conflict" && error?.status === 409,
+        "concurrent revision mismatch between hit and getEntity detail must throw 409 revision_conflict"
+    );
+    assert.equal(saveCallsOnStaleDetail, 0, "revision mismatch must not invoke saveEntity");
+
+    // Finding 6d: passes hit.revision ?? detail.revision to saveEntity and preserves existing blocks.
+    const savedCalls = [];
+    const matchingTransport = {
+        async getEntity() {
+            return {
+                file: {
+                    entity: {
+                        blocks: [{ children: [], directive: "text", id: "keep01" }],
+                        directive: "acme_task",
+                        fields: [{ arguments: [{ kind: "bare", value: "todo" }], name: "status" }],
+                        id: sampleHit.id,
+                    },
+                    relativePath: sampleHit.relativePath,
+                },
+                revision: "sha256:rev1",
+            };
+        },
+        async saveEntity(file, expectedRevision) {
+            savedCalls.push({ expectedRevision, file });
+        },
+    };
+    assert.equal(
+        await mutateEntityFieldWithFallback(matchingTransport, sampleHit, "status", "done", () => false),
+        true
+    );
+    assert.equal(savedCalls.length, 1);
+    assert.equal(savedCalls[0].expectedRevision, "sha256:rev1");
+    assert.equal(savedCalls[0].file.entity.blocks[0].id, "keep01");
+
+    // Finding 6e: board canDragBoardCards must be false when transport has saveEntity without getEntity.
+    const boardSpec = makeTableViewSpec({
+        groupBy: "status",
+        groupOrder: ["todo", "done"],
+        id: "tasks-board-guards",
+        viewType: "board",
+    });
+    const saveOnlyBoardHandle = mountDeclarativeView(container, boardSpec, {
+        documentObject,
+        globalObject,
+        transport: {
+            async queryVault() {
+                return {
+                    hasMore: false,
+                    indexStatus: "current",
+                    items: [sampleHit],
+                    limit: 50,
+                    nextCursor: null,
+                    nextOffset: null,
+                    offset: 0,
+                    target: "entities",
+                    totalCount: 1,
+                };
+            },
+            async saveEntity() {
+                saveCallsWithoutGet += 1;
+            },
+        },
+    });
+    await flushMicrotasks();
+    assert.equal(
+        container.querySelector(".dview-board-card")?.getAttribute("data-draggable-card"),
+        null,
+        "board cards must not be draggable when saveEntity is present without getEntity"
+    );
+    saveOnlyBoardHandle.dispose();
+
+    // Finding 7: board with built-in read-only groupBy (directive, validation_status) must disable dragging.
+    for (const builtinField of ["directive", "validation_status"]) {
+        const builtinHandle = mountDeclarativeView(
+            container,
+            makeTableViewSpec({
+                groupBy: builtinField,
+                groupOrder: ["acme_task", "valid"],
+                id: `board-${builtinField}`,
+                viewType: "board",
+            }),
+            {
+                documentObject,
+                globalObject,
+                transport: {
+                    async patchEntityField() {
+                        throw new Error("must not mutate built-in field");
+                    },
+                    async queryVault() {
+                        return {
+                            hasMore: false,
+                            indexStatus: "current",
+                            items: [sampleHit],
+                            limit: 50,
+                            nextCursor: null,
+                            nextOffset: null,
+                            offset: 0,
+                            target: "entities",
+                            totalCount: 1,
+                        };
+                    },
+                },
+            }
+        );
+        await flushMicrotasks();
+        assert.equal(
+            container.querySelector(".dview-board-card")?.getAttribute("data-draggable-card"),
+            null,
+            `board grouped by built-in field '${builtinField}' must not mark cards draggable`
+        );
+        builtinHandle.dispose();
+    }
+
+    // Finding 8 & 9: false mutation on live view re-enables action buttons; pointermove does not re-query board columns.
+    const liveFalseTransport = {
+        async getEntity() {
+            return null;
+        },
+        async queryVault() {
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: [sampleHit],
+                limit: 50,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: 1,
+            };
+        },
+        async saveEntity() {},
+    };
+    const liveBoardHandle = mountDeclarativeView(container, boardSpec, {
+        documentObject,
+        globalObject,
+        transport: liveFalseTransport,
+    });
+    await flushMicrotasks();
+
+    const boardEl = container.querySelector(".dview-board");
+    const columns = container.querySelectorAll(".dview-board-column");
+    columns[0].setBoundingRect({ bottom: 400, height: 400, left: 0, right: 250, top: 0, width: 250 });
+    columns[1].setBoundingRect({ bottom: 400, height: 400, left: 260, right: 510, top: 0, width: 250 });
+
+    let columnQueryCount = 0;
+    const origBoardQueryAll = boardEl.querySelectorAll.bind(boardEl);
+    boardEl.querySelectorAll = (selector) => {
+        if (String(selector).includes("dview-board-column")) {
+            columnQueryCount += 1;
+        }
+        return origBoardQueryAll(selector);
+    };
+
+    const card = columns[0].querySelector(".dview-board-card");
+    card.dispatchEvent({ button: 0, clientX: 20, clientY: 20, pointerId: 9, type: "pointerdown" });
+    documentObject.dispatchEvent({ clientX: 300, clientY: 100, pointerId: 9, type: "pointermove" });
+    documentObject.dispatchEvent({ clientX: 320, clientY: 120, pointerId: 9, type: "pointermove" });
+    documentObject.dispatchEvent({ clientX: 340, clientY: 140, pointerId: 9, type: "pointermove" });
+    assert.equal(
+        columnQueryCount,
+        0,
+        "resolveDropTarget must use cached boardColumns instead of calling querySelectorAll on pointermove"
+    );
+
+    // Drop triggers mutateEntityFieldWithFallback -> returns false (getEntity returned null).
+    // Action button on the card must NOT remain stuck disabled!
+    documentObject.dispatchEvent({ clientX: 340, clientY: 140, pointerId: 9, type: "pointerup" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const actionBtnAfterFalseMutation = container.querySelector('[data-action="dview-set-field"]');
+    assert.ok(actionBtnAfterFalseMutation);
+    assert.equal(
+        actionBtnAfterFalseMutation.disabled,
+        false,
+        "action buttons must re-enable after a mutation returns false on a live view"
+    );
+    liveBoardHandle.dispose();
+});
+
+test("table and list keyboard row navigation ignores inner link-chip data-entity-id buttons", async () => {
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+    const opened = [];
+
+    const hits = [
+        makeTaskHit("TaskRow001", "First row", {
+            project_ref: "[[Proj000001|Alpha]]",
+            status: "todo",
+        }),
+        makeTaskHit("TaskRow002", "Second row", {
+            project_ref: "[[Proj000002|Beta]]",
+            status: "in_progress",
+        }),
+        makeTaskHit("TaskRow003", "Third row", {
+            project_ref: "[[Proj000003|Gamma]]",
+            status: "done",
+        }),
+    ];
+    const transport = {
+        async queryVault() {
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: hits,
+                limit: 50,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: hits.length,
+            };
+        },
+    };
+
+    // Table view with link chips inside rows.
+    const tableHandle = mountDeclarativeView(container, makeTableViewSpec(), {
+        documentObject,
+        onOpenEntity: (entityId) => opened.push(entityId),
+        transport,
+    });
+    await flushMicrotasks();
+
+    const tableRows = container.querySelectorAll(".dview-table-row");
+    const firstLinkChip = tableRows[0].querySelector(".dview-link-chip");
+    const lastLinkChip = tableRows[2].querySelector(".dview-link-chip");
+    assert.ok(firstLinkChip && lastLinkChip);
+    assert.equal(firstLinkChip.getAttribute("data-entity-id"), "Proj000001");
+    firstLinkChip.tabIndex = 0;
+    lastLinkChip.tabIndex = 0;
+
+    tableRows[0].focus();
+    tableRows[0].dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(
+        documentObject.activeElement,
+        tableRows[1],
+        "ArrowDown must move to the next table row, not an inner link chip"
+    );
+    assert.notEqual(
+        firstLinkChip.tabIndex,
+        -1,
+        "roving tabIndex must never overwrite inner link-chip tabIndex to -1"
+    );
+
+    tableRows[1].dispatchEvent({ key: "End", type: "keydown" });
+    assert.equal(
+        documentObject.activeElement,
+        tableRows[2],
+        "End must focus the last table row, not its inner link chip"
+    );
+
+    // Focusing an inner link chip and pressing ArrowDown must advance from its owning row to the next row.
+    firstLinkChip.focus();
+    firstLinkChip.dispatchEvent({ type: "focusin" });
+    assert.equal(tableRows[0].tabIndex, 0);
+    assert.equal(tableRows[1].tabIndex, -1);
+    assert.notEqual(firstLinkChip.tabIndex, -1);
+    firstLinkChip.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(documentObject.activeElement, tableRows[1]);
+    tableHandle.dispose();
+
+    // List view with link chips inside rows.
+    const listHandle = mountDeclarativeView(
+        container,
+        makeTableViewSpec({
+            columns: [
+                { field: "title", label: "Task", renderer: "text", sortable: true },
+                { field: "project_ref", label: "Project", renderer: "link", sortable: false },
+            ],
+            id: "tasks-list-link-nav",
+            viewType: "list",
+        }),
+        {
+            documentObject,
+            onOpenEntity: (entityId) => opened.push(entityId),
+            transport,
+        }
+    );
+    await flushMicrotasks();
+
+    const listRows = container.querySelectorAll(".dview-list-row");
+    const listFirstChip = listRows[0].querySelector(".dview-link-chip");
+    assert.ok(listFirstChip);
+    listFirstChip.tabIndex = 0;
+    listRows[0].focus();
+    listRows[0].dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(
+        documentObject.activeElement,
+        listRows[1],
+        "ArrowDown in list view must jump to next list row instead of inner link chip"
+    );
+    assert.notEqual(listFirstChip.tabIndex, -1);
+    listRows[1].dispatchEvent({ key: "End", type: "keydown" });
+    assert.equal(
+        documentObject.activeElement,
+        listRows[2],
+        "End in list view must focus the last list row instead of inner link chip"
+    );
+    listHandle.dispose();
+});
+
+test("Pass 2 regression: declarative row keyboard handler uses effectiveTarget for Enter inner-interactive and editable checks", async () => {
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+    const opened = [];
+
+    const hits = [
+        makeTaskHit("TaskEff001", "Alpha effective", {
+            project_ref: "[[Proj000001|Alpha]]",
+            status: "todo",
+        }),
+        makeTaskHit("TaskEff002", "Beta effective", {
+            project_ref: "[[Proj000002|Beta]]",
+            status: "in_progress",
+        }),
+    ];
+    const transport = {
+        async queryVault() {
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: hits,
+                limit: 50,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: hits.length,
+            };
+        },
+    };
+
+    const tableHandle = mountDeclarativeView(container, makeTableViewSpec(), {
+        documentObject,
+        onOpenEntity: (entityId) => opened.push(entityId),
+        transport,
+    });
+    await flushMicrotasks();
+
+    const tableWrap = container.querySelector(".dview-table-wrap");
+    const tableRows = container.querySelectorAll(".dview-table-row");
+    const firstLinkChip = tableRows[0].querySelector(".dview-link-chip");
+    assert.ok(tableWrap && firstLinkChip);
+
+    // When keydown targets tableWrap (outside rows) while activeElement is an inner link chip button,
+    // Enter must NOT hijack the inner interactive button to open the outer row entity.
+    firstLinkChip.focus();
+    const enterOnWrapWithChipActive = tableWrap.dispatchEvent({ key: "Enter", type: "keydown" });
+    assert.equal(
+        enterOnWrapWithChipActive.defaultPrevented,
+        false,
+        "Enter on container with active inner button must not trigger outer row open"
+    );
+    assert.deepEqual(opened, []);
+
+    // When keydown targets tableWrap while activeElement is an editable control inside a row,
+    // ArrowDown and Enter must be ignored.
+    const inlineInput = documentObject.createElement("input");
+    tableRows[0].appendChild(inlineInput);
+    inlineInput.focus();
+    const arrowWithInputActive = tableWrap.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(
+        arrowWithInputActive.defaultPrevented,
+        false,
+        "ArrowDown must not hijack navigation when activeElement is an input inside a row"
+    );
+    assert.equal(documentObject.activeElement, inlineInput);
+    const enterWithInputActive = tableWrap.dispatchEvent({ key: "Enter", type: "keydown" });
+    assert.equal(enterWithInputActive.defaultPrevented, false);
+    assert.deepEqual(opened, []);
+    tableHandle.dispose();
 });

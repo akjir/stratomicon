@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use stratomicon_library::extract_relative_file_name;
 
 use crate::error::CoreError;
+use crate::fs_util::rename_with_retry;
 use crate::runtime::RelativeFolderPath;
 
 use super::ops::{ensure_contained_target_parent, verify_contained_target_parent_readonly};
@@ -57,11 +58,11 @@ pub(crate) fn prepare_contained_folder_move(
     source_folder: &RelativeFolderPath,
     target_folder: &RelativeFolderPath,
 ) -> Result<ResolvedFolderRename, CoreError> {
-    if target_folder
-        .as_str()
-        .strip_prefix(source_folder.as_str())
-        .is_some_and(|remainder| remainder.starts_with('/'))
-    {
+    if is_folder_descendant_with_case(
+        target_folder.as_str(),
+        source_folder.as_str(),
+        cfg!(windows),
+    ) {
         return Err(CoreError::FolderMoveIntoSelf);
     }
     let (source_absolute, canonical_source) =
@@ -165,7 +166,7 @@ pub(crate) fn rename_directory_on_disk(
     use_two_step_case_rename: bool,
 ) -> Result<(), CoreError> {
     if !use_two_step_case_rename {
-        return fs::rename(source_absolute, target_absolute)
+        return rename_with_retry(source_absolute, target_absolute)
             .map_err(|error| map_folder_rename_io_error(error, target_absolute));
     }
 
@@ -173,10 +174,10 @@ pub(crate) fn rename_directory_on_disk(
         return Err(CoreError::InvalidRelativeFolderPath);
     };
     let temporary_path = allocate_temp_folder_rename_path(parent_directory)?;
-    fs::rename(source_absolute, &temporary_path)
+    rename_with_retry(source_absolute, &temporary_path)
         .map_err(|error| map_folder_rename_io_error(error, target_absolute))?;
-    if let Err(error) = fs::rename(&temporary_path, target_absolute) {
-        let _ = fs::rename(&temporary_path, source_absolute);
+    if let Err(error) = rename_with_retry(&temporary_path, target_absolute) {
+        let _ = rename_with_retry(&temporary_path, source_absolute);
         return Err(map_folder_rename_io_error(error, target_absolute));
     }
     Ok(())
@@ -215,11 +216,11 @@ pub(crate) fn verify_folder_move_preconditions_without_mkdir(
     source_folder: &RelativeFolderPath,
     target_folder: &RelativeFolderPath,
 ) -> Result<(), CoreError> {
-    if target_folder
-        .as_str()
-        .strip_prefix(source_folder.as_str())
-        .is_some_and(|remainder| remainder.starts_with('/'))
-    {
+    if is_folder_descendant_with_case(
+        target_folder.as_str(),
+        source_folder.as_str(),
+        cfg!(windows),
+    ) {
         return Err(CoreError::FolderMoveIntoSelf);
     }
     let (source_absolute, canonical_source) =
@@ -310,6 +311,24 @@ fn enqueue_directory_children_for_removal(
         }
     }
     Ok(())
+}
+
+/// Returns true when `candidate` lies strictly beneath `ancestor` on a `/` boundary,
+/// optionally folding ASCII case for case-insensitive filesystems such as Windows NTFS.
+fn is_folder_descendant_with_case(
+    candidate: &str,
+    ancestor: &str,
+    ignore_ascii_case: bool,
+) -> bool {
+    if !ignore_ascii_case {
+        return candidate
+            .strip_prefix(ancestor)
+            .is_some_and(|remainder| remainder.starts_with('/'));
+    }
+    let Some((prefix, remainder)) = candidate.split_at_checked(ancestor.len()) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(ancestor) && remainder.starts_with('/')
 }
 
 /// Returns true when `file_type` should be unlinked directly without recursing into children.
@@ -445,4 +464,57 @@ fn resolve_contained_vault_folder(
         return Err(CoreError::InvalidRelativeFolderPath);
     }
     Ok((current, canonical_folder))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_folder_descendant_with_case_detects_case_sensitive_and_windows_self_moves() {
+        assert!(is_folder_descendant_with_case(
+            "projects/sub",
+            "projects",
+            false
+        ));
+        assert!(is_folder_descendant_with_case(
+            "projects/sub/deep",
+            "projects",
+            false
+        ));
+        assert!(!is_folder_descendant_with_case(
+            "PROJECTS/sub",
+            "projects",
+            false
+        ));
+        assert!(!is_folder_descendant_with_case(
+            "projects-two/sub",
+            "projects",
+            false
+        ));
+        assert!(!is_folder_descendant_with_case(
+            "projects", "projects", false
+        ));
+
+        assert!(is_folder_descendant_with_case(
+            "PROJECTS/sub",
+            "projects",
+            true
+        ));
+        assert!(is_folder_descendant_with_case(
+            "Projects/Sub/Deep",
+            "projects/sub",
+            true
+        ));
+        assert!(!is_folder_descendant_with_case(
+            "PROJECTS-two/sub",
+            "projects",
+            true
+        ));
+        assert!(!is_folder_descendant_with_case(
+            "PROJECTS", "projects", true
+        ));
+        assert!(!is_folder_descendant_with_case("pro", "projects", true));
+        assert!(!is_folder_descendant_with_case("ä/sub", "a", true));
+    }
 }

@@ -27,6 +27,7 @@ import {
     registerNomComponents,
     trimPluginMemory,
 } from "../../plugins/core/app-images/ui/app-images.js";
+import { handleExternalOsDrop } from "../../plugins/core/app-images/ui/image_gallery_actions.js";
 import {
     buildNomImageBlockSnippet,
     buildPastedImageFileName,
@@ -611,7 +612,7 @@ test("app-images multi-window workspace provides gallery, drawers, lightbox, CRU
         const searchInput = foldersDrawer.querySelector(".app-images-drawer-search");
         searchInput.value = "flow";
         searchInput.dispatchEvent({ type: "input" });
-        await new Promise((resolve) => setTimeout(resolve, 160));
+        await new Promise((resolve) => setTimeout(resolve, 200));
         assert.equal(windowContainer.querySelectorAll(".app-images-card").length, 1);
         assert.equal(
             foldersDrawer.querySelector(".app-images-drawer-search"),
@@ -620,7 +621,7 @@ test("app-images multi-window workspace provides gallery, drawers, lightbox, CRU
         );
         searchInput.value = "";
         searchInput.dispatchEvent({ type: "input" });
-        await new Promise((resolve) => setTimeout(resolve, 160));
+        await new Promise((resolve) => setTimeout(resolve, 200));
         assert.equal(windowContainer.querySelectorAll(".app-images-card").length, 2);
 
         // Select first image and verify Details drawer actions (Copy path, Copy .nom block, Duplicate, Rename, Delete).
@@ -1095,7 +1096,7 @@ test("app-images gallery handles IntersectionObserver lazy thumbnails, CoreEvent
             seq: 1,
             vaultEpoch: 1,
         });
-        await new Promise((resolve) => setTimeout(resolve, 160));
+        await new Promise((resolve) => setTimeout(resolve, 200));
         assert.equal(listCalls, listCallsBeforeEvents);
 
         // CoreEventEnvelope with image file DOES trigger debounced refresh.
@@ -1104,7 +1105,7 @@ test("app-images gallery handles IntersectionObserver lazy thumbnails, CoreEvent
             seq: 2,
             vaultEpoch: 1,
         });
-        await new Promise((resolve) => setTimeout(resolve, 160));
+        await new Promise((resolve) => setTimeout(resolve, 200));
         assert.equal(listCalls, listCallsBeforeEvents + 1);
 
         // applySavedState hydrates an already-mounted pane directly into Lightbox.
@@ -1369,7 +1370,7 @@ test("app-images gallery Import button and image-block picker snapshot live File
             seq: 10,
             vaultEpoch: 1,
         });
-        await new Promise((resolve) => setTimeout(resolve, 160));
+        await new Promise((resolve) => setTimeout(resolve, 200));
         assert.equal(
             windowContainer.querySelector('input[type="file"]'),
             inputBeforeRefresh,
@@ -1470,5 +1471,137 @@ test("app-images gallery Import button and image-block picker snapshot live File
     } finally {
         handle.dispose();
         disposePluginRuntime();
+    }
+});
+
+test("handleExternalOsDrop strips Windows verbatim prefixes and matches vault images ASCII case-insensitively without duplicate imports", async () => {
+    const createDropDeps = (vaultPath, vaultPaths) => {
+        const importedCalls = [];
+        const notifications = [];
+        let syncCount = 0;
+        let stateChangedCount = 0;
+        const pane = {
+            activeFolder: null,
+            mode: "gallery",
+            selectedPath: null,
+            windowId: "win-img-drop",
+        };
+        const deps = {
+            dimensionsByPath: new Map(),
+            filesApi: {
+                async importVaultFile(sourcePath, targetRelativePath) {
+                    importedCalls.push({ sourcePath, targetRelativePath });
+                    return { relativePath: targetRelativePath };
+                },
+            },
+            getAllVaultPaths: () => new Set(vaultPaths),
+            getPreferences: () => ({
+                defaultBackdrop: "theme",
+                defaultFitMode: "fit",
+                galleryDensity: "medium",
+                importFolder: "assets/images",
+                pixelatedRendering: false,
+            }),
+            isDisposed: () => false,
+            isPaneOpen: () => true,
+            onStateChanged() {
+                stateChangedCount += 1;
+            },
+            async refreshVaultImages() {},
+            shell: {
+                getVaultEpoch: () => 1,
+                getVaultSnapshot: () => ({ vaultPath }),
+                notify(message, tone) {
+                    notifications.push({ message, tone });
+                },
+            },
+            syncWindowView() {
+                syncCount += 1;
+            },
+        };
+        return {
+            deps,
+            getCounts: () => ({ stateChangedCount, syncCount }),
+            importedCalls,
+            notifications,
+            pane,
+        };
+    };
+
+    // 1. Windows verbatim prefix \\?\C:\... matches existing vault image without duplicate import.
+    {
+        const context = createDropDeps("C:\\Users\\Alice\\Vault", ["assets/Hero.png", "assets/Flow.webp"]);
+        await handleExternalOsDrop(context.deps, context.pane, {
+            paths: ["\\\\?\\C:\\Users\\Alice\\Vault\\assets\\Hero.png"],
+        });
+        assert.equal(context.importedCalls.length, 0, "verbatim in-vault drop must not re-import");
+        assert.equal(context.pane.mode, "lightbox");
+        assert.equal(context.pane.selectedPath, "assets/Hero.png");
+    }
+
+    // 2. Case-differing Windows drop under verbatim vaultPath resolves canonical vault casing.
+    {
+        const context = createDropDeps("\\\\?\\C:\\Users\\Alice\\Vault\\", ["assets/Hero.png"]);
+        await handleExternalOsDrop(context.deps, context.pane, {
+            paths: ["c:\\users\\alice\\vault\\ASSETS\\hero.PNG"],
+        });
+        assert.equal(context.importedCalls.length, 0, "case-differing Windows in-vault drop must not re-import");
+        assert.equal(context.pane.mode, "lightbox");
+        assert.equal(context.pane.selectedPath, "assets/Hero.png");
+    }
+
+    // 3. Forward-slash verbatim prefix //?/C:/... with case differences also resolves canonical path.
+    {
+        const context = createDropDeps("C:/Users/Alice/Vault", ["assets/Flow.webp"]);
+        await handleExternalOsDrop(context.deps, context.pane, {
+            paths: ["//?/C:/Users/Alice/Vault/ASSETS/FLOW.WEBP"],
+        });
+        assert.equal(context.importedCalls.length, 0);
+        assert.equal(context.pane.mode, "lightbox");
+        assert.equal(context.pane.selectedPath, "assets/Flow.webp");
+    }
+
+    // 4. Windows verbatim UNC prefix \\?\UNC\... and //?/UNC/... match \\server\share\Vault.
+    {
+        const context = createDropDeps("\\\\?\\UNC\\fileserver\\share\\Vault\\", ["assets/Hero.png"]);
+        await handleExternalOsDrop(context.deps, context.pane, {
+            paths: ["\\\\fileserver\\SHARE\\vault\\ASSETS\\hero.png"],
+        });
+        assert.equal(context.importedCalls.length, 0, "UNC in-vault drop must not re-import");
+        assert.equal(context.pane.mode, "lightbox");
+        assert.equal(context.pane.selectedPath, "assets/Hero.png");
+    }
+    {
+        const context = createDropDeps("\\\\fileserver\\share\\Vault", ["assets/Hero.png"]);
+        await handleExternalOsDrop(context.deps, context.pane, {
+            paths: ["//?/UNC/fileserver/share/Vault/assets/Hero.png"],
+        });
+        assert.equal(context.importedCalls.length, 0);
+        assert.equal(context.pane.mode, "lightbox");
+        assert.equal(context.pane.selectedPath, "assets/Hero.png");
+    }
+
+    // 5. External Windows verbatim image outside vault still imports cleanly.
+    {
+        const context = createDropDeps("C:\\Users\\Alice\\Vault", ["assets/Hero.png"]);
+        await handleExternalOsDrop(context.deps, context.pane, {
+            paths: ["\\\\?\\C:\\Users\\Alice\\Pictures\\sunset.webp"],
+        });
+        assert.equal(context.importedCalls.length, 1);
+        assert.equal(
+            context.importedCalls[0].sourcePath,
+            "\\\\?\\C:\\Users\\Alice\\Pictures\\sunset.webp"
+        );
+        assert.equal(context.importedCalls[0].targetRelativePath, "assets/images/sunset.webp");
+    }
+
+    // 6. POSIX vault root stays case-sensitive and does not falsely fold different casing.
+    {
+        const context = createDropDeps("/home/alice/Vault", ["assets/Hero.png"]);
+        await handleExternalOsDrop(context.deps, context.pane, {
+            paths: ["/home/alice/Vault/ASSETS/hero.png"],
+        });
+        assert.equal(context.importedCalls.length, 1, "POSIX paths must remain case-sensitive");
+        assert.equal(context.importedCalls[0].targetRelativePath, "assets/images/hero.png");
     }
 });

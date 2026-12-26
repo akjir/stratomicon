@@ -444,6 +444,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use stratomicon_library::nom_base::{
@@ -494,11 +495,17 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
 }
 ";
 
+    static TEST_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     fn unique_temp_vault(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let dir = std::env::temp_dir().join(format!("stratomicon-mutation-unit-{label}-{nanos}"));
+        let sequence = TEST_VAULT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "stratomicon-mutation-unit-{label}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).expect("temp vault dir");
         dir
     }

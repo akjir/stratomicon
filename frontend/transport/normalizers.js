@@ -24,6 +24,14 @@ export {
     validatePluginIdForUrl,
 } from "./errors.js";
 export {
+    normalizeConfigSnapshot,
+    normalizePluginDescriptor,
+    normalizePluginList,
+    normalizeWorkspaceStateEntry,
+    normalizeWorkspaceStateMutation,
+    normalizeWorkspaceStateSnapshot,
+} from "./norm_config_plugins.js";
+export {
     normalizeActiveSchema,
     normalizeDocumentHistoryList,
     normalizeEntityDetail,
@@ -43,20 +51,14 @@ export {
     normalizeValidationReport,
 } from "./norm_nom.js";
 export {
-    normalizeConfigSnapshot,
     normalizeCoreEventEnvelope,
     normalizeLogRecordResponse,
     normalizeLogSnapshot,
     normalizeMemoryTrimReport,
     normalizePlatformCapabilities,
-    normalizePluginDescriptor,
-    normalizePluginList,
     normalizeRuntimeStatus,
     normalizeServerStatus,
     normalizeWindowState,
-    normalizeWorkspaceStateEntry,
-    normalizeWorkspaceStateMutation,
-    normalizeWorkspaceStateSnapshot,
 } from "./norm_platform.js";
 export {
     normalizeDeletedFolder,

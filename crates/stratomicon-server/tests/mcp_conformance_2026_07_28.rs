@@ -13,6 +13,7 @@ mod tests {
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +34,8 @@ mod tests {
     use tokio::net::TcpStream;
     use tower::ServiceExt;
 
+    static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     struct HeaderRejectionCase<'a> {
         expected_header: &'a str,
         headers: Vec<(&'a str, &'a str)>,
@@ -43,8 +46,9 @@ mod tests {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "stratomicon-mcp-conformance-{label}-{}-{nanos}",
+            "stratomicon-mcp-conformance-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ))
     }

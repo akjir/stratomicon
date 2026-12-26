@@ -202,7 +202,30 @@ gradle_flavor_for_target() {
 }
 
 read_app_version() {
-    python3 - "${APP_DIR}/tauri.conf.json" <<'PY'
+    local python_cmd=()
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            if command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+                python_cmd=(python)
+            fi
+            ;;
+    esac
+    if ((${#python_cmd[@]} == 0)); then
+        if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+            python_cmd=(python3)
+        elif command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+            python_cmd=(python)
+        elif command -v py >/dev/null 2>&1 && py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+            python_cmd=(py -3)
+        else
+            die "Python 3.11+ is required to read app version from tauri.conf.json."
+        fi
+    fi
+    local config_path="${APP_DIR}/tauri.conf.json"
+    if command -v cygpath >/dev/null 2>&1; then
+        config_path="$(cygpath -w "${config_path}")"
+    fi
+    "${python_cmd[@]}" - "${config_path}" <<'PY' | tr -d '\r'
 import json
 import sys
 
@@ -437,7 +460,7 @@ resolve_targets() {
 
 check_rust_targets() {
     local installed
-    installed="$(rustup target list --installed)"
+    installed="$(rustup target list --installed | tr -d '\r')"
     local missing=()
     local target triple
     for target in "${TARGETS[@]}"; do

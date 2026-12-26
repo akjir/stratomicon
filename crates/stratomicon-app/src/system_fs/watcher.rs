@@ -536,6 +536,7 @@ fn run_watch_event_coalescer(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -543,6 +544,20 @@ mod tests {
     use stratomicon_core::{CoreApi, CoreEvent, RuntimeMode};
 
     use super::*;
+
+    static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "stratomicon-watch-{label}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ))
+    }
 
     #[test]
     fn map_notify_event_kind_produces_only_spec_change_kind_enum_values() {
@@ -576,11 +591,7 @@ mod tests {
 
     #[test]
     fn flush_coalesced_watch_events_drops_buffered_events_for_revoked_watchers() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("stratomicon-watch-filter-{nanos}"));
+        let root = unique_temp_dir("filter");
         let dir_active = root.join("active");
         let dir_revoked = root.join("revoked");
         fs::create_dir_all(&dir_active).expect("create active dir");
@@ -653,16 +664,14 @@ mod tests {
             "revoked watcher must never emit buffered events to CoreApi"
         );
 
+        registry.unwatch_all();
+        drop(registry);
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn revocation_signal_reconciles_even_when_event_channel_is_full() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("stratomicon-revocation-full-{nanos}"));
+        let root = unique_temp_dir("revocation-full");
         let watched_dir = root.join("watched");
         fs::create_dir_all(&watched_dir).expect("create watched dir");
 
@@ -711,6 +720,7 @@ mod tests {
             !registry.has_active_watch(&watch_id),
             "coalescer loop must reconcile and drop revoked watcher despite saturated channel"
         );
+        drop(registry);
         let _ = fs::remove_dir_all(&root);
     }
 }

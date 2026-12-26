@@ -1,0 +1,891 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Self-contained sandbox plugin context factory assembling scoped RPC proxies for `bridge`,
+ * `config`, `files`, `log`, `state`, `transport`, `systemFs`, `shell`, `.nom` handlers,
+ * file handlers, and the frozen `context.ui` kit. Captures zero module-level bindings so
+ * `createSandboxPluginContext.toString()` executes directly inside isolated
+ * `<iframe sandbox="allow-scripts">` documents.
+ */
+
+/**
+ * Builds the frozen plugin capability context and `.nom`/file-handler context builders for an
+ * initialized sandbox session.
+ * @param {{
+ *   activeLocalOverlayServices: Set<any>,
+ *   commandHandlers?: Map<string, Function>,
+ *   createWindowController: (rootElement: any, initialDrawerState: any) => any,
+ *   documentObject: any,
+ *   domAndTheme: { dom: any, helpers: any, theme: any },
+ *   eventListeners: Map<string, Set<Function>>,
+ *   flushDirtyStateProviders: () => void,
+ *   initPayload: Record<string, any>,
+ *   lifecycleSignal: AbortSignal,
+ *   mountedCleanups: Array<() => void>,
+ *   protocol: string,
+ *   runtime: {
+ *     activeRestoreWorkspaceState: boolean,
+ *     activeSlotId: string | null,
+ *     activeSurface: string,
+ *     activeTheme: "dark" | "light",
+ *     activeVaultEpoch: number,
+ *     activeWindowController: any,
+ *     activeWindowId: string | null,
+ *     activeWorkspaceId: number,
+ *     disposed: boolean,
+ *     stateDirty: boolean,
+ *     stateSaveTimerId: any,
+ *   },
+ *   runtimeModules: {
+ *     createSandboxComponents: (domHelpers: any) => any,
+ *     createSandboxInteractions: (deps: any) => { pointerDrag: any, selection: any, shortcuts: any },
+ *     createSandboxOverlayService: (deps: any) => any,
+ *   },
+ *   sendRpcRequest: (method: string, params?: Record<string, any>) => Promise<any>,
+ *   slotActionHandlers: Array<{ id: any, onClick: Function }>,
+ *   slotActivateHandlers: Array<Function>,
+ *   stateProviders: Array<any>,
+ *   stateSaveDebounceMs: number,
+ *   windowObject: any,
+ *   windowOpenEntityHandlers: Array<Function>,
+ *   windowOpenVaultFileHandlers: Array<Function>,
+ * }} runtimeDeps Bound sandbox bootstrap state, RPC sender, and UI factory modules.
+ */
+export function createSandboxPluginContext(runtimeDeps) {
+    const {
+        activeLocalOverlayServices,
+        commandHandlers = new Map(),
+        createWindowController,
+        documentObject,
+        domAndTheme,
+        eventListeners,
+        flushDirtyStateProviders,
+        initPayload,
+        lifecycleSignal,
+        mountedCleanups,
+        protocol,
+        runtime,
+        runtimeModules,
+        sendRpcRequest,
+        slotActionHandlers,
+        slotActivateHandlers,
+        stateProviders,
+        stateSaveDebounceMs,
+        windowObject,
+        windowOpenEntityHandlers,
+        windowOpenVaultFileHandlers,
+    } = runtimeDeps;
+
+    const pluginMeta = Object.freeze({ ...(initPayload.plugin ?? {}) });
+    const pluginId = String(pluginMeta.id ?? "");
+    const rootElement = documentObject?.getElementById?.("plugin-root") ?? documentObject?.body;
+
+    const onLocal = (topic, handler) => {
+        if (typeof topic !== "string" || typeof handler !== "function") {
+            return () => {};
+        }
+        let bucket = eventListeners.get(topic);
+        if (!bucket) {
+            bucket = new Set();
+            eventListeners.set(topic, bucket);
+        }
+        bucket.add(handler);
+        const activeBucket = bucket;
+        return () => activeBucket.delete(handler);
+    };
+
+    const runSurfaceMount = (mountFunction, mountArg) => {
+        if (runtime.disposed || typeof mountFunction !== "function") {
+            return () => {};
+        }
+        const cleanup = mountFunction(mountArg);
+        let cleaned = false;
+        const disposer = () => {
+            if (cleaned) {
+                return;
+            }
+            cleaned = true;
+            const index = mountedCleanups.indexOf(disposer);
+            if (index >= 0) {
+                mountedCleanups.splice(index, 1);
+            }
+            if (typeof cleanup === "function") {
+                cleanup();
+            } else if (cleanup && typeof cleanup.dispose === "function") {
+                cleanup.dispose();
+            }
+        };
+        mountedCleanups.push(disposer);
+        return disposer;
+    };
+
+    const matchesSlot = (surfaceKind, candidateId) => {
+        if (runtime.activeSurface !== surfaceKind) {
+            return false;
+        }
+        if (runtime.activeSlotId === null || candidateId === undefined) {
+            return true;
+        }
+        return (
+            candidateId === runtime.activeSlotId ||
+            candidateId === `${pluginId}:${runtime.activeSlotId}` ||
+            `${pluginId}:${candidateId}` === runtime.activeSlotId
+        );
+    };
+
+    const bridge = Object.freeze({ on: onLocal, protocol, request: sendRpcRequest });
+
+    const config = Object.freeze({
+        get: (scope, key = null) => sendRpcRequest("config.get", { key, scope }),
+        removeOption: (key, scope = null) => sendRpcRequest("config.removeOption", { key, scope }),
+        setOption: (key, value, scope = null) =>
+            sendRpcRequest("config.setOption", { key, scope, value }),
+    });
+
+    const files = Object.freeze({
+        copyVaultFile: (sourceRelativePath, targetRelativePath) =>
+            sendRpcRequest("files.copyVaultFile", { sourceRelativePath, targetRelativePath }),
+        createBinaryVaultFile: (relativePath, bytesBase64 = "") =>
+            sendRpcRequest("files.createBinaryVaultFile", { bytesBase64, relativePath }),
+        createRawTextFile: (relativePath, content = "") =>
+            sendRpcRequest("files.createRawTextFile", { content, relativePath }),
+        deleteFolder: (relativePath, deleteOptions = {}) =>
+            sendRpcRequest("files.deleteFolder", {
+                recursive:
+                    typeof deleteOptions === "boolean"
+                        ? deleteOptions
+                        : Boolean(deleteOptions?.recursive),
+                relativePath,
+            }),
+        deleteVaultFile: (relativePath, expectedRevision = null) =>
+            sendRpcRequest("files.deleteVaultFile", { expectedRevision, relativePath }),
+        moveFolder: (oldRelativePath, newRelativePath) =>
+            sendRpcRequest("files.moveFolder", { newRelativePath, oldRelativePath }),
+        moveVaultFile: (oldRelativePath, newRelativePath, expectedRevision = null) =>
+            sendRpcRequest("files.moveVaultFile", {
+                expectedRevision,
+                newRelativePath,
+                oldRelativePath,
+            }),
+        renameFolder: (oldRelativePath, newName) =>
+            sendRpcRequest("files.renameFolder", { newName, oldRelativePath }),
+    });
+
+    /**
+     * @param {unknown} rawFields
+     * @param {Record<string, unknown> | null} [baseFields]
+     * @returns {Record<string, string>}
+     */
+    const normalizeSandboxLogFields = (rawFields, baseFields = null) => {
+        const merged = {};
+        const sources = [];
+        if (baseFields && typeof baseFields === "object" && !Array.isArray(baseFields)) {
+            sources.push(baseFields);
+        }
+        if (rawFields && typeof rawFields === "object" && !Array.isArray(rawFields)) {
+            sources.push(rawFields);
+        }
+        let count = 0;
+        for (const source of sources) {
+            for (const key of Object.keys(source)) {
+                const trimmed = String(key).trim();
+                if (
+                    trimmed.length === 0 ||
+                    trimmed === "__proto__" ||
+                    trimmed === "constructor" ||
+                    trimmed === "prototype"
+                ) {
+                    continue;
+                }
+                const value = source[key];
+                if (
+                    value === undefined ||
+                    typeof value === "function" ||
+                    typeof value === "symbol"
+                ) {
+                    continue;
+                }
+                const boundedKey = trimmed.length > 64 ? trimmed.slice(0, 64) : trimmed;
+                if (!Object.hasOwn(merged, boundedKey)) {
+                    if (count >= 24) {
+                        continue;
+                    }
+                    count += 1;
+                }
+                if (value === null) {
+                    merged[boundedKey] = "null";
+                } else if (typeof value === "boolean") {
+                    merged[boundedKey] = value ? "true" : "false";
+                } else if (typeof value === "number") {
+                    merged[boundedKey] = Number.isFinite(value) ? String(value) : "null";
+                } else if (typeof value === "string") {
+                    merged[boundedKey] = value.length > 512 ? value.slice(0, 512) : value;
+                } else if (Array.isArray(value)) {
+                    merged[boundedKey] = `[array len=${value.length}]`;
+                } else if (typeof value === "object") {
+                    merged[boundedKey] = `{object keys=${Object.keys(value).length}}`;
+                }
+            }
+        }
+        return merged;
+    };
+
+    /**
+     * @param {Record<string, unknown> | null} [baseFields]
+     */
+    const buildSandboxLogApi = (baseFields = null) => {
+        const frozenBase = baseFields !== null ? normalizeSandboxLogFields(baseFields) : null;
+        /**
+         * @param {string} level
+         * @param {string} event
+         * @param {Record<string, unknown>} [fields]
+         * @param {string | null} [message]
+         */
+        const emitLog = (level, event, fields = {}, message = null) =>
+            sendRpcRequest("log.event", {
+                event: String(event ?? "plugin.event"),
+                fields: normalizeSandboxLogFields(fields, frozenBase),
+                level: String(level ?? "info"),
+                message: typeof message === "string" ? message : null,
+            }).catch(() => ({ recorded: false }));
+        const emitBatch = (entries) => {
+            if (!Array.isArray(entries) || entries.length === 0) {
+                return Promise.resolve({ droppedCount: 0, recordedCount: 0 });
+            }
+            const normalizedEntries = [];
+            const limit = Math.min(entries.length, 32);
+            for (let index = 0; index < limit; index += 1) {
+                const entry = entries[index];
+                if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+                    continue;
+                }
+                normalizedEntries.push({
+                    event: String(entry.event ?? "plugin.event"),
+                    fields: normalizeSandboxLogFields(entry.fields, frozenBase),
+                    level: String(entry.level ?? "info"),
+                    message: typeof entry.message === "string" ? entry.message : null,
+                });
+            }
+            if (normalizedEntries.length === 0) {
+                return Promise.resolve({ droppedCount: 0, recordedCount: 0 });
+            }
+            return sendRpcRequest("log.batch", { entries: normalizedEntries }).catch(() => ({
+                droppedCount: normalizedEntries.length,
+                recordedCount: 0,
+            }));
+        };
+        return Object.freeze({
+            batch: emitBatch,
+            debug: (event, fields = {}, message = null) => emitLog("debug", event, fields, message),
+            error: (event, fields = {}, message = null) => emitLog("error", event, fields, message),
+            event: emitLog,
+            info: (event, fields = {}, message = null) => emitLog("info", event, fields, message),
+            warn: (event, fields = {}, message = null) => emitLog("warn", event, fields, message),
+            withContext: (extraFields) =>
+                buildSandboxLogApi(normalizeSandboxLogFields(extraFields, frozenBase)),
+        });
+    };
+    const log = buildSandboxLogApi(null);
+
+    const state = Object.freeze({
+        clear: (expectedVaultEpoch = undefined) => {
+            if (runtime.stateSaveTimerId !== null) {
+                clearTimeout(runtime.stateSaveTimerId);
+                runtime.stateSaveTimerId = null;
+            }
+            runtime.stateDirty = false;
+            return sendRpcRequest("state.clear", {
+                expectedVaultEpoch:
+                    expectedVaultEpoch === undefined ? runtime.activeVaultEpoch : expectedVaultEpoch,
+            }).then((result) => Boolean(result?.saved));
+        },
+        isEnabled: () => runtime.activeRestoreWorkspaceState,
+        load: () => {
+            if (runtime.disposed || !runtime.activeRestoreWorkspaceState) {
+                return Promise.resolve(null);
+            }
+            return sendRpcRequest("state.load", {});
+        },
+        markDirty: () => {
+            if (
+                runtime.disposed ||
+                !runtime.activeRestoreWorkspaceState ||
+                stateProviders.length === 0
+            ) {
+                return;
+            }
+            runtime.stateDirty = true;
+            if (runtime.stateSaveTimerId !== null) {
+                clearTimeout(runtime.stateSaveTimerId);
+            }
+            const timerId = setTimeout(flushDirtyStateProviders, stateSaveDebounceMs);
+            const timerHandle = /** @type {any} */ (timerId);
+            if (typeof timerHandle?.unref === "function") {
+                timerHandle.unref();
+            }
+            runtime.stateSaveTimerId = timerId;
+        },
+        registerProvider: (provider) => {
+            if (
+                !provider ||
+                typeof provider.capture !== "function" ||
+                typeof provider.restore !== "function"
+            ) {
+                return () => {};
+            }
+            stateProviders.push(provider);
+            if (provider.autoRestore !== false && runtime.activeRestoreWorkspaceState) {
+                void sendRpcRequest("state.load", {})
+                    .then((entry) => {
+                        if (
+                            !runtime.disposed &&
+                            runtime.activeRestoreWorkspaceState &&
+                            stateProviders.includes(provider) &&
+                            entry &&
+                            typeof entry === "object" &&
+                            "data" in entry
+                        ) {
+                            return provider.restore({
+                                data: entry.data,
+                                version: entry.version ?? 1,
+                            });
+                        }
+                        return undefined;
+                    })
+                    .catch(() => {});
+            }
+            return () => {
+                const idx = stateProviders.indexOf(provider);
+                if (idx >= 0) {
+                    stateProviders.splice(idx, 1);
+                }
+            };
+        },
+        runRestore: async () => {
+            if (runtime.disposed || !runtime.activeRestoreWorkspaceState) {
+                return false;
+            }
+            const entry = await sendRpcRequest("state.load", {});
+            if (
+                runtime.disposed ||
+                !runtime.activeRestoreWorkspaceState ||
+                !entry ||
+                typeof entry !== "object" ||
+                !("data" in entry)
+            ) {
+                return false;
+            }
+            for (const provider of [...stateProviders]) {
+                if (runtime.disposed || !stateProviders.includes(provider)) {
+                    continue;
+                }
+                await provider.restore({ data: entry.data, version: entry.version ?? 1 });
+            }
+            return true;
+        },
+        save: (data, rawSaveOptions = {}) => {
+            if (runtime.disposed || !runtime.activeRestoreWorkspaceState) {
+                return Promise.resolve(false);
+            }
+            const saveOptions = /** @type {Record<string, any>} */ (
+                rawSaveOptions && typeof rawSaveOptions === "object" ? rawSaveOptions : {}
+            );
+            const resolvedEpoch =
+                Object.hasOwn(saveOptions, "expectedVaultEpoch") &&
+                saveOptions.expectedVaultEpoch !== undefined
+                    ? saveOptions.expectedVaultEpoch
+                    : runtime.activeVaultEpoch;
+            return sendRpcRequest("state.save", {
+                data,
+                expectedVaultEpoch: resolvedEpoch,
+                version:
+                    Number.isSafeInteger(saveOptions.version) && saveOptions.version >= 1
+                        ? saveOptions.version
+                        : 1,
+            }).then((result) => Boolean(result?.saved));
+        },
+    });
+
+    const transport = Object.freeze({
+        appendBlock: (request) => sendRpcRequest("transport.appendBlock", { request }),
+        beginChangeGroup: (request) => sendRpcRequest("transport.beginChangeGroup", { request }),
+        call: (command, args = {}) => sendRpcRequest("transport.call", { args, command }),
+        cancelChangeGroup: (changeGroupId, reason = null) =>
+            sendRpcRequest("transport.cancelChangeGroup", { changeGroupId, reason }),
+        createBinaryVaultFile: (relativePath, bytesBase64 = "") =>
+            sendRpcRequest("transport.createBinaryVaultFile", { bytesBase64, relativePath }),
+        createEntity: (request) => sendRpcRequest("transport.createEntity", { request }),
+        createFolder: (relativePath) => sendRpcRequest("transport.createFolder", { relativePath }),
+        deleteBlock: (request) => sendRpcRequest("transport.deleteBlock", { request }),
+        deleteEntity: (entityId, expectedRevision = null, changeGroupId = null) =>
+            sendRpcRequest("transport.deleteEntity", {
+                changeGroupId,
+                entityId,
+                expectedRevision,
+            }),
+        finishChangeGroup: (changeGroupId) =>
+            sendRpcRequest("transport.finishChangeGroup", { changeGroupId }),
+        getActiveSchema: () => sendRpcRequest("transport.getActiveSchema", {}),
+        getChangeGroup: (changeGroupId) =>
+            sendRpcRequest("transport.getChangeGroup", { changeGroupId }),
+        getEntity: (entityId) => sendRpcRequest("transport.getEntity", { entityId }),
+        getHistorySnapshot: (entryId) => sendRpcRequest("transport.getHistorySnapshot", { entryId }),
+        getSyncRulesFor: (relativePath) =>
+            sendRpcRequest("transport.getSyncRulesFor", { relativePath }),
+        insertBlockAfter: (request) => sendRpcRequest("transport.insertBlockAfter", { request }),
+        invokePluginCommand: (_ignored, command, payload = {}) =>
+            sendRpcRequest("transport.invokePluginCommand", { command, payload }),
+        kind: "plugin-bridge/1",
+        listDocumentHistory: (request = {}) =>
+            sendRpcRequest("transport.listDocumentHistory", { request }),
+        listEntities: (filter = {}) => sendRpcRequest("transport.listEntities", { filter }),
+        listEntitiesPage: (filter = {}) => sendRpcRequest("transport.listEntitiesPage", { filter }),
+        listFolders: () => sendRpcRequest("transport.listFolders", {}),
+        listVaultFiles: () => sendRpcRequest("transport.listVaultFiles", {}),
+        listVaultFilesPage: (filter = {}) =>
+            sendRpcRequest("transport.listVaultFilesPage", { filter }),
+        moveBlock: (request) => sendRpcRequest("transport.moveBlock", { request }),
+        moveEntity: (entityId, newRelativePath, expectedRevision = null, changeGroupId = null) =>
+            sendRpcRequest("transport.moveEntity", {
+                changeGroupId,
+                entityId,
+                expectedRevision,
+                newRelativePath,
+            }),
+        openFileExternally: (relativePath) =>
+            sendRpcRequest("transport.openFileExternally", { relativePath }),
+        openVaultFile: (relativePath, mimeType = null) =>
+            sendRpcRequest("transport.openVaultFile", { mimeType, relativePath }),
+        pluginClearWorkspaceState: (_ignored, expectedVaultEpoch = null) =>
+            sendRpcRequest("state.clear", { expectedVaultEpoch }),
+        pluginGetConfig: (_ignored, scope, key = null) =>
+            sendRpcRequest("config.get", { key, scope }),
+        pluginGetWorkspaceState: () => sendRpcRequest("state.load", {}),
+        pluginLogBatch: (_ignored, entries = []) => log.batch(entries),
+        pluginLogEvent: (_ignored, level, event, fields = {}, message = null) =>
+            sendRpcRequest("log.event", {
+                event,
+                fields: normalizeSandboxLogFields(fields),
+                level,
+                message,
+            }),
+        pluginRemoveConfigOption: (_ignored, key, scope = null) =>
+            sendRpcRequest("config.removeOption", { key, scope }),
+        pluginSaveWorkspaceState: (_ignored, version, data, expectedVaultEpoch = null) =>
+            sendRpcRequest("state.save", { data, expectedVaultEpoch, version }),
+        pluginSetConfigOption: (_ignored, key, value, scope = null) =>
+            sendRpcRequest("config.setOption", { key, scope, value }),
+        queryVault: (query = {}) => sendRpcRequest("transport.queryVault", { query }),
+        readVaultFileBase64: (relativePath) =>
+            sendRpcRequest("transport.readVaultFileBase64", { relativePath }),
+        removeEntityField: (request) => sendRpcRequest("transport.removeEntityField", { request }),
+        restoreDocumentVersion: (request) =>
+            sendRpcRequest("transport.restoreDocumentVersion", { request }),
+        saveEntity: (file, expectedRevision, changeGroupId = null) =>
+            sendRpcRequest("transport.saveEntity", { changeGroupId, expectedRevision, file }),
+        saveRawNom: (entityId, rawSource, expectedRevision, changeGroupId = null) =>
+            sendRpcRequest("transport.saveRawNom", {
+                changeGroupId,
+                entityId,
+                expectedRevision,
+                rawSource,
+            }),
+        saveRawNomFile: (relativePath, rawSource, expectedRevision) =>
+            sendRpcRequest("transport.saveRawNomFile", {
+                expectedRevision,
+                rawSource,
+                relativePath,
+            }),
+        saveRawTextFile: (relativePath, content, expectedRevision) =>
+            sendRpcRequest("transport.saveRawTextFile", {
+                content,
+                expectedRevision,
+                relativePath,
+            }),
+        setEntityField: (request) => sendRpcRequest("transport.setEntityField", { request }),
+        updateBlock: (request) => sendRpcRequest("transport.updateBlock", { request }),
+        validateRawNom: (rawSource, relativePath = null) =>
+            sendRpcRequest("transport.validateRawNom", { rawSource, relativePath }),
+    });
+
+    const SYSTEM_FS_WRAPPERS = {
+        cancelJob: (jobId) => sendRpcRequest("systemFs.cancelJob", { jobId }),
+        compressEntries: (paths, targetArchivePath, options = null) =>
+            sendRpcRequest("systemFs.compressEntries", { options, paths, targetArchivePath }),
+        copyEntries: (sourcePaths, targetDir, options = null) =>
+            sendRpcRequest("systemFs.copyEntries", { options, sourcePaths, targetDir }),
+        createDirectory: (parentPath, name) =>
+            sendRpcRequest("systemFs.createDirectory", { name, parentPath }),
+        createFile: (parentPath, name) =>
+            sendRpcRequest("systemFs.createFile", { name, parentPath }),
+        deletePermanently: (paths, options = null) =>
+            sendRpcRequest("systemFs.deletePermanently", { options, paths }),
+        emptyTrash: () => sendRpcRequest("systemFs.emptyTrash", {}),
+        getCapabilities: () => sendRpcRequest("systemFs.getCapabilities", {}),
+        listDirectory: (path, options = null) =>
+            sendRpcRequest("systemFs.listDirectory", { options, path }),
+        listOpenWithApps: (path) => sendRpcRequest("systemFs.listOpenWithApps", { path }),
+        listPlaces: () => sendRpcRequest("systemFs.listPlaces", {}),
+        listRecents: (options = null) => sendRpcRequest("systemFs.listRecents", { options }),
+        listTrash: () => sendRpcRequest("systemFs.listTrash", {}),
+        moveEntries: (sourcePaths, targetDir, options = null) =>
+            sendRpcRequest("systemFs.moveEntries", { options, sourcePaths, targetDir }),
+        openTerminal: (directoryPath) =>
+            sendRpcRequest("systemFs.openTerminal", { directoryPath }),
+        openWithApp: (path, appId = null) =>
+            sendRpcRequest("systemFs.openWithApp", { appId, path }),
+        renameEntry: (path, newName) => sendRpcRequest("systemFs.renameEntry", { newName, path }),
+        restoreTrashEntries: (ids) => sendRpcRequest("systemFs.restoreTrashEntries", { ids }),
+        searchDirectory: (rootPath, options = null) =>
+            sendRpcRequest("systemFs.searchDirectory", { options, rootPath }),
+        setExecutable: (path, executable) =>
+            sendRpcRequest("systemFs.setExecutable", { executable: Boolean(executable), path }),
+        statPath: (path) => sendRpcRequest("systemFs.statPath", { path }),
+        trashEntries: (paths) => sendRpcRequest("systemFs.trashEntries", { paths }),
+        unwatchDirectory: (watchId) => sendRpcRequest("systemFs.unwatchDirectory", { watchId }),
+        watchDirectory: (path) => sendRpcRequest("systemFs.watchDirectory", { path }),
+    };
+    const hostEnabledSystemFsMethods = Array.isArray(initPayload.systemFsMethods)
+        ? initPayload.systemFsMethods
+        : ["getCapabilities"];
+    const systemFsMethods = { getCapabilities: SYSTEM_FS_WRAPPERS.getCapabilities };
+    for (const methodName of hostEnabledSystemFsMethods) {
+        if (typeof methodName === "string" && Object.hasOwn(SYSTEM_FS_WRAPPERS, methodName)) {
+            systemFsMethods[methodName] = SYSTEM_FS_WRAPPERS[methodName];
+        }
+    }
+    const systemFs = Object.freeze(systemFsMethods);
+
+    const shell = Object.freeze({
+        closeSettings: () => sendRpcRequest("shell.closeSettings", {}),
+        closeWindow: (windowId) => sendRpcRequest("shell.closeWindow", { windowId }),
+        copyText: (text) => sendRpcRequest("shell.copyText", { text }),
+        emit: (eventName, payload) => sendRpcRequest("shell.emit", { eventName, payload }),
+        focusWindow: (windowId) => sendRpcRequest("shell.focusWindow", { windowId }),
+        getFocusedWindowId: () => sendRpcRequest("shell.getFocusedWindowId", {}),
+        getOpenWindows: () => sendRpcRequest("shell.getOpenWindows", {}),
+        getPlatformCapabilities: () => sendRpcRequest("shell.getPlatformCapabilities", {}),
+        getTheme: () => runtime.activeTheme,
+        getVaultEpoch: () => runtime.activeVaultEpoch,
+        getVaultSnapshot: () => sendRpcRequest("shell.getVaultSnapshot", {}),
+        notify: (message, tone = "info") => sendRpcRequest("shell.notify", { message, tone }),
+        on: onLocal,
+        openEntity: (entityId, blockId = null, options = {}) =>
+            sendRpcRequest("shell.openEntity", { blockId, entityId, options }),
+        openSettings: (tabId) => sendRpcRequest("shell.openSettings", { tabId }),
+        openVaultFile: (relativePath, options = {}) =>
+            sendRpcRequest("shell.openVaultFile", { options, relativePath }),
+        registerCommand: (spec) => {
+            if (
+                runtime.disposed ||
+                !spec ||
+                typeof spec !== "object" ||
+                typeof spec.id !== "string" ||
+                typeof spec.title !== "string" ||
+                typeof spec.run !== "function"
+            ) {
+                return () => {};
+            }
+            const rawId = spec.id.trim();
+            const title = spec.title.trim();
+            if (rawId.length === 0 || !/^[a-z0-9:_-]+$/.test(rawId) || title.length === 0) {
+                return () => {};
+            }
+            const commandId = rawId.length > 64 ? rawId.slice(0, 64) : rawId;
+            /** @type {Record<string, unknown>} */
+            const payload = { id: commandId, title: title.length > 80 ? title.slice(0, 80) : title };
+            /** @type {ReadonlyArray<readonly [string, number]>} */
+            const optionalCommandFields = [
+                ["category", 40],
+                ["description", 160],
+                ["shortcut", 32],
+            ];
+            for (const [key, maxLen] of optionalCommandFields) {
+                if (typeof spec[key] === "string" && spec[key].trim().length > 0) {
+                    const trimmed = spec[key].trim();
+                    payload[key] = trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+                }
+            }
+            if (typeof spec.icon === "string" && spec.icon.trim().length > 0) {
+                payload.icon = spec.icon.trim();
+            }
+            if (Array.isArray(spec.keywords)) {
+                const keywords = [];
+                for (const rawKeyword of spec.keywords) {
+                    if (keywords.length >= 8) {
+                        break;
+                    }
+                    if (typeof rawKeyword === "string" && rawKeyword.trim().length > 0) {
+                        const trimmed = rawKeyword.trim();
+                        keywords.push(trimmed.length > 32 ? trimmed.slice(0, 32) : trimmed);
+                    }
+                }
+                if (keywords.length > 0) {
+                    payload.keywords = keywords;
+                }
+            }
+            const runHandler = spec.run;
+            commandHandlers.set(commandId, runHandler);
+            void sendRpcRequest("shell.registerCommand", payload).catch(() => {
+                if (commandHandlers.get(commandId) === runHandler) {
+                    commandHandlers.delete(commandId);
+                }
+            });
+            let removed = false;
+            return () => {
+                if (removed) {
+                    return;
+                }
+                removed = true;
+                if (commandHandlers.get(commandId) === runHandler) {
+                    commandHandlers.delete(commandId);
+                    if (!runtime.disposed) {
+                        void sendRpcRequest("shell.unregisterCommand", { id: commandId }).catch(
+                            () => {}
+                        );
+                    }
+                }
+            };
+        },
+        registerRibbonAction: (spec) => {
+            if (typeof spec?.onClick !== "function") {
+                return () => {};
+            }
+            const entry = { id: spec.id, onClick: spec.onClick };
+            slotActionHandlers.push(entry);
+            let removed = false;
+            return () => {
+                if (removed) {
+                    return;
+                }
+                removed = true;
+                const index = slotActionHandlers.indexOf(entry);
+                if (index >= 0) {
+                    slotActionHandlers.splice(index, 1);
+                }
+            };
+        },
+        registerSettingsSection: (spec) => {
+            if (!matchesSlot("settings", spec?.id)) {
+                return () => {};
+            }
+            const activateHandler = typeof spec?.onActivate === "function" ? spec.onActivate : null;
+            if (activateHandler !== null) {
+                slotActivateHandlers.push(activateHandler);
+            }
+            const disposeMount = runSurfaceMount(spec?.mount, rootElement);
+            let removed = false;
+            return () => {
+                if (removed) {
+                    return;
+                }
+                removed = true;
+                if (activateHandler !== null) {
+                    const index = slotActivateHandlers.indexOf(activateHandler);
+                    if (index >= 0) {
+                        slotActivateHandlers.splice(index, 1);
+                    }
+                }
+                disposeMount();
+            };
+        },
+        registerTopBarStatusItem: (spec) =>
+            matchesSlot("top_bar", spec?.id) ? runSurfaceMount(spec?.mount, rootElement) : () => {},
+        registerWindowType: (spec) => {
+            if (!matchesSlot("window", spec?.id)) {
+                return () => {};
+            }
+            if (runtime.activeWindowController === null && rootElement) {
+                runtime.activeWindowController = createWindowController(
+                    rootElement,
+                    initPayload.initialDrawerState ?? null
+                );
+            }
+            const openEntityHandler =
+                typeof spec?.onOpenEntity === "function" ? spec.onOpenEntity : null;
+            if (openEntityHandler !== null) {
+                windowOpenEntityHandlers.push(openEntityHandler);
+            }
+            const openVaultFileHandler =
+                typeof spec?.onOpenVaultFile === "function" ? spec.onOpenVaultFile : null;
+            if (openVaultFileHandler !== null) {
+                windowOpenVaultFileHandlers.push(openVaultFileHandler);
+            }
+            const controller = runtime.activeWindowController;
+            const windowContext = Object.freeze({
+                container: controller?.surface ?? rootElement,
+                launchParams: initPayload.launchParams ?? null,
+                restoredState: initPayload.restoredState ?? null,
+                signal: lifecycleSignal,
+                windowId: runtime.activeWindowId,
+                windowShell: controller?.windowShellApi ?? null,
+                workspaceId: runtime.activeWorkspaceId,
+            });
+            const disposeMount = runSurfaceMount(spec?.mount, windowContext);
+            let removed = false;
+            return () => {
+                if (removed) {
+                    return;
+                }
+                removed = true;
+                if (openEntityHandler !== null) {
+                    const idx = windowOpenEntityHandlers.indexOf(openEntityHandler);
+                    if (idx >= 0) {
+                        windowOpenEntityHandlers.splice(idx, 1);
+                    }
+                }
+                if (openVaultFileHandler !== null) {
+                    const idx = windowOpenVaultFileHandlers.indexOf(openVaultFileHandler);
+                    if (idx >= 0) {
+                        windowOpenVaultFileHandlers.splice(idx, 1);
+                    }
+                }
+                disposeMount();
+            };
+        },
+        showConfirm: (spec) => {
+            /** @type {Record<string, unknown>} */
+            const projected = {};
+            if (spec && typeof spec === "object") {
+                if (typeof spec.body === "string") {
+                    projected.body = spec.body;
+                }
+                if (typeof spec.cancelLabel === "string") {
+                    projected.cancelLabel = spec.cancelLabel;
+                }
+                if (spec.confirmDanger !== undefined) {
+                    projected.confirmDanger = Boolean(spec.confirmDanger);
+                }
+                if (typeof spec.confirmLabel === "string") {
+                    projected.confirmLabel = spec.confirmLabel;
+                }
+                if (typeof spec.title === "string" || typeof spec.title === "number") {
+                    projected.title = String(spec.title);
+                }
+            }
+            return sendRpcRequest("shell.showConfirm", projected);
+        },
+        showPrompt: (spec) => {
+            /** @type {Record<string, unknown>} */
+            const projected = {};
+            if (spec && typeof spec === "object") {
+                if (typeof spec.confirmLabel === "string") {
+                    projected.confirmLabel = spec.confirmLabel;
+                }
+                if (typeof spec.defaultValue === "string") {
+                    projected.defaultValue = spec.defaultValue;
+                }
+                if (typeof spec.label === "string") {
+                    projected.label = spec.label;
+                }
+                if (typeof spec.placeholder === "string") {
+                    projected.placeholder = spec.placeholder;
+                }
+                if (spec.selectStem !== undefined) {
+                    projected.selectStem = Boolean(spec.selectStem);
+                }
+                if (typeof spec.title === "string" || typeof spec.title === "number") {
+                    projected.title = String(spec.title);
+                }
+            }
+            return sendRpcRequest("shell.showPrompt", projected);
+        },
+        spawnWindow: (typeId, options = {}) =>
+            sendRpcRequest("shell.spawnWindow", { options, typeId }),
+    });
+
+    const components = runtimeModules.createSandboxComponents(domAndTheme.helpers);
+    const overlays = runtimeModules.createSandboxOverlayService({
+        activeLocalOverlayServices,
+        defaultShell: initPayload.hasShellApi ? shell : null,
+        documentObject,
+        domHelpers: domAndTheme.helpers,
+        windowObject,
+    });
+    const { pointerDrag, selection, shortcuts } = runtimeModules.createSandboxInteractions({
+        documentObject,
+        domHelpers: domAndTheme.helpers,
+        windowObject,
+    });
+    const ui = Object.freeze({
+        components,
+        dom: domAndTheme.dom,
+        overlays,
+        pointerDrag,
+        selection,
+        shortcuts,
+        theme: domAndTheme.theme,
+        version: "1.0.0",
+    });
+
+    const sandboxContext = Object.freeze({
+        bridge,
+        config,
+        documentObject,
+        files,
+        globalObject: windowObject,
+        log,
+        plugin: pluginMeta,
+        pluginId,
+        shell,
+        signal: lifecycleSignal,
+        state,
+        systemFs,
+        transport,
+        ui,
+    });
+
+    const buildNomContextProxy = (nomSnapshot) =>
+        Object.freeze({
+            ...(nomSnapshot ?? {}),
+            onCancelInline: () => sendRpcRequest("nom.cancelInline", {}),
+            onCommitInline: () => sendRpcRequest("nom.commitInline", {}),
+            onDirtyChange: () => sendRpcRequest("nom.dirtyChange", {}),
+            onInputBlock: (block) => sendRpcRequest("nom.inputBlock", { block }),
+            onInputFile: (file) => sendRpcRequest("nom.inputFile", { file }),
+            onMutateBlock: (block) => sendRpcRequest("nom.mutateBlock", { block }),
+            onMutateFile: (file) => sendRpcRequest("nom.mutateFile", { file }),
+            onNavigateEntity: (entityId, blockPath = null) =>
+                sendRpcRequest("nom.navigateEntity", { blockPath, entityId }),
+            onRegisterCardChrome: (chrome) => sendRpcRequest("nom.registerCardChrome", { chrome }),
+            onRegisterCommitMode: (mode) => sendRpcRequest("nom.registerCommitMode", { mode }),
+            onStartEdit: (focusHint = null) => sendRpcRequest("nom.startEdit", { focusHint }),
+            reportHeight: (heightPx) => sendRpcRequest("nom.reportHeight", { heightPx }),
+        });
+
+    const buildNomBaseContext = () =>
+        Object.freeze({
+            config: sandboxContext.config,
+            handler: Object.freeze({ ...(initPayload.handler ?? {}) }),
+            log: sandboxContext.log,
+            pluginId: sandboxContext.pluginId,
+            resolveAssetUrl: () => null,
+            signal: sandboxContext.signal,
+            transport: sandboxContext.transport,
+            ui: sandboxContext.ui,
+        });
+
+    const buildFileHandlerContext = () =>
+        Object.freeze({
+            config: sandboxContext.config,
+            file: Object.freeze({ ...(initPayload.fileContext?.file ?? {}) }),
+            handler: Object.freeze({ ...(initPayload.fileContext?.handler ?? {}) }),
+            hasWasm: Boolean(initPayload.fileContext?.hasWasm),
+            log: sandboxContext.log,
+            openExternally: () => sendRpcRequest("file.openExternally", {}),
+            pluginId: sandboxContext.pluginId,
+            signal: sandboxContext.signal,
+            syncRules: initPayload.fileContext?.syncRules ?? null,
+            transport: sandboxContext.transport,
+            ui: sandboxContext.ui,
+            wasmEnabled: Boolean(initPayload.fileContext?.wasmEnabled),
+        });
+
+    return {
+        buildFileHandlerContext,
+        buildNomBaseContext,
+        buildNomContextProxy,
+        sandboxContext,
+    };
+}

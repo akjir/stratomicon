@@ -20,7 +20,42 @@ fi
 
 OUTPUT_PATH="${2:-}"
 
-python3 - "${REPOSITORY_ROOT}" "${PLUGIN_DIR}" "${OUTPUT_PATH}" <<'PY'
+resolve_python_cmd() {
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            if command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+                PYTHON_CMD=(python)
+                return 0
+            fi
+            ;;
+    esac
+    if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        PYTHON_CMD=(python3)
+    elif command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        PYTHON_CMD=(python)
+    elif command -v py >/dev/null 2>&1 && py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        PYTHON_CMD=(py -3)
+    else
+        echo "Python 3.11+ is required to run scripts/pack-plugin.sh." >&2
+        return 1
+    fi
+}
+
+to_host_path() {
+    local raw_path="$1"
+    if [[ -n "${raw_path}" ]] && command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "${raw_path}"
+    else
+        printf '%s\n' "${raw_path}"
+    fi
+}
+
+resolve_python_cmd
+HOST_REPOSITORY_ROOT="$(to_host_path "${REPOSITORY_ROOT}")"
+HOST_PLUGIN_DIR="$(to_host_path "${PLUGIN_DIR}")"
+HOST_OUTPUT_PATH="$(to_host_path "${OUTPUT_PATH}")"
+
+"${PYTHON_CMD[@]}" - "${HOST_REPOSITORY_ROOT}" "${HOST_PLUGIN_DIR}" "${HOST_OUTPUT_PATH}" <<'PY'
 import os
 import re
 import sys
@@ -130,7 +165,7 @@ for root, dirnames, filenames in os.walk(plugin_dir):
         dirnames[:] = sorted(
             name for name in dirnames
             if not name.startswith(".")
-            and name not in excluded_top_dirs
+            and name.lower() not in excluded_top_dirs
             and not os.path.islink(os.path.join(root, name))
         )
     else:
@@ -142,7 +177,7 @@ for root, dirnames, filenames in os.walk(plugin_dir):
     for filename in sorted(filenames):
         if filename.startswith(".") or filename.lower().endswith(".nomp"):
             continue
-        if rel_root == "." and filename in excluded_top_dirs:
+        if rel_root == "." and filename.lower() in excluded_top_dirs:
             continue
         full_path = os.path.join(root, filename)
         if os.path.islink(full_path) or not os.path.isfile(full_path):

@@ -88,24 +88,24 @@
     <text x="243" y="104" text-anchor="middle" class="label-sm">+</text>
     <text x="280" y="104" text-anchor="middle" class="mono-muted">..9</text>
 
-    <!-- Active Window Fast Switcher Pill (4A) -->
-    <rect x="312" y="85" width="224" height="30" rx="6" class="slot-win" />
-    <text x="324" y="104" class="label-sm">Documents · Welcome (1/3)</text>
-    <text x="518" y="104" text-anchor="end" class="mono">Alt+P</text>
+    <!-- Active Window Fast Switcher & Command Palette Pill (4A) -->
+    <rect x="310" y="85" width="232" height="30" rx="6" class="slot-win" />
+    <text x="320" y="104" class="label-sm">Welcome (1/3)</text>
+    <text x="532" y="104" text-anchor="end" class="mono">Alt+P / Alt+Shift+P</text>
 
     <!-- Layout & Header toggles (6B) -->
-    <rect x="546" y="85" width="70" height="30" rx="6" class="slot-shell" />
+    <rect x="548" y="85" width="66" height="30" rx="6" class="slot-shell" />
     <text x="581" y="104" text-anchor="middle" class="label-muted">Tiled</text>
-    <rect x="622" y="85" width="82" height="30" rx="6" class="slot-shell" />
-    <text x="663" y="104" text-anchor="middle" class="label-muted">Hdr: Pinned</text>
+    <rect x="620" y="85" width="82" height="30" rx="6" class="slot-shell" />
+    <text x="661" y="104" text-anchor="middle" class="label-muted">Hdr: Pinned</text>
 
     <!-- OS Drag spacer -->
-    <rect x="712" y="85" width="90" height="30" rx="6" fill="none" stroke="#2a3442" stroke-dasharray="3 3" />
-    <text x="757" y="104" text-anchor="middle" class="mono-muted">OS drag</text>
+    <rect x="708" y="85" width="82" height="30" rx="6" fill="none" stroke="#2a3442" stroke-dasharray="3 3" />
+    <text x="749" y="104" text-anchor="middle" class="mono-muted">OS drag</text>
 
-    <!-- Top Bar Plugin Status Pills (8A) -->
-    <rect x="810" y="85" width="168" height="30" rx="6" class="slot-global" />
-    <text x="894" y="104" text-anchor="middle" class="mono-green">top_bar: app-sync status</text>
+    <!-- Top Bar Plugin Status Pills & SSE Pill (8A) -->
+    <rect x="796" y="85" width="184" height="30" rx="6" class="slot-global" />
+    <text x="888" y="104" text-anchor="middle" class="mono-green">top_bar: app-sync | SSE</text>
 
     <!-- ? + Theme -->
     <rect x="986" y="85" width="60" height="30" rx="6" class="slot-shell" />
@@ -319,7 +319,7 @@
     <!-- Phone wireframe -->
     <rect x="598" y="38" width="156" height="168" rx="10" class="stage-bg" stroke="#5e9ff8" />
     <rect x="602" y="42" width="148" height="24" rx="4" class="win-header" />
-    <text x="676" y="58" text-anchor="middle" class="mono">1·2  [Welcome 1/3]</text>
+    <text x="676" y="58" text-anchor="middle" class="mono">&lt; 1·2 [Welcome] &gt;</text>
     <rect x="602" y="70" width="148" height="22" rx="3" class="slot-win" />
     <text x="676" y="85" text-anchor="middle" class="mono">40px touch-bar hdr</text>
     <rect x="602" y="96" width="148" height="72" rx="4" class="chrome-box" />
@@ -334,10 +334,10 @@
     <text x="772" y="92" class="label-muted">plugin launchers, Switcher, Vault, and Settings</text>
     <text x="772" y="108" class="label-muted">in thumb reach.</text>
 
-    <text x="772" y="136" class="label-sm">Auto-Max (&lt; 720px) + Touch-Bar Headers</text>
-    <text x="772" y="154" class="label-muted">• Shows focused window full-stage; Fast Switcher</text>
-    <text x="772" y="170" class="label-muted">  opens as a bottom sheet for instant switching.</text>
-    <text x="772" y="186" class="label-muted">• Hover-reveal disables on touch; ⋮ overflow menu</text>
-    <text x="772" y="202" class="label-muted">  exposes all drawer, workspace, and split actions.</text>
+    <text x="772" y="136" class="label-sm">Auto-Max (&lt; 720px) + Cycle + Back Stack</text>
+    <text x="772" y="154" class="label-muted">• Shows focused window full-stage with prev/next</text>
+    <text x="772" y="170" class="label-muted">  cycle buttons; Fast Switcher opens bottom sheet.</text>
+    <text x="772" y="186" class="label-muted">• Android Back dismisses menus/modals/drawers;</text>
+    <text x="772" y="202" class="label-muted">  ⋮ overflow exposes all drawer and split actions.</text>
   </g>
 </svg>

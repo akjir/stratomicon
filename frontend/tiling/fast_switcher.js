@@ -2,21 +2,28 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Accessible Fast Switcher overlay (centered command palette on desktop/tablet, thumb-reachable
- * bottom sheet on mobile) for switching open windows, closing/moving windows, and spawning plugins.
+ * Accessible Fast Switcher and Command Palette overlay (centered modal on desktop/tablet,
+ * thumb-reachable bottom sheet on mobile) for switching open windows, closing/moving windows,
+ * spawning plugins, and executing shell or plugin commands (`>` prefix or Commands scope).
  */
 
 import { collectFocusableElements, restoreFocusSafely } from "../shared/dom.js";
 import { createShellIcon } from "../shared/icons.js";
+import { isTypeLaunchable } from "./types.js";
+
+const COMMAND_PREFIX_PATTERN = /^\s*>+\s*/;
+const SCOPE_ORDER = Object.freeze(["workspace", "all", "launch", "commands"]);
 
 /**
- * Creates the Fast Switcher controller.
- * @param {{ documentObject: Document, onCloseWindow: (windowId: string) => void, onFocusWindow: (windowId: string) => void, onMoveWindowToNextWorkspace: (windowId: string) => void, onOpenStateChange?: (open: boolean) => void, onSpawnType: (typeId: string) => void, store: TileWorkspaceStore }} options Switcher dependencies.
+ * Creates the Fast Switcher and Command Palette controller.
+ * @param {{ documentObject: Document, getCommands?: () => Array<{ category?: string, description?: string, icon?: string, id: string, keywords?: Array<string>, pluginId?: string | null, shortcut?: string, title: string }>, onCloseWindow: (windowId: string) => void, onExecuteCommand?: (commandId: string) => void, onFocusWindow: (windowId: string) => void, onMoveWindowToNextWorkspace: (windowId: string) => void, onOpenStateChange?: (open: boolean) => void, onSpawnType: (typeId: string) => void, store: TileWorkspaceStore }} options Switcher dependencies.
  */
 export function createFastSwitcher(options) {
     const {
         documentObject,
+        getCommands = null,
         onCloseWindow,
+        onExecuteCommand = null,
         onFocusWindow,
         onMoveWindowToNextWorkspace,
         onOpenStateChange = null,
@@ -56,8 +63,8 @@ export function createFastSwitcher(options) {
     const searchInput = documentObject.createElement("input");
     searchInput.type = "search";
     searchInput.className = "tile-switcher-input";
-    searchInput.placeholder = "Switch open window or launch plugin...";
-    searchInput.setAttribute("aria-label", "Filter windows and plugins");
+    searchInput.placeholder = "Switch window, launch plugin, or type > for commands...";
+    searchInput.setAttribute("aria-label", "Filter windows, plugins, and commands");
 
     const closeBtn = documentObject.createElement("button");
     closeBtn.type = "button";
@@ -72,7 +79,8 @@ export function createFastSwitcher(options) {
     const workspaceScopeBtn = createScopeButton(documentObject, "Current workspace", true);
     const allScopeBtn = createScopeButton(documentObject, "All workspaces", false);
     const launchScopeBtn = createScopeButton(documentObject, "Launch plugin", false);
-    scopeBar.append(workspaceScopeBtn, allScopeBtn, launchScopeBtn);
+    const commandsScopeBtn = createScopeButton(documentObject, "Commands", false);
+    scopeBar.append(workspaceScopeBtn, allScopeBtn, launchScopeBtn, commandsScopeBtn);
 
     const listHost = documentObject.createElement("div");
     listHost.className = "tile-switcher-list";
@@ -147,10 +155,17 @@ export function createFastSwitcher(options) {
     };
 
     const setScope = (nextScope) => {
-        scope = nextScope;
+        scope = SCOPE_ORDER.includes(nextScope) ? nextScope : "workspace";
+        if (scope !== "commands") {
+            const strippedQuery = searchInput.value.replace(COMMAND_PREFIX_PATTERN, "");
+            if (strippedQuery !== searchInput.value) {
+                searchInput.value = strippedQuery;
+            }
+        }
         workspaceScopeBtn.setAttribute("aria-pressed", String(scope === "workspace"));
         allScopeBtn.setAttribute("aria-pressed", String(scope === "all"));
         launchScopeBtn.setAttribute("aria-pressed", String(scope === "launch"));
+        commandsScopeBtn.setAttribute("aria-pressed", String(scope === "commands"));
         selectedIndex = 0;
         renderList();
         if (isOpen) {
@@ -161,8 +176,29 @@ export function createFastSwitcher(options) {
     const getLaunchableWindowTypes = () =>
         store.getWindowTypes().filter((typeSpec) => isTypeLaunchable(typeSpec));
 
+    const collectCommands = () => {
+        if (typeof getCommands !== "function") {
+            return [];
+        }
+        try {
+            const rawCommands = getCommands();
+            return Array.isArray(rawCommands) ? rawCommands : [];
+        } catch {
+            return [];
+        }
+    };
+
     const buildCandidates = () => {
-        const query = searchInput.value.trim().toLowerCase();
+        const rawQuery = searchInput.value.trim();
+        const hasCommandPrefix = rawQuery.startsWith(">");
+        if (scope === "commands" || hasCommandPrefix) {
+            const commandQuery = rawQuery.replace(COMMAND_PREFIX_PATTERN, "").trim().toLowerCase();
+            return collectCommands()
+                .filter((command) => matchesCommandQuery(command, commandQuery))
+                .map((command) => ({ command, kind: "command" }));
+        }
+
+        const query = rawQuery.toLowerCase();
         const activeWorkspaceId = store.getActiveWorkspaceId();
         const activeWorkspace = store.getActiveWorkspace();
 
@@ -258,6 +294,8 @@ export function createFastSwitcher(options) {
             onFocusWindow(entry.record.windowId);
         } else if (entry.kind === "launch") {
             onSpawnType(entry.typeSpec.typeId);
+        } else if (entry.kind === "command") {
+            onExecuteCommand?.(entry.command.id);
         }
     };
 
@@ -269,10 +307,12 @@ export function createFastSwitcher(options) {
             previousSelectedIndex = -1;
             const empty = documentObject.createElement("div");
             empty.className = "tile-switcher-empty";
-            empty.textContent =
-                scope === "workspace"
-                    ? "No open windows in this workspace. Switch to Launch plugin or click a Ribbon icon."
-                    : "No matching windows or plugins.";
+            const inCommandMode = scope === "commands" || searchInput.value.trim().startsWith(">");
+            empty.textContent = inCommandMode
+                ? "No matching commands."
+                : scope === "workspace"
+                  ? "No open windows in this workspace. Switch to Launch plugin or click a Ribbon icon."
+                  : "No matching windows or plugins.";
             listHost.replaceChildren(empty);
             return;
         }
@@ -342,6 +382,8 @@ export function createFastSwitcher(options) {
 
                 rowActions.append(moveBtn, closeRowBtn);
                 row.append(leadIcon, info, rowActions);
+            } else if (entry.kind === "command") {
+                renderCommandRow(documentObject, row, entry.command);
             } else {
                 const { typeSpec } = entry;
                 const leadIcon = createShellIcon(documentObject, typeSpec.icon, "ui-icon-xs");
@@ -396,6 +438,7 @@ export function createFastSwitcher(options) {
     workspaceScopeBtn.addEventListener("click", () => setScope("workspace"));
     allScopeBtn.addEventListener("click", () => setScope("all"));
     launchScopeBtn.addEventListener("click", () => setScope("launch"));
+    commandsScopeBtn.addEventListener("click", () => setScope("commands"));
 
     searchInput.addEventListener("input", () => {
         selectedIndex = 0;
@@ -415,9 +458,10 @@ export function createFastSwitcher(options) {
         }
         if (event.key === "Tab") {
             event.preventDefault();
-            const order = ["workspace", "all", "launch"];
-            const nextIdx = (order.indexOf(scope) + (event.shiftKey ? 2 : 1)) % order.length;
-            setScope(order[nextIdx]);
+            const effectiveScope = searchInput.value.trim().startsWith(">") ? "commands" : scope;
+            const currentIndex = Math.max(0, SCOPE_ORDER.indexOf(effectiveScope));
+            const step = event.shiftKey ? SCOPE_ORDER.length - 1 : 1;
+            setScope(SCOPE_ORDER[(currentIndex + step) % SCOPE_ORDER.length]);
             return;
         }
         if (event.key === "ArrowDown" && renderedEntries.length > 0) {
@@ -478,8 +522,11 @@ export function createFastSwitcher(options) {
             isOpen = true;
             backdrop.hidden = false;
             onOpenStateChange?.(true);
-            searchInput.value = "";
-            const desiredScope = openOptions.initialScope ?? "workspace";
+            searchInput.value =
+                typeof openOptions.initialQuery === "string" ? openOptions.initialQuery : "";
+            const desiredScope =
+                openOptions.initialScope ??
+                (searchInput.value.trim().startsWith(">") ? "commands" : "workspace");
             setScope(desiredScope);
             searchInput.focus?.();
         },
@@ -506,13 +553,55 @@ function isButtonEventTarget(target) {
     return typeof element.closest === "function" && element.closest("button") !== null;
 }
 
-function isTypeLaunchable(typeSpec) {
-    if (typeof typeSpec.ribbonVisible === "function") {
-        try {
-            return Boolean(typeSpec.ribbonVisible());
-        } catch {
-            return false;
-        }
+function matchesCommandQuery(command, query) {
+    if (!command || typeof command.id !== "string" || !command.id || typeof command.title !== "string" || !command.title) {
+        return false;
     }
-    return typeSpec.ribbonVisible !== false;
+    if (!query) {
+        return true;
+    }
+    if (
+        command.title.toLowerCase().includes(query) ||
+        command.id.toLowerCase().includes(query) ||
+        (typeof command.category === "string" && command.category.toLowerCase().includes(query)) ||
+        (typeof command.description === "string" && command.description.toLowerCase().includes(query)) ||
+        (typeof command.pluginId === "string" && command.pluginId.toLowerCase().includes(query))
+    ) {
+        return true;
+    }
+    return (
+        Array.isArray(command.keywords) &&
+        command.keywords.some((keyword) => typeof keyword === "string" && keyword.toLowerCase().includes(query))
+    );
+}
+
+function renderCommandRow(documentObject, row, command) {
+    row.dataset.commandId = command.id;
+    const iconName = typeof command.icon === "string" && command.icon.length > 0 ? command.icon : "terminal";
+    const leadIcon = createShellIcon(documentObject, iconName, "ui-icon-xs");
+    const info = documentObject.createElement("div");
+    info.className = "tile-switcher-row-info";
+
+    const titleLine = documentObject.createElement("div");
+    titleLine.className = "tile-switcher-row-title";
+    titleLine.textContent = command.title;
+    info.appendChild(titleLine);
+
+    const metaParts = [command.category, command.pluginId, command.description]
+        .filter((part) => typeof part === "string" && part.trim().length > 0)
+        .map((part) => part.trim());
+    if (metaParts.length > 0) {
+        const metaLine = documentObject.createElement("div");
+        metaLine.className = "tile-switcher-row-meta";
+        metaLine.textContent = metaParts.join(" | ");
+        info.appendChild(metaLine);
+    }
+
+    row.append(leadIcon, info);
+    if (typeof command.shortcut === "string" && command.shortcut.trim().length > 0) {
+        const shortcutBadge = documentObject.createElement("kbd");
+        shortcutBadge.className = "tile-kbd";
+        shortcutBadge.textContent = command.shortcut.trim();
+        row.appendChild(shortcutBadge);
+    }
 }

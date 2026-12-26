@@ -193,7 +193,9 @@ export function selectByMarqueeRect(state, itemRects, marqueeRect, options = {})
         }
     }
 
+    /** @type {string | null} */
     let firstHit = null;
+    /** @type {string | null} */
     let lastHit = null;
     for (const item of itemRects) {
         if (!rectsIntersect(item.rect, marqueeRect)) {

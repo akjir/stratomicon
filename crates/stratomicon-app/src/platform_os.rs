@@ -72,6 +72,9 @@ const MAX_INITIAL_DIRECTORY_BYTES: usize = 4096;
 /// Maximum byte length accepted for a normalized picked path, URI, or external open target.
 const MAX_PICKED_PATH_BYTES: usize = 4096;
 
+/// Standard Win32 `MAX_PATH` limit below which `\\?\` drive prefixes are stripped for shell openers.
+const WINDOWS_MAX_PATH_BYTES: usize = 260;
+
 /// Sanitized and bounded file-extension filter ready for `tauri-plugin-dialog`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ValidatedFileFilter {
@@ -143,9 +146,10 @@ pub fn open_path_externally(app_handle: &AppHandle, absolute_path: &Path) -> Res
         return Err(IpcError::ExternalOpenUnsupported);
     }
     let path_text = validate_local_open_path(absolute_path)?;
+    let open_target = simplify_windows_verbatim_path_str(path_text);
     app_handle
         .opener()
-        .open_path(path_text, None::<&str>)
+        .open_path(open_target.into_owned(), None::<&str>)
         .map_err(|_| IpcError::ExternalOpenFailed)
 }
 
@@ -252,9 +256,10 @@ pub fn reveal_directory_in_explorer(
             return Err(IpcError::ExternalOpenFailed);
         }
         let path_text = validate_local_open_path(directory)?;
+        let open_target = simplify_windows_verbatim_path_str(path_text);
         app_handle
             .opener()
-            .open_path(path_text, None::<&str>)
+            .open_path(open_target.into_owned(), None::<&str>)
             .map_err(|_| IpcError::ExternalOpenFailed)
     }
 
@@ -283,10 +288,12 @@ pub fn reveal_file_in_explorer(
         if !absolute_path.is_file() {
             return Err(IpcError::ExternalOpenFailed);
         }
-        let _ = validate_local_open_path(absolute_path)?;
+        let path_text = validate_local_open_path(absolute_path)?;
+        let reveal_target = simplify_windows_verbatim_path_str(path_text);
+        let reveal_text: &str = reveal_target.as_ref();
         if app_handle
             .opener()
-            .reveal_item_in_dir(absolute_path)
+            .reveal_item_in_dir(Path::new(reveal_text))
             .is_ok()
         {
             return Ok(());
@@ -563,6 +570,33 @@ fn sanitize_single_filter(filter: &FilePickerFilterDto) -> Option<ValidatedFileF
     }
 
     (!extensions.is_empty()).then_some(ValidatedFileFilter { extensions, name })
+}
+
+/// Simplifies short Windows verbatim drive (`\\?\C:\...`) and UNC (`\\?\UNC\...`) prefixes before
+/// passing paths to OS shell openers (`ShellExecuteW` and File Explorer).
+#[must_use]
+fn simplify_windows_verbatim_path_str(raw: &str) -> Cow<'_, str> {
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return Cow::Borrowed(raw);
+    };
+    if let Some(unc_prefix) = rest.get(..4) {
+        if unc_prefix.eq_ignore_ascii_case(r"UNC\") {
+            if let Some(unc_tail) = rest.get(4..).filter(|tail| !tail.is_empty()) {
+                let mut simplified = String::with_capacity(2 + unc_tail.len());
+                simplified.push_str(r"\\");
+                simplified.push_str(unc_tail);
+                return Cow::Owned(simplified);
+            }
+            return Cow::Borrowed(raw);
+        }
+    }
+    let bytes = rest.as_bytes();
+    let is_drive_path =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    if is_drive_path && rest.len() < WINDOWS_MAX_PATH_BYTES {
+        return Cow::Borrowed(rest);
+    }
+    Cow::Borrowed(raw)
 }
 
 /// Validates that a local path intended for external opening is absolute, safe UTF-8, within

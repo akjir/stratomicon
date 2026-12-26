@@ -12,7 +12,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Barrier};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,12 +24,15 @@ mod tests {
         OpenedVaultFileDto, VaultFileFilterDto, WebDavSyncModeDto,
     };
 
+    static TEST_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     fn unique_temp_vault(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_VAULT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "stratomicon-bridge-parallel-{label}-{}-{nanos}",
+            "stratomicon-bridge-parallel-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ))
     }

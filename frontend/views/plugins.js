@@ -23,10 +23,42 @@ import {
 const MOUNT_STATE_BY_CONTAINER = new WeakMap();
 
 /**
+ * Normalizes optional runtime error inputs (`Map` or plain object) into a clean `Map<string, string>`.
+ * @param {Map<string, string> | Record<string, string> | null | undefined} rawErrors Per-plugin runtime error messages.
+ * @returns {Map<string, string>}
+ */
+export function normalizeRuntimeErrorsMap(rawErrors) {
+    /** @type {Map<string, string>} */
+    const normalized = new Map();
+    if (rawErrors instanceof Map) {
+        for (const [pluginId, rawMessage] of rawErrors.entries()) {
+            if (typeof pluginId === "string" && pluginId.length > 0) {
+                const message = typeof rawMessage === "string" ? rawMessage.trim() : "";
+                if (message.length > 0) {
+                    normalized.set(pluginId, message);
+                }
+            }
+        }
+        return normalized;
+    }
+    if (rawErrors && typeof rawErrors === "object") {
+        for (const [pluginId, rawMessage] of Object.entries(rawErrors)) {
+            if (pluginId.length > 0 && Object.hasOwn(rawErrors, pluginId)) {
+                const message = typeof rawMessage === "string" ? rawMessage.trim() : "";
+                if (message.length > 0) {
+                    normalized.set(pluginId, message);
+                }
+            }
+        }
+    }
+    return normalized;
+}
+
+/**
  * Renders the unified Plugins settings pane with top policy switches, search bar, and expandable rows.
  * @param {HTMLElement} container Target panel container.
  * @param {Array<PluginDescriptor>} plugins Plugin descriptor DTOs returned by `listPlugins`.
- * @param {{ allowExternalPlugins?: boolean, expandedPluginIds?: Set<string>, externalPluginsPath?: string | null, globalWasmEnabled: boolean, onOpenPluginSettings?: (tabId: string) => void, onSearchChange?: (query: string) => void, onSetHostPermissions?: (pluginId: string, permissions: Array<string>) => void, onToggleAllowExternal?: (allowed: boolean) => void, onToggleExpanded?: (pluginId: string, expanded: boolean) => void, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onToggleGlobalWasm: (enabled: boolean) => void, onTogglePluginEnabled?: (pluginId: string, enabled: boolean) => void, pluginSettingsTabIds?: Map<string, string>, searchQuery?: string }} options Interaction callbacks and policy state.
+ * @param {{ allowExternalPlugins?: boolean, expandedPluginIds?: Set<string>, externalPluginsPath?: string | null, globalWasmEnabled: boolean, onOpenPluginSettings?: (tabId: string) => void, onReloadPlugins?: (() => void) | null, onSearchChange?: (query: string) => void, onSetHostPermissions?: (pluginId: string, permissions: Array<string>) => void, onToggleAllowExternal?: (allowed: boolean) => void, onToggleExpanded?: (pluginId: string, expanded: boolean) => void, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onToggleGlobalWasm: (enabled: boolean) => void, onTogglePluginEnabled?: (pluginId: string, enabled: boolean) => void, pluginSettingsTabIds?: Map<string, string>, runtimeErrors?: Map<string, string> | Record<string, string> | null, searchQuery?: string }} options Interaction callbacks and policy state.
  */
 export function renderPluginsOverview(container, plugins, options) {
     const documentObject = container.ownerDocument;
@@ -40,6 +72,7 @@ export function renderPluginsOverview(container, plugins, options) {
     const expandedPluginIds =
         options.expandedPluginIds instanceof Set ? options.expandedPluginIds : new Set();
     const sortedPlugins = sortPluginsAlphabetically(Array.isArray(plugins) ? plugins : []);
+    const normalizedRuntimeErrors = normalizeRuntimeErrorsMap(options.runtimeErrors);
 
     const rowOptions = {
         allowExternalPlugins,
@@ -50,6 +83,7 @@ export function renderPluginsOverview(container, plugins, options) {
         onToggleExternalApproval: options.onToggleExternalApproval,
         onTogglePluginEnabled: options.onTogglePluginEnabled ?? null,
         pluginSettingsTabIds: options.pluginSettingsTabIds ?? null,
+        runtimeErrors: normalizedRuntimeErrors,
     };
 
     const policyState = {
@@ -68,7 +102,12 @@ export function renderPluginsOverview(container, plugins, options) {
     ) {
         existing.currentPlugins = sortedPlugins;
         existing.currentRowOptions = rowOptions;
+        existing.onReloadPlugins =
+            typeof options.onReloadPlugins === "function" ? options.onReloadPlugins : null;
         existing.onSearchChange = options.onSearchChange ?? null;
+        if (existing.reloadButton) {
+            existing.reloadButton.disabled = existing.onReloadPlugins === null;
+        }
         renderPolicyRows(documentObject, existing.policyList, policyState);
         if (documentObject.activeElement === existing.searchInput) {
             existing.currentQuery = String(existing.searchInput.value ?? "");
@@ -110,6 +149,16 @@ export function renderPluginsOverview(container, plugins, options) {
     searchInput.setAttribute("aria-label", "Search plugins");
     searchInput.setAttribute("data-action", "search-plugins");
     searchRow.appendChild(searchInput);
+
+    const reloadButton = documentObject.createElement("button");
+    reloadButton.type = "button";
+    reloadButton.className = "btn btn-subtle btn-xs";
+    reloadButton.setAttribute("data-action", "reload-plugins");
+    reloadButton.setAttribute("aria-label", "Reload plugins");
+    reloadButton.textContent = "Reload plugins";
+    reloadButton.disabled = typeof options.onReloadPlugins !== "function";
+    searchRow.appendChild(reloadButton);
+
     panel.appendChild(searchRow);
 
     const rowList = documentObject.createElement("div");
@@ -120,12 +169,21 @@ export function renderPluginsOverview(container, plugins, options) {
         currentPlugins: sortedPlugins,
         currentQuery: initialQuery,
         currentRowOptions: rowOptions,
+        onReloadPlugins:
+            typeof options.onReloadPlugins === "function" ? options.onReloadPlugins : null,
         onSearchChange: options.onSearchChange ?? null,
         panel,
         policyList,
+        reloadButton,
         rowList,
         searchInput,
     };
+
+    reloadButton.addEventListener("click", () => {
+        if (!reloadButton.disabled && typeof mountState.onReloadPlugins === "function") {
+            mountState.onReloadPlugins();
+        }
+    });
 
     searchInput.addEventListener("input", () => {
         mountState.currentQuery = String(searchInput.value ?? "");
@@ -144,6 +202,33 @@ export function renderPluginsOverview(container, plugins, options) {
     fragment.appendChild(panel);
     container.replaceChildren(fragment);
     MOUNT_STATE_BY_CONTAINER.set(container, mountState);
+}
+
+/**
+ * Inserts an inline runtime error banner inside `card` right above its collapsible details pane.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} card Rendered plugin card element.
+ * @param {string} errorMessage Runtime load or activation diagnostic message.
+ */
+function appendRuntimeErrorBanner(documentObject, card, errorMessage) {
+    const banner = documentObject.createElement("div");
+    banner.className = "error-banner plugin-runtime-error";
+    banner.setAttribute("role", "alert");
+    banner.setAttribute("data-role", "plugin-runtime-error");
+    banner.setAttribute("data-no-expand", "true");
+    banner.textContent = `Runtime error: ${errorMessage}`;
+
+    const detailsNode = card.querySelector?.(".plugin-row-details") ?? null;
+    if (detailsNode && detailsNode.parentNode === card) {
+        if (typeof card.insertBefore === "function") {
+            card.insertBefore(banner, detailsNode);
+        } else {
+            const beforeDetails = [...card.childNodes].filter((node) => node !== detailsNode);
+            card.replaceChildren(...beforeDetails, banner, detailsNode);
+        }
+    } else {
+        card.appendChild(banner);
+    }
 }
 
 /**
@@ -239,6 +324,57 @@ function matchesPluginSearch(plugin, normalizedQuery) {
 }
 
 /**
+ * Renders the filtered unified plugin rows inside `rowList`.
+ * @param {HTMLElement} rowList Target list container.
+ * @param {Array<PluginDescriptor>} sortedPlugins Alphabetically sorted plugin descriptors.
+ * @param {string} rawQuery Raw search input text.
+ * @param {{ allowExternalPlugins: boolean, expandedPluginIds: Set<string>, onOpenPluginSettings: ((tabId: string) => void) | null, onSetHostPermissions: ((pluginId: string, permissions: Array<string>) => void) | null, onToggleExpanded: ((pluginId: string, expanded: boolean) => void) | null, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, pluginSettingsTabIds: Map<string, string> | null, runtimeErrors: Map<string, string> }} rowOptions Shared card options and callbacks.
+ */
+function renderPluginRows(rowList, sortedPlugins, rawQuery, rowOptions) {
+    const documentObject = rowList.ownerDocument;
+    if (sortedPlugins.length === 0) {
+        const empty = documentObject.createElement("p");
+        empty.className = "muted-note plugins-empty-note";
+        empty.textContent = "No plugins loaded.";
+        rowList.replaceChildren(empty);
+        return;
+    }
+
+    const normalizedQuery = String(rawQuery ?? "").trim().toLowerCase();
+    const visiblePlugins = sortedPlugins.filter((plugin) =>
+        matchesPluginSearch(plugin, normalizedQuery)
+    );
+    if (visiblePlugins.length === 0) {
+        const empty = documentObject.createElement("p");
+        empty.className = "muted-note plugins-empty-note";
+        empty.textContent = "No matching plugins.";
+        rowList.replaceChildren(empty);
+        return;
+    }
+
+    const listFragment = documentObject.createDocumentFragment();
+    for (const plugin of visiblePlugins) {
+        const settingsTabId = rowOptions.pluginSettingsTabIds?.get(plugin.id) ?? null;
+        const card = buildPluginRowCard(documentObject, plugin, {
+            allowExternalPlugins: rowOptions.allowExternalPlugins,
+            expandedPluginIds: rowOptions.expandedPluginIds,
+            onOpenPluginSettings: rowOptions.onOpenPluginSettings,
+            onSetHostPermissions: rowOptions.onSetHostPermissions,
+            onToggleExpanded: rowOptions.onToggleExpanded,
+            onToggleExternalApproval: rowOptions.onToggleExternalApproval,
+            onTogglePluginEnabled: rowOptions.onTogglePluginEnabled,
+            settingsTabId,
+        });
+        const runtimeError = rowOptions.runtimeErrors?.get(plugin.id) ?? null;
+        if (runtimeError !== null) {
+            appendRuntimeErrorBanner(documentObject, card, runtimeError);
+        }
+        listFragment.appendChild(card);
+    }
+    rowList.replaceChildren(listFragment);
+}
+
+/**
  * Renders the top global external-plugin and WASM policy rows inside `policyList`.
  * @param {Document} documentObject DOM document factory.
  * @param {HTMLElement} policyList Target policy list element.
@@ -277,54 +413,6 @@ function renderPolicyRows(documentObject, policyList, policyState) {
         })
     );
     policyList.replaceChildren(fragment);
-}
-
-/**
- * Renders the filtered unified plugin rows inside `rowList`.
- * @param {HTMLElement} rowList Target list container.
- * @param {Array<PluginDescriptor>} sortedPlugins Alphabetically sorted plugin descriptors.
- * @param {string} rawQuery Raw search input text.
- * @param {{ allowExternalPlugins: boolean, expandedPluginIds: Set<string>, onOpenPluginSettings: ((tabId: string) => void) | null, onSetHostPermissions: ((pluginId: string, permissions: Array<string>) => void) | null, onToggleExpanded: ((pluginId: string, expanded: boolean) => void) | null, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, pluginSettingsTabIds: Map<string, string> | null }} rowOptions Shared card options and callbacks.
- */
-function renderPluginRows(rowList, sortedPlugins, rawQuery, rowOptions) {
-    const documentObject = rowList.ownerDocument;
-    if (sortedPlugins.length === 0) {
-        const empty = documentObject.createElement("p");
-        empty.className = "muted-note plugins-empty-note";
-        empty.textContent = "No plugins loaded.";
-        rowList.replaceChildren(empty);
-        return;
-    }
-
-    const normalizedQuery = String(rawQuery ?? "").trim().toLowerCase();
-    const visiblePlugins = sortedPlugins.filter((plugin) =>
-        matchesPluginSearch(plugin, normalizedQuery)
-    );
-    if (visiblePlugins.length === 0) {
-        const empty = documentObject.createElement("p");
-        empty.className = "muted-note plugins-empty-note";
-        empty.textContent = "No matching plugins.";
-        rowList.replaceChildren(empty);
-        return;
-    }
-
-    const listFragment = documentObject.createDocumentFragment();
-    for (const plugin of visiblePlugins) {
-        const settingsTabId = rowOptions.pluginSettingsTabIds?.get(plugin.id) ?? null;
-        listFragment.appendChild(
-            buildPluginRowCard(documentObject, plugin, {
-                allowExternalPlugins: rowOptions.allowExternalPlugins,
-                expandedPluginIds: rowOptions.expandedPluginIds,
-                onOpenPluginSettings: rowOptions.onOpenPluginSettings,
-                onSetHostPermissions: rowOptions.onSetHostPermissions,
-                onToggleExpanded: rowOptions.onToggleExpanded,
-                onToggleExternalApproval: rowOptions.onToggleExternalApproval,
-                onTogglePluginEnabled: rowOptions.onTogglePluginEnabled,
-                settingsTabId,
-            })
-        );
-    }
-    rowList.replaceChildren(listFragment);
 }
 
 /**
