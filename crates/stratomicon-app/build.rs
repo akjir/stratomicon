@@ -94,6 +94,21 @@ fn collect_sorted_runtime_plugin_files(
     Ok(collected)
 }
 
+/// Compresses all collected runtime Core plugin files into one raw deflate stream.
+fn compress_plugin_files(
+    plugin_file_groups: &[Vec<(String, PathBuf)>],
+    compression: Compression,
+) -> Result<Vec<u8>, IoError> {
+    let mut deflate_encoder = DeflateEncoder::new(Vec::new(), compression);
+    for files in plugin_file_groups {
+        for (_relative_path, absolute_path) in files {
+            let bytes = fs::read(absolute_path)?;
+            deflate_encoder.write_all(&bytes)?;
+        }
+    }
+    deflate_encoder.finish()
+}
+
 /// Formats a non-negative integer literal with `_` thousands separators for Clippy compliance.
 fn format_usize_literal(value: usize) -> String {
     let raw = value.to_string();
@@ -129,26 +144,38 @@ fn generate_core_plugin_artifacts() -> Result<(), IoError> {
 
     let mut embedded_entries = String::new();
     let mut bundle_hasher = CanonicalDigestHasher::new(PLUGIN_PACKAGE_HASH_DOMAIN);
-    let mut deflate_encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    let mut plugin_file_groups = Vec::with_capacity(ALLOWED_CORE_PLUGIN_IDS.len());
     let mut uncompressed_bytes: usize = 0;
 
     for plugin_id in ALLOWED_CORE_PLUGIN_IDS {
         let plugin_directory = core_root.join(plugin_id);
         let files = collect_sorted_runtime_plugin_files(&plugin_directory)?;
-        let sha256 = hash_and_pack_runtime_plugin_files(
+        let sha256 = hash_runtime_plugin_files(
             plugin_id,
             &files,
             &mut embedded_entries,
-            &mut deflate_encoder,
             &mut uncompressed_bytes,
         )?;
         bundle_hasher.add_entry(plugin_id, sha256.as_bytes());
         let _ = writeln!(whitelist_code, "    (\"{plugin_id}\", \"{sha256}\"),");
+        plugin_file_groups.push(files);
     }
     whitelist_code.push_str("];\n");
 
-    let compressed_bundle = deflate_encoder.finish()?;
     let bundle_digest = bundle_hasher.finalize_hex();
+    let (compression_tag, compression) = select_bundle_compression();
+    let output_path = Path::new(&output_directory);
+    let deflate_path = output_path.join("embedded_core_plugins.deflate");
+    let stamp_path = output_path.join("embedded_core_plugins.digest");
+    let expected_stamp = format!("{bundle_digest}:{compression_tag}\n");
+    let cache_valid = deflate_path.is_file()
+        && fs::read_to_string(&stamp_path).is_ok_and(|existing| existing == expected_stamp);
+    if !cache_valid {
+        let compressed_bundle = compress_plugin_files(&plugin_file_groups, compression)?;
+        write_bytes_if_changed(&deflate_path, &compressed_bundle)?;
+        write_bytes_if_changed(&stamp_path, expected_stamp.as_bytes())?;
+    }
+
     let mut embedded_code = String::from(
         "/// Canonical SHA-256 digest covering all compile-time embedded Core plugin packages.\n",
     );
@@ -177,11 +204,6 @@ fn generate_core_plugin_artifacts() -> Result<(), IoError> {
     embedded_code.push_str(&embedded_entries);
     embedded_code.push_str("];\n");
 
-    let output_path = Path::new(&output_directory);
-    write_bytes_if_changed(
-        &output_path.join("embedded_core_plugins.deflate"),
-        &compressed_bundle,
-    )?;
     write_bytes_if_changed(
         &output_path.join("core_plugin_whitelist.rs"),
         whitelist_code.as_bytes(),
@@ -201,12 +223,11 @@ fn has_nomp_extension(file_name: &str) -> bool {
             .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".nomp"))
 }
 
-/// Hashes pre-collected runtime plugin files and appends their bytes into the solid deflate bundle.
-fn hash_and_pack_runtime_plugin_files(
+/// Hashes pre-collected runtime plugin files and records their manifest entries without compressing.
+fn hash_runtime_plugin_files(
     plugin_id: &str,
     files: &[(String, PathBuf)],
     embedded_entries: &mut String,
-    deflate_encoder: &mut DeflateEncoder<Vec<u8>>,
     uncompressed_bytes: &mut usize,
 ) -> Result<String, IoError> {
     let mut hasher = CanonicalDigestHasher::new(PLUGIN_PACKAGE_HASH_DOMAIN);
@@ -214,7 +235,6 @@ fn hash_and_pack_runtime_plugin_files(
         println!("cargo:rerun-if-changed={}", absolute_path.display());
         let bytes = fs::read(absolute_path)?;
         hasher.add_entry(relative_path, &bytes);
-        deflate_encoder.write_all(&bytes)?;
         *uncompressed_bytes = uncompressed_bytes
             .checked_add(bytes.len())
             .ok_or_else(|| IoError::other("Embedded Core plugin bundle size overflow"))?;
@@ -235,7 +255,10 @@ fn is_safe_embedded_literal_path(relative_path: &str) -> bool {
 
 /// Runs Tauri build code generation, asset watchers, and Core plugin whitelist/bundle generation.
 fn main() {
-    watch_directory_tree(Path::new(FRONTEND_DIRECTORY));
+    println!("cargo:rerun-if-env-changed=PROFILE");
+    if env::var_os("CARGO_FEATURE_CUSTOM_PROTOCOL").is_some() {
+        watch_directory_tree(Path::new(FRONTEND_DIRECTORY));
+    }
     if let Err(error) = generate_core_plugin_artifacts() {
         eprintln!("Failed to generate Core plugin whitelist and embedded bundle: {error}");
         process::exit(1);
@@ -289,6 +312,15 @@ fn scan_runtime_plugin_level(
         process_runtime_plugin_entry(&entry, prefix, pending, collected)?;
     }
     Ok(())
+}
+
+/// Selects `Compression::best()` for release artifacts and `Compression::fast()` for dev/test builds.
+fn select_bundle_compression() -> (&'static str, Compression) {
+    if env::var("PROFILE").as_deref() == Ok("release") {
+        ("best", Compression::best())
+    } else {
+        ("fast", Compression::fast())
+    }
 }
 
 /// Emits `cargo:rerun-if-changed` directives for a directory tree using an explicit stack.

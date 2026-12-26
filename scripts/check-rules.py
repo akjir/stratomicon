@@ -251,6 +251,59 @@ CI_DEPRECATED_NODE20_ACTIONS_RE = re.compile(
 )
 REQUIRED_TOOLCHAIN_COMPONENTS = frozenset({"rustfmt", "clippy"})
 REQUIRED_TOOLCHAIN_TARGETS = frozenset({"wasm32-unknown-unknown"})
+NON_NEWLINE_RUN_RE = re.compile(r"[^\n]+")
+RUST_BLOCK_COMMENT_EDGE_RE = re.compile(r"/\*|\*/")
+RUST_NON_CODE_TOKEN_RE = re.compile(
+    r'//[^\n]*'
+    r'|/\*'
+    r'|(?<![A-Za-z0-9_])(?:[bc])?r(#*)"'
+    r'|"(?:\\[\s\S]|[^"\\])*"?'
+    r"|'\\[^\n]?[^']*'?|'[^'\n]'"
+)
+RUST_COMMENTS_ONLY_TOKEN_RE = re.compile(
+    r'//[^\n]*'
+    r'|/\*'
+    r'|(?<![A-Za-z0-9_])(?:[bc])?r(#*)"'
+    r'|"(?:\\[\s\S]|[^"\\])*"?'
+)
+JS_COMMENT_OR_STRING_RE = re.compile(
+    r"""'(?:\\[\s\S]|[^'\\])*'?|"(?:\\[\s\S]|[^"\\])*"?|`(?:\\[\s\S]|[^`\\])*`?|//[^\n]*|/\*[\s\S]*?(?:\*/|$)"""
+)
+VERIFY_TIMEOUT_WRAPPER_RE = re.compile(r"^(?:run_with_timeout\s+\S+\s+|timeout\s+\S+\s+)")
+NON_WS_RE = re.compile(r"\S")
+RUST_DELIM_RE = re.compile(r"[{}()\[\];]")
+BALANCED_DELIM_PATTERNS: dict[tuple[str, str], re.Pattern[str]] = {
+    ("[", "]"): re.compile(r"[\[\]]"),
+    ("{", "}"): re.compile(r"[{}]"),
+    ("(", ")"): re.compile(r"[()]"),
+}
+JS_ANY_FORBIDDEN_SINK_RE = re.compile(
+    r"\.(?:innerHTML|outerHTML)\b|\.insertAdjacentHTML\s*\(|\bdocument\.write(?:ln)?\s*\("
+    r"|\beval\s*\(|\bnew\s+Function\s*\(|^\s*export\s+\*\s+from\b|\bconsole\.(?:log|info)\s*\(",
+    re.MULTILINE,
+)
+JS_ANY_TRANSPORT_LEAK_RE = re.compile(r"__TAURI(?:_INTERNALS)?__|(?<![.\w])fetch\s*\(")
+
+
+def filter_workspace_files(
+    files: list[pathlib.Path],
+    raw_paths: list[str],
+    root: pathlib.Path = ROOT,
+) -> list[pathlib.Path]:
+    """Filters workspace files to those matching any relative file or directory prefix in `raw_paths`."""
+    prefixes: list[str] = []
+    for raw in raw_paths:
+        normalized = raw.replace("\\", "/").strip().lstrip("./").rstrip("/")
+        if normalized:
+            prefixes.append(normalized)
+    if not prefixes:
+        return files
+    matched: list[pathlib.Path] = []
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        if any(rel == prefix or rel.startswith(f"{prefix}/") for prefix in prefixes):
+            matched.append(path)
+    return matched
 
 
 def iter_workspace_files() -> list[pathlib.Path]:
@@ -502,8 +555,96 @@ def check_spec_versioning(
         )
 
 
-def check_rust_rules(files: list[pathlib.Path], errors: list[str], advisories: list[str]) -> None:
+def _blank_preserving_newlines(segment: str) -> str:
+    """Replaces all non-newline characters in `segment` with spaces."""
+    if "\n" not in segment:
+        return " " * len(segment)
+    return NON_NEWLINE_RUN_RE.sub(lambda match: " " * len(match.group(0)), segment)
+
+
+def _find_rust_block_comment_end(text: str, start_after_open: int) -> int:
+    """Finds the end index of a possibly nested Rust `/* ... */` block comment."""
+    depth = 1
+    cursor = start_after_open
+    for edge in RUST_BLOCK_COMMENT_EDGE_RE.finditer(text, cursor):
+        if edge.group(0) == "/*":
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                return edge.end()
+    return len(text)
+
+
+def _scan_rust_masked(text: str, mask_literals: bool) -> str:
+    """Single-pass C-regex scanner masking Rust comments (and optionally string/char literals)."""
+    pattern = RUST_NON_CODE_TOKEN_RE if mask_literals else RUST_COMMENTS_ONLY_TOKEN_RE
+    length = len(text)
+    pieces: list[str] = []
+    cursor = 0
+    while cursor < length:
+        match = pattern.search(text, cursor)
+        if match is None:
+            pieces.append(text[cursor:])
+            break
+        start = match.start()
+        if start > cursor:
+            pieces.append(text[cursor:start])
+        token = match.group(0)
+        if token == "/*":
+            end = _find_rust_block_comment_end(text, match.end())
+            pieces.append(_blank_preserving_newlines(text[start:end]))
+            cursor = end
+        elif match.group(1) is not None:
+            closing = '"' + match.group(1)
+            close_idx = text.find(closing, match.end())
+            end = length if close_idx < 0 else close_idx + len(closing)
+            if mask_literals:
+                pieces.append(_blank_preserving_newlines(text[start:end]))
+            else:
+                pieces.append(text[start:end])
+            cursor = end
+        elif token.startswith("//"):
+            pieces.append(" " * len(token))
+            cursor = match.end()
+        else:
+            if mask_literals:
+                pieces.append(_blank_preserving_newlines(token))
+            else:
+                pieces.append(token)
+            cursor = match.end()
+    return "".join(pieces)
+
+
+def mask_rust_non_code(text: str) -> str:
+    """Replaces Rust comments, strings, and char literals with spaces while preserving line offsets."""
+    return _scan_rust_masked(text, mask_literals=True)
+
+
+def check_rust_rules(
+    files: list[pathlib.Path],
+    errors: list[str],
+    advisories: list[str],
+    context_files: list[pathlib.Path] | None = None,
+) -> None:
     """Checks core I/O isolation, #[allow] discipline, import order, unsafe forbids, and sizes."""
+    rust_text_cache: dict[pathlib.Path, str] = {}
+    rust_masked_cache: dict[pathlib.Path, str] = {}
+
+    def load_rust(path: pathlib.Path) -> str:
+        cached = rust_text_cache.get(path)
+        if cached is None:
+            cached = path.read_text(encoding="utf-8")
+            rust_text_cache[path] = cached
+        return cached
+
+    def load_masked(path: pathlib.Path) -> str:
+        cached = rust_masked_cache.get(path)
+        if cached is None:
+            cached = mask_rust_non_code(load_rust(path))
+            rust_masked_cache[path] = cached
+        return cached
+
     for path in files:
         if path.suffix != ".rs":
             continue
@@ -512,7 +653,7 @@ def check_rust_rules(files: list[pathlib.Path], errors: list[str], advisories: l
         is_plugin_crate = rel.startswith("plugins/")
         if not is_workspace_crate and not is_plugin_crate:
             continue
-        text = path.read_text(encoding="utf-8")
+        text = load_rust(path)
         if is_workspace_crate and (
             (path.name in {"lib.rs", "main.rs"} and "/src/" in f"/{rel}")
             or path.name == "build.rs"
@@ -551,130 +692,31 @@ def check_rust_rules(files: list[pathlib.Path], errors: list[str], advisories: l
                 if not is_tauri_pass_by_value:
                     errors.append(f"{rel}:{idx}: forbidden lint suppression {stripped}")
 
-    check_rust_module_cycles(files, errors)
-    check_rust_platform_gated_test_helpers(files, errors)
-    check_rust_cross_os_portability(files, errors)
-
-
-def mask_rust_non_code(text: str) -> str:
-    """Replaces Rust comments, strings, and char literals with spaces while preserving line offsets."""
-    length = len(text)
-    output = list(text)
-    index = 0
-    while index < length:
-        character = text[index]
-        next_character = text[index + 1] if index + 1 < length else ""
-
-        if character == "/" and next_character == "/":
-            while index < length and text[index] != "\n":
-                output[index] = " "
-                index += 1
-            continue
-
-        if character == "/" and next_character == "*":
-            output[index] = " "
-            output[index + 1] = " "
-            index += 2
-            depth = 1
-            while index < length and depth > 0:
-                if text[index] == "/" and index + 1 < length and text[index + 1] == "*":
-                    output[index] = " "
-                    output[index + 1] = " "
-                    index += 2
-                    depth += 1
-                elif text[index] == "*" and index + 1 < length and text[index + 1] == "/":
-                    output[index] = " "
-                    output[index + 1] = " "
-                    index += 2
-                    depth -= 1
-                else:
-                    if text[index] != "\n":
-                        output[index] = " "
-                    index += 1
-            continue
-
-        raw_start = _match_rust_raw_string_start(text, index)
-        if raw_start is not None:
-            quote_index, hash_count = raw_start
-            for fill in range(index, quote_index + 1):
-                if output[fill] != "\n":
-                    output[fill] = " "
-            index = quote_index + 1
-            closing = '"' + ("#" * hash_count)
-            close_index = text.find(closing, index)
-            end_index = length if close_index < 0 else close_index + len(closing)
-            for fill in range(index, end_index):
-                if output[fill] != "\n":
-                    output[fill] = " "
-            index = end_index
-            continue
-
-        if character == '"':
-            output[index] = " "
-            index += 1
-            while index < length:
-                current = text[index]
-                if current == "\\" and index + 1 < length:
-                    output[index] = " "
-                    if text[index + 1] != "\n":
-                        output[index + 1] = " "
-                    index += 2
-                    continue
-                if current != "\n":
-                    output[index] = " "
-                index += 1
-                if current == '"':
-                    break
-            continue
-
-        if character == "'":
-            if next_character == "\\":
-                output[index] = " "
-                output[index + 1] = " "
-                index += 2
-                if index < length and text[index] != "\n":
-                    output[index] = " "
-                    index += 1
-                while index < length:
-                    current = text[index]
-                    if current != "\n":
-                        output[index] = " "
-                    index += 1
-                    if current == "'":
-                        break
-                continue
-            if index + 2 < length and text[index + 2] == "'" and next_character != "\n":
-                output[index] = " "
-                output[index + 1] = " "
-                output[index + 2] = " "
-                index += 3
-                continue
-
-        index += 1
-
-    return "".join(output)
-
-
-def _match_rust_raw_string_start(text: str, index: int) -> tuple[int, int] | None:
-    """Returns `(quote_index, hash_count)` when `index` begins a Rust raw string literal."""
-    if index > 0 and RUST_IDENT_CHAR_RE.match(text[index - 1]):
-        return None
-    length = len(text)
-    cursor = index
-    if text[cursor] in {"b", "c"}:
-        if cursor + 1 >= length or text[cursor + 1] != "r":
-            return None
-        cursor += 1
-    elif text[cursor] != "r":
-        return None
-    cursor += 1
-    hash_count = 0
-    while cursor < length and text[cursor] == "#":
-        hash_count += 1
-        cursor += 1
-    if cursor < length and text[cursor] == '"':
-        return (cursor, hash_count)
-    return None
+    cfg_source_files = context_files if context_files is not None else files
+    external_mod_cfgs = _collect_external_mod_cfgs(
+        cfg_source_files,
+        ROOT,
+        text_cache=rust_text_cache,
+        masked_cache=rust_masked_cache,
+    )
+    check_rust_module_cycles(cfg_source_files, errors, text_cache=rust_text_cache)
+    check_rust_platform_gated_test_helpers(
+        files,
+        errors,
+        root=ROOT,
+        external_mod_cfgs=external_mod_cfgs,
+        text_cache=rust_text_cache,
+        masked_cache=rust_masked_cache,
+    )
+    check_rust_cross_os_portability(
+        files,
+        errors,
+        root=ROOT,
+        external_mod_cfgs=external_mod_cfgs,
+        text_cache=rust_text_cache,
+        masked_cache=rust_masked_cache,
+    )
+    _ = load_masked
 
 
 def _split_cfg_arguments(argument_text: str) -> list[str]:
@@ -753,82 +795,23 @@ def eval_rust_cfg_predicate(expression: str, target_os: str) -> bool | None:
 
 def _scan_balanced_delimiter(masked: str, open_index: int, open_char: str, close_char: str) -> int:
     """Returns the index right after the matching `close_char`, or `len(masked)` if unbalanced."""
-    length = len(masked)
+    pattern = BALANCED_DELIM_PATTERNS.get((open_char, close_char))
+    if pattern is None:
+        pattern = re.compile(f"[{re.escape(open_char)}{re.escape(close_char)}]")
     depth = 0
-    index = open_index
-    while index < length:
-        character = masked[index]
-        if character == open_char:
+    for match in pattern.finditer(masked, open_index):
+        if match.group(0) == open_char:
             depth += 1
-        elif character == close_char:
+        else:
             depth -= 1
             if depth == 0:
-                return index + 1
-        index += 1
-    return length
+                return match.end()
+    return len(masked)
 
 
 def mask_rust_comments_only(text: str) -> str:
     """Replaces Rust `//` and `/* ... */` comments with spaces while keeping string literals intact."""
-    length = len(text)
-    output = list(text)
-    index = 0
-    while index < length:
-        character = text[index]
-        next_character = text[index + 1] if index + 1 < length else ""
-
-        if character == "/" and next_character == "/":
-            while index < length and text[index] != "\n":
-                output[index] = " "
-                index += 1
-            continue
-
-        if character == "/" and next_character == "*":
-            output[index] = " "
-            output[index + 1] = " "
-            index += 2
-            depth = 1
-            while index < length and depth > 0:
-                if text[index] == "/" and index + 1 < length and text[index + 1] == "*":
-                    output[index] = " "
-                    output[index + 1] = " "
-                    index += 2
-                    depth += 1
-                elif text[index] == "*" and index + 1 < length and text[index + 1] == "/":
-                    output[index] = " "
-                    output[index + 1] = " "
-                    index += 2
-                    depth -= 1
-                else:
-                    if text[index] != "\n":
-                        output[index] = " "
-                    index += 1
-            continue
-
-        raw_start = _match_rust_raw_string_start(text, index)
-        if raw_start is not None:
-            quote_index, hash_count = raw_start
-            index = quote_index + 1
-            closing = '"' + ("#" * hash_count)
-            close_index = text.find(closing, index)
-            index = length if close_index < 0 else close_index + len(closing)
-            continue
-
-        if character == '"':
-            index += 1
-            while index < length:
-                current = text[index]
-                if current == "\\" and index + 1 < length:
-                    index += 2
-                    continue
-                index += 1
-                if current == '"':
-                    break
-            continue
-
-        index += 1
-
-    return "".join(output)
+    return _scan_rust_masked(text, mask_literals=False)
 
 
 def _eval_cfg_attributes(
@@ -878,11 +861,13 @@ def _parse_rust_top_level_items(
     """Splits a Rust module or file span into top-level items with platform cfg and nested mod metadata."""
     items: list[dict[str, object]] = []
     cursor = region_start
+    line_num = raw_text.count("\n", 0, region_start) + 1
+    line_pos = region_start
     while cursor < region_end:
-        while cursor < region_end and masked_text[cursor].isspace():
-            cursor += 1
-        if cursor >= region_end:
+        ws_match = NON_WS_RE.search(masked_text, cursor, region_end)
+        if ws_match is None:
             break
+        cursor = ws_match.start()
 
         if masked_text.startswith("#![", cursor):
             cursor = _scan_balanced_delimiter(masked_text, cursor + 2, "[", "]")
@@ -890,8 +875,11 @@ def _parse_rust_top_level_items(
 
         attributes: list[str] = []
         while cursor < region_end:
-            while cursor < region_end and masked_text[cursor].isspace():
-                cursor += 1
+            ws_match = NON_WS_RE.search(masked_text, cursor, region_end)
+            if ws_match is None:
+                cursor = region_end
+                break
+            cursor = ws_match.start()
             if masked_text.startswith("#[", cursor) and not masked_text.startswith("#![", cursor):
                 attr_end = _scan_balanced_delimiter(masked_text, cursor + 1, "[", "]")
                 attributes.append(raw_text[cursor:attr_end].strip())
@@ -903,25 +891,23 @@ def _parse_rust_top_level_items(
             break
 
         item_start = cursor
-        probe_slice = masked_text[item_start:region_end]
         semicolon_terminated = bool(
-            RUST_SEMICOLON_ITEM_RE.match(probe_slice)
-            or RUST_CONST_VALUE_ITEM_RE.match(probe_slice)
+            RUST_SEMICOLON_ITEM_RE.match(masked_text, item_start, region_end)
+            or RUST_CONST_VALUE_ITEM_RE.match(masked_text, item_start, region_end)
         )
         brace_depth = 0
         paren_depth = 0
         bracket_depth = 0
         item_end = region_end
-        while cursor < region_end:
-            character = masked_text[cursor]
+        for delim in RUST_DELIM_RE.finditer(masked_text, cursor, region_end):
+            character = delim.group(0)
             if character == "{":
                 brace_depth += 1
             elif character == "}":
                 brace_depth -= 1
                 if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
                     if not semicolon_terminated:
-                        item_end = cursor + 1
-                        cursor += 1
+                        item_end = delim.end()
                         break
             elif character == "(":
                 paren_depth += 1
@@ -937,10 +923,9 @@ def _parse_rust_top_level_items(
                 and paren_depth == 0
                 and bracket_depth == 0
             ):
-                item_end = cursor + 1
-                cursor += 1
+                item_end = delim.end()
                 break
-            cursor += 1
+        cursor = item_end
 
         masked_item = masked_text[item_start:item_end]
         active_linux, active_windows, is_test, is_cfg_test, allows_dead_code = (
@@ -993,11 +978,13 @@ def _parse_rust_top_level_items(
             name = ""
             scan_code = masked_item
 
+        line_num += raw_text.count("\n", line_pos, item_start)
+        line_pos = item_start
         items.append(
             {
                 "kind": kind,
                 "name": name,
-                "line": raw_text.count("\n", 0, item_start) + 1,
+                "line": line_num,
                 "start": item_start,
                 "end": item_end,
                 "body_start": body_start,
@@ -1016,12 +1003,14 @@ def _parse_rust_top_level_items(
 def _collect_external_mod_cfgs(
     files: list[pathlib.Path],
     root: pathlib.Path,
+    text_cache: dict[pathlib.Path, str] | None = None,
+    masked_cache: dict[pathlib.Path, str] | None = None,
 ) -> dict[pathlib.Path, tuple[bool, bool, bool]]:
     """Maps child `mod ...;` target files (with or without `#[path]`) to `(active_linux, active_windows, is_test_mod)`."""
     external_map: dict[pathlib.Path, tuple[bool, bool, bool]] = {}
 
     def resolve_child_mod_path(parent_file: pathlib.Path, mod_name: str) -> pathlib.Path | None:
-        if parent_file.name in {"lib.rs", "main.rs", "mod.rs"}:
+        if parent_file.name in {"lib.rs", "main.rs", "mod.rs", "integration.rs"} or parent_file.parent.name == "tests":
             search_dir = parent_file.parent
         else:
             search_dir = parent_file.parent / parent_file.stem
@@ -1090,10 +1079,20 @@ def _collect_external_mod_cfgs(
         rel_path = path.relative_to(root).as_posix()
         if not rel_path.startswith(("crates/", "plugins/")):
             continue
-        text = path.read_text(encoding="utf-8")
+        if text_cache is not None and path in text_cache:
+            text = text_cache[path]
+        else:
+            text = path.read_text(encoding="utf-8")
+            if text_cache is not None:
+                text_cache[path] = text
         if "#[path" not in text and "mod " not in text:
             continue
-        masked = mask_rust_non_code(text)
+        if masked_cache is not None and path in masked_cache:
+            masked = masked_cache[path]
+        else:
+            masked = mask_rust_non_code(text)
+            if masked_cache is not None:
+                masked_cache[path] = masked
         walk_items(path, text, masked, 0, len(text), True, True, False)
     return external_map
 
@@ -1223,9 +1222,15 @@ def check_rust_platform_gated_test_helpers(
     files: list[pathlib.Path],
     errors: list[str],
     root: pathlib.Path = ROOT,
+    external_mod_cfgs: dict[pathlib.Path, tuple[bool, bool, bool]] | None = None,
+    text_cache: dict[pathlib.Path, str] | None = None,
+    masked_cache: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Detects ungated test helpers/items/imports reachable on only one desktop OS (Linux vs Windows)."""
-    external_mod_cfgs = _collect_external_mod_cfgs(files, root)
+    if external_mod_cfgs is None:
+        external_mod_cfgs = _collect_external_mod_cfgs(
+            files, root, text_cache=text_cache, masked_cache=masked_cache
+        )
 
     for path in files:
         if path.suffix != ".rs":
@@ -1235,10 +1240,20 @@ def check_rust_platform_gated_test_helpers(
             continue
         if "/tests/common/" in f"/{rel_path}":
             continue
-        text = path.read_text(encoding="utf-8")
+        if text_cache is not None and path in text_cache:
+            text = text_cache[path]
+        else:
+            text = path.read_text(encoding="utf-8")
+            if text_cache is not None:
+                text_cache[path] = text
         if "#[cfg" not in text and "std::os::" not in text:
             continue
-        masked = mask_rust_non_code(text)
+        if masked_cache is not None and path in masked_cache:
+            masked = masked_cache[path]
+        else:
+            masked = mask_rust_non_code(text)
+            if masked_cache is not None:
+                masked_cache[path] = masked
         resolved = path.resolve()
         inherited = external_mod_cfgs.get(resolved)
         is_integration_test = "/tests/" in f"/{rel_path}"
@@ -1291,6 +1306,8 @@ def _mask_rust_os_gated_blocks(
     target_os: str,
 ) -> tuple[str, str]:
     """Blanks `#[cfg(...)]` items/blocks inactive on `target_os` while preserving line offsets."""
+    if "#[cfg" not in masked_text:
+        return raw_text, masked_text
     raw_chars = list(raw_text)
     masked_chars = list(masked_text)
     length = len(masked_text)
@@ -1461,36 +1478,39 @@ def _check_windows_item_portability(
         return raw_text.count("\n", 0, start + local_offset) + 1
 
     # Class 2a: POSIX file:/// URLs without Windows drive letter passed to FilePath/Url file-path APIs.
-    for call_start, arg_start, arg_end in _iter_balanced_calls(
-        item_raw, item_masked, RUST_FILE_URL_CALLEE_RE
-    ):
-        arg_raw = item_raw[arg_start:arg_end]
-        if RUST_POSIX_FILE_URL_LITERAL_RE.search(arg_raw):
-            errors.append(
-                f"{rel_path}:{abs_line(call_start)}: POSIX file:/// URL without Windows drive "
-                "letter fails url::Url::to_file_path() on Windows; use cfg-selected platform path "
-                "(CROSS-OS-POSIX-PATH)"
-            )
+    if "file:///" in item_raw:
+        for call_start, arg_start, arg_end in _iter_balanced_calls(
+            item_raw, item_masked, RUST_FILE_URL_CALLEE_RE
+        ):
+            arg_raw = item_raw[arg_start:arg_end]
+            if RUST_POSIX_FILE_URL_LITERAL_RE.search(arg_raw):
+                errors.append(
+                    f"{rel_path}:{abs_line(call_start)}: POSIX file:/// URL without Windows drive "
+                    "letter fails url::Url::to_file_path() on Windows; use cfg-selected platform path "
+                    "(CROSS-OS-POSIX-PATH)"
+                )
 
     # Class 2b: Hardcoded POSIX absolute paths passed to OS-path validators or fs APIs.
-    for call_start, arg_start, arg_end in _iter_balanced_calls(
-        item_raw, item_masked, RUST_OS_PATH_CALLEE_RE
-    ):
-        arg_raw = item_raw[arg_start:arg_end]
-        if RUST_POSIX_PATH_LITERAL_RE.search(arg_raw):
-            errors.append(
-                f"{rel_path}:{abs_line(call_start)}: hardcoded POSIX absolute path in OS path/fs "
-                "call is relative or missing on Windows; use platform-native test fixtures "
-                "(CROSS-OS-POSIX-PATH)"
-            )
+    if '"/' in item_raw:
+        for call_start, arg_start, arg_end in _iter_balanced_calls(
+            item_raw, item_masked, RUST_OS_PATH_CALLEE_RE
+        ):
+            arg_raw = item_raw[arg_start:arg_end]
+            if RUST_POSIX_PATH_LITERAL_RE.search(arg_raw):
+                errors.append(
+                    f"{rel_path}:{abs_line(call_start)}: hardcoded POSIX absolute path in OS path/fs "
+                    "call is relative or missing on Windows; use platform-native test fixtures "
+                    "(CROSS-OS-POSIX-PATH)"
+                )
 
     # Class 2c: Unix-only shell/tool Command::new(...) or ungated HOME env lookups on Windows.
-    for cmd_match in RUST_UNIX_COMMAND_RE.finditer(item_raw):
-        errors.append(
-            f"{rel_path}:{abs_line(cmd_match.start())}: Unix-only Command::new(...) call is not "
-            "gated behind #[cfg(unix)] (breaks Windows CI/runtime) (CROSS-OS-UNIX-CMD)"
-        )
-    if RUST_HOME_ENV_RE.search(item_raw) and '"USERPROFILE"' not in item_raw:
+    if "Command::new" in item_raw:
+        for cmd_match in RUST_UNIX_COMMAND_RE.finditer(item_raw):
+            errors.append(
+                f"{rel_path}:{abs_line(cmd_match.start())}: Unix-only Command::new(...) call is not "
+                "gated behind #[cfg(unix)] (breaks Windows CI/runtime) (CROSS-OS-UNIX-CMD)"
+            )
+    if '"HOME"' in item_raw and '"USERPROFILE"' not in item_raw:
         home_match = RUST_HOME_ENV_RE.search(item_raw)
         if home_match is not None:
             errors.append(
@@ -1538,103 +1558,111 @@ def _check_windows_item_portability(
             raw_path_vars.add(var_name)
 
     # Class 1 & Class 4: Canonicalize vs raw path equality & VaultPath `/` vs raw OS `\` equality.
-    for call_start, arg_start, arg_end in _iter_balanced_calls(
-        item_raw, item_masked, RUST_ASSERT_EQ_RE
-    ):
-        args = _split_top_level_commas(item_raw[arg_start:arg_end], item_masked[arg_start:arg_end])
-        if len(args) < 2:
-            continue
-        left_raw, left_masked = args[0]
-        right_raw, right_masked = args[1]
+    if "assert_eq!" in item_masked:
+        for call_start, arg_start, arg_end in _iter_balanced_calls(
+            item_raw, item_masked, RUST_ASSERT_EQ_RE
+        ):
+            args = _split_top_level_commas(item_raw[arg_start:arg_end], item_masked[arg_start:arg_end])
+            if len(args) < 2:
+                continue
+            left_raw, left_masked = args[0]
+            right_raw, right_masked = args[1]
 
-        left_canon = "resolve_vault_file_path(" in left_masked or "canonicalize(" in left_masked
-        right_canon = "resolve_vault_file_path(" in right_masked or "canonicalize(" in right_masked
-        if left_canon != right_canon:
-            other_masked = right_masked if left_canon else left_masked
-            if ".join(" in other_masked or "temp_dir(" in other_masked:
-                errors.append(
-                    f"{rel_path}:{abs_line(call_start)}: comparing canonicalized path against raw "
-                    "non-canonicalized path breaks on Windows (\\\\?\\ verbatim prefix & 8.3 short "
-                    "TEMP names); canonicalize both sides (CROSS-OS-CANONICAL)"
+            left_canon = "resolve_vault_file_path(" in left_masked or "canonicalize(" in left_masked
+            right_canon = "resolve_vault_file_path(" in right_masked or "canonicalize(" in right_masked
+            if left_canon != right_canon:
+                other_masked = right_masked if left_canon else left_masked
+                if ".join(" in other_masked or "temp_dir(" in other_masked:
+                    errors.append(
+                        f"{rel_path}:{abs_line(call_start)}: comparing canonicalized path against raw "
+                        "non-canonicalized path breaks on Windows (\\\\?\\ verbatim prefix & 8.3 short "
+                        "TEMP names); canonicalize both sides (CROSS-OS-CANONICAL)"
+                    )
+
+            def is_normalized_vault_path_expr(expr_raw: str) -> bool:
+                return (
+                    ".vault_path" in expr_raw
+                    or "preferred_startup_vault_path(" in expr_raw
+                    or '["vaultPath"]' in expr_raw
                 )
 
-        def is_normalized_vault_path_expr(expr_raw: str) -> bool:
-            return (
-                ".vault_path" in expr_raw
-                or "preferred_startup_vault_path(" in expr_raw
-                or '["vaultPath"]' in expr_raw
-            )
+            def is_raw_os_path_str_expr(expr_raw: str) -> bool:
+                if ".replace(" in expr_raw or "VaultPath::parse" in expr_raw or "Path::new(" in expr_raw:
+                    return False
+                if ".to_str(" in expr_raw or ".to_string_lossy(" in expr_raw:
+                    return True
+                return any(
+                    re.search(rf"(?<!\.)\b{re.escape(var)}\b(?!\.[a-z_]*vault)", expr_raw)
+                    for var in raw_path_vars
+                )
 
-        def is_raw_os_path_str_expr(expr_raw: str) -> bool:
-            if ".replace(" in expr_raw or "VaultPath::parse" in expr_raw or "Path::new(" in expr_raw:
-                return False
-            if ".to_str(" in expr_raw or ".to_string_lossy(" in expr_raw:
-                return True
-            return any(
-                re.search(rf"(?<!\.)\b{re.escape(var)}\b(?!\.[a-z_]*vault)", expr_raw)
-                for var in raw_path_vars
-            )
-
-        if (is_normalized_vault_path_expr(left_raw) and is_raw_os_path_str_expr(right_raw)) or (
-            is_normalized_vault_path_expr(right_raw) and is_raw_os_path_str_expr(left_raw)
-        ):
-            errors.append(
-                f"{rel_path}:{abs_line(call_start)}: comparing forward-slash normalized VaultPath "
-                "directly against raw OS Path string breaks on Windows backslashes; normalize "
-                "separators via VaultPath::parse or replace('\\\\', \"/\") (CROSS-OS-VAULT-SLASH)"
-            )
+            if (is_normalized_vault_path_expr(left_raw) and is_raw_os_path_str_expr(right_raw)) or (
+                is_normalized_vault_path_expr(right_raw) and is_raw_os_path_str_expr(left_raw)
+            ):
+                errors.append(
+                    f"{rel_path}:{abs_line(call_start)}: comparing forward-slash normalized VaultPath "
+                    "directly against raw OS Path string breaks on Windows backslashes; normalize "
+                    "separators via VaultPath::parse or replace('\\\\', \"/\") (CROSS-OS-VAULT-SLASH)"
+                )
 
     # Class 3: NTFS case-insensitive filename collisions & Windows-forbidden literal filenames in FS writes.
-    created_paths: dict[tuple[str, tuple[str, ...]], tuple[tuple[str, ...], int]] = {}
-    for call_start, arg_start, arg_end in _iter_balanced_calls(
-        item_raw, item_masked, RUST_FS_CREATE_CALLEE_RE
-    ):
-        args = _split_top_level_commas(item_raw[arg_start:arg_end], item_masked[arg_start:arg_end])
-        if not args:
-            continue
-        target_arg = args[0][0]
-        trailing = item_masked[arg_end + 1 : arg_end + 48]
-        expects_error = ".is_err()" in trailing or ".expect_err(" in trailing
-        extracted = _extract_joined_literal_path(target_arg)
-        if extracted is None and len(args) >= 2 and re.match(r"^(?:create_file|create_directory)\s*\(", item_masked[call_start:]):
-            base_candidate = args[0][0].strip().lstrip("&")
-            seg_match = re.match(r'^"([^"\\]+)"$', args[1][0].strip())
-            if seg_match and re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", base_candidate):
-                extracted = (base_candidate, (seg_match.group(1),))
-        if extracted is None:
-            continue
-        base_expr, segments = extracted
-        call_line = abs_line(call_start)
-        if not expects_error:
-            for segment in segments:
-                if _is_forbidden_windows_test_segment(segment):
-                    errors.append(
-                        f"{rel_path}:{call_line}: cross-platform test creates Windows-forbidden "
-                        f"filename '{segment}'; gate behind #[cfg(unix)] or use portable names "
-                        "(CROSS-OS-NTFS-FS)"
-                    )
-        folded_key = (base_expr, tuple(seg.lower() for seg in segments))
-        previous = created_paths.get(folded_key)
-        if previous is not None and previous[0] != segments:
-            prev_joined = "/".join(previous[0])
-            curr_joined = "/".join(segments)
-            errors.append(
-                f"{rel_path}:{call_line}: cross-platform test creates case-colliding paths "
-                f"'{prev_joined}' (line {previous[1]}) and '{curr_joined}' under '{base_expr}', "
-                "which overwrite each other on Windows NTFS; use distinct names or gate case-tie "
-                "tests behind #[cfg(unix)] (CROSS-OS-NTFS-FS)"
-            )
-        else:
-            created_paths[folded_key] = (segments, call_line)
+    if "write(" in item_masked or "create" in item_masked:
+        created_paths: dict[tuple[str, tuple[str, ...]], tuple[tuple[str, ...], int]] = {}
+        for call_start, arg_start, arg_end in _iter_balanced_calls(
+            item_raw, item_masked, RUST_FS_CREATE_CALLEE_RE
+        ):
+            args = _split_top_level_commas(item_raw[arg_start:arg_end], item_masked[arg_start:arg_end])
+            if not args:
+                continue
+            target_arg = args[0][0]
+            trailing = item_masked[arg_end + 1 : arg_end + 48]
+            expects_error = ".is_err()" in trailing or ".expect_err(" in trailing
+            extracted = _extract_joined_literal_path(target_arg)
+            if extracted is None and len(args) >= 2 and re.match(r"^(?:create_file|create_directory)\s*\(", item_masked[call_start:]):
+                base_candidate = args[0][0].strip().lstrip("&")
+                seg_match = re.match(r'^"([^"\\]+)"$', args[1][0].strip())
+                if seg_match and re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", base_candidate):
+                    extracted = (base_candidate, (seg_match.group(1),))
+            if extracted is None:
+                continue
+            base_expr, segments = extracted
+            call_line = abs_line(call_start)
+            if not expects_error:
+                for segment in segments:
+                    if _is_forbidden_windows_test_segment(segment):
+                        errors.append(
+                            f"{rel_path}:{call_line}: cross-platform test creates Windows-forbidden "
+                            f"filename '{segment}'; gate behind #[cfg(unix)] or use portable names "
+                            "(CROSS-OS-NTFS-FS)"
+                        )
+            folded_key = (base_expr, tuple(seg.lower() for seg in segments))
+            previous = created_paths.get(folded_key)
+            if previous is not None and previous[0] != segments:
+                prev_joined = "/".join(previous[0])
+                curr_joined = "/".join(segments)
+                errors.append(
+                    f"{rel_path}:{call_line}: cross-platform test creates case-colliding paths "
+                    f"'{prev_joined}' (line {previous[1]}) and '{curr_joined}' under '{base_expr}', "
+                    "which overwrite each other on Windows NTFS; use distinct names or gate case-tie "
+                    "tests behind #[cfg(unix)] (CROSS-OS-NTFS-FS)"
+                )
+            else:
+                created_paths[folded_key] = (segments, call_line)
 
 
 def check_rust_cross_os_portability(
     files: list[pathlib.Path],
     errors: list[str],
     root: pathlib.Path = ROOT,
+    external_mod_cfgs: dict[pathlib.Path, tuple[bool, bool, bool]] | None = None,
+    text_cache: dict[pathlib.Path, str] | None = None,
+    masked_cache: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Enforces cross-OS Windows portability classes across active-on-Windows Rust code and tests."""
-    external_mod_cfgs = _collect_external_mod_cfgs(files, root)
+    if external_mod_cfgs is None:
+        external_mod_cfgs = _collect_external_mod_cfgs(
+            files, root, text_cache=text_cache, masked_cache=masked_cache
+        )
 
     def walk_region(
         rel_path: str,
@@ -1687,9 +1715,19 @@ def check_rust_cross_os_portability(
         rel_path = path.relative_to(root).as_posix()
         if not rel_path.startswith(("crates/", "plugins/")):
             continue
-        text = path.read_text(encoding="utf-8")
+        if text_cache is not None and path in text_cache:
+            text = text_cache[path]
+        else:
+            text = path.read_text(encoding="utf-8")
+            if text_cache is not None:
+                text_cache[path] = text
         comment_free = mask_rust_comments_only(text)
-        masked = mask_rust_non_code(text)
+        if masked_cache is not None and path in masked_cache:
+            masked = masked_cache[path]
+        else:
+            masked = mask_rust_non_code(text)
+            if masked_cache is not None:
+                masked_cache[path] = masked
         inherited = external_mod_cfgs.get(path.resolve())
         is_integration_test = "/tests/" in f"/{rel_path}"
         if inherited is not None:
@@ -1807,7 +1845,11 @@ def resolve_rust_import_target(
     return module_to_file.get(base)
 
 
-def check_rust_module_cycles(files: list[pathlib.Path], errors: list[str]) -> None:
+def check_rust_module_cycles(
+    files: list[pathlib.Path],
+    errors: list[str],
+    text_cache: dict[pathlib.Path, str] | None = None,
+) -> None:
     """Enforces an acyclic internal Rust module DAG (0 circular SCCs) inside every crate."""
     crates_files: dict[pathlib.Path, list[pathlib.Path]] = defaultdict(list)
     for path in files:
@@ -1845,7 +1887,12 @@ def check_rust_module_cycles(files: list[pathlib.Path], errors: list[str]) -> No
             source_mod = file_to_module.get(resolved)
             if source_mod is None:
                 continue
-            prod_lines = split_rust_production_lines(path.read_text(encoding="utf-8"))
+            raw_text = (
+                text_cache[path]
+                if text_cache is not None and path in text_cache
+                else path.read_text(encoding="utf-8")
+            )
+            prod_lines = split_rust_production_lines(raw_text)
             seen_targets: set[pathlib.Path] = set()
             for line in prod_lines:
                 stripped = line.lstrip()
@@ -1865,47 +1912,22 @@ def check_rust_module_cycles(files: list[pathlib.Path], errors: list[str]) -> No
 
 def strip_js_comments(text: str) -> str:
     """Blanks JS `//` and `/* ... */` comments outside string literals while preserving newlines."""
-    out: list[str] = []
-    index = 0
-    length = len(text)
-    while index < length:
-        ch = text[index]
-        nxt = text[index + 1] if index + 1 < length else ""
-        if ch in {"'", '"', "`"}:
-            quote = ch
-            out.append(ch)
-            index += 1
-            while index < length:
-                cur = text[index]
-                out.append(cur)
-                if cur == "\\" and index + 1 < length:
-                    index += 1
-                    out.append(text[index])
-                elif cur == quote:
-                    index += 1
-                    break
-                index += 1
-            continue
-        if ch == "/" and nxt == "/":
-            index += 2
-            while index < length and text[index] != "\n":
-                index += 1
-            continue
-        if ch == "/" and nxt == "*":
-            index += 2
-            while index + 1 < length and not (text[index] == "*" and text[index + 1] == "/"):
-                if text[index] == "\n":
-                    out.append("\n")
-                index += 1
-            index = min(length, index + 2)
-            continue
-        out.append(ch)
-        index += 1
-    return "".join(out)
+    def replace_token(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith("//"):
+            return ""
+        if token.startswith("/*"):
+            return "\n" * token.count("\n")
+        return token
+
+    return JS_COMMENT_OR_STRING_RE.sub(replace_token, text)
 
 
 def check_frontend_layer_boundaries(
-    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+    stripped_cache: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Enforces the frontend domain folder layout and unidirectional layer DAG."""
     frontend_root = (root / "frontend").resolve()
@@ -1932,7 +1954,10 @@ def check_frontend_layer_boundaries(
                 continue
 
         allowed_targets = FRONTEND_LAYER_ALLOWED_DEPS[src_layer]
-        code_text = strip_js_comments(path.read_text(encoding="utf-8"))
+        if stripped_cache is not None and path in stripped_cache:
+            code_text = stripped_cache[path]
+        else:
+            code_text = strip_js_comments(path.read_text(encoding="utf-8"))
         specifiers = [
             match.group(1)
             for pattern in (JS_IMPORT_RE, JS_DYNAMIC_IMPORT_RE)
@@ -1971,6 +1996,7 @@ def check_js_rules(files: list[pathlib.Path], errors: list[str], advisories: lis
         )
     ]
     graph: dict[pathlib.Path, list[pathlib.Path]] = defaultdict(list)
+    stripped_cache: dict[pathlib.Path, str] = {}
 
     for path in js_prod_files:
         rel = path.relative_to(ROOT).as_posix()
@@ -1979,26 +2005,31 @@ def check_js_rules(files: list[pathlib.Path], errors: list[str], advisories: lis
         if len(lines) > ADVISORY_PROD_LINE_LIMIT:
             advisories.append(f"{rel}: {len(lines)} lines (> {ADVISORY_PROD_LINE_LIMIT})")
         is_transport = rel.startswith("frontend/transport/")
-        for idx, line in enumerate(lines, 1):
-            stripped = line.lstrip()
-            if stripped.startswith(("*", "//", "/*")):
-                continue
-            code = strip_js_comments_and_strings(line)
-            for pattern, reason in JS_FORBIDDEN_SINKS:
-                if pattern.search(code):
-                    errors.append(f"{rel}:{idx}: {reason}")
-            if not is_transport:
-                for pattern, reason in JS_TRANSPORT_LEAKS:
-                    if pattern.search(code):
-                        errors.append(f"{rel}:{idx}: {reason}")
+        has_potential_sink = bool(JS_ANY_FORBIDDEN_SINK_RE.search(text))
+        has_potential_leak = (not is_transport) and bool(JS_ANY_TRANSPORT_LEAK_RE.search(text))
+        if has_potential_sink or has_potential_leak:
+            for idx, line in enumerate(lines, 1):
+                stripped = line.lstrip()
+                if stripped.startswith(("*", "//", "/*")):
+                    continue
+                code = strip_js_comments_and_strings(line)
+                if has_potential_sink:
+                    for pattern, reason in JS_FORBIDDEN_SINKS:
+                        if pattern.search(code):
+                            errors.append(f"{rel}:{idx}: {reason}")
+                if has_potential_leak:
+                    for pattern, reason in JS_TRANSPORT_LEAKS:
+                        if pattern.search(code):
+                            errors.append(f"{rel}:{idx}: {reason}")
         stripped_text = strip_js_comments(text)
+        stripped_cache[path] = stripped_text
         for pattern in (JS_IMPORT_RE, JS_DYNAMIC_IMPORT_RE):
             for match in pattern.finditer(stripped_text):
                 target = (path.parent / match.group(1)).resolve()
                 if target.exists():
                     graph[path.resolve()].append(target)
 
-    check_frontend_layer_boundaries(js_prod_files, errors)
+    check_frontend_layer_boundaries(js_prod_files, errors, stripped_cache=stripped_cache)
     find_cycles(graph, errors, "JS ES-module")
 
 
@@ -2101,12 +2132,14 @@ def collect_vendor_package_files(
 
 def count_plugin_runtime_files(plugin_root: pathlib.Path, files: list[pathlib.Path]) -> int:
     """Counts non-excluded runtime package files inside `plugin_root`."""
+    prefix = plugin_root.as_posix().rstrip("/") + "/"
+    prefix_len = len(prefix)
     count = 0
     for path in files:
-        try:
-            rel_parts = path.relative_to(plugin_root).parts
-        except ValueError:
+        path_posix = path.as_posix()
+        if not path_posix.startswith(prefix):
             continue
+        rel_parts = path_posix[prefix_len:].split("/")
         if not rel_parts or rel_parts[0] in PLUGIN_EXCLUDED_TOP_DIRS:
             continue
         if any(segment.startswith(".") for segment in rel_parts):
@@ -3341,7 +3374,12 @@ def _extract_shell_commands(function_body: str, command_prefix: str) -> list[str
                 logical_lines.append(combined)
     if buffer:
         logical_lines.append(buffer)
-    return [line for line in logical_lines if line.startswith(command_prefix)]
+    matched: list[str] = []
+    for line in logical_lines:
+        unwrapped = VERIFY_TIMEOUT_WRAPPER_RE.sub("", line, count=1)
+        if unwrapped.startswith(command_prefix):
+            matched.append(unwrapped)
+    return matched
 
 
 def check_verify_script_parity(
@@ -3410,6 +3448,25 @@ def check_verify_script_parity(
                     f"(hides downstream Windows crate failures): {command}"
                 )
 
+    frontend_body = extract_brace_block(text, "run_frontend_tests()")
+    if frontend_body:
+        node_commands = _extract_shell_commands(frontend_body, "node --test")
+        if not node_commands:
+            errors.append(
+                f"{VERIFY_SCRIPT_REL_PATH}: run_frontend_tests() contains no node --test call"
+            )
+        for command in node_commands:
+            if "--test-force-exit" not in command:
+                errors.append(
+                    f"{VERIFY_SCRIPT_REL_PATH}: run_frontend_tests() node --test command missing "
+                    f"'--test-force-exit' (leaked timers/ports hang forever): {command}"
+                )
+            if "--test-timeout=" not in command:
+                errors.append(
+                    f"{VERIFY_SCRIPT_REL_PATH}: run_frontend_tests() node --test command missing "
+                    f"'--test-timeout=': {command}"
+                )
+
 
 def check_toolchain_and_ci_parity(
     errors: list[str],
@@ -3435,24 +3492,112 @@ def main() -> int:
         action="store_true",
         help="Print informational monolith-size advisories.",
     )
+    parser.add_argument(
+        "--scope",
+        choices=("all", "rust", "js", "plugins", "scripts", "docs"),
+        default="all",
+        help="Restrict checks to one domain for fast inner-loop runs.",
+    )
+    parser.add_argument(
+        "--paths",
+        nargs="*",
+        default=None,
+        help="Optional relative file or directory prefixes to check in scoped mode.",
+    )
     args = parser.parse_args()
 
-    files = iter_workspace_files()
+    all_files = iter_workspace_files()
+    scoped_paths = [item for item in (args.paths or []) if item]
+    is_full = args.scope == "all" and not scoped_paths
+    files = filter_workspace_files(all_files, scoped_paths) if scoped_paths else all_files
+    if args.scope == "rust":
+        files = [
+            path
+            for path in files
+            if path.relative_to(ROOT).as_posix().startswith(("crates/", "plugins/core/pdf/wasm/"))
+            or path.name in {"Cargo.toml", "rust-toolchain.toml"}
+        ]
+    elif args.scope == "js":
+        files = [
+            path
+            for path in files
+            if path.relative_to(ROOT).as_posix().startswith(("frontend/", "tests/frontend/", "scripts/"))
+            and (path.suffix in {".js", ".mjs", ".css", ".html", ".ts", ".json"} or path.name == "jsconfig.json")
+        ]
+    elif args.scope == "plugins":
+        files = [
+            path for path in files if path.relative_to(ROOT).as_posix().startswith("plugins/")
+        ]
+    elif args.scope == "scripts":
+        files = [
+            path
+            for path in files
+            if path.relative_to(ROOT).as_posix().startswith(("scripts/", "tests/scripts/"))
+        ]
+    elif args.scope == "docs":
+        files = [
+            path
+            for path in files
+            if path.relative_to(ROOT).as_posix().startswith("docs/")
+            or path.name in {"AGENTS.md", "README.md", "CHANGELOG.md"}
+        ]
+
     errors: list[str] = []
     advisories: list[str] = []
 
-    check_agents_budget(errors)
-    check_spec_versioning(files, errors)
-    check_doc_svg_assets(files, errors)
     check_file_hygiene(files, errors)
     check_license_headers(files, errors)
-    check_vendored_assets(files, errors)
-    check_rust_rules(files, errors, advisories)
-    check_js_rules(files, errors, advisories)
-    check_api_contract_parity(files, errors)
-    check_code_workspace(files, errors)
-    check_toolchain_and_ci_parity(errors)
-    check_script_cross_os_hygiene(files, errors)
+
+    if is_full or args.scope == "docs" or any(
+        path.name == "AGENTS.md" or path.relative_to(ROOT).as_posix().startswith("docs/")
+        for path in files
+    ):
+        check_agents_budget(errors)
+        check_spec_versioning(all_files if is_full else files, errors)
+        if is_full or args.scope == "docs":
+            check_doc_svg_assets(all_files, errors)
+
+    if is_full or args.scope == "plugins" or any(
+        path.relative_to(ROOT).as_posix().startswith("plugins/") for path in files
+    ):
+        check_vendored_assets(all_files if is_full else files, errors)
+
+    if is_full or args.scope == "rust" or any(path.suffix == ".rs" for path in files):
+        if is_full:
+            rust_context = files
+        else:
+            touched_crate_prefixes: set[str] = set()
+            for path in files:
+                if path.suffix != ".rs":
+                    continue
+                parts = path.relative_to(ROOT).parts
+                if len(parts) >= 2 and parts[0] == "crates":
+                    touched_crate_prefixes.add(f"crates/{parts[1]}/")
+                elif len(parts) >= 4 and parts[0] == "plugins":
+                    touched_crate_prefixes.add(f"plugins/{parts[1]}/{parts[2]}/")
+            rust_context = [
+                path
+                for path in all_files
+                if path.suffix == ".rs"
+                and any(
+                    path.relative_to(ROOT).as_posix().startswith(prefix)
+                    for prefix in touched_crate_prefixes
+                )
+            ]
+        check_rust_rules(files, errors, advisories, context_files=rust_context)
+
+    if is_full or args.scope in {"js", "plugins"} or any(path.suffix == ".js" for path in files):
+        check_js_rules(files, errors, advisories)
+
+    if is_full or args.scope in {"scripts", "js"} or any(
+        path.suffix in {".py", ".sh", ".mjs"} for path in files
+    ):
+        check_script_cross_os_hygiene(files, errors)
+
+    if is_full:
+        check_api_contract_parity(all_files, errors)
+        check_code_workspace(all_files, errors)
+        check_toolchain_and_ci_parity(errors)
 
     if args.show_advisories and advisories:
         print(f"Advisories ({len(advisories)}):")
@@ -3465,8 +3610,9 @@ def main() -> int:
             print(f"  [error] {item}", file=sys.stderr)
         return 1
 
+    mode_label = "full" if is_full else f"scoped:{args.scope}"
     print(
-        f"Rule check passed ({len(files)} files scanned, {len(advisories)} size advisories)."
+        f"Rule check passed ({len(files)} files scanned, {len(advisories)} size advisories, mode={mode_label})."
     )
     return 0
 

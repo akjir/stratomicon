@@ -35,22 +35,24 @@ import {
     createMockDocumentFromIndexHtml,
     flushMicrotasks,
 } from "./helpers/mock_dom.mjs";
+import { createSafeTestTimers } from "./helpers/shell_harness.mjs";
 
 const EXTRA_ENTITY_ID = "7nEwEnT001";
 const MOVED_ENTITY_ID = "8mOvEnT002";
 
 function createTestGlobal(documentObject) {
+    const timers = createSafeTestTimers();
     return {
         HTMLElement: MockElement,
         addEventListener() {},
-        clearInterval,
-        clearTimeout,
+        clearInterval: timers.clearInterval,
+        clearTimeout: timers.clearTimeout,
         customElements: documentObject.customElements,
         innerHeight: 860,
         innerWidth: 1344,
         removeEventListener() {},
-        setInterval,
-        setTimeout,
+        setInterval: timers.setInterval,
+        setTimeout: timers.setTimeout,
     };
 }
 

@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-mod common;
+use crate::common;
 
 #[cfg(test)]
 mod tests {

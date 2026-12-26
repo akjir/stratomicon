@@ -8,9 +8,6 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
-mod webdav_server;
-
-#[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;

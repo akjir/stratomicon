@@ -4,7 +4,7 @@
 //! Integration tests for per-vault `vault_local` `app.restore_workspace_state`, disposable
 //! `workspace_state.json` persistence, plugin quotas, epoch guards, and fault-tolerant recovery.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -2,8 +2,79 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Shared App Shell test harness builders for skeleton transport and empty vault statistics.
+ * Shared App Shell test harness builders for skeleton transport, leak-safe timers, and empty vault statistics.
  */
+
+/**
+ * Creates unref'd `setTimeout`/`setInterval` wrappers tracked for deterministic test teardown.
+ * Prevents failed assertions from leaving active Node timers that hang `node --test`.
+ * @param {{ after?: (callback: () => void) => void }} [testContext] Optional `node:test` context.
+ * @returns {{
+ *   clearInterval: (handle: any) => void,
+ *   clearTimeout: (handle: any) => void,
+ *   dispose: () => void,
+ *   setInterval: (...args: any[]) => any,
+ *   setTimeout: (...args: any[]) => any,
+ * }}
+ */
+export function createSafeTestTimers(testContext) {
+    const activeTimeouts = new Set();
+    const activeIntervals = new Set();
+
+    const safeSetTimeout = (callback, delayMs, ...args) => {
+        const handle = setTimeout(
+            (...innerArgs) => {
+                activeTimeouts.delete(handle);
+                callback(...innerArgs);
+            },
+            delayMs,
+            ...args
+        );
+        handle?.unref?.();
+        activeTimeouts.add(handle);
+        return handle;
+    };
+
+    const safeClearTimeout = (handle) => {
+        activeTimeouts.delete(handle);
+        clearTimeout(handle);
+    };
+
+    const safeSetInterval = (callback, delayMs, ...args) => {
+        const handle = setInterval(callback, delayMs, ...args);
+        handle?.unref?.();
+        activeIntervals.add(handle);
+        return handle;
+    };
+
+    const safeClearInterval = (handle) => {
+        activeIntervals.delete(handle);
+        clearInterval(handle);
+    };
+
+    const dispose = () => {
+        for (const handle of activeTimeouts) {
+            clearTimeout(handle);
+        }
+        activeTimeouts.clear();
+        for (const handle of activeIntervals) {
+            clearInterval(handle);
+        }
+        activeIntervals.clear();
+    };
+
+    if (typeof testContext?.after === "function") {
+        testContext.after(dispose);
+    }
+
+    return {
+        clearInterval: safeClearInterval,
+        clearTimeout: safeClearTimeout,
+        dispose,
+        setInterval: safeSetInterval,
+        setTimeout: safeSetTimeout,
+    };
+}
 
 /**
  * Creates a zeroed IndexStats fixture matching the CoreApi DTO contract.

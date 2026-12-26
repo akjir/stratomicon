@@ -34,9 +34,11 @@ const CHROMIUM_CANDIDATES = [
 ].filter((candidate) => typeof candidate === "string" && candidate.length > 0);
 const DEFAULT_COMMAND_TIMEOUT_MS = 10_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+const DEFAULT_GLOBAL_TIMEOUT_MS = 60_000;
 const DEFAULT_HTTP_FETCH_TIMEOUT_MS = 2_000;
 const DEFAULT_STEP_TIMEOUT_MS = 15_000;
 const DIAGNOSTIC_TIMEOUT_MS = 2_000;
+const FORCE_EXIT_GRACE_MS = 5_000;
 const PROCESS_KILL_TIMEOUT_MS = 1_000;
 const PROCESS_STOP_TIMEOUT_MS = 3_000;
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -455,15 +457,44 @@ async function main() {
         return cleanupPromise;
     };
 
+    const globalTimeoutMs = parsePositiveIntEnv(
+        "STRATOMICON_E2E_TIMEOUT_MS",
+        DEFAULT_GLOBAL_TIMEOUT_MS
+    );
     const handleTerminationSignal = (signal) => {
         process.stderr.write(`[e2e] Received ${signal}, cleaning up...\n`);
         if (!runAbortController.signal.aborted) {
             runAbortController.abort(new Error(`E2E run aborted by ${signal}.`));
         }
+        const forceExitTimer = setTimeout(() => {
+            process.exit(signal === "SIGINT" ? 130 : 143);
+        }, FORCE_EXIT_GRACE_MS);
+        forceExitTimer.unref();
         void cleanupResources().finally(() => {
+            clearTimeout(forceExitTimer);
             process.exit(signal === "SIGINT" ? 130 : 143);
         });
     };
+    const globalDeadlineTimer = setTimeout(() => {
+        process.stderr.write(
+            `[e2e] Global deadline exceeded (${globalTimeoutMs}ms), aborting and cleaning up...\n`
+        );
+        if (!runAbortController.signal.aborted) {
+            runAbortController.abort(
+                new Error(`E2E run exceeded global timeout of ${globalTimeoutMs}ms.`)
+            );
+        }
+        cdp?.close();
+        const forceExitTimer = setTimeout(() => {
+            process.exit(124);
+        }, FORCE_EXIT_GRACE_MS);
+        forceExitTimer.unref();
+        void cleanupResources().finally(() => {
+            clearTimeout(forceExitTimer);
+            process.exit(124);
+        });
+    }, globalTimeoutMs);
+    globalDeadlineTimer.unref();
     process.once("SIGINT", handleTerminationSignal);
     process.once("SIGTERM", handleTerminationSignal);
 
@@ -949,6 +980,7 @@ async function main() {
         suitePassed = true;
         logLine("[e2e] ALL 7 REAL-ENGINE CHROMIUM SMOKE CHECKS PASSED (0 page errors, 0 console errors).");
     } finally {
+        clearTimeout(globalDeadlineTimer);
         process.off("SIGINT", handleTerminationSignal);
         process.off("SIGTERM", handleTerminationSignal);
         if (!suitePassed) {
@@ -986,6 +1018,21 @@ async function main() {
             }
         }
     }
+}
+
+/**
+ * Parses a positive integer environment variable with a safe default fallback.
+ * @param {string} name Environment variable name.
+ * @param {number} fallback Default value when unset or invalid.
+ * @returns {number}
+ */
+function parsePositiveIntEnv(name, fallback) {
+    const raw = process.env[name];
+    if (typeof raw !== "string" || !/^[1-9][0-9]*$/.test(raw.trim())) {
+        return fallback;
+    }
+    const parsed = Number.parseInt(raw.trim(), 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 /**

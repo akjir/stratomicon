@@ -125,6 +125,27 @@
                 ]
             },
             {
+                "label": "Verify: Changed scopes",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/verify.sh",
+                    "--changed"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc",
+                    "$tsc"
+                ]
+            },
+            {
                 "label": "Verify: Fast loop",
                 "type": "shell",
                 "command": "bash",
@@ -320,7 +341,7 @@
                 "command": "node",
                 "args": [
                     "--test",
-                    "--test-concurrency=4",
+                    "--test-force-exit",
                     "--test-timeout=60000",
                     "tests/frontend"
                 ],
@@ -656,7 +677,7 @@
                 "name": "Debug: All frontend tests (Node)",
                 "type": "node-terminal",
                 "request": "launch",
-                "command": "node --test --test-concurrency=4 --test-timeout=60000 tests/frontend",
+                "command": "node --test --test-force-exit --test-timeout=60000 tests/frontend",
                 "cwd": "${workspaceFolder}"
             }
         ]

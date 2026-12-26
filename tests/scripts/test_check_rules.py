@@ -500,19 +500,106 @@ run_rust_tests() {
     def test_accepts_host_and_cross_clippy_with_all_targets_and_warnings_denied(self) -> None:
         script = """\
 run_clippy_checks() {
-    cargo clippy --workspace --all-targets -- -D warnings
-    cargo clippy --manifest-path plugins/core/pdf/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+    run_with_timeout 300 cargo clippy --workspace --all-targets -- -D warnings
+    run_with_timeout 300 cargo clippy --manifest-path plugins/core/pdf/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 }
 run_cross_clippy_checks() {
-    cargo clippy --workspace --all-targets --target "$target" -- -D warnings
-    cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
+    run_with_timeout 300 cargo clippy --workspace --all-targets --target "$target" -- -D warnings
+    run_with_timeout 300 cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
 }
 run_rust_tests() {
-    cargo test --workspace --no-fail-fast
+    run_with_timeout 300 cargo test --workspace --lib --tests --no-fail-fast
+}
+run_frontend_tests() {
+    run_with_timeout 120 node --test --test-force-exit --test-concurrency="$concurrency" --test-timeout="$timeout_ms" "${test_files[@]}"
 }
 """
         errors = self._run_verify_check(script)
         self.assertEqual(errors, [], f"expected no errors, got: {errors}")
+
+    def test_rejects_frontend_tests_without_force_exit_or_timeout(self) -> None:
+        script = """\
+run_clippy_checks() {
+    cargo clippy --workspace --all-targets -- -D warnings
+}
+run_cross_clippy_checks() {
+    cargo clippy --workspace --all-targets --target "$target" -- -D warnings
+}
+run_rust_tests() {
+    cargo test --workspace --no-fail-fast
+}
+run_frontend_tests() {
+    node --test --test-concurrency="$concurrency" "${test_files[@]}"
+}
+"""
+        errors = self._run_verify_check(script)
+        joined = "\n".join(errors)
+        self.assertIn("--test-force-exit", joined)
+        self.assertIn("--test-timeout=", joined)
+
+
+class MaskingAndScopingTests(unittest.TestCase):
+    """Verifies fast Rust/JS comment+string maskers and CLI path/scope filtering."""
+
+    def test_mask_rust_non_code_and_comments_only_handle_nested_comments_raw_strings_and_chars(
+        self,
+    ) -> None:
+        sample = (
+            "let a = /* outer /* inner */ still comment */ 1;\n"
+            'let raw = r##"hello "/* not comment */" # world"##;\n'
+            'let braw = br#"bytes // not comment"#;\n'
+            'let ident_r = foo_r;\n'
+            "let ch1 = '\\''; let ch2 = 'x'; let life: &'static str = \"ok // keep\";\n"
+            "// trailing comment\n"
+            "let end = 2;\n"
+        )
+        masked = CHECK_RULES.mask_rust_non_code(sample)
+        self.assertEqual(len(masked), len(sample))
+        self.assertEqual(masked.count("\n"), sample.count("\n"))
+        self.assertNotIn("inner", masked)
+        self.assertNotIn("still comment", masked)
+        self.assertNotIn("hello", masked)
+        self.assertNotIn("bytes", masked)
+        self.assertIn("let ident_r = foo_r;", masked)
+        self.assertIn("let life: &'static str =", masked)
+        self.assertIn("let end = 2;", masked)
+        self.assertNotIn("trailing comment", masked)
+
+        comment_free = CHECK_RULES.mask_rust_comments_only(sample)
+        self.assertEqual(len(comment_free), len(sample))
+        self.assertEqual(comment_free.count("\n"), sample.count("\n"))
+        self.assertNotIn("inner", comment_free)
+        self.assertNotIn("trailing comment", comment_free)
+        self.assertIn('r##"hello "/* not comment */" # world"##', comment_free)
+        self.assertIn('"ok // keep"', comment_free)
+
+    def test_strip_js_comments_preserves_strings_templates_and_newlines(self) -> None:
+        sample = (
+            'const url = "https://example.com//not-comment";\n'
+            "const tpl = `line1\n/* not comment */\n// still template`;\n"
+            "/* block\ncomment */\n"
+            "const x = 1; // trailing\n"
+        )
+        stripped = CHECK_RULES.strip_js_comments(sample)
+        self.assertEqual(stripped.count("\n"), sample.count("\n"))
+        self.assertIn("https://example.com//not-comment", stripped)
+        self.assertIn("/* not comment */", stripped)
+        self.assertNotIn("block", stripped)
+        self.assertNotIn("trailing", stripped)
+        self.assertIn("const x = 1;", stripped)
+
+    def test_filter_workspace_files_by_paths_matches_files_and_dirs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-scope-test-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            f1 = root / "frontend" / "tiling" / "stage.js"
+            f2 = root / "crates" / "stratomicon-core" / "src" / "lib.rs"
+            for item in (f1, f2):
+                item.parent.mkdir(parents=True, exist_ok=True)
+                item.write_text("x\n", encoding="utf-8", newline="\n")
+            filtered = CHECK_RULES.filter_workspace_files(
+                [f1, f2], ["frontend/tiling"], root=root
+            )
+            self.assertEqual(filtered, [f1])
 
 
 class FrontendLayerBoundaryTests(unittest.TestCase):

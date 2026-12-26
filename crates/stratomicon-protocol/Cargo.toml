@@ -1,9 +1,18 @@
 [package]
 name = "stratomicon-protocol"
+autotests = false
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 version.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "lock_contention_benchmarks"
+path = "tests/lock_contention_benchmarks.rs"
 
 [dependencies]
 serde.workspace = true

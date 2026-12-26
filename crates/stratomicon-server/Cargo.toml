@@ -1,9 +1,14 @@
 [package]
 name = "stratomicon-server"
+autotests = false
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 version.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [lib]
 name = "stratomicon_server"

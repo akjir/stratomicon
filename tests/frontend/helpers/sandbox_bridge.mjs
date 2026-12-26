@@ -17,8 +17,10 @@ import { createMockDocument, MockElement } from "./mock_dom.mjs";
  *   modulesByPluginId?: Map<string, any> | Record<string, any>,
  *   modulesByUrl?: Map<string, any> | Record<string, any>,
  *   resolveModule?: (initPayload: Record<string, any>, entrySource: string) => Promise<any> | any,
- * }} [options] Optional module resolvers and host window properties.
+ *   testContext?: { after?: (callback: () => void) => void },
+ * }} [options] Optional module resolvers, host window properties, and node:test context for auto-cleanup.
  * @returns {{
+ *   dispose: () => void,
  *   fetchPluginAssetText: (assetUrl: string) => Promise<string>,
  *   frames: Array<{ frameDocument: any, frameWindow: any, iframe: any, initPayload: any, pluginId: string, surface: string }>,
  *   globalObject: Record<string, any>,
@@ -30,8 +32,25 @@ export function createSandboxTestHarness(options = {}) {
     /** @type {Map<string, Set<Function>>} */
     const hostListeners = new Map();
     const frames = [];
+    /** @type {Set<MessageChannel>} */
+    const trackedChannels = new Set();
 
     const baseGlobal = options.baseGlobal ?? {};
+    const BaseMessageChannel = baseGlobal.MessageChannel ?? MessageChannel;
+    class TrackedMessageChannel {
+        constructor() {
+            const channel = new BaseMessageChannel();
+            trackedChannels.add(channel);
+            this.port1 = channel.port1;
+            this.port2 = channel.port2;
+            if (typeof this.port1?.unref === "function") {
+                this.port1.unref();
+            }
+            if (typeof this.port2?.unref === "function") {
+                this.port2.unref();
+            }
+        }
+    }
     const baseAddListener =
         typeof baseGlobal.addEventListener === "function"
             ? baseGlobal.addEventListener.bind(baseGlobal)
@@ -50,7 +69,7 @@ export function createSandboxTestHarness(options = {}) {
         innerWidth: 1344,
         location: { href: "http://127.0.0.1:3847/" },
         ...baseGlobal,
-        MessageChannel: baseGlobal.MessageChannel ?? MessageChannel,
+        MessageChannel: TrackedMessageChannel,
         addEventListener(type, handler, listenerOptions) {
             if (!hostListeners.has(type)) {
                 hostListeners.set(type, new Set());
@@ -195,7 +214,29 @@ export function createSandboxTestHarness(options = {}) {
         return total;
     };
 
+    const dispose = () => {
+        for (const channel of trackedChannels) {
+            try {
+                channel.port1?.close?.();
+            } catch {
+                // Ignore already-closed port errors during test teardown.
+            }
+            try {
+                channel.port2?.close?.();
+            } catch {
+                // Ignore already-closed port errors during test teardown.
+            }
+        }
+        trackedChannels.clear();
+        hostListeners.clear();
+    };
+
+    if (typeof options.testContext?.after === "function") {
+        options.testContext.after(dispose);
+    }
+
     return {
+        dispose,
         fetchPluginAssetText,
         frames,
         globalObject,

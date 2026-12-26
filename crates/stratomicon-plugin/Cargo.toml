@@ -1,9 +1,14 @@
 [package]
 name = "stratomicon-plugin"
+autotests = false
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 version.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [dependencies]
 flate2.workspace = true

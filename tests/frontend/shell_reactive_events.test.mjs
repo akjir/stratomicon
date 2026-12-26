@@ -22,22 +22,24 @@ import {
     flushMicrotasks,
 } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
+import { createSafeTestTimers } from "./helpers/shell_harness.mjs";
 
 const API_ENTITY_ID = "9aPiEnTiTy";
 
-test("reactive core events update app-base file tree, protect dirty drafts, unload external plugins on vault switch, and update app-log", async () => {
+test("reactive core events update app-base file tree, protect dirty drafts, unload external plugins on vault switch, and update app-log", async (testContext) => {
     const doc = createMockDocumentFromIndexHtml();
+    const timers = createSafeTestTimers(testContext);
     const globalObject = {
         HTMLElement: MockElement,
         addEventListener() {},
-        clearInterval,
-        clearTimeout,
+        clearInterval: timers.clearInterval,
+        clearTimeout: timers.clearTimeout,
         customElements: doc.customElements,
         innerHeight: 860,
         innerWidth: 1344,
         removeEventListener() {},
-        setInterval,
-        setTimeout,
+        setInterval: timers.setInterval,
+        setTimeout: timers.setTimeout,
     };
     const eventSubscribers = new Set();
     const emitCoreEvent = (envelope) => {
@@ -320,12 +322,13 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
     const harness = createSandboxTestHarness({
         baseGlobal: {
             HTMLElement: MockElement,
-            clearInterval,
-            clearTimeout,
+            clearInterval: timers.clearInterval,
+            clearTimeout: timers.clearTimeout,
             customElements: doc.customElements,
-            setInterval,
-            setTimeout,
+            setInterval: timers.setInterval,
+            setTimeout: timers.setTimeout,
         },
+        testContext,
         modulesByPluginId: {
             "ext-alpha": {
                 activate() {

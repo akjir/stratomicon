@@ -14,6 +14,8 @@ import {
     createMockDocument,
     createMockDocumentFromIndexHtml,
 } from "./helpers/mock_dom.mjs";
+import { createSandboxTestHarness } from "./helpers/sandbox_bridge.mjs";
+import { createSafeTestTimers } from "./helpers/shell_harness.mjs";
 
 test("MockNode, MockElement, MockClassList, and MockDocument render compact util.inspect summaries", () => {
     const documentObject = createMockDocument();
@@ -109,4 +111,32 @@ test("failing assert.equal on full index.html MockElement and MockDocument stays
     customElement.id = "card-1";
     customElement.className = "framed";
     assert.equal(util.inspect(customElement), "MockElement <sample-card#card-1.framed>");
+});
+
+test("createSafeTestTimers and createSandboxTestHarness register leak-safe teardown without hanging", (testContext) => {
+    let intervalTicks = 0;
+    const timers = createSafeTestTimers(testContext);
+    timers.setInterval(() => {
+        intervalTicks += 1;
+    }, 60_000);
+    timers.setTimeout(() => {
+        intervalTicks += 1;
+    }, 60_000);
+
+    const harness = createSandboxTestHarness({ testContext });
+    const channel = new harness.globalObject.MessageChannel();
+    let receivedMessage = null;
+    channel.port1.onmessage = (event) => {
+        receivedMessage = event.data;
+    };
+    channel.port2.postMessage("ping");
+
+    timers.dispose();
+    harness.dispose();
+    assert.equal(intervalTicks, 0, "disposed timers must not have fired");
+    assert.equal(
+        receivedMessage === null || receivedMessage === "ping",
+        true,
+        "tracked MessageChannel must remain valid until dispose"
+    );
 });

@@ -44,6 +44,15 @@ struct_excessive_bools = "allow"
 too_many_lines = "allow"
 unwrap_used = "deny"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.build-override]
+opt-level = 2
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 codegen-units = 1
 lto = true
