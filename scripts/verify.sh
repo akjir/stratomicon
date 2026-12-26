@@ -26,9 +26,20 @@ SCOPED_CRATES=()
 SCOPED_FRONTENDS=()
 SCOPED_PLUGINS=()
 
-STEP_TIMEOUT_SECS="${STRATOMICON_STEP_TIMEOUT_SECS:-300}"
-RULES_TIMEOUT_SECS="${STRATOMICON_RULES_TIMEOUT_SECS:-60}"
-FRONTEND_SUITE_TIMEOUT_SECS="${STRATOMICON_FRONTEND_SUITE_TIMEOUT_SECS:-120}"
+DEFAULT_STEP_TIMEOUT_SECS=300
+DEFAULT_RULES_TIMEOUT_SECS=60
+DEFAULT_FRONTEND_SUITE_TIMEOUT_SECS=120
+if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+    REQUIRE_TSC=true
+    REQUIRE_WASM_TARGET=true
+    CHECK_APP_NO_DEFAULT_FEATURES=true
+    DEFAULT_STEP_TIMEOUT_SECS=900
+    DEFAULT_RULES_TIMEOUT_SECS=120
+    DEFAULT_FRONTEND_SUITE_TIMEOUT_SECS=240
+fi
+STEP_TIMEOUT_SECS="${STRATOMICON_STEP_TIMEOUT_SECS:-$DEFAULT_STEP_TIMEOUT_SECS}"
+RULES_TIMEOUT_SECS="${STRATOMICON_RULES_TIMEOUT_SECS:-$DEFAULT_RULES_TIMEOUT_SECS}"
+FRONTEND_SUITE_TIMEOUT_SECS="${STRATOMICON_FRONTEND_SUITE_TIMEOUT_SECS:-$DEFAULT_FRONTEND_SUITE_TIMEOUT_SECS}"
 E2E_TIMEOUT_SECS="${STRATOMICON_E2E_TIMEOUT_SECS:-90}"
 VERIFY_STAMP_FILE="build/.verify-stamp"
 
@@ -61,18 +72,12 @@ Environment:
   CI=true|1                                   Strict tsc/wasm32 + app --no-default-features Clippy.
   STRATOMICON_NODE_TEST_CONCURRENCY=N         Max parallel Node test workers (default: auto 4..12).
   STRATOMICON_NODE_TEST_TIMEOUT_MS=MS         Per-test Node timeout in ms (default: 60000).
-  STRATOMICON_STEP_TIMEOUT_SECS=S             Per-step Cargo timeout in seconds (default: 300).
-  STRATOMICON_FRONTEND_SUITE_TIMEOUT_SECS=S   Frontend test suite timeout in seconds (default: 120).
-  STRATOMICON_RULES_TIMEOUT_SECS=S            Rule/tsc check timeout in seconds (default: 60).
+  STRATOMICON_STEP_TIMEOUT_SECS=S             Per-step Cargo timeout in seconds (default: 300; 900 in CI).
+  STRATOMICON_FRONTEND_SUITE_TIMEOUT_SECS=S   Frontend test suite timeout in seconds (default: 120; 240 in CI).
+  STRATOMICON_RULES_TIMEOUT_SECS=S            Rule/tsc check timeout in seconds (default: 60; 120 in CI).
   STRATOMICON_E2E_TIMEOUT_SECS=S              Chromium E2E timeout in seconds (default: 90).
 EOF
 }
-
-if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
-    REQUIRE_TSC=true
-    REQUIRE_WASM_TARGET=true
-    CHECK_APP_NO_DEFAULT_FEATURES=true
-fi
 
 while (($# > 0)); do
     case "$1" in

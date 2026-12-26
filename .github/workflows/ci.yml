@@ -21,6 +21,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  STRATOMICON_STEP_TIMEOUT_SECS: "900"
 
 jobs:
   verify:

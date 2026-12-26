@@ -47,9 +47,6 @@ unwrap_used = "deny"
 [profile.dev]
 debug = "line-tables-only"
 
-[profile.dev.build-override]
-opt-level = 2
-
 [profile.dev.package."*"]
 debug = false
 

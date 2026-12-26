@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import re
 import sys
 import tempfile
+import tomllib
 import unittest
 
 sys.dont_write_bytecode = True
@@ -536,6 +538,55 @@ run_frontend_tests() {
         joined = "\n".join(errors)
         self.assertIn("--test-force-exit", joined)
         self.assertIn("--test-timeout=", joined)
+
+    def test_workspace_dev_profile_avoids_optimized_build_override(self) -> None:
+        cargo_path = REPO_ROOT / "Cargo.toml"
+        manifest = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
+        dev_profile = manifest.get("profile", {}).get("dev", {})
+        build_override = dev_profile.get("build-override", {})
+        opt_level = build_override.get("opt-level")
+        self.assertIn(
+            opt_level,
+            (None, 0, "0"),
+            f"Cargo.toml [profile.dev.build-override] opt-level={opt_level!r} slows cold CI builds",
+        )
+
+    def test_verify_script_and_ci_use_cold_build_safe_step_timeout(self) -> None:
+        verify_text = (REPO_ROOT / "scripts" / "verify.sh").read_text(encoding="utf-8")
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+        ci_default_match = re.search(
+            r'if\s+\[\[\s*"\$\{CI:-\}"\s*==\s*"true"\s*\|\|\s*"\$\{CI:-\}"\s*==\s*"1"\s*\]\];\s*then'
+            r"[\s\S]*?DEFAULT_STEP_TIMEOUT_SECS=(\d+)",
+            verify_text,
+        )
+        self.assertIsNotNone(
+            ci_default_match,
+            "scripts/verify.sh must raise DEFAULT_STEP_TIMEOUT_SECS when CI=true|1",
+        )
+        assert ci_default_match is not None
+        self.assertGreaterEqual(int(ci_default_match.group(1)), 600)
+        self.assertIn(
+            'STEP_TIMEOUT_SECS="${STRATOMICON_STEP_TIMEOUT_SECS:-$DEFAULT_STEP_TIMEOUT_SECS}"',
+            verify_text,
+        )
+
+        ci_step_match = re.search(
+            r'^\s*STRATOMICON_STEP_TIMEOUT_SECS:\s*"?(\d+)"?\s*$',
+            ci_text,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(
+            ci_step_match,
+            ".github/workflows/ci.yml must explicitly set STRATOMICON_STEP_TIMEOUT_SECS",
+        )
+        job_timeout_match = re.search(r"^\s*timeout-minutes:\s*(\d+)\s*$", ci_text, re.MULTILINE)
+        self.assertIsNotNone(job_timeout_match)
+        assert ci_step_match is not None and job_timeout_match is not None
+        ci_step_secs = int(ci_step_match.group(1))
+        job_timeout_secs = int(job_timeout_match.group(1)) * 60
+        self.assertGreaterEqual(ci_step_secs, 600)
+        self.assertLess(ci_step_secs, job_timeout_secs)
 
 
 class MaskingAndScopingTests(unittest.TestCase):
