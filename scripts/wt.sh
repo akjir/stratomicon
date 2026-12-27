@@ -173,6 +173,24 @@ cmd_create() {
 
     mkdir -p "$WT_BASE_DIR" "$CARGO_CACHE_DIR"
     git -C "$PRIMARY_ROOT" worktree add --no-track -b "$branch" "$wt_path" "$base_ref" >&2
+
+    local cargo_lock_seeded="no"
+    if [[ -f "${PRIMARY_ROOT}/Cargo.lock" && ! -e "${wt_path}/Cargo.lock" ]]; then
+        cp "${PRIMARY_ROOT}/Cargo.lock" "${wt_path}/Cargo.lock"
+        cargo_lock_seeded="yes"
+    fi
+    shopt -s nullglob
+    local wasm_lock rel_wasm_lock target_wasm_lock
+    for wasm_lock in "${PRIMARY_ROOT}"/plugins/core/*/wasm/Cargo.lock; do
+        rel_wasm_lock="${wasm_lock#"${PRIMARY_ROOT}/"}"
+        target_wasm_lock="${wt_path}/${rel_wasm_lock}"
+        if [[ -d "$(dirname "$target_wasm_lock")" && ! -e "$target_wasm_lock" ]]; then
+            cp "$wasm_lock" "$target_wasm_lock"
+            cargo_lock_seeded="yes"
+        fi
+    done
+    shopt -u nullglob
+
     base_commit="$(git -C "$PRIMARY_ROOT" rev-parse --short "${base_ref}^{commit}" | tr -d '\r')"
 
     cat <<EOF
@@ -182,6 +200,7 @@ base_ref=${base_ref}
 base_commit=${base_commit}
 worktree=${wt_path}
 cargo_target_dir=${CARGO_CACHE_DIR}
+cargo_lock_seeded=${cargo_lock_seeded}
 EOF
 }
 

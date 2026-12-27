@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use stratomicon_core::CoreError;
+use stratomicon_core::{CoreError, CORE_VERSION};
 use stratomicon_protocol::{
     ConfigScopeDto, CoreBridgeError, CoreEventDto, CoreEventEnvelopeDto, CreateEntityRequestDto,
     EntityFilterDto, NomArgTokenDto, NomBlockDto, NomBlockMemberDto, NomFieldDto,
@@ -48,7 +48,7 @@ fn runtime_status_response_maps_core_metadata_and_json_contract() {
         .expect("initial status request must succeed");
 
     assert_eq!(status.application_name, "Stratomicon");
-    assert_eq!(status.core_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(status.core_version, CORE_VERSION);
     assert_eq!(status.health, "ready");
     assert_eq!(status.mode, "local_vault");
     assert!(status.external_plugins_path.is_none());
@@ -56,10 +56,7 @@ fn runtime_status_response_maps_core_metadata_and_json_contract() {
 
     let json = serde_json::to_value(&status).expect("status must serialize to JSON");
     assert_eq!(json["applicationName"], Value::String("Stratomicon".into()));
-    assert_eq!(
-        json["coreVersion"],
-        Value::String(env!("CARGO_PKG_VERSION").into())
-    );
+    assert_eq!(json["coreVersion"], Value::String(CORE_VERSION.into()));
     assert_eq!(json["externalPluginsPath"], Value::Null);
     assert_eq!(json["health"], Value::String("ready".into()));
     assert_eq!(json["mode"], Value::String("local_vault".into()));

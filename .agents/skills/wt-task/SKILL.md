@@ -14,20 +14,23 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 - Run all builds and tests inside the worktree with `CARGO_TARGET_DIR="<cargo_target_dir>"` (`../stratomicon-wt/.target`), an OS `timeout`, and `NotificationTimeoutSeconds` (`P-ANTI-HANG`).
 
 ## 1. Create Branch and Worktree (from Clean `main` HEAD)
-- **New task:** Derive a short lowercase kebab-case `<slug>` (`[a-z0-9._-]`, max 64 chars) or use the provided `<slug>`. Run `scripts/wt.sh create <slug>` to branch local-only `wt/<slug>` (`--no-track`) from the latest commit of `main` into `../stratomicon-wt/<slug>` and initialize `../stratomicon-wt/.target`. Record `worktree` and `cargo_target_dir` from stdout. Never modify the primary `main` checkout.
-- **Follow-up (`continue <slug> <follow-up>`):** Run `scripts/wt.sh status <slug>` to resolve the existing `worktree` and `cargo_target_dir`, confirm `wt/<slug>` exists, then proceed to Step 2 inside that worktree.
+- **Question / clarification guard:** If the prompt only asks a question or describes no actionable repository change, answer or clarify first without creating a branch or worktree.
+- **New task:** Derive a short lowercase kebab-case `<slug>` (`[a-z0-9._-]`, max 64 chars) or use the provided `<slug>`. Run `scripts/wt.sh create <slug>` to branch local-only `wt/<slug>` (`--no-track`) from the latest commit of `main` into `../stratomicon-wt/<slug>`, initialize `../stratomicon-wt/.target`, and seed gitignored `Cargo.lock` files from primary root when present. Record `worktree` and `cargo_target_dir` from stdout. Never modify the primary `main` checkout.
+- **Follow-up (`continue <slug> <follow-up>`):** Run `scripts/wt.sh status <slug>` to resolve the existing `worktree` and `cargo_target_dir`, confirm `wt/<slug>` exists, then proceed to Step 2 inside that worktree. If the follow-up is a narrow, unambiguous verification, compiler, or test fix (1 to 3 files, zero architectural or UX choices), skip the Step 2 approval pause and proceed directly to Step 3.
 
 ## 2. Plan and Refine (User Approval Gate)
 1. Inspect relevant code, specs, and tests strictly inside `<worktree>` (not the primary checkout, so unrelated uncommitted edits on `main` never leak into the plan).
-2. Draft a concise implementation plan covering scope, affected files, invariants, TDD test plan, and open edge cases.
+2. Draft a concise implementation plan covering scope, affected files, invariants, TDD test plan, and open edge cases. If inspection reveals that a small prompt expands into a multi-crate architectural feature alongside unrelated small fixes, explicitly offer splitting into separate `/wt-task` branches to limit conflict surface and context churn.
 3. Present the plan to the user and **stop to wait for approval or refinements**. Do not edit code before explicit approval.
 4. If the user cancels during plan review on a newly created empty worktree, run `scripts/wt.sh discard <slug>` so no orphan branch or directory remains.
 
 ## 3. Implement and Run Scoped Verification (TDD)
-1. Implement the approved plan strictly inside `<worktree>` following `AGENTS.md`, `stratomicon-dev-workflow` (`P-TDD-FIRST`), `rust-standards`, `javascript-standards`, `nom-spec-workflow` (when `.nom`/rulesets/index change), and `update-documentation` (sync affected docs/SVGs, excluding minor version bumps on existing crates/plugins).
-2. Before committing, run scoped verification inside `<worktree>` (`scripts/verify.sh --changed` detects uncommitted changes automatically):
+1. **Sync fresh base before first edit:** If `<worktree>` is clean with `0` commits ahead of base and `main` advanced during plan review (`git -C "<worktree>" rev-list --count HEAD..main` > 0), run `git -C "<worktree>" merge --ff-only main` and re-read any planned target files that changed in `HEAD..main` before editing.
+2. Implement the approved plan strictly inside `<worktree>` following `AGENTS.md`, `stratomicon-dev-workflow` (`P-TDD-FIRST`), `rust-standards`, `javascript-standards`, `nom-spec-workflow` (when `.nom`/rulesets/index change), and `update-documentation` (sync affected docs/SVGs, excluding minor version bumps on existing crates/plugins).
+3. Never invoke build, test, or verification commands in the same parallel tool turn as `edit_file` or `write_file`. For JS static type checks, run `tsc --noEmit -p jsconfig.json && tsc --noEmit -p frontend/jsconfig.strict.json` directly (never `npx tsc`; the workspace has no `package.json`).
+4. Before committing, run scoped verification inside `<worktree>` (`scripts/verify.sh --changed --since main` covers committed branch changes and uncommitted edits; when public Rust APIs changed across crate boundaries, also run `CARGO_TARGET_DIR="<cargo_target_dir>" timeout 300 cargo check --workspace --all-targets`):
    ```bash
-   cd "<worktree>" && CARGO_TARGET_DIR="<cargo_target_dir>" timeout 300 scripts/verify.sh --changed
+   cd "<worktree>" && CARGO_TARGET_DIR="<cargo_target_dir>" timeout 300 scripts/verify.sh --changed --since main
    ```
    Add targeted unit/integration test commands if needed. Fix all failures until green.
 
@@ -40,9 +43,9 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 ## 5. Audit Implementation for Verifiable Defects and Optimize
 1. Inspect `git -C "<worktree>" diff main..HEAD` strictly scoped to files and hunks touched by the task (never run an unbounded repo-wide scan).
 2. Check for verifiable defects (logic bugs, unhandled edge cases, missing regression tests, security/panic/resource-leak/boundary violations, `AGENTS.md`/`rust-standards`/`javascript-standards`/`check-rules.py` violations) and concrete, measurable optimizations (avoidable allocations, algorithmic complexity, redundant work). Reject speculative rewrites and scope expansion (`P-CONVERGENCE`).
-3. If any verifiable defects or concrete optimizations are found, apply minimal fixes, add/update tests proving each fix, and re-run scoped verification inside `<worktree>`:
+3. If any verifiable defects or concrete optimizations are found, apply minimal fixes, add/update tests proving each fix, and re-run branch-wide scoped verification inside `<worktree>` (in a separate tool turn after edits complete):
    ```bash
-   cd "<worktree>" && CARGO_TARGET_DIR="<cargo_target_dir>" timeout 300 scripts/verify.sh --changed
+   cd "<worktree>" && CARGO_TARGET_DIR="<cargo_target_dir>" timeout 300 scripts/verify.sh --changed --since main
    ```
 
 ## 6. Auto-Commit 2 (Fixes and Optimizations, Conditional)

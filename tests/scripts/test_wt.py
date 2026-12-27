@@ -408,6 +408,48 @@ class WorktreeScriptTests(unittest.TestCase):
         self.assertEqual(self.run_wt("discard", "inside-wt").returncode, 0)
         self.assertIn("No active wt/* worktrees.", self.run_wt("list").stdout)
 
+    def test_create_seeds_gitignored_cargo_locks_when_present(self) -> None:
+        """create copies gitignored root and WASM Cargo.lock files into new worktrees."""
+        (self.repo_dir / ".gitignore").write_text(
+            "/build\n/target\nCargo.lock\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        wasm_dir = self.repo_dir / "plugins" / "core" / "app-pdf" / "wasm"
+        wasm_dir.mkdir(parents=True, exist_ok=True)
+        (wasm_dir / "Cargo.toml").write_text(
+            '[package]\nname = "demo-wasm"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        run_cmd(["git", "add", "-A"], cwd=self.repo_dir)
+        run_cmd(["git", "commit", "-m", "Add Cargo.lock ignore and wasm dir"], cwd=self.repo_dir)
+
+        # Without primary Cargo.lock files, create still succeeds cleanly.
+        no_lock = parse_kv(self.run_wt("create", "no-lock").stdout)
+        self.assertEqual(no_lock["cargo_lock_seeded"], "no")
+        self.assertFalse((pathlib.Path(no_lock["worktree"]) / "Cargo.lock").exists())
+
+        # With primary root and WASM Cargo.lock files, create copies both and stays git-clean.
+        (self.repo_dir / "Cargo.lock").write_text("# root lock v1\n", encoding="utf-8", newline="\n")
+        (wasm_dir / "Cargo.lock").write_text("# wasm lock v1\n", encoding="utf-8", newline="\n")
+
+        seeded = parse_kv(self.run_wt("create", "with-lock").stdout)
+        wt_path = pathlib.Path(seeded["worktree"])
+        self.assertEqual(seeded["cargo_lock_seeded"], "yes")
+        self.assertEqual(
+            (wt_path / "Cargo.lock").read_text(encoding="utf-8"),
+            "# root lock v1\n",
+        )
+        self.assertEqual(
+            (wt_path / "plugins" / "core" / "app-pdf" / "wasm" / "Cargo.lock").read_text(
+                encoding="utf-8"
+            ),
+            "# wasm lock v1\n",
+        )
+        wt_status = run_cmd(["git", "status", "--porcelain"], cwd=wt_path).stdout
+        self.assertEqual(wt_status.strip(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

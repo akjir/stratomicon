@@ -19,6 +19,7 @@ REQUIRE_WASM_TARGET=false
 CHECK_APP_NO_DEFAULT_FEATURES=false
 CROSS_MODE=false
 CHANGED_MODE=false
+SINCE_REF=""
 E2E_MODE=false
 SERIAL_MODE=false
 IF_DIRTY_MODE=false
@@ -53,6 +54,7 @@ Full & Inner-Loop Modes:
   --full                Run all gates plus strict tsc/wasm32 enforcement, rustdoc, doctests,
                         and stratomicon-app --no-default-features Clippy.
   --changed             Auto-detect modified files via git and test only affected crates/modules/plugins.
+  --since <ref>         Include committed branch changes (<ref>...HEAD) with --changed (implies --changed).
   --crate <name>        Verify one Rust crate (e.g. library, ruleset, plugin, core, protocol,
                         server, app, pdf-wasm, or full stratomicon-* name). Repeatable.
   --frontend <layer>    Verify one frontend layer (stratomicon-ui, transport, shared, declarative,
@@ -98,6 +100,15 @@ while (($# > 0)); do
             ;;
         --changed)
             CHANGED_MODE=true
+            ;;
+        --since)
+            shift
+            if (($# == 0)); then
+                echo "Missing value for --since." >&2
+                exit 2
+            fi
+            CHANGED_MODE=true
+            SINCE_REF="$1"
             ;;
         --e2e)
             E2E_MODE=true
@@ -617,12 +628,15 @@ tests_for_core_plugin() {
         app-docs)
             printf '%s\n' \
                 tests/frontend/app_display_edit_modes.test.mjs \
+                tests/frontend/app_docs_bookmarks_tags.test.mjs \
                 tests/frontend/app_docs_finalization.test.mjs \
+                tests/frontend/app_entity_aliases.test.mjs \
                 tests/frontend/app_inline_editing.test.mjs \
                 tests/frontend/app_occ_revisions.test.mjs \
                 tests/frontend/app_workspace_blocks.test.mjs \
                 tests/frontend/app_workspace_navigation.test.mjs \
                 tests/frontend/block_drag.test.mjs \
+                tests/frontend/bookmarks_model.test.mjs \
                 tests/frontend/document_split_sync.test.mjs \
                 tests/frontend/document_state_machine.test.mjs \
                 tests/frontend/editor_model.test.mjs \
@@ -633,6 +647,7 @@ tests_for_core_plugin() {
                 tests/frontend/raw_editor_editing.test.mjs \
                 tests/frontend/sandbox_modules_and_nom_parity.test.mjs \
                 tests/frontend/schema_and_components.test.mjs \
+                tests/frontend/tags_model.test.mjs \
                 tests/frontend/workspace_model.test.mjs
             ;;
         app-gallery)
@@ -768,7 +783,19 @@ run_scoped_verification() {
         fi
         local changed_files=()
         local line file_path
+        if [[ -n "$SINCE_REF" ]]; then
+            if ! git rev-parse --verify "${SINCE_REF}^{commit}" >/dev/null 2>&1; then
+                echo "Invalid --since ref: ${SINCE_REF}" >&2
+                return 2
+            fi
+            while IFS= read -r file_path; do
+                file_path="${file_path%$'\r'}"
+                [[ -z "$file_path" ]] && continue
+                changed_files+=("$file_path")
+            done < <(git diff --name-only "${SINCE_REF}...HEAD" 2>/dev/null)
+        fi
         while IFS= read -r line; do
+            line="${line%$'\r'}"
             [[ -z "$line" ]] && continue
             file_path="${line:3}"
             file_path="${file_path##* -> }"
@@ -777,8 +804,18 @@ run_scoped_verification() {
             changed_files+=("$file_path")
         done < <(git status --porcelain=v1 -uall 2>/dev/null)
 
+        if ((${#changed_files[@]} > 0)); then
+            local deduped_changed=()
+            mapfile -t deduped_changed < <(printf '%s\n' "${changed_files[@]}" | sort -u)
+            changed_files=("${deduped_changed[@]}")
+        fi
+
         if ((${#changed_files[@]} == 0)); then
-            echo "No modified or untracked workspace files detected (--changed)."
+            if [[ -n "$SINCE_REF" ]]; then
+                echo "No modified files detected since '${SINCE_REF}' or in working tree (--changed --since)."
+            else
+                echo "No modified or untracked workspace files detected (--changed)."
+            fi
             return 0
         fi
 
@@ -883,10 +920,15 @@ run_scoped_verification() {
         echo "[scope] Running full repository rules check (docs/contracts touched)..."
         run_python_rules_check
     elif ((${#rule_paths[@]} > 0)); then
-        local unique_paths=()
+        local unique_paths=() existing_paths=()
         mapfile -t unique_paths < <(printf '%s\n' "${rule_paths[@]}" | sort -u)
-        echo "[scope] Checking rules for ${#unique_paths[@]} path(s)..."
-        run_python_rules_check --paths "${unique_paths[@]}"
+        for item in "${unique_paths[@]}"; do
+            [[ -e "$item" ]] && existing_paths+=("$item")
+        done
+        if ((${#existing_paths[@]} > 0)); then
+            echo "[scope] Checking rules for ${#existing_paths[@]} path(s)..."
+            run_python_rules_check --paths "${existing_paths[@]}"
+        fi
     fi
 
     if [[ "$check_scripts" == "true" ]]; then

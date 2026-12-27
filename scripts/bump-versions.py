@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Stefan Stark
+
+"""Deterministically applies commit-time architectural minor version bumps and mirror syncs."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import pathlib
+import re
+import subprocess
+import sys
+import tomllib
+
+sys.dont_write_bytecode = True
+
+DEFAULT_ROOT = pathlib.Path(__file__).resolve().parents[1]
+SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+SECTION_HEADER_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+TOML_VERSION_LINE_RE = re.compile(r'^(\s*version\s*=\s*")(\d+\.\d+\.\d+)(".*)$')
+TOML_WORKSPACE_VERSION_RE = re.compile(r"^(\s*)version\.workspace\s*=\s*true(\s*(?:#.*)?)$")
+TAURI_VERSION_RE = re.compile(r'("version"\s*:\s*")(\d+\.\d+\.\d+)(")')
+VAULT_MANAGER_VERSION_RE = re.compile(r'(id="vault-manager-version"[^>]*>Version\s+)(\d+\.\d+\.\d+)(<)')
+VAULT_JS_CORE_VERSION_RE = re.compile(r'(coreVersion\s*:\s*")(\d+\.\d+\.\d+)(")')
+README_VERSION_RE = re.compile(r"(early development \(`)(\d+\.\d+\.\d+)(`\))")
+PDF_WASM_ABI_VERSION_RE = re.compile(
+    r'(const\s+PLUGIN_INFO_JSON\s*:\s*&str\s*=\s*r#"\{[^#]*"version"\s*:\s*")(\d+\.\d+\.\d+)("[^#]*\}"#;)',
+    re.DOTALL,
+)
+PLUGIN_NOM_FIELD_RE = re.compile(r"^(\s*)(id|version)\s+(\S+)(\s*)$")
+VERSION_MATRIX_HEADING = "### 1.2 Crates and Plugins Version Matrix"
+CRATE_MATRIX_HEADER = "| Crate | Version | Scope | Manifest |"
+PLUGIN_MATRIX_HEADER = "| Plugin ID | Name | Version | Origin | Required | Manifest |"
+CRATE_MATRIX_ROW_RE = re.compile(
+    r"^(\|\s*`([^`]+)`\s*\|\s*`)(\d+\.\d+\.\d+)(`\s*\|\s*`[^`]+`\s*\|\s*\[`[^`]+`\]\([^)]+\)\s*\|)$"
+)
+PLUGIN_MATRIX_ROW_RE = re.compile(
+    r"^(\|\s*`([^`]+)`\s*\|\s*[^|]+?\s*\|\s*`)(\d+\.\d+\.\d+)(`\s*\|\s*`[^`]+`\s*\|\s*`[^`]+`\s*\|\s*\[`[^`]+`\]\([^)]+\)\s*\|)$"
+)
+FRONTEND_PROD_EXTENSIONS = frozenset({".js", ".css", ".html", ".svg"})
+IGNORED_TOP_PREFIXES = (
+    "docs/",
+    "scripts/",
+    "tests/",
+    ".agents/",
+    ".github/",
+)
+IGNORED_ROOT_FILES = frozenset(
+    {
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "Cargo.toml",
+        "README.md",
+        "jsconfig.json",
+        "rust-toolchain.toml",
+        "stratomicon.code-workspace",
+    }
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class CrateInfo:
+    """Metadata for one Cargo crate managed in the version matrix."""
+
+    name: str
+    version: str
+    scope: str
+    manifest_rel: str
+    uses_workspace_version: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class PluginInfo:
+    """Metadata for one bundled Core or example plugin."""
+
+    plugin_id: str
+    version: str
+    tier: str
+    manifest_rel: str
+
+
+def bump_minor_semver(version: str) -> str:
+    """Increments the minor version component (`X.Y.Z` -> `X.(Y+1).0`)."""
+    match = SEMVER_RE.match(version)
+    if match is None:
+        raise ValueError(f"Unsupported SemVer value: {version!r}")
+    major, minor, _patch = match.groups()
+    return f"{major}.{int(minor) + 1}.0"
+
+
+def run_git(root: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Runs a git subprocess inside `root` with UTF-8 output capture."""
+    return subprocess.run(
+        ["git", "-c", "core.quotepath=false", *args],
+        cwd=str(root),
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def file_exists_in_head(root: pathlib.Path, rel_path: str) -> bool:
+    """Returns True when `rel_path` exists in `HEAD` (or when `root` is not a git repo)."""
+    inside = run_git(root, "rev-parse", "--is-inside-work-tree")
+    if inside.returncode != 0:
+        return True
+    head_check = run_git(root, "rev-parse", "--verify", "HEAD")
+    if head_check.returncode != 0:
+        return False
+    exists = run_git(root, "cat-file", "-e", f"HEAD:{rel_path}")
+    return exists.returncode == 0
+
+
+def discover_crates(root: pathlib.Path) -> tuple[str | None, list[CrateInfo]]:
+    """Loads workspace crates (in manifest order) plus standalone PDF WASM crate."""
+    root_cargo = root / "Cargo.toml"
+    if not root_cargo.is_file():
+        raise FileNotFoundError(f"Missing workspace manifest: {root_cargo}")
+    root_table = tomllib.loads(root_cargo.read_text(encoding="utf-8"))
+    workspace_table = root_table.get("workspace", {})
+    workspace_pkg = workspace_table.get("package", {})
+    workspace_version = workspace_pkg.get("version")
+    if workspace_version is not None and not isinstance(workspace_version, str):
+        raise ValueError("Cargo.toml [workspace.package].version must be a string")
+
+    crates: list[CrateInfo] = []
+    members = workspace_table.get("members", [])
+    for member in members:
+        manifest_rel = f"{member.strip('/')}/Cargo.toml"
+        manifest_path = root / manifest_rel
+        if not manifest_path.is_file():
+            continue
+        table = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        package = table.get("package", {})
+        name = package.get("name")
+        version_entry = package.get("version")
+        uses_workspace = isinstance(version_entry, dict) and version_entry.get("workspace") is True
+        if uses_workspace:
+            if workspace_version is None:
+                raise ValueError(f"{manifest_rel}: inherits missing workspace version")
+            version = workspace_version
+        elif isinstance(version_entry, str):
+            version = version_entry
+        else:
+            raise ValueError(f"{manifest_rel}: unsupported package.version")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"{manifest_rel}: missing package.name")
+        crates.append(
+            CrateInfo(
+                name=name,
+                version=version,
+                scope="workspace",
+                manifest_rel=manifest_rel,
+                uses_workspace_version=uses_workspace,
+            )
+        )
+
+    pdf_wasm_rel = "plugins/core/app-pdf/wasm/Cargo.toml"
+    pdf_wasm_path = root / pdf_wasm_rel
+    if pdf_wasm_path.is_file():
+        table = tomllib.loads(pdf_wasm_path.read_text(encoding="utf-8"))
+        package = table.get("package", {})
+        name = package.get("name")
+        version = package.get("version")
+        if isinstance(name, str) and isinstance(version, str):
+            crates.append(
+                CrateInfo(
+                    name=name,
+                    version=version,
+                    scope="standalone",
+                    manifest_rel=pdf_wasm_rel,
+                    uses_workspace_version=False,
+                )
+            )
+    return workspace_version, crates
+
+
+def parse_plugin_manifest_header(manifest_path: pathlib.Path) -> tuple[str, str]:
+    """Extracts top-level (depth 1) `id` and `version` from a `plugin.nom` manifest."""
+    lines = manifest_path.read_text(encoding="utf-8").splitlines()
+    depth = 0
+    in_plugin = False
+    plugin_id: str | None = None
+    version: str | None = None
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        if not in_plugin:
+            if stripped.startswith("plugin ") and stripped.endswith("{"):
+                in_plugin = True
+                depth = 1
+            continue
+        if depth == 1:
+            field_match = PLUGIN_NOM_FIELD_RE.match(line)
+            if field_match is not None:
+                key, value = field_match.group(2), field_match.group(3)
+                if key == "id" and plugin_id is None:
+                    plugin_id = value
+                elif key == "version" and version is None:
+                    version = value
+        depth += stripped.count("{") - stripped.count("}")
+        if depth <= 0:
+            break
+
+    if not plugin_id or not version:
+        raise ValueError(f"{manifest_path}: unable to parse top-level plugin id and version")
+    return plugin_id, version
+
+
+def discover_plugins(root: pathlib.Path) -> list[PluginInfo]:
+    """Discovers bundled Core and example plugins sorted by plugin ID."""
+    plugins: list[PluginInfo] = []
+    for tier in ("core", "examples"):
+        tier_dir = root / "plugins" / tier
+        if not tier_dir.is_dir():
+            continue
+        for manifest_path in sorted(tier_dir.glob("*/plugin.nom")):
+            if not manifest_path.is_file():
+                continue
+            plugin_id, version = parse_plugin_manifest_header(manifest_path)
+            manifest_rel = manifest_path.relative_to(root).as_posix()
+            plugins.append(
+                PluginInfo(
+                    plugin_id=plugin_id,
+                    version=version,
+                    tier=tier,
+                    manifest_rel=manifest_rel,
+                )
+            )
+    plugins.sort(key=lambda item: item.plugin_id)
+    return plugins
+
+
+def collect_changed_paths(root: pathlib.Path, args: argparse.Namespace) -> list[str]:
+    """Collects normalized relative paths from explicit flags or Git status/diff."""
+    if args.paths:
+        return sorted({path.replace("\\", "/").lstrip("./") for path in args.paths if path.strip()})
+
+    paths: set[str] = set()
+    if args.since:
+        verify_ref = run_git(root, "rev-parse", "--verify", f"{args.since}^{{commit}}")
+        if verify_ref.returncode != 0:
+            raise ValueError(f"Invalid --since ref: {args.since}")
+        diff_res = run_git(root, "diff", "--name-only", f"{args.since}...HEAD")
+        for line in diff_res.stdout.splitlines():
+            cleaned = line.strip().replace("\\", "/")
+            if cleaned:
+                paths.add(cleaned)
+
+    if args.staged:
+        staged_res = run_git(root, "diff", "--cached", "--name-only")
+        if staged_res.returncode != 0:
+            raise RuntimeError(f"git diff --cached failed: {staged_res.stderr.strip()}")
+        for line in staged_res.stdout.splitlines():
+            cleaned = line.strip().replace("\\", "/")
+            if cleaned:
+                paths.add(cleaned)
+        return sorted(paths)
+
+    # Default auto mode combines staged, unstaged, and untracked changes.
+    status_res = run_git(root, "status", "--porcelain=v1", "-uall")
+    if status_res.returncode != 0:
+        raise RuntimeError(f"git status failed: {status_res.stderr.strip()}")
+    for line in status_res.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        rel = line[3:].strip()
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip()
+        rel = rel.strip('"').replace("\\", "/")
+        if rel:
+            paths.add(rel)
+    return sorted(paths)
+
+
+def is_test_or_doc_path(rel_path: str) -> bool:
+    """Returns True for docs, scripts, and test files that never trigger minor version bumps."""
+    if rel_path in IGNORED_ROOT_FILES or rel_path.startswith(IGNORED_TOP_PREFIXES):
+        return True
+    lower = rel_path.lower()
+    if lower.endswith(".md"):
+        return True
+    parts = rel_path.split("/")
+    if "tests" in parts:
+        return True
+    filename = parts[-1]
+    if filename in {"tests.rs"} or filename.endswith(("_tests.rs", "_test.rs", ".test.mjs")):
+        return True
+    return False
+
+
+def classify_changed_paths(
+    root: pathlib.Path,
+    changed_paths: list[str],
+    crates_by_name: dict[str, CrateInfo],
+    plugins_by_id: dict[str, PluginInfo],
+) -> tuple[set[str], set[str]]:
+    """Maps changed production paths to existing crates and plugins requiring a minor bump."""
+    bumped_crates: set[str] = set()
+    bumped_plugins: set[str] = set()
+    crate_by_dir = {
+        pathlib.PurePosixPath(info.manifest_rel).parent.as_posix(): info
+        for info in crates_by_name.values()
+    }
+    plugin_by_dir = {
+        pathlib.PurePosixPath(info.manifest_rel).parent.as_posix(): info
+        for info in plugins_by_id.values()
+    }
+
+    for rel_path in changed_paths:
+        if is_test_or_doc_path(rel_path):
+            continue
+
+        if rel_path.startswith("frontend/"):
+            if rel_path.startswith("frontend/types/") or rel_path.endswith("jsconfig.strict.json"):
+                continue
+            if pathlib.PurePosixPath(rel_path).suffix.lower() in FRONTEND_PROD_EXTENSIONS:
+                if "stratomicon-app" in crates_by_name and file_exists_in_head(
+                    root, crates_by_name["stratomicon-app"].manifest_rel
+                ):
+                    bumped_crates.add("stratomicon-app")
+            continue
+
+        if rel_path.startswith("plugins/core/app-pdf/wasm/"):
+            pdf_crate = crates_by_name.get("stratomicon-pdf-toolkit")
+            if pdf_crate is not None and (
+                rel_path.startswith("plugins/core/app-pdf/wasm/src/")
+                or rel_path == "plugins/core/app-pdf/wasm/Cargo.toml"
+            ):
+                if file_exists_in_head(root, pdf_crate.manifest_rel):
+                    bumped_crates.add(pdf_crate.name)
+            continue
+
+        if rel_path.startswith("crates/"):
+            parts = rel_path.split("/")
+            if len(parts) >= 3:
+                crate_dir = f"crates/{parts[1]}"
+                crate_info = crate_by_dir.get(crate_dir)
+                if crate_info is not None:
+                    sub_path = "/".join(parts[2:])
+                    if sub_path.startswith("src/") or sub_path in {
+                        "build.rs",
+                        "Cargo.toml",
+                        "tauri.conf.json",
+                    }:
+                        if file_exists_in_head(root, crate_info.manifest_rel):
+                            bumped_crates.add(crate_info.name)
+            continue
+
+        if rel_path.startswith(("plugins/core/", "plugins/examples/")):
+            parts = rel_path.split("/")
+            if len(parts) >= 4:
+                plugin_dir = f"{parts[0]}/{parts[1]}/{parts[2]}"
+                plugin_info = plugin_by_dir.get(plugin_dir)
+                if plugin_info is not None and file_exists_in_head(root, plugin_info.manifest_rel):
+                    bumped_plugins.add(plugin_info.plugin_id)
+
+    return bumped_crates, bumped_plugins
+
+
+def update_toml_section_version(
+    content: str,
+    target_section: str,
+    new_version: str,
+    keep_workspace_inherit: bool,
+) -> str:
+    """Updates `version` inside one TOML section (`[package]` or `[workspace.package]`)."""
+    lines = content.splitlines(keepends=True)
+    current_section: str | None = None
+    replaced = False
+    updated_lines: list[str] = []
+
+    for line in lines:
+        stripped_nl = line.rstrip("\r\n")
+        line_ending = "\n" if line.endswith("\n") else ""
+        sec_match = SECTION_HEADER_RE.match(stripped_nl)
+        if sec_match is not None:
+            current_section = sec_match.group(1).strip()
+            updated_lines.append(line)
+            continue
+
+        if current_section == target_section and not replaced:
+            ver_match = TOML_VERSION_LINE_RE.match(stripped_nl)
+            if ver_match is not None:
+                updated_lines.append(
+                    f"{ver_match.group(1)}{new_version}{ver_match.group(3)}{line_ending}"
+                )
+                replaced = True
+                continue
+            ws_match = TOML_WORKSPACE_VERSION_RE.match(stripped_nl)
+            if ws_match is not None:
+                if keep_workspace_inherit:
+                    updated_lines.append(line)
+                else:
+                    updated_lines.append(
+                        f'{ws_match.group(1)}version = "{new_version}"{ws_match.group(2)}{line_ending}'
+                    )
+                replaced = True
+                continue
+        updated_lines.append(line)
+
+    if not replaced:
+        raise ValueError(f"Could not locate version field in [{target_section}]")
+    return "".join(updated_lines)
+
+
+def update_plugin_nom_version(content: str, new_version: str) -> str:
+    """Replaces only the depth-1 `version` directive inside the top-level `plugin` block."""
+    lines = content.splitlines(keepends=True)
+    depth = 0
+    in_plugin = False
+    replaced = False
+    updated_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        line_ending = "\n" if line.endswith("\n") else ""
+        if not in_plugin:
+            if stripped.startswith("plugin ") and stripped.endswith("{"):
+                in_plugin = True
+                depth = 1
+            updated_lines.append(line)
+            continue
+
+        if depth == 1 and not replaced:
+            raw_no_nl = line.rstrip("\r\n")
+            field_match = PLUGIN_NOM_FIELD_RE.match(raw_no_nl)
+            if field_match is not None and field_match.group(2) == "version":
+                updated_lines.append(
+                    f"{field_match.group(1)}version {new_version}{field_match.group(4)}{line_ending}"
+                )
+                replaced = True
+                depth += stripped.count("{") - stripped.count("}")
+                continue
+
+        updated_lines.append(line)
+        depth += stripped.count("{") - stripped.count("}")
+        if depth <= 0:
+            in_plugin = False
+
+    if not replaced:
+        raise ValueError("Could not locate top-level plugin version directive")
+    return "".join(updated_lines)
+
+
+def update_codebase_map_versions(
+    content: str,
+    crate_updates: dict[str, str],
+    plugin_updates: dict[str, str],
+) -> str:
+    """Updates matching crate and plugin version cells inside docs/codebase-map.md Section 1.2."""
+    lines = content.splitlines(keepends=True)
+    in_section = False
+    active_table: str | None = None
+    updated_crates: set[str] = set()
+    updated_plugins: set[str] = set()
+    output: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        line_ending = "\n" if line.endswith("\n") else ""
+        if stripped == VERSION_MATRIX_HEADING:
+            in_section = True
+            active_table = None
+            output.append(line)
+            continue
+        if in_section and stripped.startswith(("## ", "### ")):
+            in_section = False
+            active_table = None
+            output.append(line)
+            continue
+        if not in_section:
+            output.append(line)
+            continue
+
+        if stripped == CRATE_MATRIX_HEADER:
+            active_table = "crates"
+            output.append(line)
+            continue
+        if stripped == PLUGIN_MATRIX_HEADER:
+            active_table = "plugins"
+            output.append(line)
+            continue
+
+        if active_table == "crates":
+            row_match = CRATE_MATRIX_ROW_RE.match(stripped)
+            if row_match is not None and row_match.group(2) in crate_updates:
+                crate_name = row_match.group(2)
+                new_ver = crate_updates[crate_name]
+                output.append(f"{row_match.group(1)}{new_ver}{row_match.group(4)}{line_ending}")
+                updated_crates.add(crate_name)
+                continue
+        elif active_table == "plugins":
+            row_match = PLUGIN_MATRIX_ROW_RE.match(stripped)
+            if row_match is not None and row_match.group(2) in plugin_updates:
+                plugin_id = row_match.group(2)
+                new_ver = plugin_updates[plugin_id]
+                output.append(f"{row_match.group(1)}{new_ver}{row_match.group(4)}{line_ending}")
+                updated_plugins.add(plugin_id)
+                continue
+        output.append(line)
+
+    missing_crates = sorted(set(crate_updates) - updated_crates)
+    missing_plugins = sorted(set(plugin_updates) - updated_plugins)
+    if missing_crates or missing_plugins:
+        raise ValueError(
+            f"docs/codebase-map.md Section 1.2 missing rows for crates={missing_crates}, "
+            f"plugins={missing_plugins}"
+        )
+    return "".join(output)
+
+
+def replace_single_pattern(
+    content: str,
+    pattern: re.Pattern[str],
+    new_version: str,
+    label: str,
+) -> str:
+    """Replaces group 2 of a 3-group regex with `new_version`, failing if absent."""
+    updated, count = pattern.subn(
+        lambda match: f"{match.group(1)}{new_version}{match.group(3)}",
+        content,
+        count=1,
+    )
+    if count != 1:
+        raise ValueError(f"Could not locate expected version pattern in {label}")
+    return updated
+
+
+def compute_planned_edits(
+    root: pathlib.Path,
+    workspace_version: str | None,
+    crates: list[CrateInfo],
+    plugins: list[PluginInfo],
+    selected_crates: set[str],
+    selected_plugins: set[str],
+    all_workspace: bool,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], list[str]]:
+    """Computes exact file contents for all version bumps and companion mirrors."""
+    file_cache: dict[str, str] = {}
+    notes: list[str] = []
+
+    def read_rel(rel_path: str) -> str:
+        if rel_path not in file_cache:
+            file_cache[rel_path] = (root / rel_path).read_text(encoding="utf-8")
+        return file_cache[rel_path]
+
+    def write_rel(rel_path: str, content: str) -> None:
+        file_cache[rel_path] = content
+
+    crate_updates: dict[str, str] = {}
+    plugin_updates: dict[str, str] = {}
+
+    if all_workspace:
+        if workspace_version is None:
+            raise ValueError("--all-workspace requires [workspace.package].version in Cargo.toml")
+        new_ws_ver = bump_minor_semver(workspace_version)
+        write_rel(
+            "Cargo.toml",
+            update_toml_section_version(
+                read_rel("Cargo.toml"),
+                "workspace.package",
+                new_ws_ver,
+                keep_workspace_inherit=False,
+            ),
+        )
+        for rel_path, pattern in (
+            ("frontend/index.html", VAULT_MANAGER_VERSION_RE),
+            ("frontend/views/vault.js", VAULT_JS_CORE_VERSION_RE),
+            ("README.md", README_VERSION_RE),
+        ):
+            if (root / rel_path).is_file():
+                write_rel(rel_path, replace_single_pattern(read_rel(rel_path), pattern, new_ws_ver, rel_path))
+
+    for crate in crates:
+        if crate.name not in selected_crates:
+            continue
+        new_ver = bump_minor_semver(crate.version)
+        crate_updates[crate.name] = new_ver
+        keep_inherit = all_workspace and crate.scope == "workspace" and crate.uses_workspace_version
+        updated_cargo = update_toml_section_version(
+            read_rel(crate.manifest_rel),
+            "package",
+            new_ver,
+            keep_workspace_inherit=keep_inherit,
+        )
+        write_rel(crate.manifest_rel, updated_cargo)
+
+        if crate.name == "stratomicon-app":
+            tauri_rel = "crates/stratomicon-app/tauri.conf.json"
+            if (root / tauri_rel).is_file():
+                write_rel(
+                    tauri_rel,
+                    replace_single_pattern(read_rel(tauri_rel), TAURI_VERSION_RE, new_ver, tauri_rel),
+                )
+        elif crate.name == "stratomicon-pdf-toolkit":
+            abi_rel = "plugins/core/app-pdf/wasm/src/abi.rs"
+            if (root / abi_rel).is_file():
+                write_rel(
+                    abi_rel,
+                    replace_single_pattern(
+                        read_rel(abi_rel), PDF_WASM_ABI_VERSION_RE, new_ver, abi_rel
+                    ),
+                )
+            plugin_tests_rel = "crates/stratomicon-plugin/tests/plugin_system.rs"
+            if (root / plugin_tests_rel).is_file():
+                info_re = re.compile(r'(assert_eq!\(info\.version,\s*")(\d+\.\d+\.\d+)("\);)')
+                text = read_rel(plugin_tests_rel)
+                if info_re.search(text):
+                    write_rel(
+                        plugin_tests_rel,
+                        replace_single_pattern(text, info_re, new_ver, plugin_tests_rel),
+                    )
+            notes.append(
+                "Note: Run scripts/build-plugin-wasm.sh to rebuild plugins/core/app-pdf/pdf_toolkit.wasm."
+            )
+
+    plugin_tests_rel = "crates/stratomicon-plugin/tests/plugin_system.rs"
+    has_plugin_tests = (root / plugin_tests_rel).is_file()
+    for plugin in plugins:
+        if plugin.plugin_id not in selected_plugins:
+            continue
+        new_ver = bump_minor_semver(plugin.version)
+        plugin_updates[plugin.plugin_id] = new_ver
+        write_rel(
+            plugin.manifest_rel,
+            update_plugin_nom_version(read_rel(plugin.manifest_rel), new_ver),
+        )
+        if plugin.tier == "core" and has_plugin_tests:
+            var_name = plugin.plugin_id.replace("-", "_")
+            test_re = re.compile(
+                rf'(assert_eq!\({re.escape(var_name)}\.version,\s*")(\d+\.\d+\.\d+)("\);)'
+            )
+            test_text = read_rel(plugin_tests_rel)
+            if test_re.search(test_text):
+                write_rel(
+                    plugin_tests_rel,
+                    replace_single_pattern(test_text, test_re, new_ver, plugin_tests_rel),
+                )
+
+    map_rel = "docs/codebase-map.md"
+    if (crate_updates or plugin_updates) and (root / map_rel).is_file():
+        write_rel(
+            map_rel,
+            update_codebase_map_versions(read_rel(map_rel), crate_updates, plugin_updates),
+        )
+
+    # Filter out files whose content did not actually change.
+    changed_files: dict[str, str] = {}
+    for rel_path, new_content in file_cache.items():
+        original = (root / rel_path).read_text(encoding="utf-8")
+        if new_content != original:
+            changed_files[rel_path] = new_content
+
+    return crate_updates, plugin_updates, changed_files, notes
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Builds the CLI parser for scripts/bump-versions.py."""
+    parser = argparse.ArgumentParser(
+        description="Compute or apply Stratomicon commit-time minor version bumps and mirror syncs."
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write updated version manifests and mirrors (default is dry-run).",
+    )
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Detect changed files from staged Git index only (ideal after wt.sh merge-squash).",
+    )
+    parser.add_argument(
+        "--since",
+        default=None,
+        help="Include committed branch diff (<ref>...HEAD) alongside working-tree changes.",
+    )
+    parser.add_argument(
+        "--paths",
+        nargs="*",
+        default=None,
+        help="Explicit relative changed paths instead of querying Git.",
+    )
+    parser.add_argument(
+        "--crates",
+        nargs="*",
+        default=None,
+        help="Explicit crate names to bump (disables path auto-detection).",
+    )
+    parser.add_argument(
+        "--plugins",
+        nargs="*",
+        default=None,
+        help="Explicit plugin IDs to bump (disables path auto-detection).",
+    )
+    parser.add_argument(
+        "--exclude",
+        nargs="*",
+        default=None,
+        help="Crate names or plugin IDs to exclude from bumping.",
+    )
+    parser.add_argument(
+        "--all-workspace",
+        action="store_true",
+        help="Bump [workspace.package].version, all workspace crates, and workspace version mirrors.",
+    )
+    parser.add_argument(
+        "--root",
+        default=str(DEFAULT_ROOT),
+        help="Repository root directory (defaults to parent of scripts/).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point for scripts/bump-versions.py."""
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    root = pathlib.Path(args.root).resolve()
+
+    workspace_version, crates = discover_crates(root)
+    plugins = discover_plugins(root)
+    crates_by_name = {info.name: info for info in crates}
+    plugins_by_id = {info.plugin_id: info for info in plugins}
+
+    selected_crates: set[str] = set()
+    selected_plugins: set[str] = set()
+
+    if args.all_workspace:
+        selected_crates.update(info.name for info in crates if info.scope == "workspace")
+    elif args.crates is None and args.plugins is None:
+        changed_paths = collect_changed_paths(root, args)
+        detected_crates, detected_plugins = classify_changed_paths(
+            root, changed_paths, crates_by_name, plugins_by_id
+        )
+        selected_crates.update(detected_crates)
+        selected_plugins.update(detected_plugins)
+
+    for crate_name in args.crates or []:
+        if crate_name not in crates_by_name:
+            print(f"Error: unknown crate '{crate_name}'", file=sys.stderr)
+            return 2
+        selected_crates.add(crate_name)
+
+    for plugin_id in args.plugins or []:
+        if plugin_id not in plugins_by_id:
+            print(f"Error: unknown plugin '{plugin_id}'", file=sys.stderr)
+            return 2
+        selected_plugins.add(plugin_id)
+
+    for excluded in args.exclude or []:
+        selected_crates.discard(excluded)
+        selected_plugins.discard(excluded)
+
+    if not selected_crates and not selected_plugins and not args.all_workspace:
+        print("No crate or plugin version bumps required.")
+        return 0
+
+    crate_updates, plugin_updates, changed_files, notes = compute_planned_edits(
+        root,
+        workspace_version,
+        crates,
+        plugins,
+        selected_crates,
+        selected_plugins,
+        args.all_workspace,
+    )
+
+    if args.apply:
+        for rel_path, content in sorted(changed_files.items()):
+            (root / rel_path).write_text(content, encoding="utf-8", newline="\n")
+
+    mode = "Applied" if args.apply else "Dry-run"
+    trailer_parts: list[str] = []
+    if crate_updates:
+        ordered_crates = [info.name for info in crates if info.name in crate_updates]
+        summary = ", ".join(
+            f"{name} ({crates_by_name[name].version} -> {crate_updates[name]})"
+            for name in ordered_crates
+        )
+        print(f"{mode} crate bumps: {summary}")
+        trailer_parts.extend(f"{name} {crate_updates[name]}" for name in ordered_crates)
+
+    if plugin_updates:
+        ordered_plugins = [info.plugin_id for info in plugins if info.plugin_id in plugin_updates]
+        summary = ", ".join(
+            f"{pid} ({plugins_by_id[pid].version} -> {plugin_updates[pid]})"
+            for pid in ordered_plugins
+        )
+        print(f"{mode} plugin bumps: {summary}")
+        trailer_parts.extend(f"{pid} {plugin_updates[pid]}" for pid in ordered_plugins)
+
+    label = "Modified files" if args.apply else "Would modify"
+    print(f"{label} ({len(changed_files)}): {', '.join(sorted(changed_files))}")
+    for note in notes:
+        print(note)
+    if trailer_parts:
+        print(f"Versions: {', '.join(trailer_parts)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -588,6 +588,58 @@ run_frontend_tests() {
         self.assertGreaterEqual(ci_step_secs, 600)
         self.assertLess(ci_step_secs, job_timeout_secs)
 
+    def test_detects_unmapped_and_stale_frontend_tests_in_verify_script(self) -> None:
+        script = """\
+run_clippy_checks() {
+    cargo clippy --workspace --all-targets -- -D warnings
+}
+run_cross_clippy_checks() {
+    cargo clippy --workspace --all-targets --target "$target" -- -D warnings
+}
+run_rust_tests() {
+    cargo test --workspace --no-fail-fast
+}
+run_frontend_tests() {
+    node --test --test-force-exit --test-timeout=60000 "${test_files[@]}"
+}
+tests_for_frontend_layer() {
+    case "$1" in
+        shell)
+            printf '%s\\n' \\
+                tests/frontend/mapped_shell.test.mjs \\
+                tests/frontend/stale_missing.test.mjs
+            ;;
+    esac
+}
+tests_for_core_plugin() {
+    case "$1" in
+        app-docs)
+            printf '%s\\n' tests/frontend/mapped_plugin.test.mjs
+            ;;
+    esac
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="stratomicon-verify-fe-map-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            verify_path = root / "scripts" / "verify.sh"
+            verify_path.parent.mkdir(parents=True, exist_ok=True)
+            verify_path.write_text(script, encoding="utf-8", newline="\n")
+            fe_dir = root / "tests" / "frontend"
+            fe_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("mapped_shell.test.mjs", "mapped_plugin.test.mjs", "unmapped_new.test.mjs"):
+                (fe_dir / name).write_text("// test\n", encoding="utf-8", newline="\n")
+
+            errors: list[str] = []
+            CHECK_RULES.check_verify_script_parity(root, errors)
+            joined = "\n".join(errors)
+            self.assertIn("tests/frontend/unmapped_new.test.mjs", joined)
+            self.assertIn("tests/frontend/stale_missing.test.mjs", joined)
+
+    def test_real_repo_maps_every_frontend_test_in_verify_script(self) -> None:
+        errors: list[str] = []
+        CHECK_RULES.check_verify_script_parity(REPO_ROOT, errors)
+        self.assertEqual(errors, [], f"real repo verify.sh parity errors: {errors}")
+
 
 class MaskingAndScopingTests(unittest.TestCase):
     """Verifies fast Rust/JS comment+string maskers and CLI path/scope filtering."""

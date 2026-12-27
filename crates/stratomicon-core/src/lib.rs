@@ -154,7 +154,7 @@ pub use crate::query_engine::{
     MAX_QUERY_SORT_TERMS, MAX_QUERY_VALUE_BYTES,
 };
 pub use crate::revision::{Revision, CONTENT_REVISION_LEN, CONTENT_REVISION_PREFIX};
-pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};
+pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode, CORE_VERSION};
 pub use crate::services::{
     ConditionalFileRead, CoreReadHandle, CoreReadSession, MemoryTrimReport,
     PreparedCorePluginCommand, ResolvedVaultFileHandle,

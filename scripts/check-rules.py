@@ -187,6 +187,7 @@ BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
 RUST_TOOLCHAIN_FILENAME = "rust-toolchain.toml"
 CI_WORKFLOW_REL_PATH = ".github/workflows/ci.yml"
 VERIFY_SCRIPT_REL_PATH = "scripts/verify.sh"
+VERIFY_FRONTEND_TEST_REF_RE = re.compile(r"\btests/frontend/[A-Za-z0-9_.-]+\.test\.mjs\b")
 SEMVER_EXACT_RE = re.compile(r"^\d+\.\d+\.\d+$")
 RUST_PRIVATE_FREE_FN_RE = re.compile(
     r"^(?:pub\((?:crate|super|in\s+[^)]+)\)\s+)?(?:(?:async|const|unsafe)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
@@ -3956,6 +3957,33 @@ def check_verify_script_parity(
                 errors.append(
                     f"{VERIFY_SCRIPT_REL_PATH}: run_frontend_tests() node --test command missing "
                     f"'--test-timeout=': {command}"
+                )
+
+    frontend_tests_dir = root / "tests" / "frontend"
+    if frontend_tests_dir.is_dir():
+        layer_body = extract_brace_block(text, "tests_for_frontend_layer()")
+        plugin_body = extract_brace_block(text, "tests_for_core_plugin()")
+        if not layer_body:
+            errors.append(f"{VERIFY_SCRIPT_REL_PATH}: missing tests_for_frontend_layer() function")
+        if not plugin_body:
+            errors.append(f"{VERIFY_SCRIPT_REL_PATH}: missing tests_for_core_plugin() function")
+        if layer_body or plugin_body:
+            mapped_tests = set(
+                VERIFY_FRONTEND_TEST_REF_RE.findall(f"{layer_body or ''}\n{plugin_body or ''}")
+            )
+            actual_tests = {
+                path.relative_to(root).as_posix()
+                for path in frontend_tests_dir.glob("*.test.mjs")
+                if path.is_file()
+            }
+            for unmapped in sorted(actual_tests - mapped_tests):
+                errors.append(
+                    f"{VERIFY_SCRIPT_REL_PATH}: frontend test '{unmapped}' is not mapped in "
+                    "tests_for_frontend_layer() or tests_for_core_plugin()"
+                )
+            for stale in sorted(mapped_tests - actual_tests):
+                errors.append(
+                    f"{VERIFY_SCRIPT_REL_PATH}: mapped frontend test '{stale}' does not exist on disk"
                 )
 
 
