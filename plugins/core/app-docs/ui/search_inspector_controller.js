@@ -674,6 +674,23 @@ export function syncSearchFilters(runtime, controllers, paneId = null) {
 }
 
 /**
+ * Toggles headings-only TOC mode in `paneId`'s Blocks outline drawer and marks session state dirty.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string | null} [paneId] Target window ID (defaults to focused window).
+ */
+export function toggleOutlineHeadingsOnly(runtime, controllers, paneId = null) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return;
+    }
+    pane.outlineHeadingsOnly = !pane.outlineHeadingsOnly;
+    syncOutlineView(runtime, pane);
+    runtime.markSessionStateDirty();
+    void controllers;
+}
+
+/**
  * Refreshes the filtered Quick Switcher candidate list and active selection highlight.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
@@ -862,15 +879,29 @@ function syncOutlineView(runtime, pane) {
     if (!outlineElements) {
         return;
     }
+    const headingsOnly = Boolean(pane.outlineHeadingsOnly);
+    if (outlineElements.toggleButton) {
+        outlineElements.toggleButton.setAttribute("aria-pressed", String(headingsOnly));
+        outlineElements.toggleButton.dataset.active = String(headingsOnly);
+    }
+    if (outlineElements.filterInput) {
+        const placeholder = headingsOnly ? "Filter headings..." : "Filter blocks...";
+        outlineElements.filterInput.setAttribute("placeholder", placeholder);
+        outlineElements.filterInput.setAttribute("aria-label", placeholder);
+    }
+
     const detail = pane.activeDetail;
     const allBlocks =
         detail === null ? [] : (pane.draftFile?.entity.blocks ?? detail.file.entity.blocks);
     const headingNumbers = computeHeadingNumbers(allBlocks);
+    const scopedBlocks = headingsOnly
+        ? allBlocks.filter((block) => block.directive === "heading")
+        : allBlocks;
     const needle = pane.outlineFilter.trim().toLowerCase();
     const filtered =
         needle.length === 0
-            ? allBlocks
-            : allBlocks.filter((block) => {
+            ? scopedBlocks
+            : scopedBlocks.filter((block) => {
                   const headingPlain =
                       block.directive === "heading"
                           ? inlineToPlainText(getBlockFieldString(block, "text", "")).toLowerCase()
@@ -884,11 +915,23 @@ function syncOutlineView(runtime, pane) {
                       headingNumber.includes(needle)
                   );
               });
-    outlineElements.countNode.textContent = String(allBlocks.length);
+    outlineElements.countNode.textContent = String(scopedBlocks.length);
     if (detail === null) {
+        outlineElements.listNode.classList?.toggle("outline-list-toc", headingsOnly);
+        if (outlineElements.listNode.dataset) {
+            outlineElements.listNode.dataset.outlineMode = headingsOnly ? "headings" : "all";
+        }
         outlineElements.listNode.replaceChildren();
         return;
     }
+    const emptyMessage =
+        headingsOnly && scopedBlocks.length === 0
+            ? "No headings in this document."
+            : headingsOnly && needle.length > 0
+              ? "No matching headings."
+              : needle.length > 0
+                ? "No matching blocks."
+                : "No building blocks yet.";
     renderBlockOutline(
         outlineElements.listNode,
         filtered,
@@ -896,7 +939,8 @@ function syncOutlineView(runtime, pane) {
         (blockId) => {
             toggleOutlineBlockHighlight(runtime, pane, blockId);
         },
-        headingNumbers
+        headingNumbers,
+        { emptyMessage, headingsOnly }
     );
 }
 

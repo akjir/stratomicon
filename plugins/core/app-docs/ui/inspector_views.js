@@ -226,34 +226,44 @@ export function renderBacklinks(container, backlinks, onNavigateLink) {
 
 /**
  * Renders the right-hand block outline list allowing quick jump-to-block navigation.
- * Memoizes DOM nodes per container by block ID/type/heading signature so unchanged outlines update
+ * Memoizes DOM nodes per container by block ID/type/heading/mode signature so unchanged outlines update
  * highlight state in `O(1)` without rebuilding button elements.
  * @param {HTMLElement} container Outline list container.
  * @param {Array<NomBlock>} blocks Active document blocks.
  * @param {string | null} highlightedBlockId Active or highlighted block ID.
  * @param {(blockId: string) => void} onSelectBlock Selection callback.
  * @param {Map<string, string | null> | null} [headingNumbers] Optional precomputed document-order heading labels.
+ * @param {{ emptyMessage?: string, headingsOnly?: boolean } | null} [options] Optional outline rendering mode and empty state text.
  */
 export function renderBlockOutline(
     container,
     blocks,
     highlightedBlockId,
     onSelectBlock,
-    headingNumbers = null
+    headingNumbers = null,
+    options = null
 ) {
     const documentObject = container.ownerDocument;
+    const headingsOnly = Boolean(options?.headingsOnly);
+    container.classList?.toggle("outline-list-toc", headingsOnly);
+    if (container.dataset) {
+        container.dataset.outlineMode = headingsOnly ? "headings" : "all";
+    }
     if (!Array.isArray(blocks) || blocks.length === 0) {
         OUTLINE_CACHE.delete(container);
         const empty = documentObject.createElement("p");
         empty.className = "muted-note";
-        empty.textContent = "No building blocks yet.";
+        empty.textContent =
+            typeof options?.emptyMessage === "string" && options.emptyMessage.length > 0
+                ? options.emptyMessage
+                : "No building blocks yet.";
         container.replaceChildren(empty);
         return;
     }
 
     const resolvedHeadingNumbers =
         headingNumbers instanceof Map ? headingNumbers : computeHeadingNumbers(blocks);
-    const nextSignature = buildOutlineSignature(blocks, resolvedHeadingNumbers);
+    const nextSignature = buildOutlineSignature(blocks, resolvedHeadingNumbers, headingsOnly);
     const cached = OUTLINE_CACHE.get(container);
     if (
         cached !== undefined &&
@@ -767,17 +777,19 @@ function buildOutlineItem(
  * Computes a compact structural signature for `renderBlockOutline` memoization.
  * @param {Array<NomBlock>} blocks Ordered block slice to render.
  * @param {Map<string, string | null>} headingNumbers Precomputed document-order heading labels.
+ * @param {boolean} headingsOnly Whether TOC headings-only mode is active.
  * @returns {string}
  */
-function buildOutlineSignature(blocks, headingNumbers) {
-    const parts = new Array(blocks.length);
+function buildOutlineSignature(blocks, headingNumbers, headingsOnly) {
+    const parts = new Array(blocks.length + 1);
+    parts[0] = headingsOnly ? "headings" : "all";
     for (let index = 0; index < blocks.length; index += 1) {
         const block = blocks[index];
         const label = formatBlockTypeLabel(block);
         const headingNumber = headingNumbers.get(block.id) ?? "";
         const headingText =
             block.directive === "heading" ? getBlockFieldString(block, "text", "") : "";
-        parts[index] = `${block.id}\x1f${block.directive}\x1f${label}\x1f${headingNumber}\x1f${headingText}`;
+        parts[index + 1] = `${block.id}\x1f${block.directive}\x1f${label}\x1f${headingNumber}\x1f${headingText}`;
     }
     return parts.join("\x1e");
 }

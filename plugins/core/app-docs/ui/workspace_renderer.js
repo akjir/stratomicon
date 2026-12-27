@@ -10,6 +10,11 @@ import { DOCUMENT_EVENTS } from "./document_state_machine.js";
 import { findBlockRulesForEntityNode, formatDirectiveLabel } from "./nom_ast_helpers.js";
 import { isRawModeLocked } from "./raw_editor.js";
 import { syncStubTemplateBar } from "./template_apply_flow.js";
+import {
+    countDocumentWords,
+    formatWordCountLabel,
+    formatWordCountTooltip,
+} from "./wiki_aids_model.js";
 import { syncAddBlockBar } from "./workspace_dom.js";
 import {
     focusAndPlaceCaret,
@@ -47,6 +52,12 @@ export function createWorkspaceRenderer(runtime, controllers) {
             const pane = runtime.getPane(paneId);
             if (pane !== null) {
                 syncStubTemplateBar(runtime, controllers, pane);
+            }
+        },
+        syncWordCount: (paneId) => {
+            const pane = runtime.getPane(paneId);
+            if (pane !== null) {
+                syncPaneWordCount(runtime, pane);
             }
         },
         updateActiveWorkspaceTheme: (paneId, nextTheme) =>
@@ -97,6 +108,7 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
             });
             controllers.save.scheduleAutoSave(paneId);
             controllers.navigation.syncWindowShellMeta(paneId);
+            syncPaneWordCount(runtime, pane);
         },
         onDraftTitleChange: (nextValue) => {
             pane.draftTitle = nextValue;
@@ -428,6 +440,7 @@ function renderActiveVaultFilePane(runtime, controllers, paneId) {
     viewport.viewHeaderDocMeta.hidden = true;
     viewport.viewHeaderActions.hidden = true;
     viewport.moveFileForm.hidden = true;
+    syncPaneWordCount(runtime, pane);
 
     viewport.rawTextFilePane.hidden = activeFile.kind !== "raw_text";
     viewport.binaryFallbackPane.hidden = activeFile.kind !== "binary_unsupported";
@@ -709,6 +722,7 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, opt
 
     if (!hasEntity) {
         viewport.moveFileForm.hidden = true;
+        syncPaneWordCount(runtime, pane);
         if (!options.skipShellMetaSync) {
             controllers.navigation.syncWindowShellMeta(pane.paneId);
         }
@@ -772,8 +786,39 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, opt
         syncRawPaneMode(viewport, pane.editMode, updatedLocked, countLayer2Diagnostics(pane));
         updateModeButtons(viewport, pane.editMode, pane.rawMode, updatedLocked);
     }
+    syncPaneWordCount(runtime, pane);
     if (!options.skipShellMetaSync) {
         controllers.navigation.syncWindowShellMeta(pane.paneId);
+    }
+}
+
+/**
+ * Updates the subtle document word count indicator inside `pane.viewport.docWordCount`.
+ * Hides cleanly when no valid `.nom` entity detail is active.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ */
+function syncPaneWordCount(runtime, pane) {
+    const wordCountNode = pane.viewport?.docWordCount ?? null;
+    if (!wordCountNode) {
+        return;
+    }
+    if (pane.activeDetail === null) {
+        wordCountNode.hidden = true;
+        wordCountNode.textContent = "";
+        wordCountNode.title = "";
+        if (wordCountNode.dataset) {
+            delete wordCountNode.dataset.wordCount;
+        }
+        return;
+    }
+    const activeFile = pane.draftFile ?? pane.activeDetail.file;
+    const stats = countDocumentWords(activeFile, runtime.state.entityLookup);
+    wordCountNode.hidden = false;
+    wordCountNode.textContent = formatWordCountLabel(stats.wordCount);
+    wordCountNode.title = formatWordCountTooltip(stats);
+    if (wordCountNode.dataset) {
+        wordCountNode.dataset.wordCount = String(stats.wordCount);
     }
 }
 

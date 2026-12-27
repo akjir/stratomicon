@@ -31,6 +31,7 @@ import {
 /**
  * @typedef {{
  *   changed: boolean,
+ *   changedEntityId?: string | null,
  *   deletedEntityIds?: Array<string>,
  *   deletedFilePaths?: Array<string>,
  *   needsResync?: boolean,
@@ -135,6 +136,7 @@ export function applyEntityDetailCatalogDelta(state, detail) {
 
     return {
         changed: true,
+        changedEntityId: entityId,
         structureChanged,
         templateAffected,
     };
@@ -224,6 +226,7 @@ export function applyEntityCreatedCatalogDelta(state, event) {
 
     return {
         changed: true,
+        changedEntityId: entityId,
         structureChanged,
         templateAffected,
     };
@@ -460,6 +463,7 @@ export function applyEntityUpdatedCatalogDelta(state, event) {
 
     return {
         changed: true,
+        changedEntityId: entityId,
         structureChanged,
         templateAffected,
     };
@@ -886,7 +890,7 @@ export function applyVaultFileMovedCatalogDelta(
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CatalogDeltaOutcome} delta Delta outcome returned by an `apply*CatalogDelta` function.
- * @param {{ skipShellMetaSync?: boolean } | null} [options] Optional commit behavior overrides.
+ * @param {{ skipShellMetaSync?: boolean, skipUnlinkedMentionsRefresh?: boolean } | null} [options] Optional commit behavior overrides.
  */
 export function commitCatalogDeltaUi(runtime, controllers, delta, options = null) {
     const { documentObject, state } = runtime;
@@ -894,6 +898,9 @@ export function commitCatalogDeltaUi(runtime, controllers, delta, options = null
         return;
     }
     invalidateSearchCache(state);
+    controllers.explorer?.invalidateUnlinkedMentions?.(delta.changedEntityId ?? null, {
+        skipRefresh: Boolean(options?.skipUnlinkedMentionsRefresh),
+    });
     if (delta.structureChanged) {
         state.fileTree = buildVaultFileTree(
             state.allEntities,

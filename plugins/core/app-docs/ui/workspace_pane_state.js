@@ -90,6 +90,7 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         loadSequence: 0,
         outgoingFilter: "",
         outlineFilter: "",
+        outlineHeadingsOnly: false,
         paneId,
         pluginHostRenderSeq: 0,
         rawLineNumbersCache: {
@@ -120,6 +121,15 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         searchTimerId: null,
         searchTotalCount: 0,
         tagsFilter: "",
+        unlinkedMentionsCacheKey: null,
+        unlinkedMentionsExpanded: true,
+        unlinkedMentionsInFlightKey: null,
+        unlinkedMentionsItems: [],
+        unlinkedMentionsLinkingEntityIds: new Set(),
+        unlinkedMentionsLoading: false,
+        unlinkedMentionsRequestSeq: 0,
+        unlinkedMentionsTermsKey: null,
+        unlinkedMentionsTruncated: false,
         viewId: `win:${paneId}`,
         viewport: null,
         windowShell,
@@ -218,6 +228,14 @@ export function resetPaneRuntimeState(pane) {
     pane.renamingFilePath = null;
     pane.renamingFolderPath = null;
     pane.renderedDisplayEntityId = null;
+    pane.unlinkedMentionsCacheKey = null;
+    pane.unlinkedMentionsInFlightKey = null;
+    pane.unlinkedMentionsItems = [];
+    pane.unlinkedMentionsLinkingEntityIds?.clear();
+    pane.unlinkedMentionsLoading = false;
+    pane.unlinkedMentionsRequestSeq = (pane.unlinkedMentionsRequestSeq ?? 0) + 1;
+    pane.unlinkedMentionsTermsKey = null;
+    pane.unlinkedMentionsTruncated = false;
     if (pane.viewport?.displayBlocks?.style) {
         pane.viewport.displayBlocks.style.minHeight = "";
     }

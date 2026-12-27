@@ -180,6 +180,7 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
         pane.backlinksFilter = "";
         pane.outgoingFilter = "";
         pane.outlineFilter = "";
+        pane.outlineHeadingsOnly = false;
         pane.searchTagFilter = "";
         if (pane.drawers.search?.searchInput) {
             pane.drawers.search.searchInput.value = "";
@@ -198,6 +199,9 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
         }
         if (pane.drawers.outline?.filterInput) {
             pane.drawers.outline.filterInput.value = "";
+        }
+        if (pane.drawers.outline?.toggleButton) {
+            pane.drawers.outline.toggleButton.setAttribute("aria-pressed", "false");
         }
     }
     autocomplete.close();
@@ -225,6 +229,7 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     state.searchRequestSeq = (state.searchRequestSeq ?? 0) + 1;
     state.searchResults = [];
     state.searchTotalCount = 0;
+    state.unlinkedMentionsCatalogSeq = (state.unlinkedMentionsCatalogSeq ?? 0) + 1;
     invalidateSearchCache(state);
     controllers.conflict?.syncIndicators();
     state.collapsedFolders.clear();
@@ -495,6 +500,9 @@ function handleCoreEntityUpdated(runtime, controllers, envelope) {
         return;
     }
     commitCatalogDeltaUi(runtime, controllers, delta);
+    if (!delta.changed && entityId !== null && envelope?.source !== "ui") {
+        controllers.explorer?.invalidateUnlinkedMentions?.(entityId);
+    }
 
     if (openDoc !== null && openDoc.status !== DOCUMENT_STATES.CLOSED) {
         reconcileDocumentDirtyFromPanes(runtime, controllers, openDoc);

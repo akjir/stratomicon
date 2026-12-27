@@ -122,6 +122,7 @@ function buildViewportHeader(documentObject, createIcon, elementId) {
         docIdBadge: leftBundle.docIdBadge,
         docKindBadge: leftBundle.docKindBadge,
         docPathButton: leftBundle.docPathButton,
+        docWordCount: leftBundle.docWordCount,
         historyBackButton: leftBundle.historyBackButton,
         historyForwardButton: leftBundle.historyForwardButton,
         modeRawButton: endBundle.modeRawButton,
@@ -315,15 +316,22 @@ function buildViewportHeaderLeft(documentObject, createIcon, elementId) {
         elementId("doc-id-badge")
     );
     docIdBadge.title = "Copy entity interlink";
+    const docWordCount = documentObject.createElement("span");
+    docWordCount.className = "doc-word-count";
+    docWordCount.id = elementId("doc-word-count");
+    docWordCount.hidden = true;
+    docWordCount.setAttribute("aria-label", "Word count");
     viewHeaderDocMeta.appendChild(docPathButton);
     viewHeaderDocMeta.appendChild(docKindBadge);
     viewHeaderDocMeta.appendChild(docIdBadge);
+    viewHeaderDocMeta.appendChild(docWordCount);
     headerLeft.appendChild(viewHeaderDocMeta);
 
     return {
         docIdBadge,
         docKindBadge,
         docPathButton,
+        docWordCount,
         headerLeft,
         historyBackButton,
         historyForwardButton,

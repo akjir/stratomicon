@@ -141,12 +141,12 @@ export function buildQuickSwitcherDom(documentObject) {
 }
 
 /**
- * Builds one Right drawer inspector view pane (header + count + filter input + list).
+ * Builds one Right drawer inspector view pane (header + optional toggle + count + filter input + list).
  * @param {Document} documentObject DOM document factory.
  * @param {HTMLElement} container Mount container.
- * @param {{ countId: string, filterPlaceholder: string, heading: string, listClassName: string, listId: string }} spec View configuration.
+ * @param {{ countId: string, filterPlaceholder: string, heading: string, listClassName: string, listId: string, toggleButton?: { ariaLabel: string, className?: string, id: string, label: string, title?: string } | null }} spec View configuration.
  * @param {string} [idPrefix] Optional window-scoped element ID prefix.
- * @returns {{ countNode: HTMLElement, filterInput: HTMLInputElement, listNode: HTMLElement }}
+ * @returns {{ countNode: HTMLElement, filterInput: HTMLInputElement, listNode: HTMLElement, scrollWrap: HTMLDivElement, toggleButton: HTMLButtonElement | null }}
  */
 export function buildRightListPaneDom(documentObject, container, spec, idPrefix = "") {
     container.classList.add("right-view-pane");
@@ -159,11 +159,31 @@ export function buildRightListPaneDom(documentObject, container, spec, idPrefix 
     heading.textContent = spec.heading;
     headerRow.appendChild(heading);
 
+    const headerActions = documentObject.createElement("div");
+    headerActions.className = "right-view-header-actions";
+
+    /** @type {HTMLButtonElement | null} */
+    let toggleButton = null;
+    if (spec.toggleButton) {
+        toggleButton = buildTextButton(
+            documentObject,
+            spec.toggleButton.label,
+            spec.toggleButton.className ?? "btn btn-subtle btn-xs",
+            "button",
+            `${idPrefix}${spec.toggleButton.id}`
+        );
+        toggleButton.setAttribute("aria-label", spec.toggleButton.ariaLabel);
+        toggleButton.setAttribute("aria-pressed", "false");
+        toggleButton.title = spec.toggleButton.title ?? spec.toggleButton.ariaLabel;
+        headerActions.appendChild(toggleButton);
+    }
+
     const countNode = documentObject.createElement("span");
     countNode.className = "count-pill";
     countNode.id = `${idPrefix}${spec.countId}`;
     countNode.textContent = "0";
-    headerRow.appendChild(countNode);
+    headerActions.appendChild(countNode);
+    headerRow.appendChild(headerActions);
 
     const filterInput = documentObject.createElement("input");
     filterInput.className = "text-input right-view-filter";
@@ -180,7 +200,7 @@ export function buildRightListPaneDom(documentObject, container, spec, idPrefix 
     scrollWrap.appendChild(listNode);
 
     container.replaceChildren(headerRow, filterInput, scrollWrap);
-    return { countNode, filterInput, listNode };
+    return { countNode, filterInput, listNode, scrollWrap, toggleButton };
 }
 
 /**

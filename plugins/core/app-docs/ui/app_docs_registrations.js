@@ -14,6 +14,8 @@ import { createFileTreeDragController } from "./file_tree_drag.js";
 import { buildHistoryDrawerDom, refreshHistoryDrawer } from "./history_drawer_view.js";
 import { displayOpenedInvalidNom, displayOpenedVaultFile } from "./pane_loader.js";
 import { openOrRenderCachedSearch } from "./search_inspector_controller.js";
+import { toggleUnlinkedMentionsExpanded } from "./unlinked_mentions_controller.js";
+import { buildUnlinkedMentionsSectionDom } from "./unlinked_mentions_view.js";
 import {
     addListener,
     bindFilesPaneListeners,
@@ -589,6 +591,24 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                 when: () => runtime.getFocusedPane() !== null,
             }),
             shell.registerCommand({
+                category: "Documents",
+                description: "Toggle headings-only table of contents mode in the Blocks outline drawer.",
+                icon: "outline",
+                id: "app-docs:toggle-outline-headings",
+                keywords: ["outline", "headings", "toc", "table of contents", "blocks"],
+                run: () => {
+                    const focusedPane = runtime.getFocusedPane();
+                    if (!focusedPane) {
+                        return;
+                    }
+                    focusedPane.windowShell?.setDrawerOpen("right", true);
+                    focusedPane.windowShell?.activateDrawerView("right", "blocks-outline");
+                    controllers.explorer.toggleOutlineHeadingsOnly?.(focusedPane.paneId);
+                },
+                title: "Toggle outline headings only",
+                when: () => runtime.getFocusedPane() !== null,
+            }),
+            shell.registerCommand({
                 category: "Templates",
                 description: "Create a new document or entity from a vault template with placeholder expansion.",
                 icon: "template",
@@ -960,6 +980,13 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
             heading: "Blocks outline",
             listClassName: "outline-list",
             listId: "block-outline-list",
+            toggleButton: {
+                ariaLabel: "Show headings only",
+                className: "btn btn-subtle btn-xs outline-headings-toggle",
+                id: "outline-headings-toggle",
+                label: "Headings",
+                title: "Show headings only (table of contents)",
+            },
         },
         drawerKey: "outline",
         filterKey: "outlineFilter",
@@ -1018,10 +1045,10 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Target window runtime.
  * @param {string} idPrefix Window-scoped element ID prefix.
- * @param {{ default: boolean, domConfig: { countId: string, filterPlaceholder: string, heading: string, listClassName: string, listId: string }, drawerKey: "backlinks" | "outgoing" | "outline", filterKey: "backlinksFilter" | "outgoingFilter" | "outlineFilter", icon: string, id: string, order: number, title: string }} descriptor Drawer view descriptor.
+ * @param {{ default: boolean, domConfig: { countId: string, filterPlaceholder: string, heading: string, listClassName: string, listId: string, toggleButton?: { ariaLabel: string, className?: string, id: string, label: string, title?: string } | null }, drawerKey: "backlinks" | "outgoing" | "outline", filterKey: "backlinksFilter" | "outgoingFilter" | "outlineFilter", icon: string, id: string, order: number, title: string }} descriptor Drawer view descriptor.
  */
 function registerWindowRightDrawer(runtime, controllers, pane, idPrefix, descriptor) {
-    const { documentObject } = runtime;
+    const { documentObject, shell } = runtime;
     pane.disposers.push(
         pane.windowShell.registerDrawerView("right", {
             default: descriptor.default,
@@ -1039,7 +1066,43 @@ function registerWindowRightDrawer(runtime, controllers, pane, idPrefix, descrip
                     idPrefix
                 );
                 paneElements.filterInput.value = pane[descriptor.filterKey] ?? "";
-                pane.drawers[descriptor.drawerKey] = paneElements;
+                if (descriptor.drawerKey === "backlinks") {
+                    const unlinkedMentions = buildUnlinkedMentionsSectionDom(
+                        documentObject,
+                        shell.createIcon,
+                        idPrefix
+                    );
+                    paneElements.scrollWrap.appendChild(unlinkedMentions.sectionNode);
+                    pane.drawers.backlinks = {
+                        ...paneElements,
+                        unlinkedMentions,
+                    };
+                    addListener(
+                        unlinkedMentions.toggleButton,
+                        "click",
+                        () => toggleUnlinkedMentionsExpanded(runtime, controllers, pane),
+                        drawerDisposers
+                    );
+                    addListener(
+                        unlinkedMentions.refreshButton,
+                        "click",
+                        () =>
+                            void controllers.explorer.refreshUnlinkedMentions?.(pane.paneId, {
+                                force: true,
+                            }),
+                        drawerDisposers
+                    );
+                } else {
+                    pane.drawers[descriptor.drawerKey] = paneElements;
+                }
+                if (descriptor.drawerKey === "outline" && paneElements.toggleButton) {
+                    addListener(
+                        paneElements.toggleButton,
+                        "click",
+                        () => controllers.explorer.toggleOutlineHeadingsOnly?.(pane.paneId),
+                        drawerDisposers
+                    );
+                }
                 addListener(
                     paneElements.filterInput,
                     "input",
@@ -1060,6 +1123,11 @@ function registerWindowRightDrawer(runtime, controllers, pane, idPrefix, descrip
                     pane.drawerContainers[descriptor.drawerKey] = null;
                     runtime.ownedContainers.delete(drawerContainer);
                 };
+            },
+            onActivate() {
+                if (descriptor.drawerKey === "backlinks") {
+                    void controllers.explorer.refreshUnlinkedMentions?.(pane.paneId);
+                }
             },
             order: descriptor.order,
             title: descriptor.title,

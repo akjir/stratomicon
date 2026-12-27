@@ -46,6 +46,7 @@ const WINDOWS_FILE_URI_DRIVE_PATTERN = /^\/[A-Za-z]:[/\\]/;
  * @typedef {{
  *   allowFormatting: boolean,
  *   bareLinkCache: BareLinkCache,
+ *   baseOffset: number,
  *   boldCache: DelimiterCache,
  *   closeBracketCache: DelimiterCache,
  *   closeParenCache: DelimiterCache,
@@ -56,6 +57,7 @@ const WINDOWS_FILE_URI_DRIVE_PATTERN = /^\/[A-Za-z]:[/\\]/;
  *   italicCache: DelimiterCache,
  *   linkCloseCache: DelimiterCache,
  *   linkOpenCache: DelimiterCache,
+ *   linkableRanges: Array<{ end: number, start: number }> | null,
  *   mdLinkMidCache: DelimiterCache,
  *   newlineCache: DelimiterCache,
  *   offset: number,
@@ -64,8 +66,31 @@ const WINDOWS_FILE_URI_DRIVE_PATTERN = /^\/[A-Za-z]:[/\\]/;
  *   spans: Array<InlineSpan>,
  *   strikethroughCache: DelimiterCache,
  *   textBuffer: string,
+ *   textStartOffset: number,
  * }} InlineScannerState
  */
+
+/**
+ * Collects sorted, non-overlapping UTF-16 `[start, end)` ranges of `input` that belong to plain
+ * linkable text (top-level or inside `**bold**`, `*italic*`, `~~strikethrough~~`, `==highlight==`),
+ * strictly excluding inline code, canonical `[[...]]` interlinks, Markdown external links, and bare URLs.
+ * @param {string} input Raw inline syntax string.
+ * @returns {Array<{ end: number, start: number }>}
+ */
+export function collectLinkableInlineRanges(input) {
+    if (typeof input !== "string" || input.length === 0) {
+        return [];
+    }
+    if (!hasInlineSyntax(input)) {
+        return [{ end: input.length, start: 0 }];
+    }
+    /** @type {SpanBudget} */
+    const budget = { used: 0 };
+    /** @type {Array<{ end: number, start: number }>} */
+    const linkableRanges = [];
+    scanInline(input, true, MAX_INLINE_SPANS, budget, 0, linkableRanges);
+    return linkableRanges;
+}
 
 /**
  * Checks whether the active document or window selection currently contains non-empty selected text.
@@ -271,7 +296,7 @@ function advancePlainRun(state) {
             break;
         }
     }
-    state.textBuffer += input.slice(state.offset, nextDelimiter);
+    appendTextRange(state, state.offset, nextDelimiter);
     state.offset = nextDelimiter;
 }
 
@@ -331,6 +356,23 @@ function appendSpanPlainText(parts, span) {
 }
 
 /**
+ * Appends a verbatim substring slice from `state.input` into `state.textBuffer`, capturing the
+ * buffer's starting UTF-16 offset when beginning a new plain-text run.
+ * @param {InlineScannerState} state Scanner state.
+ * @param {number} startOffset Inclusive start offset within `state.input`.
+ * @param {number} endOffset Exclusive end offset within `state.input`.
+ */
+function appendTextRange(state, startOffset, endOffset) {
+    if (endOffset <= startOffset) {
+        return;
+    }
+    if (state.textBuffer.length === 0) {
+        state.textStartOffset = startOffset;
+    }
+    state.textBuffer += state.input.slice(startOffset, endOffset);
+}
+
+/**
  * Returns the UTF-16 index of `http://`, `https://`, or `file:///` immediately preceding `separator`.
  * @param {string} input Source inline string.
  * @param {number} separator Index of `"://"`.
@@ -380,7 +422,7 @@ function consumeBold(state, budget) {
     const contentStart = state.offset + 2;
     const closeIndex = findDelimiterAtOrAfter(state.boldCache, state.input, "**", contentStart);
     if (closeIndex === -1 || closeIndex === contentStart) {
-        state.textBuffer += "**";
+        appendTextRange(state, state.offset, contentStart);
         state.offset = contentStart;
         return;
     }
@@ -399,19 +441,19 @@ function consumeHighlight(state, budget) {
         runEnd += 1;
     }
     if (runEnd > state.offset + 2) {
-        state.textBuffer += state.input.slice(state.offset, runEnd);
+        appendTextRange(state, state.offset, runEnd);
         state.offset = runEnd;
         return;
     }
     const contentStart = runEnd;
     if (contentStart >= state.input.length) {
-        state.textBuffer += "==";
+        appendTextRange(state, state.offset, contentStart);
         state.offset = contentStart;
         return;
     }
     const firstCodePoint = state.input.codePointAt(contentStart);
     if (firstCodePoint === undefined || isHighlightWhitespaceCodePoint(firstCodePoint)) {
-        state.textBuffer += "==";
+        appendTextRange(state, state.offset, contentStart);
         state.offset = contentStart;
         return;
     }
@@ -421,7 +463,7 @@ function consumeHighlight(state, budget) {
         contentStart
     );
     if (closeIndex === -1) {
-        state.textBuffer += "==";
+        appendTextRange(state, state.offset, contentStart);
         state.offset = contentStart;
         return;
     }
@@ -442,7 +484,7 @@ function consumeStrikethrough(state, budget) {
         contentStart
     );
     if (closeIndex === -1 || closeIndex === contentStart) {
-        state.textBuffer += "~~";
+        appendTextRange(state, state.offset, contentStart);
         state.offset = contentStart;
         return;
     }
@@ -862,7 +904,7 @@ function findHighlightCloseAtOrAfter(cache, input, fromIndex) {
  */
 function finishRemainingAsText(state, budget) {
     if (state.offset < state.input.length) {
-        state.textBuffer += state.input.slice(state.offset);
+        appendTextRange(state, state.offset, state.input.length);
     }
     state.offset = state.input.length;
     flushText(state, budget);
@@ -875,8 +917,15 @@ function finishRemainingAsText(state, budget) {
  */
 function flushText(state, budget) {
     if (state.textBuffer.length > 0) {
+        if (state.linkableRanges !== null && state.textStartOffset >= 0) {
+            state.linkableRanges.push({
+                end: state.baseOffset + state.textStartOffset + state.textBuffer.length,
+                start: state.baseOffset + state.textStartOffset,
+            });
+        }
         state.spans.push({ text: state.textBuffer, type: "text" });
         state.textBuffer = "";
+        state.textStartOffset = -1;
         budget.used += 1;
     }
 }
@@ -1212,14 +1261,25 @@ function normalizeFileUriToLocalPath(raw) {
  * @param {string} content Interior text between bold or italic delimiters.
  * @param {SpanBudget} budget Shared total span counter.
  * @param {number} childSpanLimit Remaining cumulative span limit.
+ * @param {number} [baseOffset] UTF-16 base offset of `content` within the top-level input.
+ * @param {Array<{ end: number, start: number }> | null} [linkableRanges] Optional range sink.
  * @returns {Array<InlineSpan>}
  */
-function parseInlineChildren(content, budget, childSpanLimit) {
+function parseInlineChildren(
+    content,
+    budget,
+    childSpanLimit,
+    baseOffset = 0,
+    linkableRanges = null
+) {
     if (!hasLinkSyntax(content) || budget.used + 1 >= childSpanLimit) {
         budget.used += 1;
+        if (linkableRanges !== null && content.length > 0) {
+            linkableRanges.push({ end: baseOffset + content.length, start: baseOffset });
+        }
         return [{ text: content, type: "text" }];
     }
-    return scanInline(content, false, childSpanLimit, budget);
+    return scanInline(content, false, childSpanLimit, budget, baseOffset, linkableRanges);
 }
 
 /**
@@ -1277,7 +1337,13 @@ function pushFormattedContainer(state, contentStart, closeIndex, nextOffset, spa
     const content = state.input.slice(contentStart, closeIndex);
     flushText(state, budget);
     budget.used += 1;
-    const children = parseInlineChildren(content, budget, state.spanLimit - 1);
+    const children = parseInlineChildren(
+        content,
+        budget,
+        state.spanLimit - 1,
+        state.baseOffset + contentStart,
+        state.linkableRanges
+    );
     state.spans.push({ children, type: spanType });
     state.offset = nextOffset;
 }
@@ -1368,13 +1434,23 @@ function scanBareLinkRawEnd(input, startOffset) {
  * @param {boolean} allowFormatting True at top level, false inside bold/italic children.
  * @param {number} spanLimit Maximum cumulative spans permitted.
  * @param {SpanBudget} budget Shared total span counter.
+ * @param {number} [baseOffset] UTF-16 base offset of `input` within the root string.
+ * @param {Array<{ end: number, start: number }> | null} [linkableRanges] Optional range sink.
  * @returns {Array<InlineSpan>}
  */
-function scanInline(input, allowFormatting, spanLimit, budget) {
+function scanInline(
+    input,
+    allowFormatting,
+    spanLimit,
+    budget,
+    baseOffset = 0,
+    linkableRanges = null
+) {
     /** @type {InlineScannerState} */
     const state = {
         allowFormatting,
         bareLinkCache: createBareLinkCache(),
+        baseOffset,
         boldCache: createDelimiterCache(),
         closeBracketCache: createDelimiterCache(),
         closeParenCache: createDelimiterCache(),
@@ -1385,6 +1461,7 @@ function scanInline(input, allowFormatting, spanLimit, budget) {
         italicCache: createDelimiterCache(),
         linkCloseCache: createDelimiterCache(),
         linkOpenCache: createDelimiterCache(),
+        linkableRanges,
         mdLinkMidCache: createDelimiterCache(),
         newlineCache: createDelimiterCache(),
         offset: 0,
@@ -1393,6 +1470,7 @@ function scanInline(input, allowFormatting, spanLimit, budget) {
         spans: [],
         strikethroughCache: createDelimiterCache(),
         textBuffer: "",
+        textStartOffset: -1,
     };
 
     while (state.offset < input.length) {
@@ -1537,7 +1615,7 @@ function tryParseCode(state, budget) {
         return false;
     }
     if (closeIndex === contentStart) {
-        state.textBuffer += "`";
+        appendTextRange(state, state.offset, contentStart);
         state.offset = contentStart;
         return true;
     }

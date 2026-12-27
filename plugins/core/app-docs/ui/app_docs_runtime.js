@@ -81,6 +81,7 @@ export function createWorkspaceRuntime(context) {
             searchTotalCount: 0,
             syncConflictCount: 0,
             tagSortBy: "name",
+            unlinkedMentionsCatalogSeq: 0,
             vaultFiles: [],
             vaultFolders: [],
             vaultGeneration: 0,

@@ -103,6 +103,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
         pane.bookmarksFilter = "";
         pane.outgoingFilter = "";
         pane.outlineFilter = "";
+        pane.outlineHeadingsOnly = false;
         pane.searchTagFilter = "";
         pane.tagsFilter = "";
     }
@@ -173,6 +174,7 @@ async function openDefaultInitialView(runtime, controllers) {
         pane.backlinksFilter = "";
         pane.outgoingFilter = "";
         pane.outlineFilter = "";
+        pane.outlineHeadingsOnly = false;
     }
     state.collapsedFolders.clear();
     state.filterDirective = "all";
@@ -298,6 +300,7 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
             pane.backlinksFilter = exact.rightPanelFilters.backlinks;
             pane.outgoingFilter = exact.rightPanelFilters.outgoing;
             pane.outlineFilter = exact.rightPanelFilters.outline;
+            pane.outlineHeadingsOnly = Boolean(exact.rightPanelFilters.outlineHeadingsOnly);
             restoredPanes.push({ paneId: pane.paneId });
         }
     }
@@ -314,12 +317,14 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
             pane.backlinksFilter = fallback.rightPanelFilters.backlinks;
             pane.outgoingFilter = fallback.rightPanelFilters.outgoing;
             pane.outlineFilter = fallback.rightPanelFilters.outline;
+            pane.outlineHeadingsOnly = Boolean(fallback.rightPanelFilters.outlineHeadingsOnly);
             restoredPanes.push({ paneId: pane.paneId });
         } else {
             ensureWindowPane(state.workspace, pane.paneId);
             pane.backlinksFilter = "";
             pane.outgoingFilter = "";
             pane.outlineFilter = "";
+            pane.outlineHeadingsOnly = false;
         }
     }
 
@@ -402,6 +407,11 @@ function syncFilterInputsFromState(runtime) {
         }
         if (pane.drawers.outline?.filterInput) {
             pane.drawers.outline.filterInput.value = pane.outlineFilter;
+        }
+        if (pane.drawers.outline?.toggleButton) {
+            const headingsOnly = Boolean(pane.outlineHeadingsOnly);
+            pane.drawers.outline.toggleButton.setAttribute("aria-pressed", String(headingsOnly));
+            pane.drawers.outline.toggleButton.dataset.active = String(headingsOnly);
         }
     }
 }

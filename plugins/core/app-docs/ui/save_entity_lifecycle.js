@@ -90,6 +90,7 @@ export async function refreshCatalogAndStats(runtime, controllers) {
     state.vaultFolders = folders;
     state.vaultFiles = vaultFiles;
     controllers.explorer.rebuildLookupAndSelectors();
+    controllers.explorer.invalidateUnlinkedMentions?.(null);
     if (runtime.getVisiblePanes().some((pane) => pane.drawers.search !== null)) {
         await controllers.explorer.applySearchAndFilter();
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {

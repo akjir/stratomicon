@@ -48,6 +48,7 @@ import {
     scrollToBlock,
     syncRightPanelViews,
     syncSearchFilters,
+    toggleOutlineHeadingsOnly,
     updateQuickSwitcherList,
 } from "./search_inspector_controller.js";
 import { applyTemplateQuickById } from "./template_apply_flow.js";
@@ -58,6 +59,10 @@ import {
     openNewFromTemplateDialog,
     openSaveAsTemplateDialog,
 } from "./template_dialogs.js";
+import {
+    invalidateUnlinkedMentions,
+    syncUnlinkedMentions,
+} from "./unlinked_mentions_controller.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -104,6 +109,8 @@ export function createExplorerController(runtime, controllers) {
             handleCreateEntitySubmit(runtime, controllers, event, paneId),
         handleMoveEntitySubmit: (event, paneId) =>
             handleMoveEntitySubmit(runtime, controllers, event, paneId),
+        invalidateUnlinkedMentions: (changedEntityId = null, options = {}) =>
+            invalidateUnlinkedMentions(runtime, controllers, changedEntityId, options),
         moveFileToFolder: (sourceRelativePath, targetFolderPath) =>
             moveFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath),
         moveFolderToFolder: (sourceFolderPath, targetParentFolderPath) =>
@@ -132,6 +139,8 @@ export function createExplorerController(runtime, controllers) {
         },
         rebuildLookupAndSelectors: () => rebuildLookupAndSelectors(runtime, controllers),
         refreshHistoryDrawer: (paneId) => refreshHistoryDrawer(runtime, controllers, paneId),
+        refreshUnlinkedMentions: (paneId, options = {}) =>
+            syncUnlinkedMentions(runtime, controllers, paneId, options),
         renameVaultFolder: (oldFolderPath, newFolderName, options = {}) =>
             renameVaultFolder(runtime, controllers, oldFolderPath, newFolderName, options),
         renderFileTree: (paneId) => renderFileTree(runtime, controllers, paneId),
@@ -144,11 +153,16 @@ export function createExplorerController(runtime, controllers) {
             startInlineFolderRename(runtime, controllers, folderPath, paneId),
         syncCreateDrawerTemplateDefaults: (paneId) =>
             syncCreateDrawerTemplateDefaults(runtime, paneId),
-        syncRightPanelViews: (paneId) => syncRightPanelViews(runtime, controllers, paneId),
+        syncRightPanelViews: (paneId) => {
+            syncRightPanelViews(runtime, controllers, paneId);
+            void syncUnlinkedMentions(runtime, controllers, paneId);
+        },
         syncSearchFilters: (paneId) => syncSearchFilters(runtime, controllers, paneId),
         toggleCollapseAllFolders: () => toggleCollapseAllFolders(runtime, controllers),
         toggleFolderCollapsed: (folderPath) =>
             toggleFolderCollapsed(runtime, controllers, folderPath),
+        toggleOutlineHeadingsOnly: (paneId) =>
+            toggleOutlineHeadingsOnly(runtime, controllers, paneId),
         updateQuickSwitcherList: () => updateQuickSwitcherList(runtime, controllers),
     };
 }

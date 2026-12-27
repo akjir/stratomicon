@@ -560,6 +560,7 @@ export function handleInputBlock(
     });
     controllers.save.scheduleAutoSave(pane.paneId);
     controllers.navigation.syncWindowShellMeta(pane.paneId);
+    controllers.renderer?.syncWordCount?.(pane.paneId);
 }
 
 /**
@@ -588,6 +589,7 @@ export function handleInputFile(runtime, controllers, updatedFile, paneId) {
     });
     controllers.save.scheduleAutoSave(pane.paneId);
     controllers.navigation?.syncWindowShellMeta?.(pane.paneId);
+    controllers.renderer?.syncWordCount?.(pane.paneId);
 }
 
 /**

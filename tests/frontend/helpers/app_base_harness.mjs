@@ -1173,12 +1173,39 @@ export function createFakeTransport(transportOptions = {}) {
             }
             if (filter?.searchQuery) {
                 const needle = String(filter.searchQuery).trim().toLowerCase();
-                summaries = summaries.filter(
-                    (item) =>
+                summaries = summaries.filter((item) => {
+                    if (
                         item.titlePlain.toLowerCase().includes(needle) ||
                         item.relativePath.toLowerCase().includes(needle) ||
                         item.id.toLowerCase().includes(needle)
-                );
+                    ) {
+                        return true;
+                    }
+                    const fullEntity = entities.get(item.id)?.file?.entity ?? null;
+                    if (!fullEntity) {
+                        return false;
+                    }
+                    for (const field of fullEntity.fields ?? []) {
+                        for (const arg of field.arguments ?? []) {
+                            if (String(arg?.value ?? "").toLowerCase().includes(needle)) {
+                                return true;
+                            }
+                        }
+                    }
+                    for (const block of fullEntity.blocks ?? []) {
+                        for (const child of block.children ?? []) {
+                            if (child?.kind !== "field") {
+                                continue;
+                            }
+                            for (const arg of child.arguments ?? []) {
+                                if (String(arg?.value ?? "").toLowerCase().includes(needle)) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                });
             }
             return summaries;
         },

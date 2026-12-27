@@ -22,7 +22,7 @@ const MAX_WINDOWS = 32;
 
 /**
  * @typedef {{
- *   rightPanelFilters: { backlinks: string, outgoing: string, outline: string },
+ *   rightPanelFilters: { backlinks: string, outgoing: string, outline: string, outlineHeadingsOnly: boolean },
  *   view: WorkspaceWindowView,
  * }} ReconciledWindowState
  */
@@ -61,6 +61,7 @@ export function captureAppBaseWorkspaceState(runtime) {
                 backlinks: truncateString(pane.backlinksFilter ?? "", MAX_FILTER_LENGTH),
                 outgoing: truncateString(pane.outgoingFilter ?? "", MAX_FILTER_LENGTH),
                 outline: truncateString(pane.outlineFilter ?? "", MAX_FILTER_LENGTH),
+                outlineHeadingsOnly: Boolean(pane.outlineHeadingsOnly),
             },
             view: serializeWindowView(windowView, state.entityLookup),
         };
@@ -384,13 +385,13 @@ function reconcileExplorerState(rawExplorer, validDirectives) {
 }
 
 /**
- * Reconciles per-window right-drawer filter strings cleanly.
+ * Reconciles per-window right-drawer filter strings and outline TOC toggle state cleanly.
  * @param {unknown} rawFilters Persisted right-drawer filters record.
- * @returns {{ backlinks: string, outgoing: string, outline: string }}
+ * @returns {{ backlinks: string, outgoing: string, outline: string, outlineHeadingsOnly: boolean }}
  */
 function reconcileRightPanelFilters(rawFilters) {
     if (!isPlainRecord(rawFilters)) {
-        return { backlinks: "", outgoing: "", outline: "" };
+        return { backlinks: "", outgoing: "", outline: "", outlineHeadingsOnly: false };
     }
     return {
         backlinks:
@@ -405,6 +406,7 @@ function reconcileRightPanelFilters(rawFilters) {
             typeof rawFilters.outline === "string"
                 ? truncateString(rawFilters.outline, MAX_FILTER_LENGTH)
                 : "",
+        outlineHeadingsOnly: Boolean(rawFilters.outlineHeadingsOnly),
     };
 }
 
